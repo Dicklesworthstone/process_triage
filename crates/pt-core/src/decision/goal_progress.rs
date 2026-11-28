@@ -279,7 +279,7 @@ pub fn assess_goal(
     port_occupied: impl Fn(u16) -> Option<bool>,
 ) -> Option<GoalAttainment> {
     let (parts, any) = match goal {
-        Goal::Relieve(_) => return None,
+        Goal::Relieve(_) | Goal::PressureBelow(_) => return None,
         Goal::Target(_) => (std::slice::from_ref(goal), false),
         Goal::And(parts) => (parts.as_slice(), false),
         Goal::Or(parts) => (parts.as_slice(), true),

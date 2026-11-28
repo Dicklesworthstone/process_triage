@@ -1793,8 +1793,12 @@ pt agent plan --goal relieve --format json
 pt agent plan --goal cpu-pressure --format json
 pt agent plan --goal mem-pressure --format json
 pt agent plan --goal io-pressure --format json
+pt agent plan --goal 'cpu-pressure < 5%' --format json
+pt run --goal 'mem-pressure <= 2.5%'
 pt run --goal relieve
 ```
+
+An explicit `<` or `<=` limit compares the requested resource’s host PSI **some avg10** percentage with a threshold from 0 to 100. Quote the goal to pass the comparison through the shell. If the planning observation already satisfies the limit, the plan selects zero actions. Missing measurements also leave the action set empty and report the unavailable evidence. Above the limit, the planner offers the next eligible remediation tier. Its modeled relief cannot predict the percentage after execution.
 
 These goals require `load_aware.enabled: true` in the policy (already enabled by the `server` and `paranoid` presets) and positive, observed process attribution from the pressure model. Existing candidate filters still apply. To also review pressure remedies for useful processes that fall below the usual intervention-probability filter, explicitly add `--min-posterior 0` to `agent plan` or `run`, for example `pt run --goal relieve --min-posterior 0`. Both commands default to `0.7` and accept finite thresholds from zero through one. This changes candidate coverage while preserving action policy, protection, identity, and execution gates; the TUI retains the selected threshold when refreshing.
 
@@ -1908,7 +1912,7 @@ After a quantitative goal run, `agent apply` reports `goal_progress.goal_attainm
 
 `agent verify` replays the original request against each validated apply window and lists the results in `goal_attainment.runs`, alongside the corresponding run and action IDs. The saved host windows retain available memory and interval CPU. Branches requiring a port-binding, process, descriptor or filesystem census stay unmeasured during replay. A resumed session can have several windows, each with its own verdict.
 
-For `cpu-pressure`, `mem-pressure`, and `io-pressure`, apply and historical verify report the before and after host PSI **some avg10** percentages for the requested resource. `observed_effect` is improved, unchanged, worsened, or unknown. `relieve` reports each resource and marks opposing changes as mixed. Missing readings leave the combined direction unknown unless opposing changes are already established. These qualitative requests have no numerical pass threshold, so `met` stays null. The measurements describe the whole host during the recorded execution window.
+For `cpu-pressure`, `mem-pressure`, and `io-pressure`, apply and historical verify report the before and after host PSI **some avg10** percentages for the requested resource. `observed_effect` is improved, unchanged, worsened, or unknown. `relieve` reports each resource and marks opposing changes as mixed. Missing readings leave the combined direction unknown unless opposing changes are already established. These qualitative requests have no numerical pass threshold, so `met` stays null. A goal with an explicit limit also reports `met` from the observed endpoint. For example, falling from 20% to 5% improves CPU pressure, meets `cpu-pressure <= 5%`, and leaves `cpu-pressure < 5%` unmet. Missing or incomparable execution windows leave the verdict unknown. The measurements describe the whole host during the recorded execution window.
 
 
 `agent apply` retains the saved per-action forecast and measures available space before and after execution on the same saved filesystem identity. The `goal_progress.metrics.disk` report uses bytes and preserves negative changes. Missing or changed mounts, namespaces, boot identities, total capacity, or execution evidence leave the comparison unavailable. Shared extents, snapshots, kernel-held references such as queued socket transfers or registered io_uring files, delayed accounting, and concurrent writers can make observed recovery differ from the allocation forecast; a filesystem-wide change is not proof of an action's causal effect. Dry runs do not report measured goal completion.

@@ -9190,6 +9190,12 @@ fn finalize_tui_goal_selection(
 #[cfg(feature = "ui")]
 fn tui_goal_summary(goal_str: &str, output: &GoalPlanOutput) -> Vec<String> {
     if let Some(relief) = &output.relief {
+        if output.resource_observations["met_at_plan"] == true {
+            return vec![
+                format!("Goal: {goal_str}"),
+                format!("Already met at {}% host PSI some avg10. No actions selected.", output.resource_observations["observed_percent"]),
+            ];
+        }
         return vec![
             format!("Goal: {goal_str}"),
             format!(
@@ -9575,6 +9581,7 @@ fn build_tui_rows(
         match parse_goal(goal_str) {
             Ok(parsed) => {
                 let mut resources = GoalResourceSnapshot::collect(&parsed, population);
+                resources.pressure_baseline = pressure.goal_pressure_baseline(&parsed);
                 if !census_complete {
                     resources.mark_census_incomplete();
                 }
@@ -10717,7 +10724,7 @@ fn build_resource_goals(
     let mut warnings = Vec::new();
     let mut goals = Vec::new();
     match goal {
-        Goal::Relieve(_) => {
+        Goal::Relieve(_) | Goal::PressureBelow(_) => {
             return Err(format!(
                 "pressure relief requires an executable plan; use agent plan --goal {} or run --goal {}",
                 goal.canonical(), goal.canonical()
@@ -10919,7 +10926,7 @@ fn attach_goal_resource_observations(
 
 fn goal_requests_metric(goal: &Goal, metric: Metric) -> bool {
     match goal {
-        Goal::Relieve(_) => false,
+        Goal::Relieve(_) | Goal::PressureBelow(_) => false,
         Goal::Target(target) => target.metric == metric,
         Goal::And(parts) | Goal::Or(parts) => {
             parts.iter().any(|part| goal_requests_metric(part, metric))
@@ -11337,6 +11344,14 @@ fn goal_summary_json(goal_str: &str, goal: &Goal, output: &GoalPlanOutput) -> se
         summary["goal"] = serde_json::json!(goal_str);
         summary["parsed"] = serde_json::json!(goal.canonical());
         summary["achievable"] = serde_json::Value::Null;
+        if matches!(goal, Goal::PressureBelow(_)) {
+            summary["pressure_target"] = output.resource_observations.clone();
+            if output.resource_observations["met_at_plan"] == true {
+                summary["status"] = serde_json::json!("already_satisfied");
+                summary["achievable"] = serde_json::json!(true);
+                summary["goal_achievable"] = serde_json::json!(true);
+            }
+        }
         summary["execution_scope"] = serde_json::json!("selected_pressure_remedies");
         return summary;
     }
@@ -11387,6 +11402,12 @@ fn goal_summary_json(goal_str: &str, goal: &Goal, output: &GoalPlanOutput) -> se
 fn pressure_goal_summary_text(summary: &serde_json::Value) -> Option<String> {
     let tier = summary.get("selected_tier")?;
     let goal = summary["parsed"].as_str().unwrap_or("relieve");
+    if summary["status"] == "already_satisfied" {
+        return Some(format!(
+            "Pressure goal {goal} already met at {}% host PSI some avg10; no actions selected.",
+            summary["pressure_target"]["observed_percent"]
+        ));
+    }
     let Some(tier) = tier.as_str() else {
         return Some(format!(
             "Pressure relief ({goal}): no eligible remedies in the saved plan; pressure recovery is unverified."
@@ -11697,14 +11718,27 @@ fn finalize_goal_action_plan(
         constrain_plan_to_goal_selection(plan, candidates, &[]);
         return Err("a valid resource goal is required before selecting actions".to_string());
     };
-    if let Goal::Relieve(scope) = goal {
-        return Ok(finalize_relief_action_plan(
-            *scope,
-            candidates,
-            plan,
-            population,
-            builtin_protection,
-        ));
+    if let Some(scope) = goal.relief_scope() {
+        let mut observation = serde_json::Value::Null;
+        if let Goal::PressureBelow(target) = goal {
+            let Some((_, before)) = resources.pressure_baseline.filter(|(observed_scope, pct)| {
+                *observed_scope == scope && (0.0..=100.0).contains(pct)
+            }) else {
+                constrain_plan_to_goal_selection(plan, candidates, &[]);
+                return Err(format!(
+                    "No host PSI some avg10 observation for {}",
+                    scope.canonical()
+                ));
+            };
+            observation = target.plan_observation(before);
+            if target.meets(before) {
+                constrain_plan_to_goal_selection(plan, candidates, &[]);
+            }
+        }
+        let mut output =
+            finalize_relief_action_plan(scope, candidates, plan, population, builtin_protection);
+        output.resource_observations = observation;
+        return Ok(output);
     }
     loop {
         let output = match build_goal_plan_from_executable_actions(
@@ -12152,6 +12186,53 @@ mod executable_goal_tests {
             .unwrap()
             .iter()
             .all(|tier| tier["requires_new_plan"] == true));
+    }
+
+    #[test]
+    fn bounded_pressure_planning_requires_scoped_evidence_and_skips_met_goals() {
+        let plan_for = |request: &str, baseline: Option<(ReliefGoal, f64)>| {
+            let (mut candidates, mut plan) = relief_fixture(&[
+                (100, Action::Kill, [9.0, 0.0, 0.0]),
+                (200, Action::Renice, [1.0, 0.0, 0.0]),
+            ]);
+            let goal = parse_goal(request).unwrap();
+            let result = finalize_goal_action_plan(
+                Some(&goal),
+                f64::NAN,
+                &mut candidates,
+                &mut plan,
+                &GoalResourceSnapshot {
+                    pressure_baseline: baseline,
+                    ..Default::default()
+                },
+                &[],
+                false,
+            )
+            .map(|output| goal_summary_json(request, &goal, &output));
+            (plan.actions, result)
+        };
+        let observed = Some((ReliefGoal::Cpu, 5.0));
+        let (actions, summary) = plan_for("cpu-pressure < 5%", observed);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].action, Action::Renice);
+        let summary = summary.unwrap();
+        assert_eq!(summary["pressure_target"]["met_at_plan"], false);
+        assert!(summary["achievable"].is_null());
+        let (actions, summary) = plan_for("cpu-pressure <= 5%", observed);
+        assert!(actions.is_empty());
+        let summary = summary.unwrap();
+        assert_eq!(summary["status"], "already_satisfied");
+        assert_eq!(summary["pressure_target"]["observed_percent"], 5.0);
+        assert_eq!(summary["goal_achievable"], true);
+        for missing in [
+            None,
+            Some((ReliefGoal::Io, 8.0)),
+            Some((ReliefGoal::Cpu, f64::NAN)),
+        ] {
+            let (actions, result) = plan_for("cpu-pressure < 5%", missing);
+            assert!(actions.is_empty());
+            assert!(result.unwrap_err().contains("No host PSI"));
+        }
     }
 
     #[test]
@@ -34794,6 +34875,16 @@ struct PlanningPressure {
 }
 
 impl PlanningPressure {
+    fn goal_pressure_baseline(&self, goal: &Goal) -> Option<(ReliefGoal, f64)> {
+        let Goal::PressureBelow(target) = goal else {
+            return None;
+        };
+        Some((
+            target.scope,
+            target.observed_percent(self.snapshot.as_ref()?)?,
+        ))
+    }
+
     fn from_system_state(system: &serde_json::Value) -> Self {
         let mut unavailable = Vec::new();
         let snapshot = match serde_json::from_value::<pt_core::collect::pressure::PressureSnapshot>(
@@ -35952,6 +36043,14 @@ mod planning_pressure_tests {
         assert_eq!(cpu["targets"][0]["before_percent"], 20.0);
         assert_eq!(cpu["targets"][0]["after_percent"], 5.0);
         assert_eq!(run("io-pressure", &delta)["observed_effect"], "worsened");
+        let strict = run("cpu-pressure < 5%", &delta);
+        assert_eq!(strict["observed_effect"], "improved");
+        assert_eq!(strict["met"], false);
+        assert_eq!(goal_outcome_text(&strict), "unmet");
+        let inclusive = run("cpu-pressure <= 5%", &delta);
+        assert_eq!(inclusive["met"], true);
+        assert_eq!(inclusive["targets"][0]["comparison"], "<=");
+        assert!(run("mem-pressure < 3%", &delta)["met"].is_null());
         assert_eq!(run("mem-pressure", &delta)["observed_effect"], "unknown");
         delta.io_pressure.some_avg10_percent = Default::default();
         assert_eq!(run("relieve", &delta)["observed_effect"], "unknown");
@@ -36296,7 +36395,7 @@ mod planning_pressure_tests {
 
 fn goal_requires_cpu_baseline(goal: &Goal) -> bool {
     match goal {
-        Goal::Relieve(_) => false,
+        Goal::Relieve(_) | Goal::PressureBelow(_) => false,
         Goal::Target(target) => {
             matches!(target.metric, Metric::Cpu)
                 && matches!(target.comparator, Comparator::ReduceBelow)
@@ -39038,7 +39137,8 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
     if let Some(goal_str) = args.goal.as_deref() {
         match parse_goal(goal_str) {
             Ok(goal) => {
-                if !matches!(&goal, Goal::Relieve(_)) {
+                goal_resources.pressure_baseline = pressure.goal_pressure_baseline(&goal);
+                if goal.relief_scope().is_none() {
                     goal_resources = GoalResourceSnapshot::collect(&goal, &scan_result.processes);
                     if !scan_result.metadata.warnings.is_empty() {
                         goal_resources.mark_census_incomplete();
@@ -39169,7 +39269,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         }
         if let Some(summary) = goal_summary.as_mut() {
             summary["execution_scope"] =
-                serde_json::json!(if matches!(parsed_goal, Some(Goal::Relieve(_))) {
+                serde_json::json!(if parsed_goal.as_ref().and_then(Goal::relief_scope).is_some() {
                     "selected_pressure_remedies"
                 } else {
                     "selected_direct_kills"
@@ -39359,7 +39459,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         } else if action == "keep" {
             spare_candidates.push(pid);
         }
-        if selected_by_goal && action != "kill" && !matches!(parsed_goal, Some(Goal::Relieve(_))) {
+        if selected_by_goal && action != "kill" && parsed_goal.as_ref().and_then(Goal::relief_scope).is_none() {
             goal_selected_needing_review.push(pid);
         }
     }
@@ -40821,10 +40921,10 @@ fn saved_goal_text(document: &serde_json::Value) -> Option<&str> {
 
 /// Compare the same host PSI "some" ten-second average at the two endpoints.
 fn pressure_goal_observation(
-    goal: pt_core::decision::relief::ReliefGoal,
+    goal: &Goal,
+    scope: ReliefGoal,
     evidence: Result<&ResourceDelta, &str>,
 ) -> serde_json::Value {
-    use pt_core::decision::relief::ReliefGoal;
     let evidence = evidence.and_then(|delta| {
         if delta.comparable && delta.binding.is_some() {
             Ok(delta)
@@ -40836,12 +40936,12 @@ fn pressure_goal_observation(
     let mut worsened = false;
     let mut missing = false;
     let mut targets = Vec::new();
-    for scope in [ReliefGoal::Cpu, ReliefGoal::Memory, ReliefGoal::Io] {
-        if goal != ReliefGoal::All && goal != scope {
+    for resource in [ReliefGoal::Cpu, ReliefGoal::Memory, ReliefGoal::Io] {
+        if scope != ReliefGoal::All && scope != resource {
             continue;
         }
         let observed = evidence.and_then(|delta| {
-            let psi = match scope {
+            let psi = match resource {
                 ReliefGoal::Cpu => &delta.cpu_pressure,
                 ReliefGoal::Memory => &delta.memory_pressure,
                 ReliefGoal::Io => &delta.io_pressure,
@@ -40876,10 +40976,16 @@ fn pressure_goal_observation(
                 ("unknown", None, None)
             }
         };
-        targets.push(serde_json::json!({
-            "resource": scope.canonical(), "before_percent": before, "after_percent": after,
+        let mut row = serde_json::json!({
+            "resource": resource.canonical(), "before_percent": before, "after_percent": after,
             "observed_effect": effect, "unavailable_reason": observed.err(),
-        }));
+        });
+        if let Goal::PressureBelow(limit) = goal {
+            row["comparison"] = serde_json::json!(limit.comparison());
+            row["target_percent"] = serde_json::json!(limit.percent);
+            row["met"] = serde_json::json!(after.map(|observed| limit.meets(observed)));
+        }
+        targets.push(row);
     }
     let effect = match (improved, worsened, missing) {
         (true, true, _) => "mixed",
@@ -40889,7 +40995,7 @@ fn pressure_goal_observation(
         (false, false, false) => "unchanged",
     };
     serde_json::json!({
-        "goal": goal.canonical(), "met": null, "observed_effect": effect, "targets": targets,
+        "goal": goal.canonical(), "met": targets.first().and_then(|target| target["met"].as_bool()), "observed_effect": effect, "targets": targets,
         "basis": "host_psi_some_avg10_percent", "attribution": "whole_host_observation",
     })
 }
@@ -40902,10 +41008,14 @@ fn saved_goal_attainment(
 ) -> Option<serde_json::Value> {
     let text = saved_goal_text(document)?;
     match parse_goal(text) {
-        Ok(Goal::Relieve(scope)) => Some(pressure_goal_observation(scope,
-            snapshots.and_then(|_| resource_delta.ok_or("Missing execution resource observations")),
-        )),
         Ok(goal) => {
+            if let Some(scope) = goal.relief_scope() {
+                return Some(pressure_goal_observation(
+                    &goal,
+                    scope,
+                    snapshots.and_then(|_| resource_delta.ok_or("Missing execution resource observations")),
+                ));
+            }
             let report = goal_progress::assess_goal(&goal, snapshots, |port| {
                 ports
                     .iter()
@@ -40941,8 +41051,8 @@ fn historical_goal_attainment(
         let Some(binding) = &delta.binding else {
             continue;
         };
-        if let Goal::Relieve(scope) = &goal {
-            let mut result = pressure_goal_observation(*scope, Ok(delta));
+        if let Some(scope) = goal.relief_scope() {
+            let mut result = pressure_goal_observation(&goal, scope, Ok(delta));
             result["run_id"] = serde_json::json!(binding.run_id);
             result["action_ids"] = serde_json::json!(binding.action_ids);
             result["before_at_ms"] = serde_json::json!(delta.before_at_ms);
@@ -40993,13 +41103,11 @@ fn print_goal_attainment(attainment: Option<&serde_json::Value>) {
 }
 
 fn goal_outcome_text(report: &serde_json::Value) -> &str {
-    report["observed_effect"]
-        .as_str()
-        .unwrap_or_else(|| match report["met"].as_bool() {
-            Some(true) => "met",
-            Some(false) => "unmet",
-            None => "unmeasured",
-        })
+    match report["met"].as_bool() {
+        Some(true) => "met",
+        Some(false) => "unmet",
+        None => report["observed_effect"].as_str().unwrap_or("unmeasured"),
+    }
 }
 
 fn saved_goal_ports(document: &serde_json::Value) -> BTreeSet<u16> {

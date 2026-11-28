@@ -12,6 +12,8 @@ pub enum Goal {
     /// Choose the least disruptive available tier of pressure remedies.
     /// This is an observed-pressure request, not a quantitative resource target.
     Relieve(ReliefGoal),
+    /// An upper bound on host PSI some avg10 for one pressure resource.
+    PressureBelow(PressureTarget),
     /// A single resource target.
     Target(ResourceTarget),
     /// Conjunction: all sub-goals must be met.
@@ -20,13 +22,46 @@ pub enum Goal {
     Or(Vec<Goal>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PressureTarget {
+    pub scope: ReliefGoal,
+    pub percent: f64,
+    pub inclusive: bool,
+}
+
+impl PressureTarget {
+    pub fn comparison(self) -> &'static str {
+        if self.inclusive {
+            "<="
+        } else {
+            "<"
+        }
+    }
+
+    pub fn meets(self, observed: f64) -> bool {
+        if self.inclusive {
+            observed <= self.percent
+        } else {
+            observed < self.percent
+        }
+    }
+}
+
 impl Goal {
+    pub fn relief_scope(&self) -> Option<ReliefGoal> {
+        match self {
+            Self::Relieve(scope) => Some(*scope),
+            Self::PressureBelow(target) => Some(target.scope),
+            _ => None,
+        }
+    }
+
     /// Disk recovery and verification use one explicitly resolved filesystem.
     /// Validate typed/deserialized goals too, not just the command parser.
     pub fn disk_target(&self) -> Result<Option<&ResourceTarget>, GoalParseError> {
         match self {
             Self::Target(target) => Ok((target.metric == Metric::Disk).then_some(target)),
-            Self::Relieve(_) => Ok(None),
+            Self::Relieve(_) | Self::PressureBelow(_) => Ok(None),
             Self::And(parts) | Self::Or(parts) => disk_target_in(parts),
         }
     }
@@ -35,6 +70,10 @@ impl Goal {
     pub fn canonical(&self) -> String {
         match self {
             Goal::Relieve(scope) => scope.canonical().to_string(),
+            Goal::PressureBelow(target) => format!(
+                "{} {} {}%",
+                target.scope.canonical(), target.comparison(), target.percent
+            ),
             Goal::Target(t) => t.canonical(),
             Goal::And(goals) => {
                 let parts: Vec<String> = goals.iter().map(|g| g.canonical()).collect();
@@ -160,6 +199,7 @@ impl std::fmt::Display for GoalParseError {
 ///
 /// Supported formats:
 /// - "relieve", "cpu-pressure", "mem-pressure", "io-pressure"
+/// - "cpu-pressure < 5%", "mem-pressure <= 2.5%", "io-pressure < 10%"
 /// - "free 4GB RAM"
 /// - "free 500MB memory"
 /// - "reduce CPU below 50%"
@@ -185,15 +225,33 @@ pub fn parse_goal(input: &str) -> Result<Goal, GoalParseError> {
         return Err(GoalParseError::EmptyInput);
     }
 
-    let relief = match trimmed.to_ascii_lowercase().as_str() {
-        "relieve" => Some(ReliefGoal::All),
-        "cpu-pressure" => Some(ReliefGoal::Cpu),
-        "mem-pressure" => Some(ReliefGoal::Memory),
-        "io-pressure" => Some(ReliefGoal::Io),
-        _ => None,
-    };
-    if let Some(scope) = relief {
-        return Ok(Goal::Relieve(scope));
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "relieve" {
+        return Ok(Goal::Relieve(ReliefGoal::All));
+    }
+    for scope in [ReliefGoal::Cpu, ReliefGoal::Memory, ReliefGoal::Io] {
+        if let Some(rest) = lower.strip_prefix(scope.canonical()) {
+            let rest = rest.trim_start();
+            if rest.is_empty() {
+                return Ok(Goal::Relieve(scope));
+            }
+            let (value, inclusive) = rest
+                .strip_prefix("<=")
+                .map(|v| (v, true))
+                .or_else(|| rest.strip_prefix('<').map(|v| (v, false)))
+                .ok_or_else(|| GoalParseError::UnrecognizedFormat(trimmed.into()))?;
+            let percent = value
+                .trim()
+                .strip_suffix('%')
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| (0.0..=100.0).contains(v))
+                .ok_or_else(|| GoalParseError::InvalidNumber(value.trim().into()))?;
+            return Ok(Goal::PressureBelow(PressureTarget {
+                scope,
+                percent,
+                inclusive,
+            }));
+        }
     }
 
     // Only flat conjunctions or flat disjunctions have defined optimizer
@@ -633,6 +691,47 @@ mod tests {
             "io-pressure 10%",
         ] {
             assert!(parse_goal(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn pressure_bounds_round_trip_and_preserve_threshold_equality() {
+        for (input, canonical, scope, equal) in [
+            (
+                "CPU-PRESSURE<5%",
+                "cpu-pressure < 5%",
+                ReliefGoal::Cpu,
+                false,
+            ),
+            (
+                "mem-pressure  <= 2.50 %",
+                "mem-pressure <= 2.5%",
+                ReliefGoal::Memory,
+                true,
+            ),
+            ("io-pressure<=0%", "io-pressure <= 0%", ReliefGoal::Io, true),
+        ] {
+            let goal = parse_goal(input).unwrap();
+            assert_eq!(goal.canonical(), canonical);
+            assert_eq!(parse_goal(canonical).unwrap(), goal);
+            assert_eq!(goal.relief_scope(), Some(scope));
+            let Goal::PressureBelow(target) = goal else {
+                panic!("expected pressure target")
+            };
+            assert_eq!(target.meets(target.percent), equal);
+        }
+        for invalid in [
+            "cpu-pressure < 4",
+            "io-pressure < -1%",
+            "mem-pressure <= 101%",
+            "cpu-pressure < NaN%",
+            "cpu-pressure < inf%",
+            "relieve < 5%",
+            "io-pressure > 0%",
+            "io-pressure < 5% AND cpu-pressure",
+            "cpu-pressure < 2% OR free 1GB RAM",
+        ] {
+            assert!(parse_goal(invalid).is_err(), "{invalid}");
         }
     }
 

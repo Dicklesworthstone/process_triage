@@ -141,13 +141,13 @@ fn approved_pressure_remedies(
     let argument_goal = document["args"]["goal"].as_str();
     let parsed = goal_text.and_then(|goal| parse_goal(goal).ok());
     let summary = &document["goal_summary"];
-    let scope = match parsed {
-        Some(Goal::Relieve(scope)) => scope,
+    let scope = match parsed.as_ref().and_then(Goal::relief_scope) {
+        Some(scope) => scope,
         _ => {
             if summary["execution_scope"] == "selected_pressure_remedies"
                 || argument_goal
                     .and_then(|goal| parse_goal(goal).ok())
-                    .is_some_and(|goal| matches!(goal, Goal::Relieve(_)))
+                    .and_then(|goal| goal.relief_scope()).is_some()
             {
                 return Err(
                     "pressure goal is missing or disagrees with its saved arguments".into(),
@@ -158,13 +158,26 @@ fn approved_pressure_remedies(
     };
     if argument_goal != goal_text
         || summary["goal"].as_str() != goal_text
-        || summary["parsed"] != serde_json::json!(Goal::Relieve(scope).canonical())
+        || summary["parsed"].as_str() != parsed.as_ref().map(Goal::canonical).as_deref()
         || summary["execution_scope"] != "selected_pressure_remedies"
         || !summary["error"].is_null()
     {
         return Err("pressure goal and its saved selection summary disagree".into());
     }
 
+    if let Some(Goal::PressureBelow(target)) = parsed {
+        let snapshot: crate::collect::pressure::PressureSnapshot =
+            serde_json::from_value(document["system_state"]["pressure"].clone())
+                .map_err(|_| "Missing saved host pressure baseline")?;
+        let before = target
+            .observed_percent(&snapshot)
+            .ok_or("Missing saved host PSI some avg10")?;
+        if summary["pressure_target"] != target.plan_observation(before)
+            || (target.meets(before) && !plan.actions.is_empty())
+        {
+            return Err("Saved pressure baseline and selected remedies disagree".into());
+        }
+    }
     let relief = select_relief_plan(scope, candidates, plan, None);
     let selected_ids: HashSet<&str> = relief
         .selected_action_ids
@@ -1765,6 +1778,40 @@ mod tests {
         assert_eq!(current.status, HostApplyStatus::Applied);
         assert_eq!(current.successful_actions, 1);
         assert_eq!(current.already_completed_actions, 0);
+    }
+
+    #[test]
+    fn bounded_pressure_dispatch_rechecks_the_saved_host_observation() {
+        let mut document = remote_relief_document("alpha", &[(101, Action::Renice)]);
+        let goal = "cpu-pressure < 5%";
+        document["goal"] = serde_json::json!(goal);
+        document["args"]["goal"] = serde_json::json!(goal);
+        document["goal_summary"]["goal"] = serde_json::json!(goal);
+        document["goal_summary"]["parsed"] = serde_json::json!(goal);
+        let crate::decision::goal_parser::Goal::PressureBelow(target) =
+            crate::decision::goal_parser::parse_goal(goal).unwrap()
+        else {
+            panic!("expected PSI threshold")
+        };
+        document["system_state"]["pressure"] = serde_json::json!({
+            "sampled_at_ms": 1, "cpus": 4,
+            "cpu": {"some": {"avg10": 5.0, "avg60": 3.0, "avg300": 1.0, "total_us": 10}}
+        });
+        document["goal_summary"]["pressure_target"] = target.plan_observation(5.0);
+        let validate = |doc: &Value| {
+            let plan: Plan = serde_json::from_value(doc.clone()).unwrap();
+            approved_pressure_remedies(doc, &plan, doc["candidates"].as_array().unwrap())
+        };
+        assert_eq!(validate(&document).unwrap().len(), 1);
+        let mut tampered = document.clone();
+        tampered["goal_summary"]["pressure_target"]["target_percent"] = serde_json::json!(7.0);
+        assert!(validate(&tampered).is_err());
+        let mut missing = document.clone();
+        missing["system_state"]["pressure"]["cpu"]["some"] = Value::Null;
+        assert!(validate(&missing).is_err());
+        document["system_state"]["pressure"]["cpu"]["some"]["avg10"] = serde_json::json!(4.0);
+        document["goal_summary"]["pressure_target"] = target.plan_observation(4.0);
+        assert!(validate(&document).is_err());
     }
 
     #[test]

@@ -7,7 +7,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use super::goal_parser::{Goal, Metric};
+use super::goal_parser::{Goal, Metric, PressureTarget};
+use super::relief::ReliefGoal;
 use crate::collect::disk::{DiskMountObservation, DiskResourceSnapshot};
 use crate::collect::ProcessRecord;
 use pt_common::ProcessIdentity;
@@ -63,7 +64,38 @@ pub struct GoalResourceSnapshot {
     /// One resolved filesystem shared by planning and later measurement.
     pub disk_mount: Option<DiskMountObservation>,
     pub disk_error: Option<String>,
+    /// Baseline from the same host snapshot used for this plan's pressure decision.
+    pub pressure_baseline: Option<(ReliefGoal, f64)>,
     pub warnings: Vec<String>,
+}
+
+impl PressureTarget {
+    /// Capture the measurement and comparison that authorize a bounded relief plan.
+    pub fn plan_observation(self, before: f64) -> serde_json::Value {
+        serde_json::json!({
+            "resource": self.scope.canonical(),
+            "basis": "host_psi_some_avg10_percent",
+            "comparison": self.comparison(),
+            "target_percent": self.percent,
+            "observed_percent": before,
+            "met_at_plan": self.meets(before),
+        })
+    }
+
+    pub fn observed_percent(
+        self,
+        snapshot: &crate::collect::pressure::PressureSnapshot,
+    ) -> Option<f64> {
+        let psi = match self.scope {
+            ReliefGoal::Cpu => snapshot.cpu,
+            ReliefGoal::Memory => snapshot.memory,
+            ReliefGoal::Io => snapshot.io,
+            ReliefGoal::All => return None,
+        }?;
+        psi.some
+            .filter(|line| line.is_valid())
+            .map(|line| line.avg10)
+    }
 }
 
 impl GoalResourceSnapshot {
@@ -321,7 +353,7 @@ fn requested_resources(
     match goal {
         // Relief consumes the already-collected pressure decomposition. It
         // must not invent a memory/FD target or trigger unrelated deep probes.
-        Goal::Relieve(_) => {}
+        Goal::Relieve(_) | Goal::PressureBelow(_) => {}
         Goal::Target(target) => match target.metric {
             Metric::FileDescriptors => *need_fds = true,
             Metric::Memory => *need_memory = true,
