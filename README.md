@@ -701,7 +701,7 @@ the evidence supporting transferred priors. Multi-file activation is not yet ato
 |----------|---------|-------------|
 | `PROCESS_TRIAGE_CONFIG` | `~/.config/process_triage` | Config directory |
 | `PROCESS_TRIAGE_DATA` | `~/.local/share/process_triage` | Data/session directory |
-| `PT_OUTPUT_FORMAT` | (unset) | Default output format (`json`, `toon`) |
+| `PT_OUTPUT_FORMAT` | (unset) | Default output format (`json`, `toon`, ...); an explicit `--format` overrides it |
 | `NO_COLOR` | (unset) | Disable colored output |
 | `PROCESS_TRIAGE_RETENTION` | `7` | Session retention in days (`off` disables the automatic cleanup) |
 | `PT_BUNDLE_PASSPHRASE` | (unset) | Default bundle encryption passphrase |

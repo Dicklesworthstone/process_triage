@@ -153,13 +153,12 @@ struct GlobalOpts {
     config: Option<String>,
 
     /// Output format
-    #[arg(
-        long,
-        short = 'f',
-        global = true,
-        default_value = "json",
-        env = "PT_OUTPUT_FORMAT"
-    )]
+    ///
+    /// Without this flag: PT_OUTPUT_FORMAT, then TOON_DEFAULT_FORMAT, then json.
+    // Not clap's `env`: on a global arg clap validates the variable in every
+    // subcommand even when --format is given, so a stray PT_OUTPUT_FORMAT
+    // aborted every command. resolve_output_format applies it instead.
+    #[arg(long, short = 'f', global = true, default_value = "json")]
     format: OutputFormat,
 
     /// Increase verbosity (-v, -vv, -vvv)
@@ -2265,7 +2264,11 @@ fn main() {
         std::process::exit(code.as_i32());
     }
     let format_source = matches.value_source("format");
-    cli.global.format = resolve_output_format(cli.global.format, format_source);
+    cli.global.format =
+        resolve_output_format(cli.global.format, format_source).unwrap_or_else(|error| {
+            eprintln!("error: {error}");
+            std::process::exit(ExitCode::ArgsError.as_i32());
+        });
 
     // Initialize logging
     let log_level = if cli.global.quiet {
@@ -2376,18 +2379,47 @@ fn main() {
     std::process::exit(exit_code.as_i32());
 }
 
-fn resolve_output_format(current: OutputFormat, source: Option<ValueSource>) -> OutputFormat {
-    match source {
-        Some(ValueSource::CommandLine) | Some(ValueSource::EnvVariable) => current,
-        _ => {
-            if let Ok(value) = std::env::var("TOON_DEFAULT_FORMAT") {
-                if let Some(parsed) = parse_output_format(&value) {
-                    return parsed;
-                }
-            }
-            current
-        }
+fn resolve_output_format(
+    current: OutputFormat,
+    source: Option<ValueSource>,
+) -> Result<OutputFormat, String> {
+    resolve_output_format_from(
+        current,
+        source,
+        std::env::var("PT_OUTPUT_FORMAT").ok(),
+        std::env::var("TOON_DEFAULT_FORMAT").ok(),
+    )
+}
+
+/// An explicit --format wins and the environment is not even read. Otherwise
+/// PT_OUTPUT_FORMAT, parsed exactly as the flag is, so a bad value is an error
+/// only when it would take effect; then the lenient TOON_DEFAULT_FORMAT.
+fn resolve_output_format_from(
+    current: OutputFormat,
+    source: Option<ValueSource>,
+    pt_output_format: Option<String>,
+    toon_default_format: Option<String>,
+) -> Result<OutputFormat, String> {
+    if source == Some(ValueSource::CommandLine) {
+        return Ok(current);
     }
+    if let Some(value) = pt_output_format {
+        return <OutputFormat as clap::ValueEnum>::from_str(&value, false).map_err(|_| {
+            let allowed: Vec<String> = <OutputFormat as clap::ValueEnum>::value_variants()
+                .iter()
+                .filter_map(clap::ValueEnum::to_possible_value)
+                .map(|value| value.get_name().to_string())
+                .collect();
+            format!(
+                "invalid value '{value}' for PT_OUTPUT_FORMAT (possible values: {})",
+                allowed.join(", ")
+            )
+        });
+    }
+    Ok(toon_default_format
+        .as_deref()
+        .and_then(parse_output_format)
+        .unwrap_or(current))
 }
 
 fn parse_output_format(value: &str) -> Option<OutputFormat> {
@@ -2550,9 +2582,49 @@ mod cli_definition_tests {
 
 #[cfg(test)]
 mod output_format_tests {
-    use super::{format_structured_output, parse_output_format, Cli};
+    use super::{format_structured_output, parse_output_format, resolve_output_format_from, Cli};
     use clap::Parser;
     use pt_common::OutputFormat;
+
+    /// A stray PT_OUTPUT_FORMAT (an agent shell, a CI job) used to abort every
+    /// command, even `--format json mcp`, because clap validated the variable
+    /// for each subcommand. The flag now wins without reading the variable.
+    #[test]
+    fn explicit_format_wins_over_an_invalid_inherited_environment() {
+        use clap::parser::ValueSource;
+        let resolved = |source, pt: Option<&str>, toon: Option<&str>| {
+            resolve_output_format_from(
+                OutputFormat::Json,
+                source,
+                pt.map(str::to_string),
+                toon.map(str::to_string),
+            )
+        };
+        let flag = Some(ValueSource::CommandLine);
+        let default = Some(ValueSource::DefaultValue);
+        assert_eq!(
+            resolved(flag, Some("invalid-inherited-format"), Some("toon")),
+            Ok(OutputFormat::Json)
+        );
+        // Without the flag, PT_OUTPUT_FORMAT applies, parsed exactly like it.
+        assert_eq!(
+            resolved(default, Some("toon"), Some("md")),
+            Ok(OutputFormat::Toon)
+        );
+        let error = resolved(default, Some("invalid-inherited-format"), None).unwrap_err();
+        assert!(
+            error.contains("PT_OUTPUT_FORMAT") && error.contains("json"),
+            "{error}"
+        );
+        assert!(resolved(default, Some("markdown"), None).is_err());
+        // Then the lenient TOON_DEFAULT_FORMAT, then the default.
+        assert_eq!(
+            resolved(default, None, Some("markdown")),
+            Ok(OutputFormat::Md)
+        );
+        assert_eq!(resolved(default, None, Some("csv")), Ok(OutputFormat::Json));
+        assert_eq!(resolved(None, None, None), Ok(OutputFormat::Json));
+    }
 
     #[test]
     fn structured_jsonl_is_one_record_and_preserves_field_selection() {
