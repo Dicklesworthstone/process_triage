@@ -371,7 +371,7 @@ mod tests {
         };
         assert_eq!(render(exact), original);
         let text = render(exact - 1);
-        assert!(wire(text.clone()) <= exact - 1);
+        assert!(wire(text.clone()) < exact);
         let reference: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(reference["view"], "reference");
         assert_eq!(reference["reason"], "full_plan_exceeds_response_budget");
