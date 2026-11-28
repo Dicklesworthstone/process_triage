@@ -560,13 +560,49 @@ mod tests {
         assert!(is_human_supervised(&result));
     }
 
+    /// A quiet single-threaded process owned by the test. The test binary is a
+    /// poor target: harness threads start and exit throughout the run, and the
+    /// IPC detector rightly refuses a task census that changes while it reads
+    /// (NotFound on an exited thread's /proc entry).
+    #[cfg(target_os = "linux")]
+    struct QuietChild(std::process::Child);
+
+    #[cfg(target_os = "linux")]
+    impl QuietChild {
+        fn spawn() -> Self {
+            use std::process::{Command, Stdio};
+            Self(
+                Command::new("sleep")
+                    .arg("30")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn sleep"),
+            )
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for QuietChild {
+        fn drop(&mut self) {
+            // Owned and unreaped until here, so the PID cannot be reused.
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_detect_supervision_current_process() {
-        let pid = std::process::id();
-        let result = detect_supervision(pid);
+    fn test_detect_supervision_owned_process() {
+        let child = QuietChild::spawn();
+        let result = detect_supervision(child.pid());
 
-        // Should succeed for current process
+        // Should succeed for a live process this test owns
         assert!(result.is_ok(), "{result:?}");
 
         let result = result.unwrap();
@@ -680,8 +716,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_detect_supervision_batch() {
-        let pid = std::process::id();
-        let results = detect_supervision_batch(&[pid]);
+        let child = QuietChild::spawn();
+        let results = detect_supervision_batch(&[child.pid()]);
 
         assert!(results.is_ok(), "{results:?}");
         let results = results.unwrap();
