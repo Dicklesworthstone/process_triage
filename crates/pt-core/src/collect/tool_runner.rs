@@ -713,7 +713,10 @@ impl ToolRunner {
                 .fetch_add(charged_ms - allocated_ms, Ordering::SeqCst);
         }
 
-        info!(
+        // Debug, not info: a plan runs dozens of tools, and at info these lines
+        // were 68 of the 84 an `agent plan` wrote to stderr, burying the progress
+        // events agents read. `-v` / RUST_LOG=pt_core=debug still shows them.
+        debug!(
             command = %spec.command,
             duration_ms = duration.as_millis() as u64,
             charged_ms,

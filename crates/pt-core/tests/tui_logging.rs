@@ -36,6 +36,32 @@ fn budget_refusals_emit_one_count_per_window() {
     assert_eq!(counts, [5, 7]);
 }
 
+/// Per-tool completion lines are debug detail: at the default info level a
+/// live `agent plan` wrote 68 of its 84 stderr lines this way, burying the
+/// progress events agents read.
+#[test]
+fn tool_completions_log_at_debug_not_info() {
+    use tracing_subscriber::filter::LevelFilter;
+    use tracing_subscriber::Layer;
+
+    let completions = |level: LevelFilter| {
+        let mut log = tempfile::tempfile().unwrap();
+        let layer = pt_core::logging::JsonlLayer::new(log.try_clone().unwrap()).with_filter(level);
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            let runner = ToolRunner::new(ToolConfig::default());
+            let _ = runner.run_tool("ps", &["-o", "pid=", "-p", "1"], None);
+        });
+        log.rewind().unwrap();
+        std::io::BufReader::new(log)
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(&line.unwrap()).unwrap())
+            .filter(|event| event["message"] == "tool execution complete")
+            .count()
+    };
+    assert_eq!(completions(LevelFilter::INFO), 0);
+    assert_eq!(completions(LevelFilter::DEBUG), 1);
+}
+
 #[cfg(all(unix, feature = "ui"))]
 #[test]
 fn interactive_scan_keeps_structured_logs_off_its_terminal() {
