@@ -928,6 +928,37 @@ pub fn recorded_plan_decision_skips(
     Ok(skipped)
 }
 
+/// Validate decision completeness against the retained census. Older planners
+/// omitted the coverage fields, so their skipped count remains unreported.
+pub(crate) fn recorded_plan_coverage(
+    document: &serde_json::Value,
+    candidate_count: usize,
+) -> Result<Option<usize>, String> {
+    let skipped = recorded_plan_decision_skips(document)?.len();
+    let summary = &document["summary"];
+    if !summary["total_processes_scanned"]
+        .as_u64()
+        .is_some_and(|total| total >= (candidate_count as u64).saturating_add(skipped as u64))
+        || summary
+            .get("candidates_returned")
+            .is_some_and(|count| count.as_u64() != Some(candidate_count as u64))
+    {
+        return Err(
+            "candidate or skipped decision count disagrees with the recorded census".into(),
+        );
+    }
+    Ok(summary.get("decision_complete").map(|_| skipped))
+}
+
+/// A fully returned plan can still contain partial decisions.
+pub(crate) fn plan_worker_exit(candidate_count: usize, skipped: Option<usize>) -> i32 {
+    if skipped.unwrap_or(0) > 0 {
+        3
+    } else {
+        i32::from(candidate_count != 0)
+    }
+}
+
 /// The inventory and scoring results from one historical observation.
 pub type RecordedSnapshotPair = (
     ArtifactEnvelope<InventoryArtifact>,

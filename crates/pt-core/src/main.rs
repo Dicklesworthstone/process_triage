@@ -17257,7 +17257,17 @@ fn run_agent_fleet_plan(global: &GlobalOpts, args: &AgentFleetPlanArgs) -> ExitC
         &ssh_config,
     ));
 
+    let mut partial_hosts = 0;
     let mut warnings: Vec<String> = Vec::new();
+    for host in &fleet_session.hosts {
+        if let pt_core::session::fleet::FleetDecisionCoverage::Partial { skipped } =
+            fleet_session.host_decision_coverage(host)
+        {
+            partial_hosts += 1;
+            warnings.push(format!("host '{}' skipped {skipped} decisions; scored observations are retained in its saved plan", host.host_id));
+        }
+    }
+    let incomplete = scan_result.failed != 0 || partial_hosts != 0;
     for r in &scan_result.results {
         if !r.success {
             warnings.push(format!(
@@ -17308,22 +17318,24 @@ fn run_agent_fleet_plan(global: &GlobalOpts, args: &AgentFleetPlanArgs) -> ExitC
         "fleet_session_id": fleet_session_id.0,
         "generated_at": chrono::Utc::now().to_rfc3339(),
         "command": "agent fleet plan",
-        "status": if persist_result.is_err() { "error" } else if scan_result.failed == 0 { "ok" } else { "partial" },
+        "status": if persist_result.is_err() { "error" } else if incomplete { "partial" } else { "ok" },
         "warnings": warnings,
         "session_dir": session_dir,
         "scan_summary": {
             "total_hosts": scan_result.total_hosts,
             "successful": scan_result.successful,
             "failed": scan_result.failed,
+            "partial_hosts": partial_hosts,
             "duration_ms": scan_result.duration_ms,
         },
         // Which pt produced each host's plan; hosts on another version than this
         // one are flagged (their decisions follow that version's model).
-        "host_versions": scan_result.results.iter().map(|r| {
+        "host_versions": scan_result.results.iter().zip(&fleet_session.hosts).map(|(r, host)| {
             let version = r.plan.as_ref().and_then(|p| p.pt_version.clone());
             serde_json::json!({
                 "host": r.host,
                 "success": r.success,
+                "decision_coverage": fleet_session.host_decision_coverage(host),
                 "pt_version": version,
                 "matches_local": version.as_deref() == Some(env!("CARGO_PKG_VERSION")),
             })
@@ -17354,7 +17366,7 @@ fn run_agent_fleet_plan(global: &GlobalOpts, args: &AgentFleetPlanArgs) -> ExitC
     });
 
     match global.format {
-        OutputFormat::Json | OutputFormat::Toon => {
+        OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon => {
             println!("{}", format_structured_output(global, response));
         }
         OutputFormat::Exitcode => {}
@@ -17402,7 +17414,7 @@ fn run_agent_fleet_plan(global: &GlobalOpts, args: &AgentFleetPlanArgs) -> ExitC
 
     if persist_result.is_err() {
         ExitCode::IoError
-    } else if scan_result.failed > 0 {
+    } else if incomplete {
         ExitCode::PartialFail
     } else {
         ExitCode::Clean
@@ -17877,7 +17889,10 @@ fn build_host_comparison(
             };
             let risk_index =
                 candidate_density * 100.0 + h.summary.mean_candidate_score * 10.0 + kill_rate * 5.0;
-            let risk_tier = if risk_index >= 35.0 {
+            let coverage = fleet.host_decision_coverage(h);
+            let risk_tier = if !coverage.comparable() {
+                "unknown"
+            } else if risk_index >= 35.0 {
                 "high"
             } else if risk_index >= 15.0 {
                 "medium"
@@ -17893,7 +17908,8 @@ fn build_host_comparison(
                 "max_candidate_score": h.summary.max_candidate_score,
                 "kill_count": kill_count,
                 "kill_rate": kill_rate,
-                "risk_index": risk_index,
+                "risk_index": coverage.comparable().then_some(risk_index),
+                "decision_coverage": coverage,
                 "risk_tier": risk_tier,
                 "health": fleet_host_health_summary(&h.health),
                 "class_counts": ordered_u32_map(&h.summary.class_counts),
@@ -17931,12 +17947,17 @@ fn build_cross_host_anomalies(
     fleet: &pt_core::session::fleet::FleetSession,
     profile: FleetReportProfile,
 ) -> serde_json::Value {
+    let comparable_hosts: Vec<_> = fleet
+        .hosts
+        .iter()
+        .filter(|host| fleet.host_decision_coverage(host).comparable())
+        .collect();
     let mut candidate_counts = Vec::with_capacity(fleet.hosts.len());
     let mut candidate_densities = Vec::with_capacity(fleet.hosts.len());
     let mut mean_scores = Vec::with_capacity(fleet.hosts.len());
     let mut kill_rates = Vec::with_capacity(fleet.hosts.len());
 
-    for h in &fleet.hosts {
+    for h in &comparable_hosts {
         let process_count = h.process_count.max(1);
         let kill_count = *h.summary.action_counts.get("kill").unwrap_or(&0);
         let density = h.candidate_count as f64 / process_count as f64;
@@ -17958,7 +17979,7 @@ fn build_cross_host_anomalies(
     let threshold_z = 1.5f64;
 
     let mut host_outliers: Vec<serde_json::Value> = Vec::new();
-    for h in &fleet.hosts {
+    for h in &comparable_hosts {
         let process_count = h.process_count.max(1);
         let kill_count = *h.summary.action_counts.get("kill").unwrap_or(&0);
         let density = h.candidate_count as f64 / process_count as f64;
@@ -18084,6 +18105,8 @@ fn build_cross_host_anomalies(
 
     serde_json::json!({
         "threshold_z_score": threshold_z,
+        "comparable_hosts": comparable_hosts.len(),
+        "excluded_hosts": fleet.hosts.len() - comparable_hosts.len(),
         "host_outliers": host_outliers,
         "pattern_hotspots": pattern_hotspots,
     })
@@ -18163,7 +18186,7 @@ fn run_agent_fleet_report(global: &GlobalOpts, args: &AgentFleetReportArgs) -> E
     });
 
     let rendered_for_file = match global.format {
-        OutputFormat::Json | OutputFormat::Toon => {
+        OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon => {
             let rendered = format_structured_output(global, response);
             println!("{}", rendered);
             Some(rendered)
@@ -18210,13 +18233,13 @@ fn run_agent_fleet_report(global: &GlobalOpts, args: &AgentFleetReportArgs) -> E
                 .take(12)
             {
                 println!(
-                    "  #{} {} — {} candidates / {} processes (risk: {}, index {:.2}; pressure: {}, {} coverage)",
+                    "  #{} {} — {} candidates / {} processes (risk: {}, index {}; pressure: {}, {} coverage)",
                     host["rank"].as_u64().unwrap_or(0),
                     host["host_id"].as_str().unwrap_or("?"),
                     host["candidate_count"].as_u64().unwrap_or(0),
                     host["process_count"].as_u64().unwrap_or(0),
                     host["risk_tier"].as_str().unwrap_or("?"),
-                    host["risk_index"].as_f64().unwrap_or(0.0),
+                    host["risk_index"].as_f64().map(|value| format!("{value:.2}")).unwrap_or_else(|| "unknown".into()),
                     host["health"]["status"].as_str().unwrap_or("unknown"),
                     host["health"]["coverage"].as_str().unwrap_or("unavailable"),
                 );
@@ -18291,6 +18314,7 @@ fn run_agent_fleet_status(global: &GlobalOpts, args: &AgentFleetStatusArgs) -> E
         "host_health": fleet.hosts.iter().map(|host| serde_json::json!({
             "host_id": host.host_id,
             "health": fleet_host_health_summary(&host.health),
+            "decision_coverage": fleet.host_decision_coverage(host),
         })).collect::<Vec<_>>(),
         "safety_budget": {
             "max_fdr": fleet.safety_budget.max_fdr,
@@ -18302,7 +18326,7 @@ fn run_agent_fleet_status(global: &GlobalOpts, args: &AgentFleetStatusArgs) -> E
     });
 
     match global.format {
-        OutputFormat::Json | OutputFormat::Toon => {
+        OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon => {
             println!("{}", format_structured_output(global, response));
         }
         OutputFormat::Exitcode => {}
@@ -18354,6 +18378,11 @@ fn run_agent_fleet_status(global: &GlobalOpts, args: &AgentFleetStatusArgs) -> E
                     health["status"].as_str().unwrap_or("unknown"),
                     health["coverage"].as_str().unwrap_or("unavailable")
                 );
+                if let pt_core::session::fleet::FleetDecisionCoverage::Partial { skipped } =
+                    fleet.host_decision_coverage(host)
+                {
+                    println!("    {skipped} process decisions skipped in the saved plan");
+                }
             }
             println!();
             println!(

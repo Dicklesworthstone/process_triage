@@ -342,6 +342,11 @@ fn goal_recommendation(
 
 /// Parse `pt-core --format json agent plan` output.
 pub fn parse_remote_plan(json: &str) -> Result<RemotePlan, String> {
+    parse_remote_plan_with_exit(json, None)
+}
+
+fn parse_remote_plan_with_exit(json: &str, exit: Option<i32>) -> Result<RemotePlan, String> {
+    use crate::session::snapshot_persist::{plan_worker_exit, recorded_plan_coverage};
     let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("not JSON: {e}"))?;
     let goal_plan = if !v["goal"].is_null()
         || !v["args"]["goal"].is_null()
@@ -400,6 +405,35 @@ pub fn parse_remote_plan(json: &str) -> Result<RemotePlan, String> {
             })
         })
         .collect::<Result<Vec<_>, &str>>()?;
+    let coverage = recorded_plan_coverage(&v, candidates.len())?;
+    if coverage.is_some_and(|skipped| skipped > 0) {
+        if v["command"] != "agent plan"
+            || v["session_id"]
+                .as_str()
+                .and_then(pt_common::SessionId::parse)
+                .is_none()
+            || !v["host_id"]
+                .as_str()
+                .is_some_and(|host| !host.trim().is_empty())
+            || !v["plan_id"]
+                .as_str()
+                .is_some_and(|id| !id.trim().is_empty())
+        {
+            return Err(
+                "partial remote plan has no valid command, session, host or plan identity".into(),
+            );
+        }
+        if goal_plan.is_none() {
+            crate::plan::Plan::deserialize(&v).map_err(|error| {
+                format!("partial remote output has no valid executable plan: {error}")
+            })?;
+        }
+    }
+    if exit.is_some_and(|code| code != plan_worker_exit(candidates.len(), coverage)) {
+        return Err(
+            "remote plan exit status disagrees with its candidate and decision coverage".into(),
+        );
+    }
     Ok(RemotePlan {
         generated_at: v["generated_at"].as_str().unwrap_or_default().to_string(),
         pt_version: v["pt_version"].as_str().map(str::to_string),
@@ -1083,8 +1117,8 @@ pub fn ssh_scan_host(host: &str, config: &SshScanConfig) -> HostScanResult {
         };
     }
 
-    // `agent plan` exits 0 (nothing to do) or 1 (plan has candidates).
-    if !matches!(output.exit_code, Some(0) | Some(1)) {
+    // A partial plan still contains usable host observations and scored targets.
+    if !matches!(output.exit_code, Some(0 | 1 | 3)) {
         let stderr = output.stderr_str();
         let code = output.exit_code.unwrap_or(-1);
         return HostScanResult {
@@ -1097,14 +1131,17 @@ pub fn ssh_scan_host(host: &str, config: &SshScanConfig) -> HostScanResult {
         };
     }
 
-    let parsed = parse_remote_plan(&output.stdout_str()).and_then(|plan| {
-        let document = plan
-            .document
-            .as_ref()
-            .ok_or("remote plan document missing")?;
-        config.plan_options.validate_response(document)?;
-        Ok(plan)
-    });
+    let parsed = std::str::from_utf8(&output.stdout)
+        .map_err(|_| "remote plan returned invalid UTF-8".to_string())
+        .and_then(|text| parse_remote_plan_with_exit(text, output.exit_code))
+        .and_then(|plan| {
+            let document = plan
+                .document
+                .as_ref()
+                .ok_or("remote plan document missing")?;
+            config.plan_options.validate_response(document)?;
+            Ok(plan)
+        });
     match parsed {
         Ok(plan) => HostScanResult {
             host: host.to_string(),
@@ -1145,7 +1182,13 @@ where
         config.parallel,
         usize::from(!config.continue_on_error),
         |host| scan_host(host, config),
-        |result| result.success,
+        |result| {
+            result.success
+                && !result.plan.as_ref()
+                    .and_then(|plan| plan.document.as_ref())
+                    .and_then(|doc| doc["summary"]["decision_skipped_count"].as_u64())
+                    .is_some_and(|count| count > 0)
+        },
         |host, duration_ms| HostScanResult {
             host: host.to_string(),
             success: false,
@@ -1826,6 +1869,81 @@ mod tests {
         assert_eq!(request.targets[0].pid.0, 101);
         assert_eq!(request.actions.len(), 1);
         assert_eq!(request.actions[0].action_id, "kill-101");
+    }
+
+    #[test]
+    fn partial_fleet_plans_keep_scored_work_and_validate_coverage_through_apply() {
+        use crate::session::fleet::{create_fleet_session, FleetDecisionCoverage, FleetSession};
+        let mut document = selected_goal_document();
+        document["summary"]["total_processes_scanned"] = serde_json::json!(8);
+        document["summary"]["decision_complete"] = serde_json::json!(false);
+        document["summary"]["decision_skipped_count"] = serde_json::json!(1);
+        document["summary"]["decision_skipped"] = serde_json::json!([{
+            "pid": 109, "uid":1000, "start_id":"goal-boot:60:109",
+            "stage":"pressure_decision", "reason":"missing pressure input"
+        }]);
+        let text = document.to_string();
+        assert!(parse_remote_plan_with_exit(&text, Some(0)).is_err());
+        assert!(parse_remote_plan_with_exit(&text, Some(1)).is_err());
+        let plan = parse_remote_plan_with_exit(&text, Some(3)).unwrap();
+
+        let config = SshScanConfig {
+            parallel: 1,
+            continue_on_error: false,
+            ..Default::default()
+        };
+        let scan = ssh_scan_fleet_with(&["first".into(), "second".into()], &config, |host, _| {
+            assert_eq!(
+                host, "first",
+                "fail-fast stops dispatch after a partial host"
+            );
+            HostScanResult {
+                host: host.into(),
+                success: true,
+                plan: Some(plan.clone()),
+                error: None,
+                duration_ms: 1,
+                provenance: None,
+            }
+        });
+        let inputs = scan
+            .results
+            .iter()
+            .map(scan_result_to_host_input)
+            .collect::<Vec<_>>();
+        let mut fleet = create_fleet_session("pt-20261105-120001-abcd", None, &inputs, 0.05);
+        fleet.execution = Some(crate::fleet::apply::bind_fleet_execution(
+            &fleet, &scan, &config,
+        ));
+        let mut restored: FleetSession =
+            serde_json::from_value(serde_json::to_value(fleet).unwrap()).unwrap();
+        assert_eq!(restored.hosts[0].selected_kill_pids, [101]);
+        assert_eq!(
+            restored.host_decision_coverage(&restored.hosts[0]),
+            FleetDecisionCoverage::Partial { skipped: 1 }
+        );
+        assert_eq!(
+            restored.host_decision_coverage(&restored.hosts[1]),
+            FleetDecisionCoverage::Unavailable
+        );
+        let prepared = crate::fleet::apply::prepare_fleet_apply(&restored).unwrap();
+        assert_eq!(prepared[0].request.as_ref().unwrap().targets.len(), 1);
+        assert!(prepared[1].request.is_none());
+
+        let binding = &mut restored.execution.as_mut().unwrap().hosts[0];
+        let saved = binding.document.as_mut().unwrap();
+        saved["summary"]["decision_skipped"][0]["pid"] = serde_json::json!(101);
+        saved["summary"]["decision_skipped"][0]["start_id"] = serde_json::json!("goal-boot:42:101");
+        binding.plan_sha256 = Some(crate::fleet::apply::plan_document_sha256(saved).unwrap());
+        assert!(crate::fleet::apply::prepare_fleet_apply(&restored).is_err());
+
+        let mut empty = document;
+        empty["candidates"] = serde_json::json!([]);
+        empty["actions"] = serde_json::json!([]);
+        empty["summary"]["candidates_returned"] = serde_json::json!(0);
+        assert!(parse_remote_plan_with_exit(&empty.to_string(), Some(3)).is_ok());
+        empty["summary"]["total_processes_scanned"] = serde_json::json!(0);
+        assert!(parse_remote_plan_with_exit(&empty.to_string(), Some(3)).is_err());
     }
 
     #[test]

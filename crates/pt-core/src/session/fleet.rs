@@ -38,6 +38,50 @@ pub struct FleetSession {
     pub execution: Option<crate::fleet::apply::FleetExecutionPlan>,
 }
 
+/// Decision coverage is independent of host pressure-sensor coverage. A failed
+/// SSH call has no plan at all, while a partial plan retains its scored rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum FleetDecisionCoverage {
+    Complete,
+    Partial { skipped: usize },
+    Unreported,
+    Unavailable,
+}
+
+impl FleetDecisionCoverage {
+    pub fn comparable(self) -> bool {
+        matches!(self, Self::Complete | Self::Unreported)
+    }
+}
+
+impl FleetSession {
+    /// Recover completeness from the saved remote document. Summary-only
+    /// sessions and older remote documents do not imply complete decisions.
+    pub fn host_decision_coverage(&self, host: &HostEntry) -> FleetDecisionCoverage {
+        let Some(execution) = &self.execution else {
+            return FleetDecisionCoverage::Unreported;
+        };
+        let Some(document) = execution
+            .hosts
+            .iter()
+            .find(|binding| binding.host == host.host_id)
+            .and_then(|binding| binding.document.as_ref())
+        else {
+            return FleetDecisionCoverage::Unavailable;
+        };
+        match super::snapshot_persist::recorded_plan_coverage(
+            document,
+            host.candidate_count as usize,
+        ) {
+            Ok(Some(0)) => FleetDecisionCoverage::Complete,
+            Ok(Some(skipped)) => FleetDecisionCoverage::Partial { skipped },
+            Ok(None) => FleetDecisionCoverage::Unreported,
+            Err(_) => FleetDecisionCoverage::Unavailable,
+        }
+    }
+}
+
 /// Per-host entry in a fleet session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostEntry {

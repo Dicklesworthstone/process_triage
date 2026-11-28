@@ -283,7 +283,7 @@ fn fleet_plan_uses_discovered_alias_and_retains_explicit_ssh_config() {
         .args(["--format", "json", "agent", "fleet", "plan", "--ssh-config"])
         .arg(&config)
         .args(["--host-filter", "worker-*,!worker-b", "--parallel", "1"])
-        .env("PATH", search_path)
+        .env("PATH", &search_path)
         .env("PROCESS_TRIAGE_DATA", &data)
         .env("PT_TEST_SSH_ARGV", &argv)
         .env("PT_TEST_REMOTE_PLAN", &response)
@@ -317,6 +317,77 @@ fn fleet_plan_uses_discovered_alias_and_retains_explicit_ssh_config() {
     )
     .unwrap();
     assert_eq!(saved["execution"]["transport"]["config_file"], path);
+
+    // A valid partial planner response survives the real SSH transport and
+    // session reload, including when every decision on the host was skipped.
+    let mut partial = saved["execution"]["hosts"][0]["document"].clone();
+    partial["summary"]["decision_complete"] = serde_json::json!(false);
+    partial["summary"]["decision_skipped_count"] = serde_json::json!(1);
+    partial["summary"]["decision_skipped"] = serde_json::json!([{
+        "pid": 23, "uid": 1000, "start_id": "boot:55:23",
+        "stage": "scoring", "reason": "measurement unavailable",
+    }]);
+    std::fs::write(&response, serde_json::to_vec(&partial).unwrap()).unwrap();
+    std::fs::write(
+        &ssh,
+        format!("#!/bin/sh\n/bin/cat '{response_escaped}'\nexit 3\n"),
+    )
+    .unwrap();
+    let output = cargo_bin_cmd!("pt-core")
+        .args([
+            "--format",
+            "jsonl",
+            "agent",
+            "fleet",
+            "plan",
+            "--ssh-config",
+        ])
+        .arg(&config)
+        .args(["--host-filter", "worker-a", "--parallel", "1"])
+        .env("PATH", &search_path)
+        .env("PROCESS_TRIAGE_DATA", &data)
+        .timeout(std::time::Duration::from_secs(15))
+        .assert()
+        .code(3)
+        .get_output()
+        .stdout
+        .clone();
+    let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(result["status"], "partial");
+    assert_eq!(result["scan_summary"]["successful"], 1);
+    assert_eq!(result["scan_summary"]["failed"], 0);
+    assert_eq!(result["scan_summary"]["partial_hosts"], 1);
+    let coverage = serde_json::json!({"status":"partial","skipped":1});
+    assert_eq!(result["host_versions"][0]["decision_coverage"], coverage);
+    assert_eq!(
+        result["fleet_session"]["execution"]["hosts"][0]["document"],
+        partial
+    );
+    for command in ["report", "status"] {
+        let output = cargo_bin_cmd!("pt-core")
+            .args(["--format", "jsonl", "agent", "fleet", command, "--session"])
+            .arg(result["fleet_session_id"].as_str().unwrap())
+            .env("PROCESS_TRIAGE_DATA", &data)
+            .timeout(std::time::Duration::from_secs(15))
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        if command == "report" {
+            let row = &result["report"]["host_comparison"][0];
+            assert_eq!(row["decision_coverage"], coverage);
+            assert!(row["risk_index"].is_null());
+            assert_eq!(row["risk_tier"], "unknown");
+            assert_eq!(
+                result["report"]["cross_host_anomalies"]["comparable_hosts"],
+                0
+            );
+        } else {
+            assert_eq!(result["host_health"][0]["decision_coverage"], coverage);
+        }
+    }
 }
 
 #[cfg(unix)]

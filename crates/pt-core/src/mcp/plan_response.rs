@@ -283,19 +283,9 @@ pub(super) fn check_worker_coverage(
     candidate_count: usize,
     exit: Option<i32>,
 ) -> bool {
-    let Ok(skipped) = crate::session::snapshot_persist::recorded_plan_decision_skips(document)
-    else {
-        return false;
-    };
-    let expected_exit = if skipped.is_empty() {
-        i32::from(candidate_count != 0)
-    } else {
-        3
-    };
-    exit == Some(expected_exit)
-        && document["summary"]["total_processes_scanned"]
-            .as_u64()
-            .is_some_and(|total| total >= (candidate_count + skipped.len()) as u64)
+    use crate::session::snapshot_persist::{plan_worker_exit, recorded_plan_coverage};
+    recorded_plan_coverage(document, candidate_count)
+        .is_ok_and(|skipped| exit == Some(plan_worker_exit(candidate_count, skipped)))
 }
 
 #[cfg(test)]
