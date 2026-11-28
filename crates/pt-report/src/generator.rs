@@ -346,6 +346,35 @@ pub fn recorded_session_end(metadata: &serde_json::Value) -> Option<DateTime<Utc
     (ended >= started).then_some(ended)
 }
 
+/// Older recordings may omit an identity. Check every identity that can
+/// be compared, including pseudonyms produced by the same export.
+fn check_artifact_identity(
+    artifact: &serde_json::Value,
+    field: &str,
+    expected: &mut Option<String>,
+) -> Result<()> {
+    let Some(value) = artifact.get(field) else {
+        return Ok(());
+    };
+    let id = value
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| ReportError::MissingData(format!("invalid recorded {field}")))?;
+    if field == "host_id" && id == "unknown" {
+        return Ok(());
+    }
+    match expected {
+        Some(previous) if previous.as_str() != id => Err(ReportError::MissingData(format!(
+            "inconsistent {field} in recorded session artifacts"
+        ))),
+        Some(_) => Ok(()),
+        None => {
+            *expected = Some(id.to_owned());
+            Ok(())
+        }
+    }
+}
+
 /// Join only the exported inventory and inference. Birth identities can already
 /// be pseudonyms in a shared archive, so compare their recorded values exactly.
 fn archived_snapshot_report<R: Read + Seek>(
@@ -536,6 +565,14 @@ impl ReportGenerator {
         debug!("Generating report from bundle");
 
         let overview = self.build_overview_from_manifest(reader.manifest());
+        // Forensic archives can retain raw metadata in the outer manifest
+        // while hashing custom IDs in their payloads. Compare the saved
+        // payload identities with each other when those representations differ.
+        let forensic = reader.manifest().export_profile == pt_redact::ExportProfile::Forensic;
+        let mut session = (!forensic
+            || pt_redact::engine::is_public_session_id(&overview.session_id))
+        .then(|| overview.session_id.clone());
+        let mut host = None;
         // Bundle creation is not session start, and an archive does not establish
         // that its session completed. Use saved session metadata when available.
         let mut recorded_overview = serde_json::to_value(&overview)?;
@@ -545,29 +582,18 @@ impl ReportGenerator {
         if reader.has_file("session/context.json") {
             let context: serde_json::Value =
                 serde_json::from_slice(&reader.read_verified("session/context.json")?)?;
-            if context
-                .get("session_id")
-                .is_some_and(|id| id != &overview.session_id)
-            {
-                return Err(ReportError::MissingData(
-                    "bundle context session ID mismatch".into(),
-                ));
+            check_artifact_identity(&context, "session_id", &mut session)?;
+            check_artifact_identity(&context, "host_id", &mut host)?;
+            if let Some(id) = context.get("host_id") {
+                recorded_overview["host_id"] = id.clone();
             }
-            recorded_overview["host_id"] = context["host_id"].clone();
             recorded_overview["os_family"] = context["os"]["family"].clone();
             recorded_overview["arch"] = context["os"]["arch"].clone();
         }
         if reader.has_file("session/manifest.json") {
             let metadata: serde_json::Value =
                 serde_json::from_slice(&reader.read_verified("session/manifest.json")?)?;
-            if metadata
-                .get("session_id")
-                .is_some_and(|id| id != &overview.session_id)
-            {
-                return Err(ReportError::MissingData(
-                    "bundle session manifest ID mismatch".into(),
-                ));
-            }
+            check_artifact_identity(&metadata, "session_id", &mut session)?;
             recorded_overview["started_at"] = metadata["timing"]["created_at"].clone();
             recorded_overview["state"] = metadata["state"].clone();
             recorded_overview["mode"] = metadata["mode"].clone();
@@ -595,6 +621,11 @@ impl ReportGenerator {
                 |summary| serde_json::json!({"summary":summary}),
             ),
         };
+        if host.is_none() && !forensic && recorded_overview["host_id"] != "unknown" {
+            host = recorded_overview["host_id"].as_str().map(str::to_owned);
+        }
+        check_artifact_identity(&plan, "session_id", &mut session)?;
+        check_artifact_identity(&plan, "host_id", &mut host)?;
         let outcomes = if reader.has_file("logs/outcomes.jsonl") {
             parse_outcomes(&reader.read_verified("logs/outcomes.jsonl")?)?
         } else {
@@ -639,6 +670,10 @@ impl ReportGenerator {
         outcomes: &[serde_json::Value],
         verification: Option<&serde_json::Value>,
     ) -> Result<PreparedReport> {
+        let mut session = Some(overview.session_id.clone());
+        let mut host = (overview.host_id != "unknown").then(|| overview.host_id.clone());
+        check_artifact_identity(plan, "session_id", &mut session)?;
+        check_artifact_identity(plan, "host_id", &mut host)?;
         let verification = verification
             .map(|saved| {
                 pt_bundle::writer::VerificationSummary::from_artifacts(
@@ -1938,6 +1973,62 @@ mod tests {
             assert!(minified.contains("Recorded pressure severity: crit. Regimes: cpu_contention."));
             // Optional closing tags such as </td> may be omitted after minification.
             assert!(minified.contains("<td>4242"));
+        }
+    }
+
+    #[test]
+    fn reports_check_recorded_plan_identity_before_applying_the_report_profile() {
+        use serde_json::json;
+
+        let session = "pt-20260115-120000-abcd";
+        let host = "recorded-host";
+        for profile in ["safe", "minimal", "forensic"] {
+            let mut config = ReportConfig::new();
+            config.redaction_profile = profile.into();
+            let generator = ReportGenerator::new(config);
+            for (plan, accepted) in [
+                (json!({"session_id": session, "host_id": host}), true),
+                (json!({"candidates": []}), true),
+                (json!({"session_id": "another-session"}), false),
+                (
+                    json!({"session_id": session, "host_id": "another-host"}),
+                    false,
+                ),
+                (json!({"host_id": 123}), false),
+            ] {
+                for archive_profile in [
+                    pt_redact::ExportProfile::Safe,
+                    pt_redact::ExportProfile::Forensic,
+                ] {
+                    let mut writer = pt_bundle::BundleWriter::new(session, host, archive_profile);
+                    let overview = generator.build_overview_from_manifest(writer.manifest());
+                    assert_eq!(
+                        generator
+                            .prepare_from_session_artifacts(overview, &plan, &[])
+                            .is_ok(),
+                        accepted,
+                        "local {profile}: {plan}"
+                    );
+                    writer
+                        .add_json(
+                            "session/context.json",
+                            &json!({"session_id": session, "host_id": host}),
+                        )
+                        .unwrap();
+                    writer.add_plan(&plan).unwrap();
+                    let (bytes, _) = writer.write_to_vec().unwrap();
+                    let mut reader = pt_bundle::BundleReader::from_bytes(bytes).unwrap();
+                    assert!(reader.verify_all().is_empty());
+                    if archive_profile == pt_redact::ExportProfile::Safe {
+                        assert_ne!(reader.manifest().host_id, host);
+                    }
+                    assert_eq!(
+                        generator.prepare_from_bundle(&mut reader).is_ok(),
+                        accepted,
+                        "{archive_profile} archive, {profile} report: {plan}"
+                    );
+                }
+            }
         }
     }
 

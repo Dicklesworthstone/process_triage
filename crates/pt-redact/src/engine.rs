@@ -555,6 +555,14 @@ fn is_signature_matcher_field(field: &str) -> bool {
     )
 }
 
+/// Whether every export profile retains this session identifier verbatim.
+pub fn is_public_session_id(value: &str) -> bool {
+    static SESSION_ID: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"^pt-[0-9]{8}-[0-9]{6}-[a-z2-7]{4}$").expect("static session ID regex")
+    });
+    SESSION_ID.is_match(value)
+}
+
 fn is_public_export_string(field: &str, value: &str) -> bool {
     if field == "memory_mode" {
         return matches!(value, "Normal" | "Warning" | "Emergency");
@@ -585,11 +593,7 @@ fn is_public_export_string(field: &str, value: &str) -> bool {
         return true;
     }
     if field == "session_id" {
-        static SESSION_ID: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-            regex::Regex::new(r"^pt-[0-9]{8}-[0-9]{6}-[a-z2-7]{4}$")
-                .expect("static session ID regex")
-        });
-        return SESSION_ID.is_match(value);
+        return is_public_session_id(value);
     }
     if matches!(field, "artifact_path" | "path") {
         return matches!(
