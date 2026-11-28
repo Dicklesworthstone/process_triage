@@ -6739,13 +6739,27 @@ mod tests {
         }
 
         fn descriptor_child(file: std::fs::File, attach_tty: bool) -> DescriptorChild {
+            let (fixture, ready) =
+                session_child("printf 'ready\\n'; read -r finish", file, attach_tty);
+            assert_eq!(ready, "ready\n");
+            fixture
+        }
+
+        /// Run `script` under `sh` as the leader of a new session whose stderr
+        /// is `file` (and its controlling terminal when `attach_tty`). Returns
+        /// once the script has printed its first stdout line, with that line.
+        fn session_child(
+            script: &str,
+            file: std::fs::File,
+            attach_tty: bool,
+        ) -> (DescriptorChild, String) {
             use std::io::BufRead;
             use std::os::unix::process::CommandExt;
             use std::process::{Command, Stdio};
 
             let mut command = Command::new("sh");
             command
-                .args(["-c", "printf 'ready\\n'; read -r finish"])
+                .args(["-c", script])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::from(file));
@@ -6775,12 +6789,11 @@ mod tests {
                     .map(|_| ready);
                 let _ = ready_tx.send(result);
             }));
-            let ready = ready_rx
+            let first_line = ready_rx
                 .recv_timeout(Duration::from_secs(10))
                 .unwrap()
                 .unwrap();
-            assert_eq!(ready, "ready\n");
-            fixture
+            (fixture, first_line)
         }
 
         struct ThreadDescriptorChild {
@@ -7235,6 +7248,77 @@ finally:
                 observed_session_refusal(pid, record.sid, true, || Ok(true)).as_deref(),
                 Some("interactive service has an active TTY"),
             );
+        }
+
+        /// A member of a terminal session that does not lead it. The planner
+        /// judges the TTY from the scan's terminal column, apply from tty_nr in
+        /// /proc/<pid>/stat; they must refuse alike, so the plan never offers an
+        /// action that apply refuses.
+        #[test]
+        fn plan_and_apply_agree_on_a_terminal_session_member() {
+            use std::io::Write;
+            use std::os::fd::FromRawFd;
+
+            let (mut master, mut slave) = (-1, -1);
+            // SAFETY: openpty writes two valid descriptors into these integers;
+            // null optional arguments request the default terminal settings.
+            let rc = unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            };
+            assert_eq!(rc, 0, "open owned pty: {}", std::io::Error::last_os_error());
+            // SAFETY: successful openpty transferred both descriptors to us.
+            let _master = unsafe { std::fs::File::from_raw_fd(master) };
+            let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+            let (mut leader, member) = session_child(
+                "sleep 30 & printf '%s\\n' \"$!\"; read -r finish; kill \"$!\"",
+                slave,
+                true,
+            );
+            let pid: u32 = member.trim().parse().expect("member pid");
+            let scan = crate::collect::quick_scan(&crate::collect::QuickScanOptions {
+                pids: vec![pid],
+                ..Default::default()
+            })
+            .unwrap();
+            let record = scan
+                .processes
+                .iter()
+                .find(|record| record.pid.0 == pid)
+                .unwrap();
+            assert_eq!(record.sid, Some(leader.child.id()), "member, not leader");
+            assert!(record.has_tty(), "the scan sees the controlling terminal");
+
+            let config = LivePreCheckConfig {
+                block_if_active_tty: true,
+                protect_multiplexers: false,
+                protect_ssh_chains: false,
+                ..Default::default()
+            };
+            let predicted = config.planned_session_refusal(record, false);
+            let live = LivePreCheckProvider::new(None, config.clone()).unwrap();
+            let observed = match live.check_session_safety(pid, record.sid) {
+                PreCheckResult::Blocked { check, reason } => {
+                    assert_eq!(check, PreCheck::CheckSessionSafety);
+                    Some(reason)
+                }
+                PreCheckResult::Passed => None,
+            };
+            assert!(observed.is_some(), "a terminal session member is refused");
+            assert_eq!(predicted, observed);
+
+            leader
+                .child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"done\n")
+                .unwrap();
         }
 
         fn io_only_provider(seconds: u64) -> LivePreCheckProvider {
