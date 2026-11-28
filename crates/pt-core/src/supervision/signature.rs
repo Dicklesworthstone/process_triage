@@ -1970,9 +1970,8 @@ impl SignatureDatabase {
         );
 
         // Agent-swarm toolchain: the process kinds the operator playbook
-        // (system-performance-remediation) triages by age. Every one states how long a
-        // normal run lasts, so its "left behind" prior only applies once a process has
-        // outlived that (see scoring's age gate): young ones are judged on evidence.
+        // (system-performance-remediation) triages. Tasks with a known lifetime
+        // use the scoring age gate.
 
         // `rch exec -- <cargo ...>` waits for a build that runs on a remote worker: its
         // own CPU is ~0 by design. Remote test suites can run for hours.
@@ -2007,8 +2006,8 @@ impl SignatureDatabase {
                 .as_builtin(),
         );
 
-        // Compilers and linkers run by a build tool: normally seconds to minutes per
-        // unit; a fat-LTO link can take tens of minutes.
+        // Input size, optimization and available resources determine native build
+        // time. The executable identifies the work but cannot date its abandonment.
         let _ = self.add(
             SupervisorSignature::new("compiler", SupervisorCategory::Other)
                 .with_confidence(0.80)
@@ -2019,14 +2018,16 @@ impl SignatureDatabase {
                     r"^cc1$",
                     r"^cc1plus$",
                     r"^ld$",
+                    r"^ld\.bfd$",
+                    r"^ld\.gold$",
+                    r"^rust-lld$",
                     r"^ld\.lld$",
                     r"^lld$",
                     r"^mold$",
                 ])
-                .with_priors(SignaturePriors::likely_abandoned())
                 .with_expectations(ProcessExpectations {
                     cpu_during_run: Some(0.9),
-                    ..ProcessExpectations::task_lasting(60, 3600)
+                    ..Default::default()
                 })
                 .as_builtin(),
         );
@@ -3528,15 +3529,36 @@ mod tests {
         }
     }
 
-    /// Each one states a normal lifetime (so the scoring age gate applies), except the
-    /// MCP servers, which only label.
+    #[test]
+    fn native_build_workers_do_not_inherit_a_wall_clock_abandonment_prior() {
+        let signatures = SignatureDatabase::with_defaults();
+        for (comm, cmd) in [
+            ("rustc", "rustc -C opt-level=3 -C lto=fat lib.rs"),
+            ("ld.lld", "ld.lld --thinlto-jobs=2 @inputs.rsp"),
+            ("rust-lld", "rust-lld -flavor gnu @objects.rsp"),
+            ("cc1plus", "cc1plus -O3 module.cc"),
+        ] {
+            let ctx = ProcessMatchContext::with_comm(comm).cmdline(cmd);
+            let worker = signatures
+                .best_match(&ctx)
+                .expect("native compiler or linker")
+                .signature;
+            assert_eq!(worker.name, "compiler", "{cmd}");
+            assert!(worker.priors.is_empty(), "{cmd}: {:?}", worker.priors);
+            assert_eq!(
+                worker.expectations.max_normal_lifetime_seconds, None,
+                "{cmd}"
+            );
+        }
+    }
+
+    /// Only toolchain signatures with a duration-based prior state a lifetime.
     #[test]
     fn agent_swarm_toolchain_signatures_state_lifetimes() {
         let db = SignatureDatabase::with_defaults();
         for name in [
             "rch-exec",
             "bun-test",
-            "compiler",
             "git-local-op",
             "vercel-cli",
             "package-install",

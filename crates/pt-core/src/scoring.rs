@@ -6314,6 +6314,29 @@ int main(int argc, char **argv) {
         );
     }
 
+    #[test]
+    fn long_lto_link_is_scored_on_the_same_observations_as_an_unclassified_worker() {
+        let defaults = scorer_for_defaults();
+        let control = scorer(SignatureDatabase::new());
+        let mut link = record(
+            5300,
+            "ld.lld",
+            "ld.lld @objects.rsp",
+            Duration::from_secs(3 * 3600),
+        );
+        link.cpu_percent = 90.0;
+        let score = defaults
+            .score_with_desktop(&link, Evidence::from_snapshot(&link), None)
+            .unwrap();
+        let expected = control
+            .score_with_desktop(&link, Evidence::from_snapshot(&link), None)
+            .unwrap();
+        assert_eq!(score.signature.as_ref().unwrap().signature.name, "compiler");
+        assert_eq!(score.signature_age_weight, None);
+        assert_eq!(score.prior_source, expected.prior_source);
+        assert_eq!(score.posterior.posterior, expected.posterior.posterior);
+    }
+
     /// The age gate never touches a signature whose processes are expected to keep
     /// running, nor one that states no lifetime.
     #[test]
