@@ -20569,6 +20569,7 @@ fn run_daemon_foreground(global: &GlobalOpts, config: &pt_core::daemon::DaemonCo
 
     let state_path = daemon_state_path();
     let mut state_bundle = load_daemon_state(&state_path, config);
+    let mut memory_forecast_tracker = restore_daemon_memory_forecast(&mut state_bundle.daemon);
     let incident_store = pt_core::session::SessionStore::from_env();
     match &incident_store {
         Ok(store) => {
@@ -20608,6 +20609,9 @@ fn run_daemon_foreground(global: &GlobalOpts, config: &pt_core::daemon::DaemonCo
                     // Observations under the old limits cannot establish recovery
                     // under newly loaded overhead budgets.
                     state_bundle.daemon.interrupt_overhead_recovery();
+                    state_bundle.daemon.interrupt_memory_forecast();
+                    memory_forecast_tracker =
+                        restore_daemon_memory_forecast(&mut state_bundle.daemon);
                     state_bundle.daemon.incidents.interrupt_observations();
                     state_bundle.triggers.pressure.interrupt_observations();
                     // Apply new ladder config while preserving persisted state.
@@ -20649,6 +20653,15 @@ fn run_daemon_foreground(global: &GlobalOpts, config: &pt_core::daemon::DaemonCo
         );
 
         let metrics = collect_daemon_metrics();
+        // Observe only our own verified cgroup and visible ancestors. This
+        // catches user-slice limits without a second process census each tick.
+        let memory_forecast = collect_daemon_memory_forecast(&mut memory_forecast_tracker, own_pid);
+        state_bundle.daemon.observe_memory_forecast(memory_forecast);
+        // Pending episodes must survive a planner crash, cooldown or failed
+        // publication. Only a durable review request acknowledges them.
+        if let Err(error) = save_daemon_state(&state_path, &state_bundle) {
+            eprintln!("daemon: cannot checkpoint memory forecast: {error}");
+        }
         let now_secs = daemon_now_secs();
         let notification_runner = pt_core::collect::tool_runner::notification_runner();
         let mut notification_outcomes = if let Some(store) = inbox.as_ref() {
@@ -20997,6 +21010,15 @@ fn persist_daemon_review_request(
         .iter()
         .filter_map(|trigger| trigger.pressure_regime.clone())
         .collect();
+    item.memory_forecasts = fired
+        .iter()
+        .filter_map(|trigger| trigger.memory_forecast.clone())
+        .collect();
+    if !item.memory_forecasts.is_empty() {
+        item.message = Some(
+            "General memory-relief review: the forecast identifies a cgroup limit, but this plan does not establish which actions relieve that scope. Check the affected workload and expected relief before applying.".into(),
+        );
+    }
     store.add(&item).map_err(|error| {
         format!("review plan created but durable inbox delivery failed: {error}")
     })?;
@@ -21009,6 +21031,8 @@ fn persist_daemon_review_request(
             && saved.incident_session_id == item.incident_session_id
             && saved.pressure_regimes == item.pressure_regimes
             && saved.memory_pressure == item.memory_pressure
+            && saved.memory_forecasts == item.memory_forecasts
+            && saved.message == item.message
             && saved.candidates == item.candidates
     }) {
         Ok(item)
@@ -21048,6 +21072,7 @@ fn daemon_submit_inbox_item_trigger(
         .pressure_regimes
         .iter()
         .map(|regime| regime.severity)
+        .chain(item.memory_forecasts.iter().map(|risk| risk.severity))
         .max();
     let severity = if item.memory_pressure
         == Some(pt_core::decision::mem_pressure::PressureMode::Emergency)
@@ -21067,16 +21092,22 @@ fn daemon_submit_inbox_item_trigger(
         Severity::Info
     };
 
-    let summary = match (&item.review_command, &item.trigger) {
+    let mut summary = match (&item.review_command, &item.trigger) {
         (Some(cmd), Some(trig)) => format!("{} ({})\nReview: {}", item.summary, trig, cmd),
         (Some(cmd), None) => format!("{}\nReview: {}", item.summary, cmd),
         _ => item.summary.clone(),
     };
+    if !item.memory_forecasts.is_empty() {
+        if let Some(message) = &item.message {
+            summary.push('\n');
+            summary.push_str(message);
+        }
+    }
 
     notify_mgr.submit_trigger(EscalationTrigger {
         trigger_id: item.id.clone(),
         dedupe_key: key,
-        trigger_type: if item.memory_pressure.is_some() {
+        trigger_type: if item.memory_pressure.is_some() || !item.memory_forecasts.is_empty() {
             TriggerType::MemoryPressure
         } else if item
             .pressure_regimes
@@ -21090,7 +21121,10 @@ fn daemon_submit_inbox_item_trigger(
             TriggerType::HighRiskCandidates
         },
         severity,
-        confidence: if item.memory_pressure.is_some() || !item.pressure_regimes.is_empty() {
+        confidence: if item.memory_pressure.is_some()
+            || !item.pressure_regimes.is_empty()
+            || !item.memory_forecasts.is_empty()
+        {
             None
         } else {
             Some(0.95)
@@ -21640,6 +21674,11 @@ fn run_daemon_status(global: &GlobalOpts) -> ExitCode {
                 .unwrap_or(&pt_core::daemon::DaemonConfig::default()),
         )
     });
+    refresh_daemon_memory_forecast_status(
+        &mut recovered.daemon,
+        running,
+        u64::try_from(chrono::Utc::now().timestamp_millis()).ok(),
+    );
     // A crash during the very first planner can leave only the incident
     // checkpoint. Status must still expose that evidence without modifying it.
     let last_storage_error = recovered.daemon.incidents.storage_error.clone();
@@ -21719,6 +21758,29 @@ fn run_daemon_status(global: &GlobalOpts) -> ExitCode {
                 }
                 if let Some(reason) = &state.triggers.pressure.unavailable_reason {
                     println!("Pressure evidence: {reason}.");
+                }
+                for episode in state.daemon.memory_forecast.episodes.values().take(8) {
+                    let risk = &episode.risk;
+                    let evidence = if !risk.evidence_current {
+                        "current evidence unavailable; ETA withdrawn".to_string()
+                    } else if let Some(forecast) = &risk.forecast {
+                        format!(
+                            "conditional ETA {:.0}s at the recorded observation (uncalibrated)",
+                            forecast.estimated_seconds_to_limit,
+                        )
+                    } else {
+                        "observed boundary or retained episode; no current ETA".to_string()
+                    };
+                    println!(
+                        "Cgroup memory risk: {} {} ({:?}); {}.",
+                        fleet_inspection_text(&risk.path),
+                        fleet_inspection_text(&risk.control),
+                        risk.severity,
+                        evidence,
+                    );
+                }
+                if let Some(reason) = &state.daemon.memory_forecast.unavailable_reason {
+                    println!("Memory forecast evidence: {}.", fleet_inspection_text(reason));
                 }
                 if let Some(config) = config
                     .as_ref()
@@ -23512,6 +23574,7 @@ fn load_daemon_state(path: &Path, config: &pt_core::daemon::DaemonConfig) -> Dae
         // consecutive live-observation sequence or incident recovery.
         state.daemon.memory_pressure.observe(None);
         state.daemon.last_memory_pressure = None;
+        state.daemon.interrupt_memory_forecast();
         state.daemon.interrupt_overhead_recovery();
         state.daemon.incidents.interrupt_observations();
         state.triggers.pressure.interrupt_observations();
@@ -23736,6 +23799,13 @@ fn daemon_relief_goal(triggers: &[pt_core::daemon::triggers::FiredTrigger]) -> O
                     .as_ref()
                     .is_none_or(|pressure| pressure.mode != PressureMode::Normal);
             }
+            TriggerKind::MemoryForecast => {
+                memory |= trigger.memory_forecast.as_ref().is_some_and(|risk| {
+                    risk.evidence_current
+                        && risk.severity != PressureSeverity::Ok
+                        && risk.validate().is_ok()
+                });
+            }
             TriggerKind::SustainedLoad => load = true,
             TriggerKind::OrphanSpike => {}
         }
@@ -23862,6 +23932,70 @@ fn daemon_planner_spec(
         }
     }
     Ok(spec)
+}
+
+#[cfg(feature = "daemon")]
+fn refresh_daemon_memory_forecast_status(
+    state: &mut pt_core::daemon::DaemonState,
+    running: bool,
+    now_ms: Option<u64>,
+) {
+    let stale = !running
+        || state.last_memory_forecast.as_ref().is_none_or(|report| {
+            report.validate().is_err()
+                || report.active_risks.iter().any(|risk| {
+                    risk.evidence_current
+                        && now_ms
+                            .and_then(|now| now.checked_sub(risk.observed_at_ms))
+                            .is_none_or(|elapsed| elapsed > 300_000)
+                })
+        });
+    if stale {
+        // This is a read-only view of the checkpoint. A stopped or stalled
+        // daemon cannot keep advertising an ETA as current evidence.
+        state.interrupt_memory_forecast();
+    }
+}
+
+#[cfg(feature = "daemon")]
+fn restore_daemon_memory_forecast(
+    state: &mut pt_core::daemon::DaemonState,
+) -> pt_core::decision::mem_pressure::CgroupMemoryRiskTracker {
+    use pt_core::decision::mem_pressure::CgroupMemoryRiskTracker;
+
+    match state
+        .last_memory_forecast
+        .as_ref()
+        .map(CgroupMemoryRiskTracker::restore_active)
+        .transpose()
+    {
+        Ok(tracker) => tracker.unwrap_or_default(),
+        Err(error) => {
+            state.record_event(
+                pt_core::daemon::DaemonEventType::MemoryForecastUnavailable,
+                &format!("cannot restore cgroup memory risk: {error}"),
+            );
+            CgroupMemoryRiskTracker::default()
+        }
+    }
+}
+
+#[cfg(feature = "daemon")]
+fn collect_daemon_memory_forecast(
+    tracker: &mut pt_core::decision::mem_pressure::CgroupMemoryRiskTracker,
+    pid: u32,
+) -> pt_core::decision::mem_pressure::CgroupMemoryRiskReport {
+    match pt_core::collect::responsible_units::collect_pid_cgroup_usage(pid) {
+        Ok(usage) => tracker.observe_usage(&[usage], std::time::Instant::now()),
+        Err(error) => {
+            let mut report = tracker.observe_usage(&[], std::time::Instant::now());
+            report.complete = false;
+            report
+                .unavailable
+                .push(format!("daemon cgroup observation unavailable: {error}"));
+            report
+        }
+    }
 }
 
 #[cfg(feature = "daemon")]
@@ -24493,6 +24627,7 @@ mod daemon_pressure_tests {
             sustained_ticks: 3,
             provenance_context: Vec::new(),
             memory_pressure: None,
+            memory_forecast: None,
             pressure_regime: Some(pt_core::decision::pressure_regime::Regime {
                 kind: RegimeKind::IoBound,
                 severity: PressureSeverity::Crit,
@@ -24500,6 +24635,28 @@ mod daemon_pressure_tests {
                 explanation: "I/O pressure requires review; no safe action candidates".into(),
             }),
         }
+    }
+
+    fn memory_forecast_trigger() -> pt_core::daemon::triggers::FiredTrigger {
+        let mut trigger = scalar_trigger(pt_core::daemon::triggers::TriggerKind::MemoryForecast);
+        trigger.description = "user slice memory.max reached; review memory relief".into();
+        trigger.memory_forecast = Some(pt_core::decision::mem_pressure::CgroupMemoryRisk {
+            scope_id: "test-boot:1:2:1:3:2:10:memory.max".into(),
+            path: "/user.slice/user-1000.slice".into(),
+            control: "memory.max".into(),
+            severity: PressureSeverity::Crit,
+            source: "observed_limit".into(),
+            evidence_current: true,
+            observed_at_ms: 1001,
+            current_bytes: 105,
+            limit_bytes: 100,
+            headroom_bytes: 0,
+            samples: 1,
+            span_seconds: 0.0,
+            forecast: None,
+            explanation: "observed memory.max boundary reached".into(),
+        });
+        trigger
     }
 
     fn regime_trigger(kind: RegimeKind) -> pt_core::daemon::triggers::FiredTrigger {
@@ -24682,6 +24839,128 @@ mod daemon_pressure_tests {
                 assert_eq!(args.session.as_deref(), session);
             }
         }
+    }
+
+    #[test]
+    fn daemon_memory_forecast_requires_current_valid_typed_evidence() {
+        let mut trigger = memory_forecast_trigger();
+        assert_eq!(
+            daemon_relief_goal(std::slice::from_ref(&trigger)),
+            Some(ReliefGoal::Memory)
+        );
+        trigger.memory_forecast.as_mut().unwrap().evidence_current = false;
+        assert_eq!(daemon_relief_goal(std::slice::from_ref(&trigger)), None);
+        trigger.memory_forecast.as_mut().unwrap().evidence_current = true;
+        trigger.memory_forecast.as_mut().unwrap().scope_id = "unbound".into();
+        assert_eq!(daemon_relief_goal(std::slice::from_ref(&trigger)), None);
+        trigger.memory_forecast = None;
+        assert_eq!(daemon_relief_goal(&[trigger]), None);
+        let mut unrelated = memory_forecast_trigger();
+        unrelated.kind = pt_core::daemon::triggers::TriggerKind::OrphanSpike;
+        assert_eq!(daemon_relief_goal(&[unrelated]), None);
+    }
+
+    #[test]
+    fn cgroup_memory_review_retains_identity_and_urgency_without_candidates() {
+        use pt_core::decision::escalation::{EscalationManager, Severity};
+        let directory = tempfile::tempdir().unwrap();
+        let store = pt_core::inbox::InboxStore::from_data_dir(directory.path());
+        let result = DaemonEscalationResult {
+            session_id: "memory-forecast-review".into(),
+            candidates_found: 0,
+            plan_sha256: "a".repeat(64),
+        };
+        let trigger = memory_forecast_trigger();
+        let item = persist_daemon_review_request(
+            Some(&store),
+            &result,
+            std::slice::from_ref(&trigger),
+            None,
+        )
+        .unwrap();
+        let persisted = store.list().unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].id, item.id);
+        assert_eq!(
+            persisted[0].memory_forecasts,
+            vec![trigger.memory_forecast.unwrap()]
+        );
+        assert_eq!(persisted[0].candidates, Some(0));
+        assert!(persisted[0].memory_pressure.is_none());
+        assert!(persisted[0].pressure_regimes.is_empty());
+        assert!(persisted[0].message.as_ref().unwrap().contains("General memory-relief review"));
+        let config = DaemonConfig::default();
+        let mut manager = EscalationManager::new(config.notification_ladder.clone());
+        let now = daemon_now_secs();
+        daemon_submit_inbox_item_trigger(&config, &mut manager, &persisted[0], now);
+        let notifications = manager.flush(now);
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0].severity, Severity::Critical);
+        assert_eq!(
+            notifications[0].session_id.as_deref(),
+            Some("memory-forecast-review")
+        );
+        assert!(notifications[0].body.contains("user slice memory.max"));
+    }
+
+    #[test]
+    fn daemon_status_withdraws_stopped_stale_and_future_dated_estimates() {
+        use pt_core::decision::mem_pressure::{
+            CgroupMemoryForecast, CgroupMemoryRiskReport,
+        };
+        let mut risk = memory_forecast_trigger().memory_forecast.unwrap();
+        risk.source = "forecast".into();
+        risk.current_bytes = 70;
+        risk.headroom_bytes = 30;
+        risk.samples = 5;
+        risk.span_seconds = 120.0;
+        risk.forecast = Some(CgroupMemoryForecast {
+            horizon_seconds: 600,
+            growth_bytes_per_second: 1.0,
+            estimated_seconds_to_limit: 30.0,
+            predicted_bytes_at_horizon: 670.0,
+            nominal_interval_bytes_at_horizon: [600.0, 800.0],
+            nominal_standard_deviations: 2,
+        });
+        let report = CgroupMemoryRiskReport {
+            model: "local_linear_kalman_percentage_points_per_minute".into(),
+            calibrated: false,
+            automatic_action_authorized: false,
+            horizon_seconds: 600,
+            complete: true,
+            observed_controls: 1,
+            tracked_controls: 1,
+            omitted_observations: 0,
+            active_risks: vec![risk],
+            transitions: Vec::new(),
+            unavailable: Vec::new(),
+        };
+        for (running, now, current) in [
+            (true, Some(1002), true),
+            (false, Some(1002), false),
+            (true, Some(301002), false),
+            (true, Some(1000), false),
+            (true, None, false),
+        ] {
+            let mut state = DaemonState::new();
+            state.observe_memory_forecast(report.clone());
+            refresh_daemon_memory_forecast_status(&mut state, running, now);
+            let saved = &state.last_memory_forecast.as_ref().unwrap().active_risks[0];
+            assert_eq!(saved.evidence_current, current);
+            assert_eq!(saved.forecast.is_some(), current);
+            assert_eq!(state.memory_forecast.episodes.len(), 1);
+        }
+    }
+
+    #[test]
+    fn failed_daemon_cgroup_observation_is_explicitly_unavailable() {
+        let mut tracker = pt_core::decision::mem_pressure::CgroupMemoryRiskTracker::default();
+        let report = collect_daemon_memory_forecast(&mut tracker, 0);
+        assert!(!report.complete);
+        assert!(report.active_risks.is_empty());
+        assert!(report.unavailable.iter().any(|reason| {
+            reason.contains("daemon cgroup observation unavailable")
+        }));
     }
 
     #[test]
@@ -49795,12 +50074,18 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
                     refresh_error.as_deref(),
                     &timestamp,
                 );
+                let memory_forecast = memory_forecast_watch
+                    .observe_usage(&[], std::time::Instant::now());
+                if let Some(event) = watch_memory_forecast_event(&memory_forecast, &timestamp) {
+                    events.push(event);
+                }
                 let stopped = serde_json::json!({
                     "event": "watch_observation_unavailable",
                     "timestamp": timestamp,
                     "stage": "scan",
                     "terminal": true,
                     "complete": false,
+                    "memory_limit_forecast": memory_forecast,
                     "warnings": warnings,
                     "recommended_action": null,
                     "action_target": null,

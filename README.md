@@ -1147,6 +1147,21 @@ reuse the collected cgroup census and never authorize automatic action or alter
 process eligibility. A single `--once` scan can report a measured boundary but
 cannot infer a growth trend.
 
+The dormant daemon samples its own verified cgroup and visible ancestors using
+the same model, including the user slice that can contain many agent sessions.
+It does not scan every sibling cgroup on each tick. Fresh warning or critical
+episodes request a `mem-pressure` review plan and retain the exact cgroup/control
+evidence in the inbox, even when there are no safe candidates. The request stays
+pending through locks, cooldowns, overhead backoff and failed publication, and is
+acknowledged only after the plan and durable inbox entry are verified. Escalating
+severity requests another review. Restart, reload and missing observations retain
+the episode but withdraw its ETA until fresh evidence supports a new estimate.
+Warnings tighten the normal sampling interval to at most 30 seconds; critical
+risks tighten it to 10 seconds, with overhead backoff taking precedence.
+`daemon status` includes the latest report and pending/delivered episode state.
+These are advisory memory-relief plans; no automatic action is authorized, and
+the plan does not guarantee relief of the particular cgroup limit.
+
 #### Duplicate and competing builds
 
 On Linux, full `agent plan` and `agent snapshot` output includes

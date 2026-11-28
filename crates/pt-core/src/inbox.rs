@@ -101,6 +101,10 @@ pub struct InboxItem {
     /// Confirmed system-pressure diagnoses behind a daemon review request.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pressure_regimes: Vec<crate::decision::pressure_regime::Regime>,
+    /// Identity-bound cgroup limit risks that prompted this review. These are
+    /// advisory estimates, not calibrated confidence or permission to act.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_forecasts: Vec<crate::decision::mem_pressure::CgroupMemoryRisk>,
     /// Whether the item has been acknowledged.
     pub acknowledged: bool,
     /// When the item was acknowledged.
@@ -137,6 +141,7 @@ impl InboxItem {
             candidates: None,
             memory_pressure: None,
             pressure_regimes: Vec::new(),
+            memory_forecasts: Vec::new(),
             acknowledged: false,
             acknowledged_at: None,
             review_command: None,

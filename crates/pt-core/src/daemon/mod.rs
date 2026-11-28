@@ -23,7 +23,8 @@ use std::collections::VecDeque;
 
 use crate::collect::pressure::{pressure_window_with_elapsed, PressureSnapshot};
 use crate::decision::mem_pressure::{
-    MemPressureConfig, MemPressureMonitor, MemorySignals, PressureAction, PressureEvaluation,
+    CgroupMemoryRiskReport, MemPressureConfig, MemPressureMonitor, MemorySignals, PressureAction,
+    PressureEvaluation,
     PressureMode,
 };
 use crate::decision::pressure_regime::{
@@ -1142,6 +1143,8 @@ pub enum DaemonEventType {
     LoadEvidenceUnavailable,
     MemoryPressureChanged,
     MemoryPressureUnavailable,
+    MemoryForecastChanged,
+    MemoryForecastUnavailable,
     FreezeRecoveryCompleted,
     FreezeRecoveryDeferred,
     FreezeRecoveryFailed,
@@ -1172,6 +1175,12 @@ pub struct DaemonState {
     /// Retain a warning's plan request when lock contention or cooldown defers it.
     #[serde(default)]
     pub memory_pressure_plan_pending: bool,
+    /// Identity-bound cgroup episodes and their durable review delivery status.
+    #[serde(default)]
+    pub memory_forecast: triggers::MemoryForecastTriggerState,
+    /// Advisory sampled report; interruptions withdraw stale ETA estimates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_memory_forecast: Option<CgroupMemoryRiskReport>,
     /// Persistent self-limiting delay, independent of the host pressure state.
     #[serde(default)]
     pub overhead_backoff: OverheadBackoffState,
@@ -1200,6 +1209,8 @@ impl DaemonState {
             last_pressure: None,
             last_memory_pressure: None,
             memory_pressure_plan_pending: false,
+            memory_forecast: triggers::MemoryForecastTriggerState::default(),
+            last_memory_forecast: None,
             overhead_backoff: OverheadBackoffState::default(),
             incidents: IncidentTracker::default(),
         }
@@ -1239,6 +1250,99 @@ impl DaemonState {
             );
         }
         self.last_memory_pressure = evaluation;
+    }
+
+    /// Receive one cgroup forecast already sampled by the CLI. This runs before
+    /// overhead/lock/cooldown decisions, so deferral never discards an episode.
+    pub fn observe_memory_forecast(&mut self, mut report: CgroupMemoryRiskReport) {
+        let previous_error = self.memory_forecast.unavailable_reason.clone();
+        match self.memory_forecast.observe(&report) {
+            Ok(()) => {
+                for transition in &report.transitions {
+                    self.record_event(
+                        if transition.change == "evidence_unavailable" {
+                            DaemonEventType::MemoryForecastUnavailable
+                        } else {
+                            DaemonEventType::MemoryForecastChanged
+                        },
+                        &format!(
+                            "{} {} at {}: {}",
+                            transition.change,
+                            transition.risk.control,
+                            transition.risk.path,
+                            transition.reason,
+                        ),
+                    );
+                }
+                // Transitions have been consumed and audited above. Retaining
+                // another copy of every payload would double checkpoint size.
+                report.transitions.clear();
+                // Retained missing scopes must also survive the next checkpoint
+                // used to seed the live tracker, even if a caller supplied an
+                // empty cold report. Absence is never a recovery transition.
+                let retained_missing = self.memory_forecast.episodes.keys().any(|key| {
+                    !report.active_risks.iter().any(|risk| &risk.scope_id == key)
+                });
+                let omitted = report
+                    .active_risks
+                    .iter()
+                    .filter(|risk| {
+                        self.memory_forecast
+                            .episodes
+                            .get(&risk.scope_id)
+                            .is_none_or(|episode| episode.risk != **risk)
+                    })
+                    .count();
+                report.omitted_observations =
+                    report.omitted_observations.saturating_add(omitted);
+                if omitted > 0 {
+                    report.complete = false;
+                }
+                if let Some(reason) = &self.memory_forecast.unavailable_reason {
+                    if report.unavailable.len() < 16
+                        && !report.unavailable.iter().any(|value| value == reason)
+                    {
+                        report.unavailable.push(reason.clone());
+                    }
+                }
+                report.active_risks = self
+                    .memory_forecast
+                    .episodes
+                    .values()
+                    .map(|episode| episode.risk.clone())
+                    .collect();
+                report.tracked_controls = report
+                    .tracked_controls
+                    .max(report.active_risks.len());
+                if retained_missing {
+                    report.complete = false;
+                    if report.unavailable.len() < 16 {
+                        report.unavailable.push(
+                            "previous memory-limit episodes lack current observations".into(),
+                        );
+                    }
+                }
+                self.last_memory_forecast = Some(report);
+            }
+            Err(error) => {
+                self.interrupt_memory_forecast();
+                self.memory_forecast.unavailable_reason = Some(error);
+            }
+        }
+        if self.memory_forecast.unavailable_reason != previous_error {
+            if let Some(reason) = self.memory_forecast.unavailable_reason.clone() {
+                self.record_event(DaemonEventType::MemoryForecastUnavailable, &reason);
+            }
+        }
+    }
+
+    /// Downtime and policy reload cannot preserve a fitted slope or confirm
+    /// recovery. Delivery acknowledgement remains attached to the same scope.
+    pub fn interrupt_memory_forecast(&mut self) {
+        self.memory_forecast.interrupt_observations();
+        if let Some(report) = &mut self.last_memory_forecast {
+            report.interrupt_observations();
+        }
     }
 
     /// Observe the daemon's own budget exactly once per collection tick, before
@@ -1329,11 +1433,23 @@ impl DaemonState {
                 .interval_secs
                 .clamp(base, config.overhead_backoff.max_interval_secs.max(base));
         }
+        let forecast_interval = self
+            .memory_forecast
+            .episodes
+            .values()
+            .filter(|episode| episode.risk.evidence_current)
+            .map(|episode| match episode.risk.severity {
+                Severity::Crit => 10,
+                Severity::Warn => 30,
+                Severity::Ok => base,
+            })
+            .min()
+            .unwrap_or(base);
         let requested = self.memory_pressure.scan_interval_secs();
         if requested.is_finite() && requested > 0.0 {
-            (requested.ceil() as u64).max(1).min(base)
+            (requested.ceil() as u64).max(1).min(base).min(forecast_interval)
         } else {
-            base
+            base.min(forecast_interval)
         }
     }
 
@@ -1460,10 +1576,13 @@ where
                     .unwrap_or(u32::MAX),
                 provenance_context: Vec::new(),
                 memory_pressure: Some(evaluation.clone()),
+                memory_forecast: None,
                 pressure_regime: None,
             });
         }
     }
+
+    fired.extend(state.memory_forecast.pending_triggers());
 
     for t in &fired {
         state.record_event(DaemonEventType::TriggerFired, &t.description);
@@ -1492,6 +1611,7 @@ where
         match outcome.status {
             escalation::EscalationStatus::Completed => {
                 trigger_state.pressure.acknowledge(&fired);
+                state.memory_forecast.acknowledge(&fired);
                 state
                     .incidents
                     .capture_pressure_triggers(&trigger_state.pressure);
@@ -2974,6 +3094,261 @@ mod tests {
             .events
             .iter()
             .any(|event| event.event_type == DaemonEventType::LoadEvidenceUnavailable));
+    }
+
+    fn cgroup_forecast_report(tick: u64, severity: Severity) -> CgroupMemoryRiskReport {
+        use crate::decision::mem_pressure::{CgroupMemoryForecast, CgroupMemoryRisk};
+        const MIB: u64 = 1024 * 1024;
+        let critical = severity == Severity::Crit;
+        let current_bytes = if critical { 105 * MIB } else { 75 * MIB };
+        let limit_bytes = 100 * MIB;
+        CgroupMemoryRiskReport {
+            model: "local_linear_kalman_percentage_points_per_minute".into(),
+            calibrated: false,
+            automatic_action_authorized: false,
+            horizon_seconds: 600,
+            complete: true,
+            observed_controls: 1,
+            tracked_controls: 1,
+            omitted_observations: 0,
+            active_risks: vec![CgroupMemoryRisk {
+                scope_id: "test-boot:1:2:1:3:2:10:memory.max".into(),
+                path: "/user.slice/user-1000.slice".into(),
+                control: "memory.max".into(),
+                severity,
+                source: if critical { "observed_limit" } else { "forecast" }.into(),
+                evidence_current: true,
+                observed_at_ms: 1001 + tick * 60_000,
+                current_bytes,
+                limit_bytes,
+                headroom_bytes: limit_bytes.saturating_sub(current_bytes),
+                samples: 6,
+                span_seconds: 300.0,
+                forecast: (!critical).then_some(CgroupMemoryForecast {
+                    horizon_seconds: 600,
+                    growth_bytes_per_second: 5.0 * MIB as f64 / 60.0,
+                    estimated_seconds_to_limit: 300.0,
+                    predicted_bytes_at_horizon: 125.0 * MIB as f64,
+                    nominal_interval_bytes_at_horizon: [110.0 * MIB as f64, 140.0 * MIB as f64],
+                    nominal_standard_deviations: 2,
+                }),
+                explanation: "cgroup memory-limit episode needs a review plan".into(),
+            }],
+            transitions: Vec::new(),
+            unavailable: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn cgroup_forecast_planning_retries_until_delivery_and_again_on_severity_increase() {
+        let config = DaemonConfig::default();
+        let mut state = DaemonState::new();
+        let mut triggers = triggers::TriggerState::new(&config.triggers);
+        let metrics = test_metrics(0.1, 100, 0);
+        let mut calls = 0;
+        for tick in 0..5 {
+            state.observe_memory_forecast(cgroup_forecast_report(tick, Severity::Warn));
+            process_tick(
+                &config,
+                &mut state,
+                &mut triggers,
+                &metrics,
+                &mut |escalation_config, fired| {
+                    assert!(!escalation_config.allow_auto_mitigation);
+                    assert_eq!(fired.len(), 1);
+                    assert_eq!(fired[0].kind, triggers::TriggerKind::MemoryForecast);
+                    assert!(fired[0].memory_pressure.is_none());
+                    let risk = fired[0].memory_forecast.as_ref().unwrap();
+                    assert!(risk.evidence_current);
+                    assert_eq!(risk.severity, Severity::Warn);
+                    assert!(risk.forecast.is_some());
+                    let status = match calls {
+                        0 => escalation::EscalationStatus::Deferred,
+                        1 => escalation::EscalationStatus::Failed,
+                        2 => escalation::EscalationStatus::Completed,
+                        _ => panic!("delivered warning must not generate another plan"),
+                    };
+                    calls += 1;
+                    escalation::EscalationOutcome {
+                        status,
+                        reason: "review delivery attempt".into(),
+                        session_id: (status == escalation::EscalationStatus::Completed)
+                            .then(|| "cgroup-memory-review".into()),
+                        provenance_summary: None,
+                    }
+                },
+            );
+            if tick < 2 {
+                assert_eq!(state.memory_forecast.pending_triggers().len(), 1);
+            } else {
+                assert!(state.memory_forecast.pending_triggers().is_empty());
+            }
+        }
+        assert_eq!(calls, 3);
+        assert_eq!(state.deferred_count, 1);
+        assert_eq!(state.escalation_count, 1);
+
+        state.observe_memory_forecast(cgroup_forecast_report(5, Severity::Crit));
+        let escalated = process_tick(
+            &config,
+            &mut state,
+            &mut triggers,
+            &metrics,
+            &mut |_, fired| {
+                assert_eq!(fired.len(), 1);
+                assert_eq!(
+                    fired[0].memory_forecast.as_ref().unwrap().severity,
+                    Severity::Crit,
+                );
+                escalation::EscalationOutcome {
+                    status: escalation::EscalationStatus::Completed,
+                    reason: "urgent review delivered".into(),
+                    session_id: Some("critical-memory-review".into()),
+                    provenance_summary: None,
+                }
+            },
+        );
+        assert!(escalated.escalation.is_some());
+        state.observe_memory_forecast(cgroup_forecast_report(6, Severity::Crit));
+        assert!(state.memory_forecast.pending_triggers().is_empty());
+        assert_eq!(state.escalation_count, 2);
+    }
+
+    #[test]
+    fn cgroup_forecast_checkpoint_withdraws_eta_without_losing_delivery_state() {
+        use crate::decision::mem_pressure::CgroupMemoryRiskTracker;
+
+        let mut state = DaemonState::new();
+        state.observe_memory_forecast(cgroup_forecast_report(0, Severity::Warn));
+        let bytes = serde_json::to_vec(&state).unwrap();
+        let mut restored: DaemonState = serde_json::from_slice(&bytes).unwrap();
+        restored.interrupt_memory_forecast();
+        let checkpoint = restored.last_memory_forecast.as_ref().unwrap();
+        assert!(!checkpoint.active_risks[0].evidence_current);
+        assert!(checkpoint.active_risks[0].forecast.is_none());
+        let mut model = CgroupMemoryRiskTracker::restore_active(checkpoint).unwrap();
+        let missing = model.observe_usage(&[], std::time::Instant::now());
+        restored.observe_memory_forecast(missing);
+        assert_eq!(restored.memory_forecast.episodes.len(), 1);
+        assert!(restored.memory_forecast.pending_triggers().is_empty());
+        assert!(restored
+            .memory_forecast
+            .episodes
+            .values()
+            .all(|episode| episode.announced_severity.is_none()));
+
+        restored.observe_memory_forecast(cgroup_forecast_report(1, Severity::Warn));
+        let pending = restored.memory_forecast.pending_triggers();
+        assert_eq!(pending.len(), 1);
+        restored.memory_forecast.acknowledge(&pending);
+        let bytes = serde_json::to_vec(&restored).unwrap();
+        let mut delivered: DaemonState = serde_json::from_slice(&bytes).unwrap();
+        delivered.interrupt_memory_forecast();
+        delivered.observe_memory_forecast(cgroup_forecast_report(2, Severity::Warn));
+        assert!(delivered.memory_forecast.pending_triggers().is_empty());
+        assert_eq!(
+            delivered.memory_forecast.episodes.values().next().unwrap().announced_severity,
+            Some(Severity::Warn),
+        );
+
+        // A caller accidentally starting a cold tracker cannot discard the
+        // historical identity needed for the following restart to be safe.
+        let cold = CgroupMemoryRiskTracker::default()
+            .observe_usage(&[], std::time::Instant::now());
+        delivered.observe_memory_forecast(cold);
+        let checkpoint = delivered.last_memory_forecast.as_ref().unwrap();
+        assert_eq!(checkpoint.active_risks.len(), 1);
+        assert!(!checkpoint.active_risks[0].evidence_current);
+        let mut resumed = CgroupMemoryRiskTracker::restore_active(checkpoint).unwrap();
+        assert_eq!(
+            resumed.observe_usage(&[], std::time::Instant::now()).active_risks.len(),
+            1,
+        );
+    }
+
+    #[test]
+    fn cgroup_forecast_closure_needs_a_fresh_observation_of_the_same_control() {
+        use crate::decision::mem_pressure::CgroupMemoryRiskTransition;
+
+        for change in ["recovered", "limit_removed"] {
+            let mut state = DaemonState::new();
+            let report = cgroup_forecast_report(1, Severity::Warn);
+            state.observe_memory_forecast(report.clone());
+            let mut closing = report;
+            let mut risk = closing.active_risks.pop().unwrap();
+            risk.forecast = None;
+            closing.transitions.push(CgroupMemoryRiskTransition {
+                change: change.into(),
+                risk,
+                reason: "same-control observation confirms the episode ended".into(),
+            });
+            state.observe_memory_forecast(closing.clone());
+            assert_eq!(
+                state.memory_forecast.episodes.len(), 1,
+                "replayed closing evidence cannot retire a newer episode",
+            );
+            let mut absent = closing.clone();
+            absent.transitions.clear();
+            state.observe_memory_forecast(absent);
+            assert_eq!(state.memory_forecast.episodes.len(), 1);
+
+            closing.complete = false;
+            closing.unavailable.push("an unrelated control is unreadable".into());
+            closing.transitions[0].risk.observed_at_ms += 60_000;
+            state.observe_memory_forecast(closing);
+            assert!(state.memory_forecast.episodes.is_empty());
+            assert!(state.last_memory_forecast.as_ref().unwrap().active_risks.is_empty());
+            state.observe_memory_forecast(cgroup_forecast_report(3, Severity::Warn));
+            assert_eq!(state.memory_forecast.pending_triggers().len(), 1);
+        }
+    }
+
+    #[test]
+    fn cgroup_forecast_cadence_respects_overhead_and_invalid_reports_suspend_evidence() {
+        let config = DaemonConfig::default();
+        let mut state = DaemonState::new();
+        state.observe_memory_forecast(cgroup_forecast_report(0, Severity::Warn));
+        assert_eq!(state.next_tick_interval_secs(&config), 30);
+        state.observe_memory_forecast(cgroup_forecast_report(1, Severity::Crit));
+        assert_eq!(state.next_tick_interval_secs(&config), 10);
+        state.observe_overhead_budget(&config, true);
+        assert_eq!(state.next_tick_interval_secs(&config), 120);
+        state.interrupt_memory_forecast();
+        assert_eq!(state.next_tick_interval_secs(&config), 120);
+
+        let mut clean = DaemonState::new();
+        clean.observe_memory_forecast(cgroup_forecast_report(0, Severity::Warn));
+        let mut invalid = cgroup_forecast_report(1, Severity::Crit);
+        invalid.automatic_action_authorized = true;
+        clean.observe_memory_forecast(invalid);
+        assert_eq!(clean.memory_forecast.episodes.len(), 1);
+        assert!(clean.memory_forecast.pending_triggers().is_empty());
+        assert_eq!(clean.next_tick_interval_secs(&config), 60);
+        assert!(!clean.last_memory_forecast.as_ref().unwrap().automatic_action_authorized);
+        assert_eq!(
+            clean.recent_events.back().unwrap().event_type,
+            DaemonEventType::MemoryForecastUnavailable,
+        );
+    }
+
+    #[test]
+    fn cgroup_forecast_checkpoints_remain_bounded_across_scope_churn() {
+        let mut state = DaemonState::new();
+        let mut omitted = false;
+        for tick in 0..90 {
+            let mut report = cgroup_forecast_report(tick, Severity::Warn);
+            let risk = &mut report.active_risks[0];
+            risk.scope_id = format!("test-boot:1:2:1:3:2:{}:memory.max", 10 + tick);
+            risk.path = format!("/user.slice/{}.scope", "x".repeat(3000));
+            state.observe_memory_forecast(report);
+            let retained = state.last_memory_forecast.as_ref().unwrap();
+            retained.validate().unwrap();
+            omitted |= retained.omitted_observations > 0;
+            assert!(serde_json::to_vec(&state).unwrap().len() < 512 * 1024);
+        }
+        assert!(omitted, "retained historical scopes must obey the byte budget");
+        assert!(state.memory_forecast.unavailable_reason.is_some());
+        assert!(state.memory_forecast.episodes.len() < 90);
     }
 
     #[test]

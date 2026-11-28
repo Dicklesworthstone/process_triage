@@ -923,6 +923,7 @@ mod tests {
             sustained_ticks: 3,
             provenance_context: Vec::new(),
             memory_pressure: None,
+            memory_forecast: None,
             pressure_regime: None,
         }
     }

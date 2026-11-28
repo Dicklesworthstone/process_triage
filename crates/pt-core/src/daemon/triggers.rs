@@ -12,6 +12,9 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use crate::collect::pressure::{pressure_window_with_elapsed, PressureSnapshot};
+use crate::decision::mem_pressure::{
+    CgroupMemoryRisk, CgroupMemoryRiskReport, MEMORY_FORECAST_CONTROLS,
+};
 use crate::decision::pressure_regime::{
     assess, psi_evidence_available, regime_evidence_available, PressureAssessment,
     PressureThresholds, Regime, RegimeKind, RegimeTracker, Severity,
@@ -300,6 +303,206 @@ impl PressureTriggerState {
     }
 }
 
+/// A retained physical-control episode and the highest severity whose review
+/// reached durable delivery. Acknowledgement is independent of sensor recovery.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryForecastEpisode {
+    pub risk: CgroupMemoryRisk,
+    pub announced_severity: Option<Severity>,
+}
+
+/// Pending cgroup warnings survive planner failures, cooldown and restarts.
+/// Missing observations withdraw current evidence; they never close an episode.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemoryForecastTriggerState {
+    pub episodes: BTreeMap<String, MemoryForecastEpisode>,
+    pub unavailable_reason: Option<String>,
+}
+
+const MEMORY_FORECAST_EPISODE_BYTES: usize = 192 * 1024;
+
+fn memory_forecast_episode_bytes(risk: &CgroupMemoryRisk) -> Result<usize, String> {
+    let value = serde_json::to_vec(risk).map_err(|error| error.to_string())?;
+    let key = serde_json::to_vec(&risk.scope_id).map_err(|error| error.to_string())?;
+    // Reserve the map/episode syntax and the longest acknowledgement spelling.
+    Ok(value.len() + key.len() + 64)
+}
+
+impl MemoryForecastTriggerState {
+    pub fn interrupt_observations(&mut self) {
+        for episode in self.episodes.values_mut() {
+            episode.risk.interrupt_observations();
+        }
+    }
+
+    pub fn observe(&mut self, report: &CgroupMemoryRiskReport) -> Result<(), String> {
+        report.validate()?;
+        if self.episodes.len() > MEMORY_FORECAST_CONTROLS {
+            return Err("retained memory forecast episodes exceed their budget".into());
+        }
+        for (key, episode) in &self.episodes {
+            episode.risk.validate()?;
+            if key != &episode.risk.scope_id
+                || episode.announced_severity == Some(Severity::Ok)
+            {
+                return Err("retained memory forecast delivery state is invalid".into());
+            }
+        }
+        self.unavailable_reason = None;
+        self.interrupt_observations();
+        let mut retained_bytes = self.episodes.values().try_fold(0usize, |bytes, episode| {
+            memory_forecast_episode_bytes(&episode.risk).map(|size| bytes.saturating_add(size))
+        })?;
+        if retained_bytes > MEMORY_FORECAST_EPISODE_BYTES {
+            return Err("retained memory forecast episodes exceed their byte budget".into());
+        }
+
+        // Absence from a report, including a cold restored tracker, is not
+        // recovery. Only an explicit fresh closing observation can retire it.
+        for transition in &report.transitions {
+            if matches!(transition.change.as_str(), "recovered" | "limit_removed")
+                && transition.risk.evidence_current
+                && !report
+                    .active_risks
+                    .iter()
+                    .any(|risk| risk.scope_id == transition.risk.scope_id)
+                && self
+                    .episodes
+                    .get(&transition.risk.scope_id)
+                    .is_some_and(|episode| {
+                        transition.risk.observed_at_ms > episode.risk.observed_at_ms
+                    })
+            {
+                if let Some(removed) = self.episodes.remove(&transition.risk.scope_id) {
+                    retained_bytes =
+                        retained_bytes.saturating_sub(memory_forecast_episode_bytes(&removed.risk)?);
+                }
+            }
+        }
+        for risk in &report.active_risks {
+            let new_bytes = memory_forecast_episode_bytes(risk)?;
+            if let Some(episode) = self.episodes.get_mut(&risk.scope_id) {
+                if risk.observed_at_ms > episode.risk.observed_at_ms
+                    || (!risk.evidence_current
+                        && risk.observed_at_ms == episode.risk.observed_at_ms)
+                {
+                    let changed_bytes = retained_bytes
+                        .saturating_sub(memory_forecast_episode_bytes(&episode.risk)?)
+                        .saturating_add(new_bytes);
+                    if changed_bytes > MEMORY_FORECAST_EPISODE_BYTES {
+                        self.unavailable_reason =
+                            Some("retained memory forecast episode byte budget exhausted".into());
+                        continue;
+                    }
+                    if risk.limit_bytes != episode.risk.limit_bytes {
+                        episode.announced_severity = None;
+                    }
+                    episode.risk = risk.clone();
+                    retained_bytes = changed_bytes;
+                }
+            } else if self.episodes.len() < MEMORY_FORECAST_CONTROLS
+                && retained_bytes.saturating_add(new_bytes) <= MEMORY_FORECAST_EPISODE_BYTES
+            {
+                self.episodes.insert(
+                    risk.scope_id.clone(),
+                    MemoryForecastEpisode {
+                        risk: risk.clone(),
+                        announced_severity: None,
+                    },
+                );
+                retained_bytes += new_bytes;
+            } else {
+                self.unavailable_reason =
+                    Some("retained memory forecast episode budget exhausted".into());
+            }
+        }
+        if !report.complete && self.unavailable_reason.is_none() {
+            self.unavailable_reason =
+                Some("memory forecast observations are incomplete; recovery remains unknown".into());
+        }
+        Ok(())
+    }
+
+    pub fn pending_triggers(&self) -> Vec<FiredTrigger> {
+        self.episodes
+            .iter()
+            .take(MEMORY_FORECAST_CONTROLS)
+            .filter(|(key, episode)| {
+                *key == &episode.risk.scope_id
+                    && episode.risk.evidence_current
+                    && episode.risk.validate().is_ok()
+                    && episode
+                        .announced_severity
+                        .is_none_or(|severity| severity < episode.risk.severity)
+            })
+            .map(|(_, episode)| {
+                let risk = &episode.risk;
+                let prediction = risk
+                    .forecast
+                    .as_ref()
+                    .map(|forecast| {
+                        format!(
+                            "; conditional limit ETA {:.0}s (uncalibrated)",
+                            forecast.estimated_seconds_to_limit
+                        )
+                    })
+                    .unwrap_or_default();
+                FiredTrigger {
+                    kind: TriggerKind::MemoryForecast,
+                    description: format!(
+                        "{} at {}: {} / {} bytes{}; {}; general memory-relief review requires verifying relief in this scope",
+                        risk.control,
+                        risk.path,
+                        risk.current_bytes,
+                        risk.limit_bytes,
+                        prediction,
+                        risk.explanation,
+                    ),
+                    current_value: Some(risk.current_bytes as f64),
+                    ewma_value: None,
+                    threshold: Some(risk.limit_bytes as f64),
+                    sustained_ticks: u32::try_from(risk.samples).unwrap_or(u32::MAX),
+                    provenance_context: Vec::new(),
+                    memory_pressure: None,
+                    memory_forecast: Some(risk.clone()),
+                    pressure_regime: None,
+                }
+            })
+            .collect()
+    }
+
+    /// The CLI reports Completed only after the review plan is in the durable
+    /// inbox. Deferred and failed planners never consume this pending warning.
+    pub fn acknowledge(&mut self, fired: &[FiredTrigger]) {
+        for trigger in fired {
+            let Some(risk) = trigger
+                .memory_forecast
+                .as_ref()
+                .filter(|risk| {
+                    trigger.kind == TriggerKind::MemoryForecast
+                        && risk.evidence_current
+                        && risk.validate().is_ok()
+                })
+            else {
+                continue;
+            };
+            if let Some(episode) = self.episodes.get_mut(&risk.scope_id) {
+                if episode.risk.limit_bytes == risk.limit_bytes
+                    && episode.risk.observed_at_ms == risk.observed_at_ms
+                {
+                    episode.announced_severity = Some(
+                        episode
+                            .announced_severity
+                            .unwrap_or(Severity::Ok)
+                            .max(risk.severity),
+                    );
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
@@ -376,6 +579,7 @@ impl TriggerState {
 pub enum TriggerKind {
     SustainedLoad,
     MemoryPressure,
+    MemoryForecast,
     OrphanSpike,
     PressureRegime,
 }
@@ -399,6 +603,9 @@ pub struct FiredTrigger {
     /// Validated memory/PSI state behind a pressure-triggered review plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_pressure: Option<crate::decision::mem_pressure::PressureEvaluation>,
+    /// Current, identity-bound cgroup limit evidence; advisory and uncalibrated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_forecast: Option<CgroupMemoryRisk>,
     /// Typed diagnosis; scalar trigger fields do not invent a common metric for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pressure_regime: Option<Regime>,
@@ -505,6 +712,7 @@ pub fn evaluate_triggers(
             },
             provenance_context: Vec::new(),
             memory_pressure: None,
+            memory_forecast: None,
             pressure_regime: Some(regime),
         })
         .collect();
@@ -579,6 +787,7 @@ pub fn evaluate_triggers(
                     sustained_ticks: state.load_sustained,
                     provenance_context: Vec::new(),
                     memory_pressure: None,
+                    memory_forecast: None,
                     pressure_regime: None,
                 });
                 state.load_cooldown = config.cooldown_ticks;
@@ -617,6 +826,7 @@ pub fn evaluate_triggers(
                 sustained_ticks: state.memory_sustained,
                 provenance_context: Vec::new(),
                 memory_pressure: None,
+                memory_forecast: None,
                 pressure_regime: None,
             });
             state.memory_cooldown = config.cooldown_ticks;
@@ -667,6 +877,7 @@ pub fn evaluate_triggers(
                 sustained_ticks: state.orphan_sustained,
                 provenance_context: Vec::new(),
                 memory_pressure: None,
+                memory_forecast: None,
                 pressure_regime: None,
             });
             state.orphan_cooldown = config.cooldown_ticks;

@@ -821,6 +821,28 @@ Notes:
 - `pt-core daemon` (no subcommand) runs in the foreground.
 - `pt-core daemon start` backgrounds by default; use `--foreground` to keep it attached.
 
+On Linux, each tick observes the daemon's own cgroup and its visible ancestors
+through a bounded identity-checked collector. This covers a user daemon's parent
+slice without a second whole-process census; it does not cover every sibling
+workload. `status` exposes `last_memory_forecast` and persistent
+`memory_forecast` episode state. Forecasts use the same limits, minimum history,
+uncalibrated model and recovery rules as `agent watch`.
+
+A fresh warning or critical cgroup risk requests a `mem-pressure` review plan.
+The inbox's `memory_forecasts` retains physical scope/control identity, observed
+usage, limit, severity and any current estimate. Urgency is preserved when the
+planner finds zero safe candidates. The pending request survives lock contention,
+cooldowns, overhead backoff and publication failures; only a verified saved plan
+and durable inbox read-back acknowledge delivery. Increased severity can request
+a new review. Missing readings, restart and successful configuration reload
+invalidate elapsed-time history and estimates without declaring recovery.
+Warnings use a normal tick interval of at most 30 seconds and critical risks
+at most 10 seconds; configured overhead backoff still takes precedence.
+
+These plans use existing memory-relief selection and all action protections.
+They do not establish that a proposed action will relieve the particular cgroup
+limit, and never authorize automatic execution or claim to predict oomd's choice.
+
 ---
 
 ### `pt-core help`
