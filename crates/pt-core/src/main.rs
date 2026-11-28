@@ -37503,8 +37503,13 @@ fn candidate_recommendation(
             .to_string();
     }
     if let Some(reason) = &session_refusal {
-        action = "review";
-        rationale = format!("check_session_safety: {reason}; {rationale}");
+        // Like the FUSE gate below: keep executes nothing, so no session check
+        // can refuse it. A live agent that leads its own session stays keep;
+        // predicted_refusal still records the session evidence.
+        if action != "keep" {
+            action = "review";
+            rationale = format!("check_session_safety: {reason}; {rationale}");
+        }
     }
     if let Some(reason) = &fuse_refusal {
         // Keep is already safe. Preserve an earlier, independently sufficient
