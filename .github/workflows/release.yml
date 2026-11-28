@@ -188,6 +188,34 @@ jobs:
 
           echo "✓ Binary version matches"
 
+      - name: Smoke-test report generation (release profile)
+        # Only release builds minify reports, and the test suite runs debug builds,
+        # so this is the one check of the shipped path: every release `pt report`
+        # once aborted inside the JS minifier while all tests passed.
+        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          bin="$CARGO_TARGET_DIR/${{ matrix.target }}/release/pt-core"
+          export PROCESS_TRIAGE_DATA="$RUNNER_TEMP/pt-smoke-data"
+          export PT_CONFIG_DIR="$RUNNER_TEMP/pt-smoke-config"
+          mkdir -p "$PROCESS_TRIAGE_DATA" "$PT_CONFIG_DIR"
+          plan_status=0
+          "$bin" agent plan --format json > "$RUNNER_TEMP/plan.json" || plan_status=$?
+          # 0 = nothing to do, 1 = plan ready; anything else is a failure.
+          if [[ $plan_status -gt 1 ]]; then
+            echo "::error::agent plan exited $plan_status"
+            exit 1
+          fi
+          session=$(jq -r '.session_id' "$RUNNER_TEMP/plan.json")
+          "$bin" report --session "$session" --output "$RUNNER_TEMP/report.html"
+          "$bin" report --session "$session" --include-ledger --output "$RUNNER_TEMP/report-ledger.html"
+          for report in report.html report-ledger.html; do
+            if [[ ! -s "$RUNNER_TEMP/$report" ]] || ! grep -q 'recorded-session-data' "$RUNNER_TEMP/$report"; then
+              echo "::error::$report is empty or lacks the recorded session data"
+              exit 1
+            fi
+          done
+          echo "✓ Release report generation works"
+
       - name: Package binary
         run: |
           version="${{ needs.validate-version.outputs.version }}"
