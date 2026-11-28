@@ -46,7 +46,10 @@
         "cgroup_v2": { "type": "boolean" },
         "schedstat": { "type": "boolean" },
         "perf_events": { "type": "boolean" },
-        "ebpf": { "type": "boolean" }
+        "ebpf": { "type": "boolean" },
+        "psi_cpu": { "type": "boolean", "description": "Host PSI some line for CPU readable; cpu-pressure goals need it" },
+        "psi_memory": { "type": "boolean", "description": "Host PSI some line for memory readable; mem-pressure goals need it" },
+        "psi_io": { "type": "boolean", "description": "Host PSI some line for IO readable; io-pressure goals need it" }
       }
     },
     "supervisors": {

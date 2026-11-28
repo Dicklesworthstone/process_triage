@@ -124,6 +124,16 @@ pub struct DataSourceCapabilities {
 
     /// cgroup v2 available.
     pub cgroup_v2: bool,
+
+    /// Host CPU pressure (PSI `some` line of /proc/pressure/cpu) readable;
+    /// `cpu-pressure` goals need it.
+    pub psi_cpu: bool,
+
+    /// Host memory pressure readable; `mem-pressure` goals need it.
+    pub psi_memory: bool,
+
+    /// Host IO pressure readable; `io-pressure` goals need it.
+    pub psi_io: bool,
 }
 
 /// Single tool capability.
@@ -555,6 +565,8 @@ fn detect_data_sources(_platform: &PlatformInfo) -> DataSourceCapabilities {
     // Check eBPF
     let ebpf = detect_ebpf();
 
+    let [psi_cpu, psi_memory, psi_io] = detect_psi(Path::new("/"));
+
     DataSourceCapabilities {
         procfs,
         sysfs,
@@ -563,7 +575,23 @@ fn detect_data_sources(_platform: &PlatformInfo) -> DataSourceCapabilities {
         schedstat,
         cgroup_v1,
         cgroup_v2,
+        psi_cpu,
+        psi_memory,
+        psi_io,
     }
+}
+
+/// Which of cpu, memory and io have a parseable PSI `some` line under
+/// `root/proc/pressure`: the reading a pressure goal's baseline needs. Kernels
+/// booted with `psi=0`, and containers that hide /proc/pressure, have none.
+fn detect_psi(root: &Path) -> [bool; 3] {
+    ["cpu", "memory", "io"].map(|name| {
+        fs::read_to_string(root.join("proc/pressure").join(name))
+            .ok()
+            .and_then(|text| crate::collect::pressure::parse_psi(&text))
+            .and_then(|resource| resource.some)
+            .is_some()
+    })
 }
 
 /// Check if perf_events are available.
@@ -1115,6 +1143,38 @@ mod tests {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = sources;
+    }
+
+    #[test]
+    fn test_psi_detection_reports_each_resource_with_a_some_line() {
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let pressure = root.path().join("proc/pressure");
+        fs::create_dir_all(&pressure).expect("pressure dir");
+        // Pre-5.13 kernels give CPU only a `some` line.
+        fs::write(
+            pressure.join("cpu"),
+            "some avg10=1.00 avg60=0.50 avg300=0.10 total=12345\n",
+        )
+        .expect("cpu");
+        // A `full`-only reading has no `some avg10` for a goal baseline.
+        fs::write(
+            pressure.join("memory"),
+            "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .expect("memory");
+        fs::write(pressure.join("io"), "unsupported\n").expect("io");
+        assert_eq!(detect_psi(root.path()), [true, false, false]);
+
+        fs::write(
+            pressure.join("io"),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=7\n\
+             full avg10=0.00 avg60=0.00 avg300=0.00 total=3\n",
+        )
+        .expect("io");
+        assert_eq!(detect_psi(root.path()), [true, false, true]);
+
+        // psi=0 kernels create no /proc/pressure at all.
+        assert_eq!(detect_psi(&root.path().join("absent")), [false; 3]);
     }
 
     #[test]

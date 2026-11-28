@@ -348,6 +348,9 @@ fn test_capabilities_data_sources_structure() {
         "schedstat",
         "cgroup_v1",
         "cgroup_v2",
+        "psi_cpu",
+        "psi_memory",
+        "psi_io",
     ];
 
     for field in required {

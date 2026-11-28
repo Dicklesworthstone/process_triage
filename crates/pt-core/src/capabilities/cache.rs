@@ -163,11 +163,17 @@ impl CapabilityCache {
     pub fn get(&self) -> Result<Capabilities, CacheError> {
         // Check if we should use cache
         if !self.config.force_refresh {
-            if let Some(cached) = self.load_cache()? {
-                if cached.is_valid(self.config.ttl, &self.host_id) {
+            match self.load_cache() {
+                Ok(Some(cached)) if cached.is_valid(self.config.ttl, &self.host_id) => {
                     info!("using cached capabilities");
                     return Ok(cached.capabilities);
                 }
+                Ok(_) => {}
+                // A cache written under an older schema, or a corrupt one, is a
+                // miss: the detection below replaces it. Returning the error left
+                // the file in place, so every later call failed the same way and
+                // nothing was ever cached again.
+                Err(e) => warn!(error = %e, "ignoring unusable capabilities cache"),
             }
         }
 
@@ -339,6 +345,25 @@ mod tests {
         // Cache file should exist
         let cache_path = dir.path().join(CACHE_FILE_NAME);
         assert!(cache_path.exists());
+    }
+
+    #[test]
+    fn test_unusable_cache_is_replaced_by_fresh_detection() {
+        let (cache, dir) = test_cache();
+        let cache_path = dir.path().join(CACHE_FILE_NAME);
+        // What a cache from an older Capabilities schema looks like to serde.
+        fs::write(&cache_path, br#"{"version":1,"host_id":"x"}"#).expect("write");
+
+        let caps = cache
+            .get()
+            .expect("an unusable cache is a miss, not an error");
+        assert!(!caps.platform.os.is_empty());
+
+        let rewritten = fs::read_to_string(&cache_path).expect("read");
+        let reloaded: CachedCapabilities = serde_json::from_str(&rewritten).expect("parses");
+        assert_eq!(reloaded.capabilities.detected_at, caps.detected_at);
+        // The next call is served from the rewritten cache.
+        assert_eq!(cache.get().expect("get").detected_at, caps.detected_at);
     }
 
     #[test]

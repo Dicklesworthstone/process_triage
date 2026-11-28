@@ -32986,6 +32986,9 @@ fn output_capabilities(global: &GlobalOpts) {
             "schedstat": caps.data_sources.schedstat,
             "cgroup_v1": caps.data_sources.cgroup_v1,
             "cgroup_v2": caps.data_sources.cgroup_v2,
+            "psi_cpu": caps.data_sources.psi_cpu,
+            "psi_memory": caps.data_sources.psi_memory,
+            "psi_io": caps.data_sources.psi_io,
         },
         "supervisors": {
             "systemd": caps.supervisors.systemd,
