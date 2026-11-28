@@ -13,6 +13,7 @@ use pt_common::{IdentityQuality, ProcessId, ProcessIdentity, SessionId};
 use pt_core::collect::{quick_scan, QuickScanOptions};
 use pt_core::config::Policy;
 use pt_core::decision::Action;
+use pt_core::inference::ClassScores;
 use pt_core::plan::{
     ActionConfidence, ActionHook, ActionRationale, ActionRouting, ActionTimeouts, GatesSummary,
     Plan, PlanAction,
@@ -609,6 +610,19 @@ fn write_test_policy(config_dir: &Path) {
     .expect("write policy");
 }
 
+/// The class posterior `agent plan` records with every action, here confidently
+/// abandoned. Real plans always carry one, and the default Bayesian FDR gate
+/// refuses a destructive target without it; with a null mass of 0.01 these
+/// fixtures pass that gate the way a real plan does, and the gate stays enabled.
+fn abandoned_posterior() -> ClassScores {
+    ClassScores {
+        useful: 0.005,
+        useful_bad: 0.005,
+        abandoned: 0.98,
+        zombie: 0.01,
+    }
+}
+
 fn plan_action(action: Action, identity: &ProcessIdentity) -> PlanAction {
     PlanAction {
         action_id: format!("a-{action:?}").to_lowercase(),
@@ -624,7 +638,7 @@ fn plan_action(action: Action, identity: &ProcessIdentity) -> PlanAction {
             expected_recovery_stddev: None,
             posterior_odds_abandoned_vs_useful: None,
             sprt_boundary: None,
-            posterior: None,
+            posterior: Some(abandoned_posterior()),
             memory_mb: Some(1.0),
             has_known_signature: None,
             category: None,

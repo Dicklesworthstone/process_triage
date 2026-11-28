@@ -11,6 +11,7 @@ use pt_core::collect::{quick_scan, ProcessRecord, ProcessState, QuickScanOptions
 use pt_core::config::Policy;
 use pt_core::decision::Action;
 use pt_core::exit_codes::ExitCode;
+use pt_core::inference::ClassScores;
 use pt_core::plan::{
     ActionConfidence, ActionHook, ActionRationale, ActionRouting, ActionTimeouts, GatesSummary,
     Plan, PlanAction,
@@ -23,6 +24,19 @@ use std::path::Path;
 use std::process::{Child, Command as ProcessCommand};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+
+/// The class posterior `agent plan` records with every action, here confidently
+/// abandoned. Real plans always carry one, and the default Bayesian FDR gate
+/// refuses a destructive target without it; a null mass of 0.01 passes that
+/// gate the way a real plan does, and the gate stays enabled.
+fn abandoned_posterior() -> ClassScores {
+    ClassScores {
+        useful: 0.005,
+        useful_bad: 0.005,
+        abandoned: 0.98,
+        zombie: 0.01,
+    }
+}
 
 // The target is an owned, null-stdio child of a foreign-session shell reaper,
 // not a session leader or a member of pt's protected connection.
@@ -239,7 +253,7 @@ fn agent_apply_dry_run_returns_actions_ok() {
                 expected_recovery_stddev: None,
                 posterior_odds_abandoned_vs_useful: None,
                 sprt_boundary: None,
-                posterior: None,
+                posterior: Some(abandoned_posterior()),
                 memory_mb: None,
                 has_known_signature: None,
                 category: None,
@@ -510,7 +524,7 @@ impl PreviewFixture {
                         expected_recovery_stddev: None,
                         posterior_odds_abandoned_vs_useful: None,
                         sprt_boundary: None,
-                        posterior: None,
+                        posterior: Some(abandoned_posterior()),
                         // A stale forecast must not substitute for current RSS.
                         memory_mb: Some(0.0),
                         has_known_signature: None,
