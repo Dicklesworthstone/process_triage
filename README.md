@@ -2700,7 +2700,7 @@ Not used by any command yet. The Wonham filter (continuous-time Bayesian filter 
 
 ## Fuzz Testing
 
-13 fuzz targets exercise every parser that touches external input:
+16 fuzz targets exercise every parser that touches external input:
 
 ```bash
 # Run a fuzz target (requires cargo-fuzz)
@@ -2719,6 +2719,9 @@ cargo fuzz run fuzz_proc_stat
 | `fuzz_network_tcp` | `/proc/net/tcp` parser |
 | `fuzz_network_udp` | `/proc/net/udp` parser |
 | `fuzz_network_unix` | `/proc/net/unix` parser |
+| `fuzz_psi` | `/proc/pressure/*` parser (accepted readings hold only valid percentages) |
+| `fuzz_meminfo` | `/proc/meminfo` parser |
+| `fuzz_vmstat` | `/proc/vmstat` parser |
 | `fuzz_bundle_reader` | `.ptb` bundle format parser |
 | `fuzz_config_policy` | `policy.json` deserializer |
 | `fuzz_config_priors` | `priors.json` deserializer |

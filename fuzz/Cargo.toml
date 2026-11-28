@@ -94,6 +94,28 @@ test = false
 doc = false
 bench = false
 
+# Fuzz targets for host pressure parsers
+[[bin]]
+name = "fuzz_psi"
+path = "fuzz_targets/fuzz_psi.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_meminfo"
+path = "fuzz_targets/fuzz_meminfo.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_vmstat"
+path = "fuzz_targets/fuzz_vmstat.rs"
+test = false
+doc = false
+bench = false
+
 # Fuzz targets for config loading
 [[bin]]
 name = "fuzz_config_priors"

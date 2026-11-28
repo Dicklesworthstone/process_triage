@@ -38,6 +38,14 @@ rustup install nightly
 | `fuzz_network_udp` | `/proc/net/udp[6]` | UDP socket table |
 | `fuzz_network_unix` | `/proc/net/unix` | Unix domain sockets |
 
+### Host Pressure Parsers (`/proc/pressure/*`, `/proc/meminfo`, `/proc/vmstat`)
+
+| Target | File Parsed | Description |
+|--------|------------|-------------|
+| `fuzz_psi` | `/proc/pressure/{cpu,memory,io,irq}` | Pressure Stall Information; an accepted reading must hold only valid percentages |
+| `fuzz_meminfo` | `/proc/meminfo` | Host memory accounting |
+| `fuzz_vmstat` | `/proc/vmstat` | Paging and reclaim counters |
+
 ### Configuration Loading
 
 | Target | File Type | Description |
@@ -111,6 +119,9 @@ The `corpus/` directory contains seed inputs for each target:
 - `corpus/proc_statm/` - Sample /proc/[pid]/statm content
 - `corpus/network_tcp/` - Sample /proc/net/tcp content
 - `corpus/network_unix/` - Sample /proc/net/unix content
+- `corpus/psi/` - Sample /proc/pressure/cpu and /proc/pressure/memory content
+- `corpus/meminfo/` - Sample /proc/meminfo content
+- `corpus/vmstat/` - Sample /proc/vmstat content
 - `corpus/config_priors/` - Sample priors.json files
 - `corpus/config_policy/` - Sample policy.json files
 
