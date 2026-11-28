@@ -1245,7 +1245,7 @@ pub enum RespawnObservation<'a> {
     Confirmed(RespawnDetected),
     SameTick(&'a ProcessRecord),
     UnverifiedLineage(&'a ProcessRecord, &'static str),
-    UnknownTargetState,
+    Unavailable { status: &'static str, reason: &'static str },
 }
 
 impl RespawnObservation<'_> {
@@ -1253,7 +1253,7 @@ impl RespawnObservation<'_> {
         match self {
             Self::NotObserved => Some(false),
             Self::Confirmed(_) => Some(true),
-            Self::SameTick(_) | Self::UnverifiedLineage(_, _) | Self::UnknownTargetState => None,
+            Self::SameTick(_) | Self::UnverifiedLineage(_, _) | Self::Unavailable { .. } => None,
         }
     }
 }
@@ -1275,35 +1275,51 @@ pub fn observe_respawn<'a>(
     current: &'a [ProcessRecord],
 ) -> RespawnObservation<'a> {
     use std::cmp::Ordering;
-    if action.action != Action::Kill
-        || action.blocked
-        || executed.status != "success"
-        || executed.action != Some(action.action)
+    if action.action != Action::Kill || action.blocked || executed.status != "success" {
+        return RespawnObservation::NotObserved;
+    }
+    let missing = |reason| RespawnObservation::Unavailable {
+        status: "respawn_execution_unverified",
+        reason,
+    };
+    if executed.action != Some(action.action)
         || executed.action_id != action.action_id
         || executed.pid != action.target.pid.0
-        || !executed.target.as_ref().is_some_and(|target| target.matches(&action.target))
+        || !executed.target.as_ref().is_some_and(|target| {
+            target.can_safely_revalidate() && target.matches(&action.target)
+        })
     {
-        return RespawnObservation::NotObserved;
+        return missing("The successful kill is missing a matching action and process birth identity");
     }
     let (Some(command), Some(parent_pid), Some(executed_at)) =
         (executed.command.as_deref(), executed.parent_pid, executed.executed_at)
     else {
-        return RespawnObservation::NotObserved;
+        return missing("The successful kill lacks its command, parent PID or execution timestamp");
     };
     let command = normalize_cmd(command);
-    if command.is_empty() {
-        return RespawnObservation::NotObserved;
+    if command.is_empty() || parent_pid == 0 {
+        return missing("The successful kill has an empty command or invalid parent PID");
+    }
+
+    if executed.execution_clock.as_ref().is_some_and(|clock| {
+        clock.ticks == 0 || matches!(clock.boot_id.as_str(), "" | "synthetic" | "unknown" | "unverified")
+    }) {
+        return missing("The successful kill has no reliable execution clock");
     }
 
     let mut candidate = None;
     let mut several = false;
+    let mut unordered = None;
     for process in current {
         if process.pid == action.target.pid && process.matches_saved_identity(&action.target) {
             // Signal delivery can succeed while the original worker stays alive.
             // A newly started sibling is not its replacement.
             match process.state {
                 ProcessState::Zombie | ProcessState::Dead => continue,
-                ProcessState::Unknown => return RespawnObservation::UnknownTargetState,
+                ProcessState::Unknown => return RespawnObservation::Unavailable {
+                    status: "respawn_target_state_unverified",
+                    reason: "The executed target remains present, but its state cannot establish termination or replacement",
+                },
                 _ => return RespawnObservation::NotObserved,
             }
         }
@@ -1314,16 +1330,23 @@ pub fn observe_respawn<'a>(
         {
             continue;
         }
-        if let Some(order @ (Ordering::Greater | Ordering::Equal)) =
-            execution_birth_order(process, executed, executed_at)
-        {
-            several |= candidate.is_some();
-            // A deterministic example for reporting when multiple births match.
-            let rank = (order, process.start_time_unix, process.pid.0);
-            if candidate.as_ref().is_none_or(|(best, _)| rank > *best) {
-                candidate = Some((rank, process));
+        let order = match execution_birth_order(process, executed, executed_at) {
+            Err(reason) => {
+                unordered = Some((process, reason));
+                continue;
             }
+            Ok(None | Some(Ordering::Less)) => continue,
+            Ok(Some(order)) => order,
+        };
+        several |= candidate.is_some();
+        // A deterministic example for reporting when multiple births match.
+        let rank = (order, process.start_time_unix, process.pid.0);
+        if candidate.as_ref().is_none_or(|(best, _)| rank > *best) {
+            candidate = Some((rank, process));
         }
+    }
+    if let Some((process, reason)) = unordered {
+        return RespawnObservation::UnverifiedLineage(process, reason);
     }
     let Some(((order, _, _), child)) = candidate else {
         return RespawnObservation::NotObserved;
@@ -1399,21 +1422,30 @@ fn execution_birth_order(
     process: &ProcessRecord,
     executed: &SavedActionOutcome,
     executed_at: DateTime<Utc>,
-) -> Option<std::cmp::Ordering> {
+) -> Result<Option<std::cmp::Ordering>, &'static str> {
     if let Some(clock) = &executed.execution_clock {
-        let mut parts = process.start_id.0.rsplitn(3, ':');
-        let pid = parts.next().and_then(|part| part.parse::<u32>().ok());
+        let mut parts = process.start_id.0.split(':');
+        let boot = parts.next().unwrap_or_default();
         let ticks = parts.next().and_then(|part| part.parse::<u64>().ok());
-        let boot = parts.next();
-        if pid != Some(process.pid.0) || boot != Some(clock.boot_id.as_str()) {
-            return None;
+        let pid = parts.next().and_then(|part| part.parse::<u32>().ok());
+        let Some(ticks) = ticks.filter(|ticks| *ticks > 0) else {
+            return Err("the matching child's birth tick is unavailable");
+        };
+        if parts.next().is_some() || pid != Some(process.pid.0)
+            || matches!(boot, "" | "synthetic" | "unknown" | "unverified")
+        {
+            return Err("the matching child's birth identity is unavailable or inconsistent");
         }
-        return Some(ticks?.cmp(&clock.ticks));
+        // A valid different boot positively excludes this execution. An
+        // unreadable identity or birth cannot establish that exclusion.
+        return Ok((boot == clock.boot_id).then(|| ticks.cmp(&clock.ticks)));
     }
     // The remaining platforms expose whole seconds. Equality is ambiguous;
     // require a strictly later second instead of treating a preexisting peer as
     // a respawn. Linux's boot-tick path above handles later births in one second.
-    Some(process.start_time_unix.cmp(&executed_at.timestamp()))
+    (process.start_time_unix > 0)
+        .then(|| Some(process.start_time_unix.cmp(&executed_at.timestamp())))
+        .ok_or("the matching child's start time is unavailable")
 }
 
 fn validate_execution_timestamps(
@@ -1567,17 +1599,15 @@ pub fn verify_plan_with_postconditions(
         };
         let current_target = by_pid.get(&action.target.pid.0).copied();
         let observation = observe_respawn(action, execution, current);
-        let target_state_unknown = matches!(observation, RespawnObservation::UnknownTargetState);
-        let (respawn, ambiguous_respawn, unverified_lineage) =
-            match observation {
-                RespawnObservation::NotObserved | RespawnObservation::UnknownTargetState => (None, None, None),
-                RespawnObservation::Confirmed(child) => (Some(child), None, None),
-                RespawnObservation::SameTick(child) => (None, Some(child), None),
-                RespawnObservation::UnverifiedLineage(child, reason) => (None, None, Some((child, reason))),
-            };
-        let (outcome, actual, mut note) = if target_state_unknown {
-            (VerifyOutcome::Unsupported, "respawn_target_state_unverified",
-                Some("The executed target remains present, but its state cannot establish termination or replacement".into()))
+        let (respawn, ambiguous_respawn, unverified_lineage, unavailable) = match observation {
+            RespawnObservation::NotObserved => (None, None, None, None),
+            RespawnObservation::Confirmed(child) => (Some(child), None, None, None),
+            RespawnObservation::SameTick(child) => (None, Some(child), None, None),
+            RespawnObservation::UnverifiedLineage(child, reason) => (None, None, Some((child, reason)), None),
+            RespawnObservation::Unavailable { status, reason } => (None, None, None, Some((status, reason))),
+        };
+        let (outcome, actual, mut note) = if let Some((status, reason)) = unavailable {
+            (VerifyOutcome::Unsupported, status, Some(reason.to_string()))
         } else if respawn.is_some() {
             (VerifyOutcome::Respawned, "respawned", None)
         } else if let Some(possible) = &ambiguous_respawn {
@@ -3604,6 +3634,44 @@ mod tests {
             assert!(outcome.respawn_detected.is_none());
             assert_eq!(verification.follow_up_needed, Some(true));
         }
+    }
+
+    #[test]
+    fn unavailable_execution_or_birth_evidence_never_reports_no_replacement() {
+        let action = make_action(123, Action::Kill);
+        let plan = make_plan(vec![action.clone()]);
+        let (saved, parent) = execution_with_parent(&action);
+        for missing in ["command", "empty_command", "parent", "zero_parent", "time", "identity", "clock"] {
+            let mut invalid = saved.clone();
+            match missing {
+                "command" => invalid.command = None,
+                "empty_command" => invalid.command = Some("  ".into()),
+                "parent" => invalid.parent_pid = None,
+                "zero_parent" => invalid.parent_pid = Some(0),
+                "time" => invalid.executed_at = None,
+                "identity" => invalid.target = None,
+                _ => invalid.execution_clock.as_mut().unwrap().boot_id.clear(),
+            }
+            assert_eq!(observe_respawn(&action, &invalid, &[]).detected(), None, "{missing}");
+            assert!(detect_respawn(&action, &invalid, &[]).is_none(), "{missing}");
+        }
+        let valid = make_proc(455, 1000, "node app --port 3000", 20, ProcessState::Running);
+        let mut uncertain = make_proc(456, 1000, "node app --port 3000", 20, ProcessState::Running);
+        for start in ["unknown:2000:456", "boot:0:456", "boot:2000:999", "boot:bad:456", "boot:2000:456:extra"] {
+            uncertain.start_id = StartId(start.into());
+            for current in [
+                vec![parent.clone(), uncertain.clone()],
+                vec![parent.clone(), uncertain.clone(), valid.clone()],
+                vec![parent.clone(), valid.clone(), uncertain.clone()],
+            ] {
+                assert_eq!(observe_respawn(&action, &saved, &current).detected(), None, "{start}");
+                let result = report(&plan, std::slice::from_ref(&saved), &current);
+                assert_eq!(result.action_outcomes[0].actual.as_deref(), Some("respawn_lineage_unverified"));
+                assert_eq!(result.action_outcomes[0].verified, Some(false));
+            }
+        }
+        uncertain.start_id = StartId("other-boot:2000:456".into());
+        assert_eq!(observe_respawn(&action, &saved, &[parent, uncertain]).detected(), Some(false));
     }
 
     #[test]

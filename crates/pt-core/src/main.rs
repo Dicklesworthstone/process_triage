@@ -46030,7 +46030,7 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
         for outcome in &report.action_outcomes {
             if outcome.outcome == VerifyOutcome::Respawned {
                 respawned_count += 1;
-            } else if matches!(outcome.actual.as_deref(), Some("ambiguous_respawn" | "respawn_lineage_unverified" | "respawn_target_state_unverified")) {
+            } else if matches!(outcome.actual.as_deref(), Some("ambiguous_respawn" | "respawn_lineage_unverified" | "respawn_target_state_unverified" | "respawn_execution_unverified")) {
                 unknown_respawn_count += 1;
             }
         }
