@@ -1035,7 +1035,8 @@ impl LivePreCheckConfig {
             use super::executor::IdentityProvider;
             let provider = super::signal::LiveIdentityProvider::new();
             let identity = target.identity();
-            move |stage: &str| match provider.revalidate(&identity) {
+            move |stage: &str| {
+                match provider.revalidate(&identity) {
                 Ok(true) => None,
                 Ok(false) => Some(format!(
                     "session safety evidence unavailable: process identity changed {stage} observation"
@@ -1043,6 +1044,7 @@ impl LivePreCheckConfig {
                 Err(error) => Some(format!(
                     "session safety evidence unavailable: cannot revalidate identity {stage} observation: {error}"
                 )),
+            }
             }
         };
         #[cfg(any(target_os = "linux", target_os = "macos"))]

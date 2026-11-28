@@ -72,7 +72,9 @@ impl Goal {
             Goal::Relieve(scope) => scope.canonical().to_string(),
             Goal::PressureBelow(target) => format!(
                 "{} {} {}%",
-                target.scope.canonical(), target.comparison(), target.percent
+                target.scope.canonical(),
+                target.comparison(),
+                target.percent
             ),
             Goal::Target(t) => t.canonical(),
             Goal::And(goals) => {

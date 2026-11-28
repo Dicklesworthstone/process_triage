@@ -9279,7 +9279,10 @@ fn tui_goal_summary(goal_str: &str, output: &GoalPlanOutput) -> Vec<String> {
         if output.resource_observations["met_at_plan"] == true {
             return vec![
                 format!("Goal: {goal_str}"),
-                format!("Already met at {}% host PSI some avg10. No actions selected.", output.resource_observations["observed_percent"]),
+                format!(
+                    "Already met at {}% host PSI some avg10. No actions selected.",
+                    output.resource_observations["observed_percent"]
+                ),
             ];
         }
         return vec![
@@ -39472,11 +39475,13 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         }
         if let Some(summary) = goal_summary.as_mut() {
             summary["execution_scope"] =
-                serde_json::json!(if parsed_goal.as_ref().and_then(Goal::relief_scope).is_some() {
-                    "selected_pressure_remedies"
-                } else {
-                    "selected_direct_kills"
-                });
+                serde_json::json!(
+                    if parsed_goal.as_ref().and_then(Goal::relief_scope).is_some() {
+                        "selected_pressure_remedies"
+                    } else {
+                        "selected_direct_kills"
+                    }
+                );
         }
     }
     let adaptive_term_grace = bind_adaptive_term_grace(
@@ -39663,7 +39668,10 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         } else if action == "keep" {
             spare_candidates.push(pid);
         }
-        if selected_by_goal && action != "kill" && parsed_goal.as_ref().and_then(Goal::relief_scope).is_none() {
+        if selected_by_goal
+            && action != "kill"
+            && parsed_goal.as_ref().and_then(Goal::relief_scope).is_none()
+        {
             goal_selected_needing_review.push(pid);
         }
     }
@@ -41229,7 +41237,9 @@ fn saved_goal_attainment(
                 return Some(pressure_goal_observation(
                     &goal,
                     scope,
-                    snapshots.and_then(|_| resource_delta.ok_or("Missing execution resource observations")),
+                    snapshots.and_then(|_| {
+                        resource_delta.ok_or("Missing execution resource observations")
+                    }),
                 ));
             }
             let report = goal_progress::assess_goal(&goal, snapshots, |port| {
@@ -44833,7 +44843,9 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
         &saved_document,
         attainment_snapshots,
         &requested_port_results,
-        resource_observation.as_ref().and_then(|run| run.resource_delta.as_ref()),
+        resource_observation
+            .as_ref()
+            .and_then(|run| run.resource_delta.as_ref()),
     );
     let goal_progress_payload = serde_json::json!({
         "goal_attainment": attainment,

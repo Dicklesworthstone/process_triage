@@ -147,7 +147,8 @@ fn approved_pressure_remedies(
             if summary["execution_scope"] == "selected_pressure_remedies"
                 || argument_goal
                     .and_then(|goal| parse_goal(goal).ok())
-                    .and_then(|goal| goal.relief_scope()).is_some()
+                    .and_then(|goal| goal.relief_scope())
+                    .is_some()
             {
                 return Err(
                     "pressure goal is missing or disagrees with its saved arguments".into(),

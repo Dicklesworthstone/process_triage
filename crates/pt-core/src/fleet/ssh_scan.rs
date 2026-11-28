@@ -1184,7 +1184,9 @@ where
         |host| scan_host(host, config),
         |result| {
             result.success
-                && !result.plan.as_ref()
+                && !result
+                    .plan
+                    .as_ref()
                     .and_then(|plan| plan.document.as_ref())
                     .and_then(|doc| doc["summary"]["decision_skipped_count"].as_u64())
                     .is_some_and(|count| count > 0)
