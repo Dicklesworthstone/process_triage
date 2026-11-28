@@ -34300,55 +34300,53 @@ fn run_agent_snapshot(global: &GlobalOpts, args: &AgentSnapshotArgs) -> ExitCode
     let policy = config.policy;
     let session_id = SessionId::new();
 
-    let store = match SessionStore::from_env() {
-        Ok(store) => store,
-        Err(e) => {
-            eprintln!("agent snapshot: session store error: {}", e);
-            return ExitCode::InternalError;
-        }
-    };
-
     let manifest = SessionManifest::new(
         &session_id,
         None,
         SessionMode::RobotPlan,
         args.label.clone(),
     );
-    let handle = match store.create(&manifest) {
-        Ok(handle) => handle,
-        Err(e) => {
-            eprintln!("agent snapshot: failed to create session: {}", e);
+    let capabilities = match global
+        .capabilities
+        .as_ref()
+        .map(std::fs::read_to_string)
+        .transpose()
+    {
+        Ok(content) => content,
+        Err(error) => {
+            eprintln!("agent snapshot: failed to read capabilities manifest: {error}");
             return ExitCode::InternalError;
         }
     };
-
-    let ctx = SessionContext::new(
-        &session_id,
-        pt_core::logging::get_host_id(),
-        pt_core::logging::generate_run_id(),
-        args.label.clone(),
-    );
-    if let Err(e) = handle.write_context(&ctx) {
-        eprintln!("agent snapshot: failed to write context.json: {}", e);
-        return ExitCode::InternalError;
-    }
-
-    if let Some(path) = &global.capabilities {
-        match std::fs::read_to_string(path) {
-            Ok(content) => {
-                if let Err(e) = handle.write_capabilities_json(&content) {
-                    eprintln!("agent snapshot: failed to write capabilities.json: {}", e);
-                    return ExitCode::InternalError;
+    let mut setup_errors = Vec::new();
+    let handle = match SessionStore::from_env().and_then(|store| store.create(&manifest)) {
+        Ok(handle) => {
+            let ctx = SessionContext::new(
+                &session_id,
+                pt_core::logging::get_host_id(),
+                pt_core::logging::generate_run_id(),
+                args.label.clone(),
+            );
+            if let Err(error) = handle.write_context(&ctx) {
+                setup_errors.push(("context.json", error.to_string()));
+            }
+            if let Some(content) = capabilities {
+                if let Err(error) = handle.write_capabilities_json(&content) {
+                    setup_errors.push(("capabilities.json", error.to_string()));
                 }
             }
-            Err(e) => {
-                eprintln!(
-                    "agent snapshot: failed to read capabilities manifest {}: {}",
-                    path, e
-                );
-                return ExitCode::InternalError;
-            }
+            Some(handle)
         }
+        Err(error) => {
+            setup_errors.push(("session directory", error.to_string()));
+            None
+        }
+    };
+    if !args.minimal && !setup_errors.is_empty() {
+        for (artifact, error) in setup_errors {
+            eprintln!("agent snapshot: failed to persist {artifact}: {error}");
+        }
+        return ExitCode::InternalError;
     }
 
     // Collect system state before optional inference and capability probes.
@@ -34366,6 +34364,9 @@ fn run_agent_snapshot(global: &GlobalOpts, args: &AgentSnapshotArgs) -> ExitCode
 
     let scanned = quick_scan(&scan_options);
     let mut completion = SnapshotCompletion::from_scan(&scanned);
+    for (artifact, error) in setup_errors {
+        completion.record_artifact_error(artifact, error);
+    }
     if let Err(error) = &scanned {
         eprintln!("agent snapshot: process scan failed: {error}");
     }
@@ -34391,9 +34392,15 @@ fn run_agent_snapshot(global: &GlobalOpts, args: &AgentSnapshotArgs) -> ExitCode
     if !completion.census_complete {
         system_state["census"] = serde_json::Value::Null;
     }
-    if let Err(error) = write_system_state_to_session(&handle, &system_state) {
-        completion.record_artifact_error("scan/system_state.json", error);
-    }
+    let system_state_saved = handle.as_ref().is_some_and(|handle| {
+        match write_system_state_to_session(handle, &system_state) {
+            Ok(()) => true,
+            Err(error) => {
+                completion.record_artifact_error("scan/system_state.json", error);
+                false
+            }
+        }
+    });
     let pressure = PlanningPressure::from_system_state(&system_state);
     let responsible_units = scan_result
         .as_ref()
@@ -34423,21 +34430,23 @@ fn run_agent_snapshot(global: &GlobalOpts, args: &AgentSnapshotArgs) -> ExitCode
             .and_then(serde_json::Value::as_object_mut)
         {
             accounting.remove("members");
-            accounting.insert(
-                "member_measurements_artifact".into(),
-                serde_json::json!("scan/system_state.json"),
-            );
+            if system_state_saved {
+                accounting.insert(
+                    "member_measurements_artifact".into(),
+                    serde_json::json!("scan/system_state.json"),
+                );
+            }
         }
         let mut output = serde_json::json!({
             "schema_version": SCHEMA_VERSION,
             "command": "agent snapshot",
             "status": completion.status(),
             "pt_version": env!("CARGO_PKG_VERSION"),
-            "session_id": session_id.0,
+            "session_id": handle.as_ref().map(|_| &session_id.0),
             "host_id": host_id,
             "generated_at": timestamp.to_rfc3339(),
             "timestamp": timestamp.to_rfc3339(),
-            "session_dir": handle.dir.display().to_string(),
+            "session_dir": handle.as_ref().map(|h| h.dir.display().to_string()),
             "label": args.label,
             "minimal": true,
             "read_only": true,
@@ -34448,11 +34457,13 @@ fn run_agent_snapshot(global: &GlobalOpts, args: &AgentSnapshotArgs) -> ExitCode
             "agent_activity": agent_activity.as_ref().map(|report| agent_activity_output(report, Some(10))),
         });
         completion.annotate(&mut output);
-        if let Err(error) =
-            pt_core::session::write_json_pretty(&handle.dir.join("scan/health.json"), &output)
-        {
-            completion.record_artifact_error("scan/health.json", error);
-            completion.annotate(&mut output);
+        if let Some(handle) = &handle {
+            if let Err(error) =
+                pt_core::session::write_json_pretty(&handle.dir.join("scan/health.json"), &output)
+            {
+                completion.record_artifact_error("scan/health.json", error);
+                completion.annotate(&mut output);
+            }
         }
         match global.format {
             OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon => {
@@ -34461,11 +34472,12 @@ fn run_agent_snapshot(global: &GlobalOpts, args: &AgentSnapshotArgs) -> ExitCode
             OutputFormat::Exitcode => {}
             _ => {
                 println!(
-                    "agent snapshot {}: {} (host observations only)",
-                    session_id,
+                    "agent snapshot: {} (host observations only)",
                     completion.status()
                 );
-                println!("Session: {}", handle.dir.display());
+                if let Some(handle) = &handle {
+                    println!("Session: {}", handle.dir.display());
+                }
                 if let Some(assessment) = system_state.get("assessment") {
                     println!("Pressure: {}", assessment["worst"]);
                 }
@@ -34480,6 +34492,9 @@ fn run_agent_snapshot(global: &GlobalOpts, args: &AgentSnapshotArgs) -> ExitCode
         return completion.exit_code;
     }
 
+    let Some(handle) = handle else {
+        return ExitCode::IoError;
+    };
     let caps = get_capabilities();
     let protected_filter = match ProtectedFilter::from_guardrails(&policy.guardrails) {
         Ok(filter) => filter,

@@ -1154,6 +1154,29 @@ mod snapshot_completion {
     }
 
     #[test]
+    fn minimal_snapshot_returns_pressure_without_a_writable_session_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut command = command(directory.path(), true);
+        // A regular file in place of the data root fails for privileged users too.
+        std::fs::write(directory.path().join("data"), b"occupied").unwrap();
+        let output = command
+            .assert()
+            .code(ExitCode::IoError.as_i32())
+            .get_output()
+            .clone();
+        let report = single_json_line(&output);
+        assert_eq!(report["status"], "error");
+        assert_eq!(report["complete"], false);
+        assert!(report["session_id"].is_null());
+        assert!(report["session_dir"].is_null());
+        assert!(report["system_state"]["pressure"]["sampled_at_ms"].is_u64());
+        assert!(report["system_state"]["io_accounting"]["member_measurements_artifact"].is_null());
+        assert!(report["errors"].as_array().unwrap().iter().any(|error|
+            error["stage"] == "persistence" && error["artifact"] == "session directory"));
+        assert_eq!(std::fs::read(directory.path().join("data")).unwrap(), b"occupied");
+    }
+
+    #[test]
     fn unavailable_or_timed_out_scan_keeps_diagnostics_and_refuses_diff_artifacts() {
         for minimal in [true, false] {
             for timed_out in [false, true] {
