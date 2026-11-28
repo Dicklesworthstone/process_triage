@@ -185,6 +185,10 @@ Command lines longer than 256 UTF-8 bytes have a character-boundary preview, `cm
 
 `matching_processes` counts all matches and `returned` counts the rows in this response. `response.omitted_by_row_limit` and `response.omitted_by_byte_budget` explain the difference. A row that exceeds the remaining byte budget is skipped, so smaller lower-ranked rows can still appear. `response.commands_truncated` counts returned previews. `response.elided_sections` names census-wide reports omitted for size, and `warning_count` is available even when the warning strings do not fit. Use `pt_explain` with an individual PID for a closer look.
 
+### MCP explanation size
+
+`pt_explain` also defaults to 65,536 bytes, for both live PID lookups and saved sessions. Increase `max_response_bytes` up to 8,388,608 for large ledgers. Live `cmd` and recorded `command` use the same 256-byte preview and SHA-256 digest as scan rows. Set `full_cmd: true` to request the full command. When the result exceeds the budget, `response.elided_fields` names omitted process fields and `response.unelided_response_bytes` gives the budget required for the unelided result with the same command setting. Host-wide inventories are omitted first. Process identity, protection, and decision status stay together. The same recorded observation is available by retrying with its session and process identity.
+
 ### MCP plan views and decision coverage
 
 `pt_plan` saves the canonical plan at `sessions/<session_id>/decision/plan.json`. Its default `view: "brief"` returns process identities, scores, recommended actions, their actual targets and short rationales in planner order. Command names, rationales and skipped-decision reasons have 256-byte UTF-8 previews with a per-field `_truncated` flag when shortened. The canonical document retains the original values.

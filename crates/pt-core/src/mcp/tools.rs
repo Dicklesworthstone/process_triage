@@ -9,7 +9,10 @@ use crate::collect::{deep_scan_with_budget, DeepScanOptions, DeepScanRecord, Dee
 use crate::collect::{quick_scan, ProcessActivity, ProcessRecord, QuickScanOptions, ScanResult};
 use crate::mcp::plan_response::{check_worker_coverage, PlanOutput, MAX_PLAN_BYTES, PLAN_FIELDS};
 use crate::mcp::protocol::{ToolContent, ToolDefinition};
-use crate::mcp::scan_response::{ScanOutput, DEFAULT_BYTES, MAX_BYTES, MAX_ROWS, MIN_BYTES};
+use crate::mcp::response_budget::{
+    byte_budget, command_preview, full_commands, result_size, DEFAULT_BYTES, MIN_BYTES,
+};
+use crate::mcp::scan_response::{ScanOutput, MAX_BYTES, MAX_ROWS};
 use crate::scoring::{filter_planning_scan, AgentActivityReport, ProcessScore, Scorer};
 use crate::supervision::pattern_persistence::{SignatureCatalog, SignatureOrigin};
 use crate::supervision::signature::ProcessMatchContext;
@@ -466,7 +469,15 @@ fn explain_request(params: &serde_json::Value) -> Result<ExplainRequest, String>
     for key in object.keys() {
         if !matches!(
             key.as_str(),
-            "pid" | "comm" | "window_ms" | "session" | "start_id" | "include" | "timeout_secs"
+            "pid"
+                | "comm"
+                | "window_ms"
+                | "session"
+                | "start_id"
+                | "include"
+                | "timeout_secs"
+                | "max_response_bytes"
+                | "full_cmd"
         ) {
             return Err(format!("unknown pt_explain argument: {key}"));
         }
@@ -864,7 +875,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "pt_explain".to_string(),
             description: "Explain a specific process and its evidence chain. With session and pid, \
-                          returns the exact recorded CLI explanation, even after process exit or \
+                          returns recorded CLI evidence, even after process exit or \
                           configuration changes. Without session, observes the current process by pid or comm."
                 .to_string(),
             input_schema: serde_json::json!({
@@ -885,6 +896,14 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "session": {
                         "type": "string",
                         "description": "Saved pt session ID from pt_plan or pt_history. Uses recorded evidence without rescanning; incompatible with comm and window_ms"
+                    },
+                    "max_response_bytes": {
+                        "type": "integer", "minimum": MIN_BYTES, "maximum": MAX_PLAN_BYTES, "default": DEFAULT_BYTES,
+                        "description": "Maximum escaped response size. Oversized explanations retain process identity, outcome and protection status, with explicit field omissions."
+                    },
+                    "full_cmd": {
+                        "type": "boolean", "default": false,
+                        "description": "Include the full captured command line if it fits. By default command lines have a 256-byte UTF-8 preview and a digest when shortened."
                     },
                     "start_id": {
                         "type": "string",
@@ -1301,6 +1320,23 @@ fn tool_scan(params: &serde_json::Value) -> Result<Vec<ToolContent>, String> {
 }
 
 fn tool_explain(params: &serde_json::Value) -> Result<Vec<ToolContent>, String> {
+    let budget = byte_budget(params, MAX_PLAN_BYTES)?;
+    let full_cmd = full_commands(params)?;
+    let result = explain_process(params, budget, full_cmd);
+    result.map_err(|error| {
+        if result_size(&error) <= budget {
+            error
+        } else {
+            format!("explanation failed; diagnostic exceeds the {budget}-byte response budget")
+        }
+    })
+}
+
+fn explain_process(
+    params: &serde_json::Value,
+    budget: usize,
+    full_cmd: bool,
+) -> Result<Vec<ToolContent>, String> {
     let (pid, comm, window_ms) = match explain_request(params)? {
         ExplainRequest::Recorded {
             session,
@@ -1315,10 +1351,11 @@ fn tool_explain(params: &serde_json::Value) -> Result<Vec<ToolContent>, String> 
                 .map_err(|error| format!("cannot locate pt-core: {error}"))?;
             let spec = agent_worker_spec(&exe, &config, args, timeout)?;
             let output = run_agent_worker(&spec, "agent explain")?;
-            let text = parse_explain_worker_output(&output, &session, pid, start_id.as_deref())?;
+            let document =
+                parse_explain_worker_output(&output, &session, pid, start_id.as_deref())?;
             return Ok(vec![ToolContent {
                 content_type: "text".to_string(),
-                text,
+                text: render_explanation(document, true, budget, full_cmd)?,
             }]);
         }
         ExplainRequest::Live {
@@ -1431,8 +1468,7 @@ fn tool_explain(params: &serde_json::Value) -> Result<Vec<ToolContent>, String> 
 
             Ok(vec![ToolContent {
                 content_type: "text".to_string(),
-                text: serde_json::to_string_pretty(&result)
-                    .map_err(|e| format!("Serialization error: {}", e))?,
+                text: render_explanation(result, false, budget, full_cmd)?,
             }])
         }
         None => {
@@ -1441,12 +1477,109 @@ fn tool_explain(params: &serde_json::Value) -> Result<Vec<ToolContent>, String> 
             } else {
                 format!("comm '{}'", comm.as_deref().unwrap_or("?"))
             };
+            let text = format!("Process {target} not found in current scan.");
             Ok(vec![ToolContent {
                 content_type: "text".to_string(),
-                text: format!("Process {} not found in current scan.", target),
+                text: if result_size(&text) <= budget {
+                    text
+                } else {
+                    "Process not found in current scan.".into()
+                },
             }])
         }
     }
+}
+
+/// Pack a validated single-process explanation. Keep identity, protection,
+/// selected target and decision status together even for a partial result.
+fn render_explanation(
+    mut document: serde_json::Value,
+    recorded: bool,
+    budget: usize,
+    full_cmd: bool,
+) -> Result<String, String> {
+    use crate::mcp::response_budget::escaped_len;
+    use serde_json::json;
+    let target = if recorded {
+        &mut document["explanations"][0]
+    } else {
+        &mut document
+    };
+    let key = if recorded { "command" } else { "cmd" };
+    if let Some(command) = target[key].as_str() {
+        let (preview, shortened, digest) = command_preview(command, full_cmd);
+        if shortened {
+            target[key] = json!(preview);
+            target[format!("{key}_truncated")] = json!(true);
+            target[format!("{key}_sha256")] = json!(digest);
+        }
+    }
+    let text = document.to_string();
+    let size = result_size(&text);
+    if size <= budget {
+        return Ok(text);
+    }
+    let mut used = size;
+    let target = if recorded {
+        &mut document["explanations"][0]
+    } else {
+        &mut document
+    };
+    let fields = target
+        .as_object_mut()
+        .ok_or("explanation is missing its process record")?;
+    let mut optional = Vec::new();
+    for (key, value) in fields.iter() {
+        if matches!(
+            key.as_str(),
+            "pid"
+                | "start_id"
+                | "uid"
+                | "comm"
+                | "score"
+                | "posterior"
+                | "classification"
+                | "recommended_action"
+                | "action_target"
+                | "policy_blocked"
+                | "predicted_refusal"
+                | "protected"
+                | "protection"
+                | "ledger_status"
+                | "error"
+                | "decision_skipped"
+        ) {
+            continue;
+        }
+        let key_len = escaped_len(&json!(key).to_string());
+        let cost = 2 + key_len + escaped_len(&value.to_string());
+        optional.push((
+            matches!(key.as_str(), "agent_activity" | "workloads"),
+            cost,
+            key.clone(),
+        ));
+    }
+    // Drop host-wide inventories before per-process evidence, largest first.
+    optional.sort_unstable_by(|a, b| b.cmp(a));
+    let mut omitted = Vec::new();
+    let metadata = json!({"max_bytes":budget,"unelided_response_bytes":size,"elided_fields":[]});
+    used += 6 + "response".len() + escaped_len(&metadata.to_string());
+    for (_, cost, name) in optional {
+        if used <= budget {
+            break;
+        }
+        fields.remove(&name);
+        used -= cost;
+        used += escaped_len(&json!(&name).to_string()) + usize::from(!omitted.is_empty());
+        omitted.push(name);
+    }
+    document["response"] = metadata;
+    document["response"]["elided_fields"] = json!(omitted);
+    let text = document.to_string();
+    if result_size(&text) > budget {
+        return Err(format!("process identity and decision evidence exceed the {budget}-byte response budget; increase max_response_bytes"));
+    }
+    Ok(text)
 }
 
 /// `pt_plan`: run the real planning engine (`pt-core agent plan`), not a second
@@ -1552,7 +1685,7 @@ fn parse_explain_worker_output(
     session: &str,
     pid: u32,
     start_id: Option<&str>,
-) -> Result<String, String> {
+) -> Result<serde_json::Value, String> {
     if output.timed_out {
         return Err("agent explain timed out; no complete explanation was returned".into());
     }
@@ -1624,7 +1757,7 @@ fn parse_explain_worker_output(
     } else if explanation["ledger_status"] == "decision_skipped" {
         return Err("agent explain returned complete status for a skipped decision".into());
     }
-    Ok(stdout.to_string())
+    Ok(document)
 }
 
 fn parse_plan_worker_output(output: &ToolOutput) -> Result<(String, serde_json::Value), String> {
@@ -2183,6 +2316,81 @@ mod tests {
     }
 
     #[test]
+    fn explanations_preserve_identity_and_decisions_within_the_wire_budget() {
+        use serde_json::json;
+        let cmd = format!("{}🦀{}", "\\".repeat(255), "SECRET".repeat(800));
+        let base = json!({
+            "pid":42, "uid":1000, "start_id":"boot:9:42", "cmd":cmd,
+            "protected":{"rule":"builtin.live_mount"},
+            "score":0.9, "workloads":"work".repeat(4096), "evidence":["reason"]
+        });
+        let parse = |text: String, budget| {
+            let rpc = crate::mcp::protocol::JsonRpcResponse::success(
+                Some(json!(17)),
+                json!({"content":[{"type":"text","text":text}],"isError":false}),
+            );
+            assert!(serde_json::to_vec(&rpc).unwrap().len() <= budget);
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()
+        };
+        let live = parse(
+            render_explanation(base.clone(), false, MIN_BYTES, false).unwrap(),
+            MIN_BYTES,
+        );
+        assert_eq!(live["pid"], 42);
+        assert_eq!(live["start_id"], "boot:9:42");
+        assert_eq!(live["protected"], base["protected"]);
+        assert_eq!(live["evidence"], base["evidence"]);
+        assert_eq!(live["cmd"], "\\".repeat(255));
+        assert_eq!(live["cmd_truncated"], true);
+        assert_eq!(live["cmd_sha256"], command_preview(&cmd, false).2.unwrap());
+        assert_eq!(live["response"]["elided_fields"], json!(["workloads"]));
+        assert!(live.get("workloads").is_none());
+
+        let mut recorded = json!({"session_id":"recorded", "mode":"recorded", "explanations":[{
+            "pid":42, "uid":1000, "start_id":"boot:9:42","command":cmd,"ledger_status":"recorded",
+            "recommended_action":"review", "policy_blocked":true, "predicted_refusal":{"check":"check_not_protected"},
+            "evidence_ledger":"\n".repeat(10000),
+        }]});
+        let brief = parse(
+            render_explanation(recorded.clone(), true, MIN_BYTES, false).unwrap(),
+            MIN_BYTES,
+        );
+        let row = &brief["explanations"][0];
+        assert_eq!(brief["session_id"], "recorded");
+        assert_eq!(row["command_sha256"], live["cmd_sha256"]);
+        assert_eq!(row["command_truncated"], true);
+        assert_eq!(row["policy_blocked"], true);
+        assert_eq!(row["predicted_refusal"]["check"], "check_not_protected");
+        assert_eq!(
+            brief["response"]["elided_fields"],
+            json!(["evidence_ledger"])
+        );
+        assert_eq!(
+            parse(
+                render_explanation(recorded.clone(), true, MAX_PLAN_BYTES, true).unwrap(),
+                MAX_PLAN_BYTES
+            ),
+            recorded
+        );
+
+        recorded["explanations"][0]["decision_skipped"] = json!({"reason":"x".repeat(MIN_BYTES)});
+        assert!(render_explanation(recorded, true, MIN_BYTES, false).is_err());
+    }
+
+    #[test]
+    fn explain_validates_response_options_before_scanning() {
+        for (param, value) in [
+            ("max_response_bytes", serde_json::json!(MIN_BYTES - 1)),
+            ("max_response_bytes", serde_json::json!(MAX_PLAN_BYTES + 1)),
+            ("full_cmd", serde_json::json!(1)),
+        ] {
+            let mut args = serde_json::json!({"pid":42});
+            args[param] = value;
+            assert!(tool_explain(&args).unwrap_err().contains(param));
+        }
+    }
+
+    #[test]
     fn recorded_explanation_worker_rejects_unrelated_and_partial_outputs() {
         let session = pt_common::SessionId::new().0;
         let document = serde_json::json!({
@@ -2209,7 +2417,7 @@ mod tests {
         let parse = |output: &ToolOutput| {
             parse_explain_worker_output(output, &session, 42, Some("test-boot:123:42"))
         };
-        assert_eq!(parse(&original).unwrap(), document.to_string());
+        assert_eq!(parse(&original).unwrap(), document);
         for (path, value) in [
             ("/command", serde_json::json!("agent plan")),
             ("/mode", serde_json::json!("live")),
@@ -2261,7 +2469,7 @@ mod tests {
         output_partial.stdout = partial.to_string().into_bytes();
         assert!(parse(&output_partial).is_err());
         output_partial.exit_code = Some(3);
-        assert_eq!(parse(&output_partial).unwrap(), partial.to_string());
+        assert_eq!(parse(&output_partial).unwrap(), partial);
         for (key, value) in [
             ("pid", serde_json::json!(43)),
             ("uid", serde_json::json!(1001)),

@@ -1,7 +1,6 @@
 //! Bounded, read-only views of a validated canonical planner document.
 
-use super::response_budget::{escaped_len, result_size};
-use super::scan_response::{DEFAULT_BYTES, MIN_BYTES};
+use super::response_budget::{byte_budget, escaped_len, result_size};
 use serde_json::{json, Value};
 
 pub(super) const MAX_PLAN_BYTES: usize = 8 * 1024 * 1024;
@@ -31,12 +30,7 @@ impl PlanOutput {
             Some(Some("full")) => true,
             _ => return Err("detail must be brief or full".into()),
         };
-        let budget = match params.get("max_response_bytes") {
-            None => DEFAULT_BYTES,
-            Some(v) => v.as_u64().and_then(|n| usize::try_from(n).ok())
-                .filter(|n| (MIN_BYTES..=MAX_PLAN_BYTES).contains(n))
-                .ok_or_else(|| format!("max_response_bytes must be an integer between {MIN_BYTES} and {MAX_PLAN_BYTES}"))?,
-        };
+        let budget = byte_budget(params, MAX_PLAN_BYTES)?;
         let mut fields = Vec::new();
         if let Some(value) = params.get("fields") {
             if full {

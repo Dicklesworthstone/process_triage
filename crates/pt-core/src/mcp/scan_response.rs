@@ -1,14 +1,16 @@
 //! Bound a ranked scan after scoring the complete census.
 
-use super::response_budget::{escaped_len, result_size};
+use super::response_budget::{
+    byte_budget, command_preview, escaped_len, full_commands, result_size,
+};
+#[cfg(test)]
+use super::response_budget::{DEFAULT_BYTES, MIN_BYTES};
 use serde_json::{json, Value};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
-pub(super) const DEFAULT_BYTES: usize = 64 * 1024;
-pub(super) const MIN_BYTES: usize = 4096;
 pub(super) const MAX_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_ROWS: usize = 200;
-const CMD_PREVIEW_BYTES: usize = 256;
 
 pub(super) struct ScanOutput {
     max_bytes: usize,
@@ -27,31 +29,16 @@ impl ScanOutput {
                 .ok_or_else(|| format!("{name} must be an integer between {min} and {max}")),
         };
         Ok(Self {
-            max_bytes: size("max_response_bytes", DEFAULT_BYTES, MIN_BYTES, MAX_BYTES)?,
+            max_bytes: byte_budget(params, MAX_BYTES)?,
             limit: size("limit", MAX_ROWS, 1, MAX_ROWS)?,
-            full_cmd: params
-                .get("full_cmd")
-                .map(|v| v.as_bool().ok_or("full_cmd must be a boolean"))
-                .transpose()?
-                .unwrap_or(false),
+            full_cmd: full_commands(params)?,
         })
     }
 
     /// Fingerprint the full display command before shortening it. The kernel
     /// process identity remains in pid/start_id/uid.
     pub(super) fn command<'a>(&self, cmd: &'a str) -> (&'a str, bool, Option<String>) {
-        if self.full_cmd || cmd.len() <= CMD_PREVIEW_BYTES {
-            return (cmd, false, None);
-        }
-        let mut end = CMD_PREVIEW_BYTES;
-        while !cmd.is_char_boundary(end) {
-            end -= 1;
-        }
-        (
-            &cmd[..end],
-            true,
-            Some(hex::encode(Sha256::digest(cmd.as_bytes()))),
-        )
+        command_preview(cmd, self.full_cmd)
     }
 
     pub(super) fn render(
