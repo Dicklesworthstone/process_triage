@@ -642,6 +642,12 @@ fn open_import_subdirectory(
     }
 }
 
+/// The durable fleet-import state file inside a configuration directory: the
+/// first file configuration loading reads.
+pub fn import_state_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(IMPORT_STATE_FILE)
+}
+
 /// Read guards compare this generation before and after loading related files.
 /// Pending or malformed state fails closed; generation changes detect imports
 /// that complete between reads. This is not a cross-command snapshot lock.

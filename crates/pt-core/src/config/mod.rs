@@ -140,11 +140,17 @@ pub struct ConfigOptions {
 pub fn load_config(options: &ConfigOptions) -> Result<ResolvedConfig, ConfigError> {
     let config_dir = resolve_config_dir(options)?;
     let transfer_generation = || {
-        crate::fleet::transfer::configuration_generation(&config_dir).map_err(|error| {
-            ConfigError::SchemaError {
+        crate::fleet::transfer::configuration_generation(&config_dir).map_err(|error| match error {
+            // An unreadable configuration path is an I/O failure on the file
+            // actually read, not a malformed configuration.
+            crate::fleet::transfer::TransferError::Io(source) => ConfigError::IoError {
+                path: crate::fleet::transfer::import_state_path(&config_dir),
+                source,
+            },
+            error => ConfigError::SchemaError {
                 path: config_dir.clone(),
                 message: error.to_string(),
-            }
+            },
         })
     };
     let generation = transfer_generation()?;
@@ -446,9 +452,13 @@ mod tests {
             config_dir: Some(config_dir.clone()),
             ..ConfigOptions::default()
         };
+        // The fleet-import state file is the first file read; a non-directory
+        // parent must surface as an I/O error on it, not as a schema error.
         assert!(matches!(
             load_config(&options),
-            Err(ConfigError::IoError { path, .. }) if path == config_dir.join("priors.json")
+            Err(ConfigError::IoError { path, source })
+                if path == crate::fleet::transfer::import_state_path(&config_dir)
+                    && source.kind() == std::io::ErrorKind::NotADirectory
         ));
         assert_eq!(
             std::fs::read_to_string(config_dir).unwrap(),
