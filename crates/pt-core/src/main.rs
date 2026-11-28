@@ -34684,6 +34684,12 @@ fn run_agent_snapshot(global: &GlobalOpts, args: &AgentSnapshotArgs) -> ExitCode
     let responsible_units = scan_result
         .as_ref()
         .map(|scan| collect_responsible_units(scan, &scorer, &pressure, &cgroup_cpu));
+    let oomd_policy = responsible_units.as_ref().map(|table| {
+        pt_core::collect::systemd::collect_oomd_policy(
+            table,
+            planning_probe_budget(2_000, global.timeout),
+        )
+    });
     let agent_activity = scan_result.as_ref().map(|scan| {
         scorer.prepare_agent_activity(&scan.processes, scan.metadata.warnings.is_empty())
     });
@@ -34733,6 +34739,7 @@ fn run_agent_snapshot(global: &GlobalOpts, args: &AgentSnapshotArgs) -> ExitCode
             "system_state": reported_system_state,
             "responsible_units": units,
             "memory_limits": responsible_units.as_ref().map(memory_limit_report),
+            "oomd_policy": oomd_policy,
             "agent_activity": agent_activity.as_ref().map(|report| agent_activity_output(report, Some(10))),
         });
         completion.annotate(&mut output);
@@ -34762,6 +34769,9 @@ fn run_agent_snapshot(global: &GlobalOpts, args: &AgentSnapshotArgs) -> ExitCode
                 }
                 if let Some(table) = &responsible_units {
                     print_responsible_units(table);
+                }
+                if let Some(policy) = &oomd_policy {
+                    print_oomd_policy(&serde_json::json!(policy));
                 }
                 if let Some(report) = &agent_activity {
                     print_agent_activity(&agent_activity_output(report, Some(10)));
@@ -35203,6 +35213,7 @@ fn run_agent_snapshot(global: &GlobalOpts, args: &AgentSnapshotArgs) -> ExitCode
         "fdr_control": fdr_control,
         "responsible_units": responsible_units,
         "memory_limits": responsible_units.as_ref().map(memory_limit_report),
+        "oomd_policy": oomd_policy,
         "agent_activity": agent_activity.as_ref().map(|report| agent_activity_output(report, None)),
     });
     if let Some(procs) = &process_snapshot {
@@ -35301,6 +35312,9 @@ fn run_agent_snapshot(global: &GlobalOpts, args: &AgentSnapshotArgs) -> ExitCode
 
             if let Some(table) = &responsible_units {
                 print_responsible_units(table);
+            }
+            if let Some(policy) = &oomd_policy {
+                print_oomd_policy(&serde_json::json!(policy));
             }
             if let Some(report) = &agent_activity {
                 print_agent_activity(&agent_activity_output(report, Some(10)));
@@ -37469,6 +37483,33 @@ fn print_agent_activity(report: &serde_json::Value) {
     }
 }
 
+fn print_oomd_policy(report: &serde_json::Value) {
+    let Some(units) = report["units"].as_array() else {
+        return;
+    };
+    let monitored: Vec<_> = units
+        .iter()
+        .filter(|unit| {
+            unit["available"].as_bool() == Some(true)
+                && (unit["managed_oom_memory_pressure"].as_str() == Some("kill")
+                    || unit["managed_oom_swap"].as_str() == Some("kill"))
+        })
+        .collect();
+    for unit in monitored.iter().take(8) {
+        println!(
+            "  Loaded oomd policy: {} at {} (pressure={}, swap={})",
+            fleet_inspection_text(unit["unit"].as_str().unwrap_or("unknown")),
+            fleet_inspection_text(unit["cgroup_path"].as_str().unwrap_or("unknown")),
+            unit["managed_oom_memory_pressure"].as_str().unwrap_or("unknown"),
+            unit["managed_oom_swap"].as_str().unwrap_or("unknown"),
+        );
+    }
+    if monitored.len() > 8 {
+        println!("  {} more loaded oomd monitoring policies in JSON.", monitored.len() - 8);
+    }
+    println!("  Live oomd global thresholds and custom-rule evaluation are unavailable; ancestor selection remains possible. This is policy context, not a prediction of an oomd action.");
+}
+
 fn print_memory_limit_report(report: &serde_json::Value) {
     if let Some(warnings) = report["warnings"].as_array() {
         for warning in warnings.iter().take(8) {
@@ -38959,6 +39000,10 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
     let pressure = PlanningPressure::from_system_state(&system_state);
     let responsible_units =
         collect_responsible_units(&scan_result, &scorer, &pressure, &cgroup_cpu);
+    let oomd_policy = pt_core::collect::systemd::collect_oomd_policy(
+        &responsible_units,
+        planning_probe_budget(2_000, global.timeout),
+    );
     let agent_activity = scorer.prepare_agent_activity(
         &scan_result.processes,
         scan_result.metadata.warnings.is_empty(),
@@ -40225,6 +40270,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         "scan": scan_info,
         "responsible_units": responsible_units,
         "memory_limits": memory_limit_report(&responsible_units),
+        "oomd_policy": oomd_policy,
         "agent_activity": agent_activity_output(&agent_activity, None),
         "command": "agent plan",
         "args": {
@@ -40491,6 +40537,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
                 record_decision_coverage(&mut output_json["summary"], &decision_skipped);
                 output_json["agent_activity"] = agent_activity_output(&agent_activity, Some(10));
                 output_json["memory_limits"] = memory_limit_report(&responsible_units);
+                output_json["oomd_policy"] = serde_json::json!(oomd_policy);
                 output_json["deep_collection"] = serde_json::json!(deep_collection);
             }
 
@@ -40562,6 +40609,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
                 record_decision_coverage(&mut output_json["summary"], &decision_skipped);
                 output_json["agent_activity"] = agent_activity_output(&agent_activity, Some(10));
                 output_json["memory_limits"] = memory_limit_report(&responsible_units);
+                output_json["oomd_policy"] = serde_json::json!(oomd_policy);
                 output_json["deep_collection"] = serde_json::json!(deep_collection);
             }
 
@@ -40607,6 +40655,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
                 println!("\n{}", agent_plan_differential_summary(comparison));
             }
             print_responsible_units(&responsible_units);
+            print_oomd_policy(&serde_json::json!(oomd_policy));
             print_agent_activity(&agent_activity_output(&agent_activity, Some(10)));
             print_workload_summary(&system_state);
             println!("\n## Candidates\n");
@@ -50169,6 +50218,9 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
         // can introduce variable delays between the sample and its timestamp.
         let memory_forecast =
             memory_forecast_watch.observe(&responsible_units, std::time::Instant::now());
+        // Query live manager policy only when publishing relevant evidence,
+        // at most once for this iteration and within a shared bounded call.
+        let mut oomd_policy = None;
         // These are system events, independent of process age and posterior
         // filters. An incomplete process census cannot establish recovery from
         // a zombie leak or D-state storm.
@@ -50191,7 +50243,8 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
             );
         }
         let memory_limits = memory_limit_report(&responsible_units);
-        if let Some(event) = memory_limit_watch.update(&memory_limits, &timestamp) {
+        if let Some(mut event) = memory_limit_watch.update(&memory_limits, &timestamp) {
+            attach_watch_oomd_policy(&mut event, &responsible_units, &mut oomd_policy);
             emit_watch_event(
                 &event,
                 &notification_runner,
@@ -50200,7 +50253,8 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
                 notify_args,
             );
         }
-        if let Some(event) = watch_memory_forecast_event(&memory_forecast, &timestamp) {
+        if let Some(mut event) = watch_memory_forecast_event(&memory_forecast, &timestamp) {
+            attach_watch_oomd_policy(&mut event, &responsible_units, &mut oomd_policy);
             emit_watch_event(
                 &event,
                 &notification_runner,
@@ -50233,6 +50287,7 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
             });
             event["memory_limits"] = memory_limits.clone();
             event["memory_limit_forecast"] = serde_json::json!(memory_forecast);
+            attach_watch_oomd_policy(&mut event, &responsible_units, &mut oomd_policy);
             event["agent_activity"] = agent_activity_output(&agent_activity, Some(10));
             emit_watch_event(
                 &event,
@@ -50737,6 +50792,20 @@ mod agent_activity_output_tests {
         );
         assert!(!state.saw_units);
     }
+}
+
+fn attach_watch_oomd_policy(
+    event: &mut serde_json::Value,
+    table: &ResponsibleUnitTable,
+    cached: &mut Option<pt_core::collect::systemd::OomdPolicySnapshot>,
+) {
+    let policy = cached.get_or_insert_with(|| {
+        pt_core::collect::systemd::collect_oomd_policy(
+            table,
+            std::time::Duration::from_secs(2),
+        )
+    });
+    event["oomd_policy"] = serde_json::json!(policy);
 }
 
 /// Publish forecast transitions through the same stream and bounded hooks as

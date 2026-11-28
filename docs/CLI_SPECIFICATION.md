@@ -600,6 +600,21 @@ the current report. `--once` cannot establish a growth trend. These events carry
 `automatic_action_authorized: false` and use the same notification hooks without
 changing any candidate's posterior, eligibility or action permission.
 
+Memory-limit, memory-forecast and pressure events also attach `oomd_policy`,
+collected only when one of those events is emitted and shared across the
+iteration. It contains bounded loaded properties for observed cgroup units and
+visible ancestors, with the current-user manager queried only after its identity
+is verified. The same field is included in full and concise plan/snapshot output.
+
+Policy collection is read-only, limited to 32 units and two seconds, and checks
+the cgroup, witness process, boot and namespace identities before accepting a
+manager response. Unknown properties remain null with diagnostics; inherited
+pressure thresholds/durations remain explicitly inherited. `complete` stays
+false because effective global oomd thresholds and custom `OOMRules` evaluation
+are unavailable. Static configuration and nominal defaults are not substituted.
+No policy observation proves immunity from ancestor selection, predicts an oomd
+action, or authorizes execution.
+
 ---
 
 ### `pt-core agent snapshot`

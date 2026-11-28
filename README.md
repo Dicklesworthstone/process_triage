@@ -126,7 +126,7 @@ The workspace also ships these models as tested library code. **None of them is 
 | **BOCPD** | Sudden behavior changes | Bayesian Online Change-Point Detection with run-length recursion |
 | **HSMM** | State transitions with duration | Hidden Semi-Markov Model with Gamma-distributed dwell times |
 | **IMM** | Regime switching | Interacting Multiple Model filter bank with Markov transitions |
-| **Kalman** | Trend estimation | Scalar Kalman filter + Rauch-Tung-Striebel backward smoother |
+| **Scalar Kalman / RTS** | Trend estimation | Scalar Kalman filter + Rauch-Tung-Striebel backward smoother |
 | **CTW** | Sequential prediction | Context Tree Weighting with Krichevsky-Trofimov estimator |
 | **Hawkes** | Burst detection | Self-exciting point process (branching ratio n=alpha/beta) |
 | **EVT/GPD** | Tail risk | Extreme Value Theory with Generalized Pareto Distribution |
@@ -630,7 +630,7 @@ pt (Bash wrapper)
                         Galaxy-Brain cards, session bundles
 
  Library-only (tested, not wired into commands yet): BOCPD, HSMM, IMM,
- Kalman, CTW, Hawkes, EVT, conformal, martingales, CVaR, DRO, Gittins,
+ scalar Kalman/RTS, CTW, Hawkes, EVT, conformal, martingales, CVaR, DRO, Gittins,
  causal snapshots, recovery trees, user-intent, workspace and GPU
  collectors, incremental scanning, OPE, contextual bandits.
 ```
@@ -1161,6 +1161,25 @@ risks tighten it to 10 seconds, with overhead backoff taking precedence.
 `daemon status` includes the latest report and pending/delivered episode state.
 These are advisory memory-relief plans; no automatic action is authorized, and
 the plan does not guarantee relief of the particular cgroup limit.
+
+These live forecasts use the separate two-dimensional calibration Kalman
+filter; the scalar Kalman/RTS model listed above remains experimental library code.
+
+Plans and snapshots also expose `oomd_policy`: bounded live properties from the
+system manager and, when its identity is verified, the current user's manager.
+The report includes loaded `ManagedOOMMemoryPressure` / `ManagedOOMSwap`,
+per-unit pressure thresholds and durations, preferences, memory controls,
+`OOMPolicy`, `OOMScoreAdjust`, and whether custom `OOMRules` are present.
+It checks the observed cgroup and process identities around each manager query,
+prioritizes visible ancestors, and limits collection to 32 units and two seconds.
+Relevant watch events share one lazily collected policy snapshot per iteration.
+
+A zero pressure limit or an unset duration is reported as inheritance, with no
+invented default. The running oomd service's global thresholds and custom-rule
+evaluation remain unavailable; static files are not presented as effective
+runtime configuration. `auto`, `avoid`, and `omit` do not establish immunity
+from an ancestor's policy. The report is explicitly incomplete and advisory,
+and collection neither starts oomd nor changes any unit.
 
 #### Duplicate and competing builds
 
