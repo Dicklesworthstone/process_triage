@@ -35868,6 +35868,69 @@ mod planning_pressure_tests {
     }
 
     #[test]
+    fn pressure_goal_reports_scoped_and_mixed_changes_from_each_executed_window() {
+        use pt_core::collect::pressure::{PsiLine, PsiResource};
+        use pt_core::verify::relief::{compare_resource_windows, ResourceEvidenceBinding};
+        let window = |time, cpu, io| {
+            let mut w = goal_test_window(time, 500);
+            let psi = |avg10| {
+                Some(PsiResource {
+                    some: Some(PsiLine {
+                        avg10,
+                        avg60: avg10,
+                        avg300: avg10,
+                        total_us: time,
+                    }),
+                    full: None,
+                })
+            };
+            w.samples[0].pressure.cpu = psi(cpu);
+            w.samples[0].pressure.io = psi(io);
+            w
+        };
+        let first = window(1000, 20.0, 1.0);
+        let second = window(2000, 5.0, 10.0);
+        let mut delta = compare_resource_windows(&first, &second);
+        let doc = serde_json::json!({"goal": "relieve"});
+        assert!(
+            historical_goal_attainment(&doc, &[delta.clone()]).unwrap()["runs"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        delta.binding = Some(ResourceEvidenceBinding {
+            run_id: "run-1".into(),
+            action_ids: vec!["pause-worker".into()],
+            boot_id: "11111111-1111-4111-8111-111111111111".into(),
+            execution_clock_resolution_ns: 10_000_000,
+            timing_validation: "execution_tick_interval_overlaps_inter_window_gap".into(),
+        });
+        let run = |goal: &str, delta: &ResourceDelta| {
+            historical_goal_attainment(
+                &serde_json::json!({"goal": goal}),
+                std::slice::from_ref(delta),
+            )
+            .unwrap()["runs"][0]
+                .clone()
+        };
+        let all = run("relieve", &delta);
+        assert_eq!(all["observed_effect"], "mixed");
+        assert!(all["met"].is_null());
+        assert_eq!(all["run_id"], "run-1");
+        assert_eq!(all["action_ids"][0], "pause-worker");
+        let cpu = run("cpu-pressure", &delta);
+        assert_eq!(cpu["observed_effect"], "improved");
+        assert_eq!(cpu["targets"][0]["before_percent"], 20.0);
+        assert_eq!(cpu["targets"][0]["after_percent"], 5.0);
+        assert_eq!(run("io-pressure", &delta)["observed_effect"], "worsened");
+        assert_eq!(run("mem-pressure", &delta)["observed_effect"], "unknown");
+        delta.io_pressure.some_avg10_percent = Default::default();
+        assert_eq!(run("relieve", &delta)["observed_effect"], "unknown");
+        delta.comparable = false;
+        assert_eq!(run("cpu-pressure", &delta)["observed_effect"], "unknown");
+    }
+
+    #[test]
     fn measured_goal_resources_require_bound_valid_memory_and_cpu_capacity() {
         use pt_core::verify::relief::{
             compare_resource_windows, ObservedMetricDelta, ResourceEvidenceBinding,
@@ -35972,17 +36035,29 @@ mod planning_pressure_tests {
             "args": {"goal": "free port 8080 OR free 8GB RAM"},
             "goal_summary": {"targets": [{"resource": "memory_mb"}]}
         });
-        let report = saved_goal_attainment(&document, Err("not executed"), &[]).unwrap();
+        let report = saved_goal_attainment(&document, Err("not executed"), &[], None).unwrap();
         assert_eq!(report["goal"], "free port 8080 OR free 8GB RAM");
         assert_eq!(report["targets"].as_array().unwrap().len(), 2);
         assert!(report["met"].is_null());
         assert_eq!(report["targets"][0]["unavailable_reason"], "not executed");
 
-        for goal in [serde_json::json!({"goal":"relieve"}), serde_json::json!({})] {
-            assert!(saved_goal_attainment(&goal, Err("not executed"), &[]).is_none());
-        }
+        let skipped = saved_goal_attainment(
+            &serde_json::json!({"goal":"relieve"}),
+            Err("not executed"),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(skipped["met"].is_null());
+        assert_eq!(skipped["observed_effect"], "unknown");
+        assert_eq!(skipped["targets"][0]["unavailable_reason"], "not executed");
+        assert!(
+            saved_goal_attainment(&serde_json::json!({}), Err("not executed"), &[], None).is_none()
+        );
         let old = serde_json::json!({"goal": "unrecognized legacy expression"});
-        assert!(saved_goal_attainment(&old, Err("not executed"), &[]).unwrap()["met"].is_null());
+        assert!(
+            saved_goal_attainment(&old, Err("not executed"), &[], None).unwrap()["met"].is_null()
+        );
     }
 
     #[test]
@@ -40724,13 +40799,92 @@ fn saved_goal_text(document: &serde_json::Value) -> Option<&str> {
         .find_map(|path| document.pointer(path)?.as_str())
 }
 
+/// Compare the same host PSI "some" ten-second average at the two endpoints.
+fn pressure_goal_observation(
+    goal: pt_core::decision::relief::ReliefGoal,
+    evidence: Result<&ResourceDelta, &str>,
+) -> serde_json::Value {
+    use pt_core::decision::relief::ReliefGoal;
+    let evidence = evidence.and_then(|delta| {
+        if delta.comparable && delta.binding.is_some() {
+            Ok(delta)
+        } else {
+            Err("No comparable observation windows bound to this execution")
+        }
+    });
+    let mut improved = false;
+    let mut worsened = false;
+    let mut missing = false;
+    let mut targets = Vec::new();
+    for scope in [ReliefGoal::Cpu, ReliefGoal::Memory, ReliefGoal::Io] {
+        if goal != ReliefGoal::All && goal != scope {
+            continue;
+        }
+        let observed = evidence.and_then(|delta| {
+            let psi = match scope {
+                ReliefGoal::Cpu => &delta.cpu_pressure,
+                ReliefGoal::Memory => &delta.memory_pressure,
+                ReliefGoal::Io => &delta.io_pressure,
+                ReliefGoal::All => unreachable!(),
+            };
+            let reading = &psi.some_avg10_percent;
+            reading
+                .before
+                .zip(reading.after)
+                .filter(|(before, after)| {
+                    (0.0..=100.0).contains(before)
+                        && (0.0..=100.0).contains(after)
+                        && reading.delta.is_some()
+                })
+                .ok_or("Comparable host PSI some avg10 readings unavailable")
+        });
+        let (effect, before, after) = match observed {
+            Ok((before, after)) => {
+                let effect = if after < before {
+                    improved = true;
+                    "improved"
+                } else if after > before {
+                    worsened = true;
+                    "worsened"
+                } else {
+                    "unchanged"
+                };
+                (effect, Some(before), Some(after))
+            }
+            Err(_) => {
+                missing = true;
+                ("unknown", None, None)
+            }
+        };
+        targets.push(serde_json::json!({
+            "resource": scope.canonical(), "before_percent": before, "after_percent": after,
+            "observed_effect": effect, "unavailable_reason": observed.err(),
+        }));
+    }
+    let effect = match (improved, worsened, missing) {
+        (true, true, _) => "mixed",
+        (_, _, true) => "unknown",
+        (true, false, false) => "improved",
+        (false, true, false) => "worsened",
+        (false, false, false) => "unchanged",
+    };
+    serde_json::json!({
+        "goal": goal.canonical(), "met": null, "observed_effect": effect, "targets": targets,
+        "basis": "host_psi_some_avg10_percent", "attribution": "whole_host_observation",
+    })
+}
+
 fn saved_goal_attainment(
     document: &serde_json::Value,
     snapshots: Result<(&MetricSnapshot, &MetricSnapshot), &'static str>,
     ports: &[RequestedPortProgress],
+    resource_delta: Option<&ResourceDelta>,
 ) -> Option<serde_json::Value> {
     let text = saved_goal_text(document)?;
     match parse_goal(text) {
+        Ok(Goal::Relieve(scope)) => Some(pressure_goal_observation(scope,
+            snapshots.and_then(|_| resource_delta.ok_or("Missing execution resource observations")),
+        )),
         Ok(goal) => {
             let report = goal_progress::assess_goal(&goal, snapshots, |port| {
                 ports
@@ -40755,7 +40909,6 @@ fn historical_goal_attainment(
 ) -> Option<serde_json::Value> {
     let text = saved_goal_text(document)?;
     let goal = match parse_goal(text) {
-        Ok(Goal::Relieve(_)) => return None,
         Ok(goal) => goal,
         Err(error) => {
             return Some(serde_json::json!({
@@ -40768,6 +40921,15 @@ fn historical_goal_attainment(
         let Some(binding) = &delta.binding else {
             continue;
         };
+        if let Goal::Relieve(scope) = &goal {
+            let mut result = pressure_goal_observation(*scope, Ok(delta));
+            result["run_id"] = serde_json::json!(binding.run_id);
+            result["action_ids"] = serde_json::json!(binding.action_ids);
+            result["before_at_ms"] = serde_json::json!(delta.before_at_ms);
+            result["after_at_ms"] = serde_json::json!(delta.after_at_ms);
+            runs.push(result);
+            continue;
+        }
         let empty = |at_ms: Option<u64>| MetricSnapshot {
             timestamp: at_ms.map_or(f64::NAN, |t| t as f64 / 1000.0),
             available_memory_bytes: None,
@@ -40803,15 +40965,21 @@ fn historical_goal_attainment(
 
 fn print_goal_attainment(attainment: Option<&serde_json::Value>) {
     if let Some(report) = attainment {
-        let verdict = match report["met"].as_bool() {
-            Some(true) => "met",
-            Some(false) => "unmet",
-            None => "unmeasured",
-        };
+        let verdict = goal_outcome_text(report);
         if let Some(goal) = report["goal"].as_str() {
             println!("Goal {verdict}: {goal}");
         }
     }
+}
+
+fn goal_outcome_text(report: &serde_json::Value) -> &str {
+    report["observed_effect"]
+        .as_str()
+        .unwrap_or_else(|| match report["met"].as_bool() {
+            Some(true) => "met",
+            Some(false) => "unmet",
+            None => "unmeasured",
+        })
 }
 
 fn saved_goal_ports(document: &serde_json::Value) -> BTreeSet<u16> {
@@ -44319,6 +44487,7 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
         &saved_document,
         attainment_snapshots,
         &requested_port_results,
+        resource_observation.as_ref().and_then(|run| run.resource_delta.as_ref()),
     );
     let goal_progress_payload = serde_json::json!({
         "goal_attainment": attainment,
@@ -44951,7 +45120,12 @@ fn output_apply_nothing(
         "resume_validated_at": resume_validated_at,
         "resume_evidence_scope": "historical_execution_completion_not_current_postcondition",
     });
-    let attainment = saved_goal_attainment(document, Err("No executed attempt in this apply"), &[]);
+    let attainment = saved_goal_attainment(
+        document,
+        Err("No executed attempt in this apply"),
+        &[],
+        None,
+    );
     if !requested_ports.is_empty() || attainment.is_some() {
         let bindings = RequestedPortBindings::default();
         result["goal_progress"] = serde_json::json!({
@@ -45438,11 +45612,7 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
                 println!("Historical goal unmeasured: {reason}");
             }
             for run in history["runs"].as_array().into_iter().flatten() {
-                let verdict = match run["met"].as_bool() {
-                    Some(true) => "met",
-                    Some(false) => "unmet",
-                    None => "unmeasured",
-                };
+                let verdict = goal_outcome_text(run);
                 println!(
                     "Goal {verdict} in apply run {}: {}",
                     run["run_id"].as_str().unwrap_or_default(),

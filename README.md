@@ -1906,6 +1906,9 @@ After a quantitative goal run, `agent apply` reports `goal_progress.goal_attainm
 
 `agent verify` replays the original request against each validated apply window and lists the results in `goal_attainment.runs`, alongside the corresponding run and action IDs. The saved host windows retain available memory and interval CPU. Branches requiring a port-binding, process, descriptor or filesystem census stay unmeasured during replay. A resumed session can have several windows, each with its own verdict.
 
+For `cpu-pressure`, `mem-pressure`, and `io-pressure`, apply and historical verify report the before and after host PSI **some avg10** percentages for the requested resource. `observed_effect` is improved, unchanged, worsened, or unknown. `relieve` reports each resource and marks opposing changes as mixed. Missing readings leave the combined direction unknown unless opposing changes are already established. These qualitative requests have no numerical pass threshold, so `met` stays null. The measurements describe the whole host during the recorded execution window.
+
+
 `agent apply` retains the saved per-action forecast and measures available space before and after execution on the same saved filesystem identity. The `goal_progress.metrics.disk` report uses bytes and preserves negative changes. Missing or changed mounts, namespaces, boot identities, total capacity, or execution evidence leave the comparison unavailable. Shared extents, snapshots, kernel-held references such as queued socket transfers or registered io_uring files, delayed accounting, and concurrent writers can make observed recovery differ from the allocation forecast; a filesystem-wide change is not proof of an action's causal effect. Dry runs do not report measured goal completion.
 
 ---
