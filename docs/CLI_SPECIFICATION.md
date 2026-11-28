@@ -541,6 +541,8 @@ Notes:
 | `pressure_regime_changed` | An active regime's observed severity changes (`warn` or `crit`) |
 | `pressure_regime_recovered` | An active regime is absent in two consecutive samples with its required evidence available |
 | `pressure_regime_observed` | A single `--once` observation, or a measured kernel OOM-counter increment |
+| `memory_limit_diagnostics` | Observed finite cgroup limits enter or leave warning bands, or required evidence becomes unavailable |
+| `memory_limit_forecast` | A cgroup memory growth forecast raises or escalates a risk, confirms recovery, changes limits, or loses/restores evidence |
 
 Candidate observation failures carry `stage`, `reason`, and the observed
 `source_identity`; their current `recommended_action` and `action_target` are
@@ -576,6 +578,27 @@ Each pressure event also carries up to three observed workload summaries in
 are investigation context, not proof that a workload caused the pressure or
 authorization for a group action. Existing process, goal and baseline events and
 notification hooks continue to operate alongside pressure events.
+
+Memory forecast events include `memory_limit_forecast`, a bounded report for
+independently observed `memory.high`, `memory.max`, and `memory.swap.max` controls
+on workloads and their visible ancestors. Repeated samples are bound to the
+physical cgroup and namespace identities; shared ancestors are counted once.
+A ten-minute local-linear forecast requires at least five fresh observations
+spanning two minutes, positive growth exceeding two model standard deviations,
+and a lower forecast bound crossing the limit. It can warn before the existing
+90% usage diagnostic. Actual limit crossings are reported even before a trend
+has warmed up. `memory.high` represents reclaim/throttling, not a hard OOM limit.
+
+The report exposes the growth rate, estimated seconds to the limit, nominal
+forecast interval, sample count, observation span, active risks and transitions.
+Intervals are explicitly uncalibrated and do not predict an oomd decision.
+Unavailable, stale or conflicting evidence invalidates the forecast and retains
+the episode; three fresh quiet observations are required to confirm recovery
+after the trend is ready. Changed limits restart incompatible history. Repeated
+unchanged episodes do not emit new notifications; pressure events also include
+the current report. `--once` cannot establish a growth trend. These events carry
+`automatic_action_authorized: false` and use the same notification hooks without
+changing any candidate's posterior, eligibility or action permission.
 
 ---
 
