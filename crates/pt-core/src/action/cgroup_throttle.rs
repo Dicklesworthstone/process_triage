@@ -1474,45 +1474,62 @@ mod tests {
             }
         }
 
+        /// The runner revalidates three times before its controller write
+        /// (initial, after the concurrent-change read, and immediately before
+        /// writing; 9a2649f added the last). Replacing the path during the
+        /// second call must be caught by the final pre-write guard, so nothing
+        /// is written anywhere. Replacing it during the third, after that
+        /// guard's check, must not redirect the write: it lands in the pinned
+        /// original directory, and the following guard reports the change.
         #[test]
         fn throttle_write_stays_on_the_pinned_controller_during_path_replacement() {
-            for is_v2 in [true, false] {
-                let directory = tempfile::tempdir().unwrap();
-                let unlimited = if is_v2 { "max" } else { "-1" };
-                let scope = throttle_scope_fixture(directory.path(), is_v2, unlimited, "100000");
-                let controller = scope.controller();
-                let previous = controller.directory.with_extension("previous");
-                let observations = std::cell::Cell::new(0);
-                let runner = CpuThrottleActionRunner::with_defaults();
-                let result =
-                    runner.apply_throttle_at(&controller.pinned_directory(), is_v2, || {
-                        scope.check_directories()?;
-                        observations.set(observations.get() + 1);
-                        if observations.get() == 2 {
-                            // Replacement after the final pre-write guard must not
-                            // redirect the ensuing write into the new directory.
-                            fs::rename(&controller.directory, &previous).unwrap();
-                            fs::create_dir(&controller.directory).unwrap();
-                            write_controller_files(
-                                &controller.directory,
-                                is_v2,
-                                unlimited,
-                                "100000",
-                            );
-                        }
-                        Ok(())
-                    });
-                assert!(matches!(
-                    result,
-                    Err(ActionError::Failed(reason)) if reason.contains("directory changed")
-                ));
-                assert_eq!(read_cpu_limit(&previous, is_v2).unwrap().quota_us, 25_000);
-                assert_eq!(
-                    read_cpu_limit(&controller.directory, is_v2)
-                        .unwrap()
-                        .quota_us,
-                    -1
-                );
+            for (replace_during, pinned_quota) in [(2, -1), (3, 25_000)] {
+                for is_v2 in [true, false] {
+                    let directory = tempfile::tempdir().unwrap();
+                    let unlimited = if is_v2 { "max" } else { "-1" };
+                    let scope =
+                        throttle_scope_fixture(directory.path(), is_v2, unlimited, "100000");
+                    let controller = scope.controller();
+                    let previous = controller.directory.with_extension("previous");
+                    let observations = std::cell::Cell::new(0);
+                    let runner = CpuThrottleActionRunner::with_defaults();
+                    let result =
+                        runner.apply_throttle_at(&controller.pinned_directory(), is_v2, || {
+                            scope.check_directories()?;
+                            observations.set(observations.get() + 1);
+                            if observations.get() == replace_during {
+                                fs::rename(&controller.directory, &previous).unwrap();
+                                fs::create_dir(&controller.directory).unwrap();
+                                write_controller_files(
+                                    &controller.directory,
+                                    is_v2,
+                                    unlimited,
+                                    "100000",
+                                );
+                            }
+                            Ok(())
+                        });
+                    let case = format!("replace during call {replace_during}, v2={is_v2}");
+                    assert!(
+                        matches!(
+                            &result,
+                            Err(ActionError::Failed(reason)) if reason.contains("directory changed")
+                        ),
+                        "{case}: {result:?}"
+                    );
+                    assert_eq!(
+                        read_cpu_limit(&previous, is_v2).unwrap().quota_us,
+                        pinned_quota,
+                        "{case}"
+                    );
+                    assert_eq!(
+                        read_cpu_limit(&controller.directory, is_v2)
+                            .unwrap()
+                            .quota_us,
+                        -1,
+                        "{case}: the replacement directory is never written"
+                    );
+                }
             }
         }
 
