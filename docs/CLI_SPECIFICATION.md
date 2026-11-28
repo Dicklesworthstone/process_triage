@@ -527,7 +527,13 @@ Notes:
 
 | Event | Description |
 |-------|-------------|
-| `candidate_detected` | New process crosses threshold |
+| `candidate_detected` | A newly observed process incarnation crosses the candidate threshold |
+| `recommendation_changed` | The same candidate's final action, target, or probability basis changes |
+| `candidate_cleared` | Fresh observations remove a candidate, establish a different incarnation, or no longer observe it in a complete scan; this does not prove process exit |
+| `candidate_observation_unavailable` | A candidate decision or required census evidence is unavailable; previous advice is withdrawn |
+| `candidate_observation_resumed` | Fresh evidence restores observation of the same process incarnation, with its current recommendation |
+| `watch_observation_unavailable` | The process census or learned-decision refresh is incomplete |
+| `watch_observation_resumed` | The affected watch observation source becomes available again |
 | `severity_escalated` | Existing candidate worsens |
 | `goal_violated` | Resource target exceeded |
 | `baseline_anomaly` | Significant deviation from baseline |
@@ -535,6 +541,18 @@ Notes:
 | `pressure_regime_changed` | An active regime's observed severity changes (`warn` or `crit`) |
 | `pressure_regime_recovered` | An active regime is absent in two consecutive samples with its required evidence available |
 | `pressure_regime_observed` | A single `--once` observation, or a measured kernel OOM-counter increment |
+
+Candidate observation failures carry `stage`, `reason`, and the observed
+`source_identity`; their current `recommended_action` and `action_target` are
+null. Repeated identical failures remain quiet. A partial census cannot clear
+missing or filtered candidates, and unreadable learned decisions suspend candidate
+evaluation instead of reusing stale verdicts. Recovery requires fresh evidence of
+the same incarnation; PID reuse retires the earlier identity before reporting its
+replacement. A successful negative evaluation can then emit `candidate_cleared`
+with `observation_resumed: true`. Notification hooks receive the same events and
+withdrawn advice as the JSONL stream. `--once` returns exit 3 when the census,
+decision refresh, or candidate evaluation is incomplete; a fatal scan failure
+emits unavailable events before its nonzero exit.
 
 Pressure events include `regime`, `severity`, `prior_severity`, `confirmation`,
 `explanation`, and `evidence`. The evidence contains the sample timestamp, pressure

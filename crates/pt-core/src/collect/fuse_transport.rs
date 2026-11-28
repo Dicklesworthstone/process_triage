@@ -137,14 +137,9 @@ impl TargetSockets {
         let directory = open_directory(path).ok()?;
         let identity = proc_identity(&directory, path, pid)?;
         let pinned = directory_path(&directory, "");
-        let tables = task_descriptor_snapshot(
-            &pinned,
-            pid,
-            deadline,
-            MAX_TASKS,
-            MAX_DESCRIPTOR_ENTRIES,
-        )
-        .ok()?;
+        let tables =
+            task_descriptor_snapshot(&pinned, pid, deadline, MAX_TASKS, MAX_DESCRIPTOR_ENTRIES)
+                .ok()?;
         let mut sockets = BTreeMap::<u64, Vec<SocketDescriptor>>::new();
         for (tid, descriptors) in tables {
             if Instant::now() >= deadline {
@@ -213,17 +208,14 @@ impl TargetSockets {
                 {
                     return false;
                 }
-                let observed = std::fs::read_link(directory_path(
-                    &task,
-                    &format!("fd/{}", descriptor.fd),
-                ))
-                .ok()
-                .and_then(|link| socket_link_inode(&link));
+                let observed =
+                    std::fs::read_link(directory_path(&task, &format!("fd/{}", descriptor.fd)))
+                        .ok()
+                        .and_then(|link| socket_link_inode(&link));
                 observed == Some(inode)
                     && proc_identity(&task, &task_path, descriptor.tid)
                         == Some(descriptor.task_identity)
-                    && proc_identity(&self.directory, &self.path, self.pid)
-                        == Some(self.identity)
+                    && proc_identity(&self.directory, &self.path, self.pid) == Some(self.identity)
             })
     }
 }
@@ -350,10 +342,11 @@ impl FusePeerLookup {
                     if Instant::now() >= deadline {
                         break;
                     }
-                    if let Some(description) =
-                        confirm_peer(&target, peer, &server_mounts, deadline)
+                    if let Some(description) = confirm_peer(&target, peer, &server_mounts, deadline)
                     {
-                        return Some(format!("builtin.fuse_transport: {description}; inspect the mount and transport before taking action"));
+                        return Some(format!(
+                            "builtin.fuse_transport: {description}; inspect the mount and transport before taking action"
+                        ));
                     }
                 }
             }
@@ -403,11 +396,16 @@ fn unresolved_ssh_refusal(pid: u32, comm: &str) -> Option<String> {
     }
     let path = format!("/proc/{pid}/cmdline");
     match read_bounded(Path::new(&path), 128 * 1024)
-        .ok().and_then(|cmdline| is_sftp_subsystem(&cmdline))
+        .ok()
+        .and_then(|cmdline| is_sftp_subsystem(&cmdline))
     {
         Some(false) => None,
-        None => Some(format!("{RULE}: SSH subsystem arguments unavailable; cannot exclude a live filesystem transport")),
-        Some(true) => Some(format!("{RULE}: mount ownership is unresolved; an orphaned SSH SFTP subsystem can still carry live filesystem traffic; inspect the mount and transport before taking action")),
+        None => Some(format!(
+            "{RULE}: SSH subsystem arguments unavailable; cannot exclude a live filesystem transport"
+        )),
+        Some(true) => Some(format!(
+            "{RULE}: mount ownership is unresolved; an orphaned SSH SFTP subsystem can still carry live filesystem traffic; inspect the mount and transport before taking action"
+        )),
     }
 }
 
@@ -538,12 +536,10 @@ mod tests {
         symlink("socket:[900]", worker.join("fd/8")).unwrap();
         assert!(TargetSockets::collect(&process, 42, Instant::now()).is_none());
         std::fs::rename(worker.join("fd"), worker.join("retained-fd")).unwrap();
-        assert!(TargetSockets::collect(
-            &process,
-            42,
-            Instant::now() + Duration::from_secs(5),
-        )
-        .is_none());
+        assert!(
+            TargetSockets::collect(&process, 42, Instant::now() + Duration::from_secs(5),)
+                .is_none()
+        );
 
         let missing_pid = u32::MAX;
         let refusal = FusePeerLookup::default()
@@ -611,13 +607,17 @@ mod tests {
         };
         let mount = |server| (server == owner_pid).then(|| vec!["/owned".to_string()]);
         let lookup = FusePeerLookup::default();
-        assert!(lookup
-            .refusal_with(pid, "custom-helper", read, mount)
-            .unwrap()
-            .contains("builtin.fuse_transport"));
-        assert!(lookup
-            .refusal_with(pid, "custom-helper", read, |_| None)
-            .is_none());
+        assert!(
+            lookup
+                .refusal_with(pid, "custom-helper", read, mount)
+                .unwrap()
+                .contains("builtin.fuse_transport")
+        );
+        assert!(
+            lookup
+                .refusal_with(pid, "custom-helper", read, |_| None)
+                .is_none()
+        );
 
         let target = TargetSockets::collect(
             Path::new(&format!("/proc/{pid}")),
@@ -631,10 +631,12 @@ mod tests {
         output.read_line(&mut line).unwrap();
         assert_eq!(line.trim(), "one_closed");
         assert!(target.contains(remote, Instant::now() + Duration::from_secs(5)));
-        assert!(lookup
-            .refusal_with(pid, "custom-helper", read, mount)
-            .unwrap()
-            .contains("/owned"));
+        assert!(
+            lookup
+                .refusal_with(pid, "custom-helper", read, mount)
+                .unwrap()
+                .contains("/owned")
+        );
         assert_eq!(calls.get(), 1, "one peer query per planning pass");
 
         // Lose the final endpoint while server attribution is being collected.
@@ -679,14 +681,16 @@ mod tests {
             .read_line(&mut line)
             .unwrap();
         assert_eq!(line.trim(), "ready");
-        assert!(FusePeerLookup::default()
-            .refusal_with(
-                child.0.id(),
-                "custom-helper",
-                || panic!("a pipe-only process has no Unix socket peers"),
-                |_| None,
-            )
-            .is_none());
+        assert!(
+            FusePeerLookup::default()
+                .refusal_with(
+                    child.0.id(),
+                    "custom-helper",
+                    || panic!("a pipe-only process has no Unix socket peers"),
+                    |_| None,
+                )
+                .is_none()
+        );
         drop(child.0.stdin.take());
         child.0.wait().unwrap();
     }
@@ -787,10 +791,12 @@ mod tests {
         let mount = |server| (server == owner_pid).then(|| vec!["/owned".to_owned()]);
         let lookup = FusePeerLookup::default();
         for name in ["custom-helper", "ssh"] {
-            assert!(lookup
-                .refusal_with(pid, name, read, mount)
-                .unwrap()
-                .contains("/owned"));
+            assert!(
+                lookup
+                    .refusal_with(pid, name, read, mount)
+                    .unwrap()
+                    .contains("/owned")
+            );
             assert!(
                 lookup.refusal_with(pid, name, read, |_| None).is_none(),
                 "an unrelated ordinary peer does not establish mount protection"
@@ -804,21 +810,25 @@ mod tests {
         // SAFETY: both FDs refer to socket endpoints owned by this test.
         assert_eq!(unsafe { libc::dup2(unrelated.as_raw_fd(), fd) }, fd);
         assert!(lookup.refusal_with(pid, "ssh", read, mount).is_none());
-        assert!(lookup
-            .refusal_with(pid, "other-helper", read, mount)
-            .is_none());
+        assert!(
+            lookup
+                .refusal_with(pid, "other-helper", read, mount)
+                .is_none()
+        );
         assert_eq!(calls.get(), 1);
         let fresh = FusePeerLookup::default();
-        assert!(fresh
-            .refusal_with(pid, "other-helper", || None, mount)
-            .is_none());
+        assert!(
+            fresh
+                .refusal_with(pid, "other-helper", || None, mount)
+                .is_none()
+        );
         drop(keep_peer);
         child.wait().unwrap();
     }
 
     #[test]
     fn live_subsystem_with_socketpair_is_refused_without_mount_or_owner_visibility() {
-        use crate::action::prechecks::{fuse_target_precheck, PreCheckResult};
+        use crate::action::prechecks::{PreCheckResult, fuse_target_precheck};
         use crate::decision::Action;
         use std::io::{BufRead, BufReader, Write};
         use std::os::fd::{AsRawFd, OwnedFd};
@@ -858,18 +868,25 @@ mod tests {
             Instant::now() + Duration::from_secs(5),
         )
         .unwrap();
-        let description =
-            confirm_peer(&target, &owner, mount, Instant::now() + Duration::from_secs(5)).unwrap();
-        assert!(description.contains("/stand-in"));
-        assert!(description.contains(&format!("PID {}", owner.pid)));
-        owner.server_inode = owner.target_inode;
-        assert!(confirm_peer(
+        let description = confirm_peer(
             &target,
             &owner,
             mount,
             Instant::now() + Duration::from_secs(5),
         )
-        .is_none());
+        .unwrap();
+        assert!(description.contains("/stand-in"));
+        assert!(description.contains(&format!("PID {}", owner.pid)));
+        owner.server_inode = owner.target_inode;
+        assert!(
+            confirm_peer(
+                &target,
+                &owner,
+                mount,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .is_none()
+        );
         let fallback = FusePeerLookup::default()
             .refusal_with(pid, &comm, || None, mount)
             .unwrap();

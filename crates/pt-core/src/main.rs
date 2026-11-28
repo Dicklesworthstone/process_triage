@@ -49178,6 +49178,231 @@ fn watch_candidate_events(
     events
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct WatchCandidateUnavailable {
+    identity: ProcessIdentity,
+    command: String,
+    stage: &'static str,
+    reason: String,
+}
+
+impl WatchCandidateUnavailable {
+    fn decision(
+        process: &ProcessRecord,
+        stage: &'static str,
+        error: impl std::fmt::Display,
+    ) -> Self {
+        Self {
+            identity: process_identity_from_record(process),
+            command: process.cmd.clone(),
+            stage,
+            reason: error.to_string(),
+        }
+    }
+
+    fn missing(identity: &ProcessIdentity, command: &str) -> Self {
+        Self {
+            identity: identity.clone(),
+            command: command.into(),
+            stage: "scan",
+            reason: "an incomplete process census cannot establish whether this process is still a candidate".into(),
+        }
+    }
+}
+
+/// Keep the last observation through collection/decision gaps, but explicitly
+/// withdraw its advice. Only a fresh successful evaluation can republish it.
+#[derive(Default)]
+struct WatchCandidateTracker {
+    previous: HashMap<u32, WatchCandidate>,
+    unavailable: HashMap<u32, WatchCandidateUnavailable>,
+    census_complete: Option<bool>,
+    decision_refresh_error: Option<String>,
+}
+
+impl WatchCandidateTracker {
+    fn update(
+        &mut self,
+        current: HashMap<u32, WatchCandidate>,
+        observed: &HashMap<u32, ProcessIdentity>,
+        mut unavailable: HashMap<u32, WatchCandidateUnavailable>,
+        scan_warnings: &[String],
+        decision_refresh_error: Option<&str>,
+        timestamp: &str,
+    ) -> Vec<serde_json::Value> {
+        let complete = scan_warnings.is_empty();
+        let mut events = Vec::new();
+        if !complete && self.census_complete != Some(false) {
+            events.push(serde_json::json!({
+                "event": "watch_observation_unavailable",
+                "timestamp": timestamp,
+                "stage": "scan",
+                "complete": false,
+                "warnings": scan_warnings,
+                "recommended_action": null,
+                "action_target": null,
+            }));
+        } else if complete && self.census_complete == Some(false) {
+            events.push(serde_json::json!({
+                "event": "watch_observation_resumed",
+                "timestamp": timestamp,
+                "stage": "scan",
+                "complete": true,
+                "recommended_action": null,
+                "action_target": null,
+            }));
+        }
+        self.census_complete = Some(complete);
+        if decision_refresh_error != self.decision_refresh_error.as_deref() {
+            events.push(serde_json::json!({
+                "event": if decision_refresh_error.is_some() {
+                    "watch_observation_unavailable"
+                } else {
+                    "watch_observation_resumed"
+                },
+                "timestamp": timestamp,
+                "stage": "decision_memory",
+                "reason": decision_refresh_error,
+                "recommended_action": null,
+                "action_target": null,
+            }));
+        }
+        self.decision_refresh_error = decision_refresh_error.map(str::to_owned);
+
+        if !complete {
+            // A partial scan can change the protection filter before inference
+            // (for example, a supervised service loses its restart binding).
+            // Neither absence nor filtering then establishes candidate recovery.
+            for (&pid, prior) in &self.previous {
+                if !current.contains_key(&pid)
+                    && observed
+                        .get(&pid)
+                        .is_none_or(|identity| identity == &prior.identity)
+                {
+                    unavailable.entry(pid).or_insert_with(|| {
+                        WatchCandidateUnavailable::missing(&prior.identity, &prior.command)
+                    });
+                }
+            }
+            for (&pid, prior) in &self.unavailable {
+                if !current.contains_key(&pid)
+                    && observed
+                        .get(&pid)
+                        .is_none_or(|identity| identity == &prior.identity)
+                {
+                    unavailable.entry(pid).or_insert_with(|| {
+                        WatchCandidateUnavailable::missing(&prior.identity, &prior.command)
+                    });
+                }
+            }
+        }
+
+        let resumed: HashSet<_> = self
+            .unavailable
+            .iter()
+            .filter_map(|(&pid, prior)| {
+                (!unavailable.contains_key(&pid) && observed.get(&pid) == Some(&prior.identity))
+                    .then_some(pid)
+            })
+            .collect();
+        let (pending, known): (HashMap<_, _>, HashMap<_, _>) = std::mem::take(&mut self.previous)
+            .into_iter()
+            .partition(|(pid, prior)| {
+                unavailable
+                    .get(pid)
+                    .is_some_and(|failure| failure.identity == prior.identity)
+            });
+
+        let mut prior_unavailable_pids: Vec<_> = self.unavailable.keys().copied().collect();
+        prior_unavailable_pids.sort_unstable();
+        for pid in prior_unavailable_pids {
+            let prior = &self.unavailable[&pid];
+            if known.contains_key(&pid) || pending.contains_key(&pid) {
+                continue;
+            }
+            let reason = match observed.get(&pid) {
+                Some(identity) if identity != &prior.identity => "identity_changed",
+                None if complete => "not_observed",
+                _ => continue,
+            };
+            events.push(serde_json::json!({
+                "event": "candidate_cleared",
+                "timestamp": timestamp,
+                "pid": pid,
+                "source_identity": prior.identity,
+                "classification": "cleared",
+                "prior_classification": "unknown",
+                "recommended_action": null,
+                "action_target": null,
+                "reason": reason,
+            }));
+        }
+
+        // Positively observed new incarnations still retire the old identities.
+        // Suppress ordinary changes on recovery: the resumed event carries the
+        // entire fresh recommendation, including a changed action or severity.
+        for mut event in watch_candidate_events(&known, &current, observed, timestamp) {
+            let pid = event["pid"]
+                .as_u64()
+                .and_then(|pid| u32::try_from(pid).ok());
+            if pid.is_some_and(|pid| resumed.contains(&pid) && current.contains_key(&pid)) {
+                continue;
+            }
+            if pid.is_some_and(|pid| resumed.contains(&pid)) {
+                event["observation_resumed"] = serde_json::json!(true);
+            }
+            events.push(event);
+        }
+
+        let mut unavailable_pids: Vec<_> = unavailable.keys().copied().collect();
+        unavailable_pids.sort_unstable();
+        for pid in unavailable_pids {
+            let failure = &unavailable[&pid];
+            if self.unavailable.get(&pid) == Some(failure) {
+                continue;
+            }
+            let prior = pending.get(&pid);
+            events.push(serde_json::json!({
+                "event": "candidate_observation_unavailable",
+                "timestamp": timestamp,
+                "pid": pid,
+                "source_identity": failure.identity,
+                "command": failure.command,
+                "classification": "unknown",
+                "stage": failure.stage,
+                "reason": failure.reason,
+                "recommended_action": null,
+                "action_target": null,
+                "prior_recommended_action": prior.map(|prior| &prior.recommendation["recommended_action"]),
+                "prior_classification": prior.map(|prior| &prior.classification),
+            }));
+        }
+        let mut resumed_pids: Vec<_> = resumed.into_iter().collect();
+        resumed_pids.sort_unstable();
+        for pid in resumed_pids {
+            if let Some(candidate) = current.get(&pid) {
+                events.push(candidate.event("candidate_observation_resumed", timestamp));
+            } else if !known.contains_key(&pid) {
+                let prior = &self.unavailable[&pid];
+                events.push(serde_json::json!({
+                    "event": "candidate_observation_resumed",
+                    "timestamp": timestamp,
+                    "pid": pid,
+                    "source_identity": prior.identity,
+                    "classification": "not_candidate",
+                    "recommended_action": null,
+                    "action_target": null,
+                }));
+            }
+        }
+
+        self.previous = current;
+        self.previous.extend(pending);
+        self.unavailable = unavailable;
+        events
+    }
+}
+
 fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
     use std::io::Write;
     use std::thread::sleep;
@@ -49227,7 +49452,7 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
     let mut workload_watch = WatchWorkloadState::default();
     let mut memory_limit_watch = WatchMemoryLimitState::default();
     let mut agent_activity_watch = WatchAgentActivityState::default();
-    let mut previous: HashMap<u32, WatchCandidate> = HashMap::new();
+    let mut candidates = WatchCandidateTracker::default();
     let interval = Duration::from_secs(args.interval.max(1));
     let notify_cmd = args.notify_cmd.as_deref();
     let notify_exec = args.notify_exec.as_deref();
@@ -49242,6 +49467,41 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
             Ok(scan) => scan,
             Err(err) => {
                 eprintln!("agent watch: scan failed: {}", err);
+                let warnings = vec![err.to_string()];
+                let runner = pt_core::collect::tool_runner::notification_runner();
+                let timestamp = chrono::Utc::now().to_rfc3339();
+                // A failed scan has not reread learned decisions. Preserve
+                // that source's availability instead of claiming its recovery.
+                let refresh_error = candidates.decision_refresh_error.clone();
+                let mut events = candidates.update(
+                    HashMap::new(),
+                    &HashMap::new(),
+                    HashMap::new(),
+                    &warnings,
+                    refresh_error.as_deref(),
+                    &timestamp,
+                );
+                let stopped = serde_json::json!({
+                    "event": "watch_observation_unavailable",
+                    "timestamp": timestamp,
+                    "stage": "scan",
+                    "terminal": true,
+                    "complete": false,
+                    "warnings": warnings,
+                    "recommended_action": null,
+                    "action_target": null,
+                });
+                if let Some(event) = events.iter_mut().find(|event| {
+                    event["event"] == "watch_observation_unavailable" && event["stage"] == "scan"
+                }) {
+                    *event = stopped;
+                } else {
+                    events.insert(0, stopped);
+                }
+                for event in events {
+                    emit_watch_event(&event, &runner, notify_exec, notify_cmd, notify_args);
+                }
+                let _ = std::io::stdout().flush();
                 return ExitCode::InternalError;
             }
         };
@@ -49270,10 +49530,16 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
         };
         let mut current: HashMap<u32, WatchCandidate> = HashMap::new();
 
-        // Verdicts recorded since the last pass count on this one.
-        if let Ok(decisions) = pt_core::decision::decision_store::DecisionStore::load(&config_dir) {
-            scorer.decisions = decisions;
-        }
+        // Never advertise advice from stale learned verdicts when their refresh
+        // failed. Independent host-pressure observations remain usable.
+        let decision_refresh_error =
+            match pt_core::decision::decision_store::DecisionStore::load(&config_dir) {
+                Ok(decisions) => {
+                    scorer.decisions = decisions;
+                    None
+                }
+                Err(error) => Some(error.to_string()),
+            };
         let min_age = args
             .min_age
             .unwrap_or(policy.guardrails.min_process_age_seconds);
@@ -49385,11 +49651,19 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
         let mut evaluated = Vec::new();
         let mut recommendations = Vec::new();
         let mut action_inputs = HashMap::new();
+        let mut unavailable = HashMap::new();
         // A watch iteration is a new scan; do not retain negative IPC evidence
         // across refreshes.
         let mut supervision = pt_core::supervision::SupervisionDetector::for_scan();
         for proc in eligible {
-            let Some(mut eval) = evaluate_watch_candidate(
+            if let Some(error) = &decision_refresh_error {
+                unavailable.insert(
+                    proc.pid.0,
+                    WatchCandidateUnavailable::decision(proc, "decision_memory", error),
+                );
+                continue;
+            }
+            let mut eval = match evaluate_watch_candidate(
                 proc,
                 &scorer,
                 &decision_policy,
@@ -49401,8 +49675,12 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
                 global.robot,
                 &mut supervision,
                 &pressure,
-            ) else {
-                continue;
+            ) {
+                Ok(eval) => eval,
+                Err(failure) => {
+                    unavailable.insert(proc.pid.0, failure);
+                    continue;
+                }
             };
             if eval.confidence < threshold.min_prob {
                 continue;
@@ -49447,7 +49725,17 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
             .map(|process| (process.pid.0, process_identity_from_record(process)))
             .collect();
         let timestamp = chrono::Utc::now().to_rfc3339();
-        for event in watch_candidate_events(&previous, &current, &observed, &timestamp) {
+        let complete = unavailable.is_empty()
+            && scan_result.metadata.warnings.is_empty()
+            && decision_refresh_error.is_none();
+        for event in candidates.update(
+            current,
+            &observed,
+            unavailable,
+            &scan_result.metadata.warnings,
+            decision_refresh_error.as_deref(),
+            &timestamp,
+        ) {
             emit_watch_event(
                 &event,
                 &notification_runner,
@@ -49457,17 +49745,17 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
             );
         }
 
-        previous = current;
-
         let _ = std::io::stdout().flush();
 
         if args.once {
-            break;
+            return if complete {
+                ExitCode::Clean
+            } else {
+                ExitCode::PartialFail
+            };
         }
         sleep(interval);
     }
-
-    ExitCode::Clean
 }
 
 struct WatchEval {
@@ -49486,8 +49774,12 @@ fn evaluate_watch_candidate(
     robot: bool,
     supervision: &mut pt_core::supervision::SupervisionDetector,
     pressure: &PlanningPressure,
-) -> Option<WatchEval> {
-    let score = scorer.score(proc, scorer.snapshot_evidence(proc))?;
+) -> Result<WatchEval, WatchCandidateUnavailable> {
+    let score = scorer
+        .score(proc, scorer.snapshot_evidence(proc))
+        .ok_or_else(|| {
+            WatchCandidateUnavailable::decision(proc, "scoring", "Process scoring unavailable")
+        })?;
     let (feasibility, memory_cap) = candidate_action_capabilities(proc, &score);
     let inputs = prepare_pressure_decision(
         &score.posterior.posterior,
@@ -49495,7 +49787,7 @@ fn evaluate_watch_candidate(
         &feasibility,
         &pressure.for_process(proc, score.activity.as_ref()),
     )
-    .ok()?;
+    .map_err(|error| WatchCandidateUnavailable::decision(proc, "pressure_decision", error))?;
     let decision_outcome = inputs.decision;
     let parent = protection
         .population
@@ -49551,7 +49843,7 @@ fn evaluate_watch_candidate(
     };
 
     let wait = PlanningWaitState::from_activity(proc, score.activity.as_ref());
-    Some(WatchEval {
+    Ok(WatchEval {
         confidence,
         decision_candidate: DecisionCandidate {
             identity: process_identity_from_record(proc),
@@ -51618,6 +51910,310 @@ mod watch_tests {
             }),
         )
         .expect("non-keep candidate")
+    }
+
+    fn watch_failure(source: ProcessIdentity, stage: &'static str) -> WatchCandidateUnavailable {
+        WatchCandidateUnavailable {
+            identity: source,
+            command: "owned workload".into(),
+            stage,
+            reason: "required observation unavailable".into(),
+        }
+    }
+
+    #[test]
+    fn watch_failed_decision_withdraws_advice_until_a_fresh_observation() {
+        for stage in ["scoring", "pressure_decision", "decision_memory"] {
+            let source = identity(10, 100);
+            let observed = HashMap::from([(10, source.clone())]);
+            let mut tracker = WatchCandidateTracker::default();
+            let initial = tracker.update(
+                HashMap::from([(
+                    10,
+                    candidate(source.clone(), "kill", Some(source.clone()), 0.9),
+                )]),
+                &observed,
+                HashMap::new(),
+                &[],
+                None,
+                "initial",
+            );
+            assert_eq!(initial[0]["event"], "candidate_detected");
+
+            let failures = HashMap::from([(10, watch_failure(source.clone(), stage))]);
+            let events = tracker.update(
+                HashMap::new(),
+                &observed,
+                failures.clone(),
+                &[],
+                None,
+                "failed",
+            );
+            assert_eq!(events.len(), 1, "{stage}: {events:?}");
+            assert_eq!(events[0]["event"], "candidate_observation_unavailable");
+            assert_eq!(events[0]["stage"], stage);
+            assert_eq!(events[0]["source_identity"], serde_json::json!(source));
+            assert_eq!(events[0]["prior_recommended_action"], "kill");
+            assert!(events[0]["recommended_action"].is_null());
+            assert!(events[0]["action_target"].is_null());
+            let hook = watch_notification_command(&events[0], None, Some("/bin/true"), &[])
+                .expect("direct notification");
+            let delivered: serde_json::Value =
+                serde_json::from_str(&hook.env["PT_WATCH_EVENT_JSON"]).unwrap();
+            assert_eq!(delivered, events[0]);
+            assert!(tracker
+                .update(
+                    HashMap::new(),
+                    &observed,
+                    failures,
+                    &[],
+                    None,
+                    "still-unavailable",
+                )
+                .is_empty());
+
+            let resumed = tracker.update(
+                HashMap::from([(
+                    10,
+                    candidate(source.clone(), "kill", Some(source.clone()), 0.9),
+                )]),
+                &observed,
+                HashMap::new(),
+                &[],
+                None,
+                "resumed",
+            );
+            assert_eq!(resumed.len(), 1);
+            assert_eq!(resumed[0]["event"], "candidate_observation_resumed");
+            assert_eq!(resumed[0]["recommended_action"], "kill");
+            assert_eq!(resumed[0]["action_target"], serde_json::json!(source));
+            assert!(tracker
+                .update(
+                    HashMap::from([(
+                        10,
+                        candidate(source.clone(), "kill", Some(source.clone()), 0.9),
+                    )]),
+                    &observed,
+                    HashMap::new(),
+                    &[],
+                    None,
+                    "stable",
+                )
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn watch_partial_census_never_clears_missing_or_filtered_candidates() {
+        for observed_during_gap in [false, true] {
+            let source = identity(10, 100);
+            let observed = HashMap::from([(10, source.clone())]);
+            let mut tracker = WatchCandidateTracker::default();
+            tracker.update(
+                HashMap::from([(10, candidate(source.clone(), "review", None, 0.9))]),
+                &observed,
+                HashMap::new(),
+                &[],
+                None,
+                "initial",
+            );
+            let partial = if observed_during_gap {
+                observed.clone()
+            } else {
+                HashMap::new()
+            };
+            let warnings = vec!["an unreadable process row".into()];
+            let events = tracker.update(
+                HashMap::new(),
+                &partial,
+                HashMap::new(),
+                &warnings,
+                None,
+                "partial",
+            );
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0]["event"], "watch_observation_unavailable");
+            assert_eq!(events[1]["event"], "candidate_observation_unavailable");
+            assert!(events.iter().all(|event| event["action_target"].is_null()));
+            assert!(tracker
+                .update(
+                    HashMap::new(),
+                    &partial,
+                    HashMap::new(),
+                    &warnings,
+                    None,
+                    "still-partial",
+                )
+                .is_empty());
+
+            let complete = tracker.update(
+                HashMap::new(),
+                &HashMap::new(),
+                HashMap::new(),
+                &[],
+                None,
+                "complete",
+            );
+            assert_eq!(complete.len(), 2);
+            assert_eq!(complete[0]["event"], "watch_observation_resumed");
+            assert_eq!(complete[1]["event"], "candidate_cleared");
+            assert_eq!(complete[1]["reason"], "not_observed");
+            assert_eq!(complete[1]["source_identity"], serde_json::json!(source));
+        }
+    }
+
+    #[test]
+    fn watch_recovered_negative_decision_clears_only_after_observation_returns() {
+        let source = identity(10, 100);
+        let observed = HashMap::from([(10, source.clone())]);
+        let mut tracker = WatchCandidateTracker::default();
+        tracker.update(
+            HashMap::from([(10, candidate(source.clone(), "review", None, 0.9))]),
+            &observed,
+            HashMap::new(),
+            &[],
+            None,
+            "initial",
+        );
+        tracker.update(
+            HashMap::new(),
+            &observed,
+            HashMap::from([(10, watch_failure(source, "scoring"))]),
+            &[],
+            None,
+            "unavailable",
+        );
+        // A successful Keep or below-threshold decision is omitted from current.
+        let events = tracker.update(HashMap::new(), &observed, HashMap::new(), &[], None, "keep");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["event"], "candidate_cleared");
+        assert_eq!(events[0]["reason"], "no_longer_candidate");
+        assert_eq!(events[0]["observation_resumed"], true);
+        assert!(events[0]["recommended_action"].is_null());
+        assert!(events[0]["action_target"].is_null());
+    }
+
+    #[test]
+    fn watch_pid_reuse_during_observation_gap_is_not_recovery() {
+        for previously_scored in [false, true] {
+            let source = identity(10, 100);
+            let replacement = identity(10, 200);
+            let mut tracker = WatchCandidateTracker::default();
+            let old_observed = HashMap::from([(10, source.clone())]);
+            if previously_scored {
+                tracker.update(
+                    HashMap::from([(
+                        10,
+                        candidate(source.clone(), "kill", Some(source.clone()), 0.9),
+                    )]),
+                    &old_observed,
+                    HashMap::new(),
+                    &[],
+                    None,
+                    "initial",
+                );
+            }
+            tracker.update(
+                HashMap::new(),
+                &old_observed,
+                HashMap::from([(10, watch_failure(source.clone(), "scoring"))]),
+                &[],
+                None,
+                "unavailable",
+            );
+            let events = tracker.update(
+                HashMap::from([(10, candidate(replacement.clone(), "review", None, 0.9))]),
+                &HashMap::from([(10, replacement.clone())]),
+                HashMap::new(),
+                &[],
+                None,
+                "replacement",
+            );
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0]["event"], "candidate_cleared");
+            assert_eq!(events[0]["reason"], "identity_changed");
+            assert_eq!(events[0]["source_identity"], serde_json::json!(source));
+            assert_eq!(events[1]["event"], "candidate_detected");
+            assert_eq!(events[1]["source_identity"], serde_json::json!(replacement));
+        }
+    }
+
+    #[test]
+    fn watch_failed_candidates_do_not_suppress_independent_changes() {
+        let failed = identity(10, 100);
+        let changed = identity(20, 200);
+        let observed = HashMap::from([(10, failed.clone()), (20, changed.clone())]);
+        let mut tracker = WatchCandidateTracker::default();
+        tracker.update(
+            HashMap::from([
+                (
+                    10,
+                    candidate(failed.clone(), "kill", Some(failed.clone()), 0.9),
+                ),
+                (
+                    20,
+                    candidate(changed.clone(), "kill", Some(changed.clone()), 0.9),
+                ),
+            ]),
+            &observed,
+            HashMap::new(),
+            &[],
+            None,
+            "initial",
+        );
+        let events = tracker.update(
+            HashMap::from([(20, candidate(changed, "review", None, 0.98))]),
+            &observed,
+            HashMap::from([(10, watch_failure(failed, "pressure_decision"))]),
+            &[],
+            None,
+            "mixed",
+        );
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["event"], "recommendation_changed");
+        assert_eq!(events[0]["pid"], 20);
+        assert_eq!(events[1]["event"], "severity_escalated");
+        assert_eq!(events[1]["pid"], 20);
+        assert_eq!(events[2]["event"], "candidate_observation_unavailable");
+        assert_eq!(events[2]["pid"], 10);
+        assert!(events.iter().all(|event| event["action_target"].is_null()));
+    }
+
+    #[test]
+    fn watch_decision_memory_failure_is_reported_even_without_candidates() {
+        let mut tracker = WatchCandidateTracker::default();
+        let events = tracker.update(
+            HashMap::new(),
+            &HashMap::new(),
+            HashMap::new(),
+            &[],
+            Some("decision store unreadable"),
+            "failed",
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["event"], "watch_observation_unavailable");
+        assert_eq!(events[0]["stage"], "decision_memory");
+        assert!(tracker
+            .update(
+                HashMap::new(),
+                &HashMap::new(),
+                HashMap::new(),
+                &[],
+                Some("decision store unreadable"),
+                "still-failed",
+            )
+            .is_empty());
+        let events = tracker.update(
+            HashMap::new(),
+            &HashMap::new(),
+            HashMap::new(),
+            &[],
+            None,
+            "readable",
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["event"], "watch_observation_resumed");
+        assert_eq!(events[0]["stage"], "decision_memory");
     }
 
     #[test]
