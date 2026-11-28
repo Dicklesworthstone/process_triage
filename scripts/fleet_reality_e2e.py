@@ -157,6 +157,11 @@ def process_key(record: dict) -> tuple | None:
     return pid, uid, start
 
 
+def has_redaction_marker(command: str) -> bool:
+    # Partially sanitized free text may retain a prefix before the marker.
+    return "[HASH:" in command or "[REDACTED" in command
+
+
 def audit_plan(plan: dict, labels: dict) -> dict:
     """Check displayed remedies and every unblocked executable stage of a full plan."""
     if (not isinstance(plan, dict) or not isinstance(plan.get("actions"), list)
@@ -178,7 +183,7 @@ def audit_plan(plan: dict, labels: dict) -> dict:
         command, remedy = row.get("command"), row.get("recommended_action")
         if not isinstance(command, str) or not isinstance(remedy, str) or not remedy:
             raise ValueError("candidate lacks its full command or final recommendation")
-        if command.startswith(("[HASH:", "[REDACTED")):
+        if has_redaction_marker(command):
             raise ValueError("action labels require the original private plan commands")
         if remedy not in {"keep", "review"}:
             if not command.strip():
@@ -222,7 +227,7 @@ def audit_plan(plan: dict, labels: dict) -> dict:
         detail = {"action_id": aid, "pid": target[0] if target else None,
                   "action": name, "stage": action.get("stage"), "routing": action.get("routing", "direct")}
         command = commands.pop() if len(commands) == 1 else ""
-        if not command.strip() or command.startswith(("[HASH:", "[REDACTED")):
+        if not command.strip() or has_redaction_marker(command):
             unknown.append({**detail, "reason": "missing or conflicting identity-bound target command"})
             continue
         checked += 1

@@ -72,6 +72,7 @@ class SavedPlanAudit(unittest.TestCase):
         self.assertEqual(report["violations"], [])
         for changes in (
             {"action_id": "obsolete"}, {"command": ""}, {"command": "[HASH:key:0123456789abcdef]"},
+            {"command": "ssh [HASH:key:0123456789abcdef]"},
             {"target": {**parent, "start_id": "boot:998:402"}}, {"target": {**parent, "uid": 9}},
         ):
             invalid = copy.deepcopy(doc)
@@ -98,7 +99,8 @@ class SavedPlanAudit(unittest.TestCase):
     def test_rejects_incomplete_projections(self):
         self.assertEqual(audit_cli({"candidates": []}).returncode, 2)
         self.assertEqual(audit_cli(plan([{"pid": 3}], [])).returncode, 2)
-        self.assertEqual(audit_cli(plan([candidate(401, "[REDACTED]")], [])).returncode, 2)
+        for command in ["[REDACTED]", "ssh ...[REDACTED]", "ssh [HASH:key:0123456789abcdef]"]:
+            self.assertEqual(audit_cli(plan([candidate(401, command)], [])).returncode, 2)
         self.assertEqual(audit_cli(plan([candidate(401, "", "kill")], [])).returncode, 2)
         incomplete = plan([], [])
         incomplete["summary"] = {"candidates_returned": 2}
