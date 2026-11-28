@@ -792,7 +792,7 @@ mod tests {
             ("memory.low", plan.observed_low_bytes.to_string()),
             ("memory.min", plan.observed_min_bytes.to_string()),
             ("memory.max", "max\n".to_string()),
-            ("cgroup.procs", "123\n".to_string()),
+            ("cgroup.procs", format!("{}\n", plan.target.pid.0)),
         ] {
             fs::write(temp.path().join(name), value).unwrap();
         }
@@ -866,16 +866,31 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn memory_cap_refuses_new_fuse_evidence_before_controller_write() {
-        let plan = plan();
+        let target = crate::test_utils::ProcessHarness.spawn_sleep(60).unwrap();
+        let comm = target.snapshot().unwrap().comm.unwrap();
+        let mut plan = plan();
+        plan.target = crate::action::dispatch::read_cgroup_identity(target.pid()).unwrap();
+        plan.scope.boot_id = plan
+            .target
+            .start_id
+            .0
+            .split(':')
+            .next()
+            .unwrap()
+            .to_string();
         for changed in [Some(true), None] {
             let temp = fixture(&plan);
             let evidence = std::cell::Cell::new(Some(false));
+            let checks = std::cell::Cell::new(0);
             let result = apply_at(
                 temp.path(),
                 &plan,
                 || Ok(()),
                 || {
+                    checks.set(checks.get() + 1);
                     crate::action::dispatch::ensure_cgroup_fuse_evidence(
+                        target.pid(),
+                        &comm,
                         Action::CapMemory,
                         evidence.get(),
                     )
@@ -885,7 +900,17 @@ mod tests {
                     Ok(None)
                 },
             );
-            assert!(result.is_err(), "evidence={changed:?}");
+            assert_eq!(evidence.get(), changed, "preparation must run first");
+            assert_eq!(checks.get(), 2, "refusal must occur at the write boundary");
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains(if changed == Some(true) {
+                    "builtin.fuse_server"
+                } else {
+                    "cannot inspect FUSE device descriptors"
+                }),
+                "evidence={changed:?}: {error}",
+            );
             assert_eq!(read_high(temp.path()).unwrap(), None);
             assert_eq!(
                 fs::read_to_string(temp.path().join("memory.max")).unwrap(),

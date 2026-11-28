@@ -1536,6 +1536,8 @@ mod tests {
 
         #[test]
         fn quarantine_refuses_new_fuse_evidence_before_controller_write() {
+            let target = crate::test_utils::ProcessHarness.spawn_sleep(60).unwrap();
+            let comm = target.snapshot().unwrap().comm.unwrap();
             for changed in [Some(true), None] {
                 let directory = tempfile::tempdir().unwrap();
                 let requested = directory.path().join("cpuset.cpus");
@@ -1543,12 +1545,16 @@ mod tests {
                 fs::write(&requested, "\n").unwrap();
                 fs::write(&effective, "8-11\n").unwrap();
                 let evidence = std::cell::Cell::new(Some(false));
+                let checks = std::cell::Cell::new(0);
                 let result = CpusetQuarantineActionRunner::with_defaults()
                     .apply_quarantine_with_reversal(
                         directory.path(),
                         "cpuset.cpus.effective",
                         || {
+                            checks.set(checks.get() + 1);
                             crate::action::dispatch::ensure_cgroup_fuse_evidence(
+                                target.pid(),
+                                &comm,
                                 Action::Quarantine,
                                 evidence.get(),
                             )
@@ -1558,7 +1564,17 @@ mod tests {
                             Ok(None)
                         },
                     );
-                assert!(result.is_err(), "evidence={changed:?}");
+                assert_eq!(evidence.get(), changed, "preparation must run first");
+                assert_eq!(checks.get(), 2, "refusal must occur at the write boundary");
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains(if changed == Some(true) {
+                        "builtin.fuse_server"
+                    } else {
+                        "cannot inspect FUSE device descriptors"
+                    }),
+                    "evidence={changed:?}: {error}",
+                );
                 assert_eq!(fs::read_to_string(requested).unwrap(), "\n");
                 assert_eq!(fs::read_to_string(effective).unwrap(), "8-11\n");
             }

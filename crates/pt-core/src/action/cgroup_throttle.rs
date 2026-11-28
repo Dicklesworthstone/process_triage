@@ -1710,6 +1710,8 @@ mod tests {
 
         #[test]
         fn throttle_refuses_new_fuse_evidence_before_controller_write() {
+            let target = crate::test_utils::ProcessHarness.spawn_sleep(60).unwrap();
+            let comm = target.snapshot().unwrap().comm.unwrap();
             for is_v2 in [true, false] {
                 for changed in [Some(true), None] {
                     let fixture =
@@ -1718,12 +1720,16 @@ mod tests {
                     let path = fixture.path().join(filename);
                     let before = fs::read_to_string(&path).unwrap();
                     let evidence = std::cell::Cell::new(Some(false));
+                    let checks = std::cell::Cell::new(0);
                     let result = CpuThrottleActionRunner::with_defaults()
                         .apply_throttle_with_reversal(
                             fixture.path(),
                             is_v2,
                             || {
+                                checks.set(checks.get() + 1);
                                 crate::action::dispatch::ensure_cgroup_fuse_evidence(
+                                    target.pid(),
+                                    &comm,
                                     Action::Throttle,
                                     evidence.get(),
                                 )
@@ -1733,7 +1739,17 @@ mod tests {
                                 Ok(None)
                             },
                         );
-                    assert!(result.is_err(), "v2={is_v2}, evidence={changed:?}");
+                    assert_eq!(evidence.get(), changed, "preparation must run first");
+                    assert_eq!(checks.get(), 2, "refusal must occur at the write boundary");
+                    let error = result.unwrap_err().to_string();
+                    assert!(
+                        error.contains(if changed == Some(true) {
+                            "builtin.fuse_server"
+                        } else {
+                            "cannot inspect FUSE device descriptors"
+                        }),
+                        "v2={is_v2}, evidence={changed:?}: {error}",
+                    );
                     assert_eq!(fs::read_to_string(path).unwrap(), before);
                 }
             }
