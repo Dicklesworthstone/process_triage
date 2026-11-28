@@ -4325,9 +4325,10 @@ fn collect_policy_target_facts(
     // of this incarnation, never from the earlier plan or a partial FD parser.
     let descriptors = if matches!(action, Action::Kill | Action::Restart) {
         Some(
-            pt_core::action::prechecks::descriptor_policy_evidence(
+            pt_core::action::prechecks::file_policy_evidence(
                 &process_identity_from_record(proc),
                 enforcer.requires_lock_evidence(),
+                enforcer.requires_cwd_evidence(),
             )
             .map_err(|error| format!("descriptor safety evidence unavailable: {error}"))?,
         )
@@ -4351,7 +4352,7 @@ fn collect_policy_target_facts(
             .and_then(|evidence| evidence.has_locked_files),
         has_active_tty: Some(proc.has_tty()),
         seconds_since_io: None,
-        cwd_deleted: None,
+        cwd_deleted: descriptors.as_ref().and_then(|evidence| evidence.cwd_deleted),
         process_state: Some(proc.state),
         wchan: None,
         critical_files: descriptors
@@ -37233,14 +37234,16 @@ fn candidate_recommendation(
     let descriptor_evidence =
         if destructive && evidence_refusal.is_none() && session_refusal.is_none() {
             subject.and_then(|subject| {
-                let evidence = pt_core::action::prechecks::descriptor_policy_evidence(
+                let evidence = pt_core::action::prechecks::file_policy_evidence(
                     &process_identity_from_record(subject),
                     enforcer.requires_lock_evidence(),
+                    enforcer.requires_cwd_evidence(),
                 )
                 .map(|evidence| {
                     (
                         Some(evidence.open_write_fds),
                         evidence.has_locked_files,
+                        evidence.cwd_deleted,
                         evidence.critical_writes,
                     )
                 });
@@ -37256,7 +37259,7 @@ fn candidate_recommendation(
         } else {
             None
         };
-    let (open_write_fds, has_locked_files, critical_files) =
+    let (open_write_fds, has_locked_files, cwd_deleted, critical_files) =
         descriptor_evidence.unwrap_or_default();
     #[cfg(target_os = "linux")]
     let provenance = score.provenance.as_ref();
@@ -37283,7 +37286,7 @@ fn candidate_recommendation(
         has_locked_files,
         has_active_tty: Some(proc.has_tty()),
         seconds_since_io: None,
-        cwd_deleted: None,
+        cwd_deleted,
         process_state: Some(wait.state),
         wchan: wait.wchan,
         critical_files,
@@ -38807,7 +38810,10 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         // precedes the session and human-supervision checks.
         let first_refusal = advice.fuse_refusal.as_ref()
             .map(|reason| ("check_not_protected", reason))
-            .or_else(|| advice.session_refusal.as_ref().map(|reason| ("check_session_safety", reason)));
+            .or_else(|| advice.session_refusal.as_ref().map(|reason| ("check_session_safety", reason)))
+            .or_else(|| policy_result.violation.as_ref()
+                .filter(|v| v.kind == pt_core::decision::ViolationKind::DataLossGate)
+                .map(|v| ("check_data_loss_gate", &v.message)));
         if let Some((check, reason)) = first_refusal {
             candidate["predicted_refusal"] = serde_json::json!({
                 "check": check,

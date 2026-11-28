@@ -548,6 +548,15 @@ impl PolicyEnforcer {
                 .is_some_and(|policy| policy.requires_lock_evidence())
     }
 
+    pub fn requires_cwd_evidence(&self) -> bool {
+        cfg!(target_os = "linux")
+            && (self.data_loss_gates.block_if_deleted_cwd.unwrap_or(true)
+                || self
+                    .recorded_policy
+                    .as_ref()
+                    .is_some_and(|policy| policy.requires_cwd_evidence()))
+    }
+
     /// Planners construct a fresh enforcer per census. Share the bounded Unix
     /// peer table across its candidates, rechecking both endpoints on each hit.
     #[cfg(target_os = "linux")]
@@ -1238,7 +1247,7 @@ impl PolicyEnforcer {
         }
 
         // Check deleted CWD
-        if self.data_loss_gates.block_if_deleted_cwd == Some(true)
+        if self.data_loss_gates.block_if_deleted_cwd.unwrap_or(true)
             && candidate.cwd_deleted == Some(true)
         {
             return Some(PolicyViolation {

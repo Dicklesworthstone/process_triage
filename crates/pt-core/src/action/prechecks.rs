@@ -1387,6 +1387,8 @@ fn take_lsof_field_set<'a>(remaining: &mut &'a str) -> Result<Vec<&'a str>, Stri
 #[derive(Debug, Clone, Default)]
 pub struct DescriptorSafetyEvidence {
     pub open_write_fds: u32,
+    /// Linux working-directory observation when the policy requested it.
+    pub cwd_deleted: Option<bool>,
     /// Present only when a complete lock inspection was requested.
     pub has_locked_files: Option<bool>,
     pub critical_writes: Vec<crate::collect::CriticalFile>,
@@ -2000,6 +2002,18 @@ pub fn descriptor_policy_evidence(
     target: &pt_common::ProcessIdentity,
     inspect_locks: bool,
 ) -> Result<DescriptorSafetyEvidence, String> {
+    file_policy_evidence(target, inspect_locks, false)
+}
+
+/// Observe the configured file gates within the same pair of identity checks.
+/// CWD inspection uses the procfs link and never follows a potentially stalled mount.
+pub fn file_policy_evidence(
+    target: &pt_common::ProcessIdentity,
+    inspect_locks: bool,
+    inspect_cwd: bool,
+) -> Result<DescriptorSafetyEvidence, String> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = inspect_cwd;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use super::executor::IdentityProvider;
@@ -2012,7 +2026,16 @@ pub fn descriptor_policy_evidence(
                     .revalidate(target)
                     .map_err(|error| error.to_string())
             },
-            || collect_descriptor_safety_evidence(target.pid.0, inspect_locks),
+            || {
+                let mut evidence = collect_descriptor_safety_evidence(target.pid.0, inspect_locks)?;
+                evidence.cwd_deleted = {
+                    #[cfg(target_os = "linux")]
+                    { inspect_cwd.then(|| deleted_cwd(target.pid.0)).transpose()? }
+                    #[cfg(not(target_os = "linux"))]
+                    { None }
+                };
+                Ok(evidence)
+            },
         )
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -2020,6 +2043,14 @@ pub fn descriptor_policy_evidence(
         let _ = (target, inspect_locks);
         Err("complete descriptor safety evidence is unsupported on this platform".to_string())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn deleted_cwd(pid: u32) -> Result<bool, String> {
+    let link = format!("/proc/{pid}/cwd");
+    let target = std::fs::read_link(&link)
+        .map_err(|error| format!("CWD evidence unavailable: cannot read {link}: {error}"))?;
+    Ok(target.as_os_str().as_encoded_bytes().ends_with(b" (deleted)"))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
@@ -3066,15 +3097,6 @@ impl LivePreCheckProvider {
         }
     }
 
-    /// Check Linux CWD evidence without treating an unreadable link as healthy.
-    #[cfg(target_os = "linux")]
-    fn has_deleted_cwd(&self, pid: u32) -> Result<bool, String> {
-        let cwd_link = format!("/proc/{pid}/cwd");
-        let target = std::fs::read_link(&cwd_link)
-            .map_err(|error| format!("cannot read {cwd_link}: {error}"))?;
-        Ok(target.to_string_lossy().ends_with(" (deleted)"))
-    }
-
     /// Read process state, distinguishing confirmed exit from unavailable data.
     fn read_process_state(&self, pid: u32) -> Result<Option<ProcessState>, String> {
         #[cfg(target_os = "linux")]
@@ -3659,7 +3681,7 @@ impl PreCheckProvider for LivePreCheckProvider {
         // This gate is supported on Linux, where procfs exposes deleted CWDs.
         #[cfg(target_os = "linux")]
         if self.config.block_if_deleted_cwd {
-            match self.has_deleted_cwd(pid) {
+            match deleted_cwd(pid) {
                 Ok(false) => {}
                 Ok(true) => {
                     debug!(pid, "process has deleted cwd");
@@ -3671,7 +3693,7 @@ impl PreCheckProvider for LivePreCheckProvider {
                 Err(error) => {
                     return PreCheckResult::Blocked {
                         check: PreCheck::CheckDataLossGate,
-                        reason: format!("CWD evidence unavailable: {error}"),
+                        reason: error,
                     };
                 }
             }
@@ -4866,6 +4888,7 @@ mod tests {
             || {
                 Ok(DescriptorSafetyEvidence {
                     open_write_fds: 2,
+                    cwd_deleted: None,
                     has_locked_files: None,
                     critical_writes: vec![crate::collect::proc_parsers::detect_critical_file(
                         3,
@@ -6486,6 +6509,38 @@ mod tests {
                 PreCheckResult::Blocked { reason, .. }
                     if reason.contains("complete data-loss evidence")
             ));
+        }
+
+        #[test]
+        fn plan_and_apply_observe_the_same_removed_working_directory() {
+            use std::process::{Command, Stdio};
+
+            let cwd = tempfile::tempdir().unwrap();
+            let fixture = DescriptorChild {
+                child: Command::new("sleep")
+                    .arg("60")
+                    .current_dir(cwd.path())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+                reader: None,
+            };
+            let pid = fixture.child.id();
+            let scan = crate::collect::quick_scan(&crate::collect::QuickScanOptions {
+                pids: vec![pid],
+                ..Default::default()
+            }).unwrap();
+            let identity = scan.processes.iter().find(|p| p.pid.0 == pid).unwrap().identity();
+            let observe = |inspect| file_policy_evidence(&identity, false, inspect).unwrap().cwd_deleted;
+            assert_eq!(observe(true), Some(false));
+            cwd.close().unwrap();
+            assert_eq!(observe(true), Some(true));
+            assert_eq!(observe(false), None);
+            assert!(matches!(cwd_only_provider().check_data_loss(pid),
+                PreCheckResult::Blocked { check: PreCheck::CheckDataLossGate, reason }
+                    if reason == "process CWD is deleted"));
         }
 
         #[test]
@@ -8807,10 +8862,9 @@ while True:
 
         #[test]
         fn live_provider_has_deleted_cwd_self() {
-            let provider = LivePreCheckProvider::with_defaults();
             let pid = std::process::id();
             // Our CWD should not be deleted.
-            assert_eq!(provider.has_deleted_cwd(pid), Ok(false));
+            assert_eq!(deleted_cwd(pid), Ok(false));
             // The complete data-loss gate requires a stable descriptor census,
             // unlike this test process's concurrently changing task/FD tables.
             let fixture = descriptor_child(std::fs::File::open("/dev/null").unwrap(), false);
