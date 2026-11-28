@@ -856,7 +856,10 @@ impl SessionAnalyzer {
 
         // Build result
         let is_protected = !protection_types.is_empty();
-        if !is_protected {
+        // A single-process service restart can explicitly permit a detached
+        // session leader. Revalidate that potentially authorizing observation
+        // as carefully as an ordinary unprotected result.
+        if !is_protected || protection_types.as_slice() == [SessionProtectionType::SessionLeader] {
             self.revalidate_stats()?;
         }
         let reason = if is_protected {
@@ -1146,18 +1149,28 @@ mod tests {
         }
 
         fn process_with_session_env(vars: &[(&str, String)]) -> Reap {
-            let mut command = Command::new("sleep");
-            command.arg("60");
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", "echo ready; read -r finish"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
             for name in ["TMUX", "STY", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"] {
                 command.env_remove(name);
             }
             for (name, value) in vars {
                 command.env(name, value);
             }
-            Reap(
+            let mut child = Reap(
                 command.spawn().expect("spawn session evidence process"),
                 None,
-            )
+            );
+            // Wait until the child is running with its requested environment.
+            let mut line = String::new();
+            std::io::BufReader::new(child.0.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line.trim_end(), "ready");
+            child
         }
 
         #[test]

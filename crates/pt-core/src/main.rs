@@ -37022,17 +37022,8 @@ fn candidate_recommendation(
     let session_refusal = subject
         .filter(|_| evidence_action != Action::Keep)
         .and_then(|target| {
-            pt_core::action::prechecks::observed_session_refusal(
-                target.pid.0,
-                target.sid,
-                bound_service_restart,
-                || {
-                    Ok(
-                        (bound_service_restart || policy.data_loss_gates.block_if_active_tty)
-                            && target.has_tty(),
-                    )
-                },
-            )
+            pt_core::action::LivePreCheckConfig::from(&policy.data_loss_gates)
+                .planned_session_refusal(target, bound_service_restart)
         });
     // Only read descriptor links to recognize a FUSE server. Following files
     // under its mounts for a writable-file probe can itself block on a stalled

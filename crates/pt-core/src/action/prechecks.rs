@@ -955,6 +955,114 @@ impl From<&DataLossGates> for LivePreCheckConfig {
     }
 }
 
+impl LivePreCheckConfig {
+    fn session_config(&self) -> SessionConfig {
+        SessionConfig {
+            protect_same_session: self.protect_same_session,
+            protect_parent_shells: self.protect_parent_shells,
+            protect_multiplexers: self.protect_multiplexers,
+            protect_ssh_chains: self.protect_ssh_chains,
+            ..SessionConfig::default()
+        }
+    }
+
+    /// Evaluate the same session, foreground, ancestry and SSH/multiplexer
+    /// rules for a proposed action and for fresh live preflight.
+    fn session_precheck(
+        &self,
+        pid: u32,
+        sid: Option<u32>,
+        bound_service_restart: bool,
+        active_tty: impl FnOnce() -> Result<bool, String>,
+    ) -> PreCheckResult {
+        let blocked = |reason| PreCheckResult::Blocked {
+            check: PreCheck::CheckSessionSafety,
+            reason,
+        };
+        if let Some(reason) = observed_session_refusal(pid, sid, bound_service_restart, || {
+            if self.block_if_active_tty || bound_service_restart {
+                active_tty()
+            } else {
+                Ok(false)
+            }
+        }) {
+            return blocked(reason);
+        }
+        if !self.enhanced_session_safety {
+            return PreCheckResult::Passed;
+        }
+        let mut analyzer = SessionAnalyzer::with_config(self.session_config());
+        let result = match analyzer.analyze(pid, std::process::id()) {
+            Ok(result) => result,
+            Err(error) => return blocked(format!("session safety evidence unavailable: {error}")),
+        };
+        // A target can acquire a controlling terminal after the scan or the
+        // initial live read. Honor the analyzer's own job-control observation.
+        if let Some(reason) =
+            observed_session_refusal(pid, result.session_id, bound_service_restart, || {
+                Ok((bound_service_restart || self.block_if_active_tty) && result.tty_nr.is_some())
+            })
+        {
+            return blocked(reason);
+        }
+        if bound_service_restart {
+            if detached_service_session_is_safe(&result) {
+                return PreCheckResult::Passed;
+            }
+        } else if !result.is_protected {
+            return PreCheckResult::Passed;
+        }
+        blocked(result.reason.unwrap_or_else(|| {
+            let protections = result
+                .protection_types
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("protected session chain: {protections}")
+        }))
+    }
+
+    /// Associate enhanced evidence with this scanned incarnation, including
+    /// the owner and job-control membership that a live action would recheck.
+    pub fn planned_session_refusal(
+        &self,
+        target: &crate::collect::ProcessRecord,
+        bound_service_restart: bool,
+    ) -> Option<String> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let identity_refusal = {
+            use super::executor::IdentityProvider;
+            let provider = super::signal::LiveIdentityProvider::new();
+            let identity = target.identity();
+            move |stage: &str| match provider.revalidate(&identity) {
+                Ok(true) => None,
+                Ok(false) => Some(format!(
+                    "session safety evidence unavailable: process identity changed {stage} observation"
+                )),
+                Err(error) => Some(format!(
+                    "session safety evidence unavailable: cannot revalidate identity {stage} observation: {error}"
+                )),
+            }
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(reason) = identity_refusal("before") {
+            return Some(reason);
+        }
+        let result = self.session_precheck(target.pid.0, target.sid, bound_service_restart, || {
+            Ok(target.has_tty())
+        });
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(reason) = identity_refusal("during") {
+            return Some(reason);
+        }
+        match result {
+            PreCheckResult::Blocked { reason, .. } => Some(reason),
+            PreCheckResult::Passed => None,
+        }
+    }
+}
+
 /// Whether `/proc/locks` lists a matching task as a lock holder or blocked waiter.
 ///
 /// Holder lines: `1: POSIX  ADVISORY  WRITE 12345 08:02:1234 0 EOF`.
@@ -3237,47 +3345,10 @@ impl LivePreCheckProvider {
         PreCheckResult::Passed
     }
 
-    /// A verified single-process service may own a detached session. Its own
-    /// no-TTY session-leader status is not an interactive session to preserve;
-    /// every other protection from the shared session analyzer still applies.
     #[cfg(target_os = "linux")]
     fn check_bound_restart_session(&self, pid: u32) -> PreCheckResult {
-        let blocked = |reason| PreCheckResult::Blocked {
-            check: PreCheck::CheckSessionSafety,
-            reason,
-        };
-        if let Some(reason) = observed_session_refusal(pid, None, true, || self.has_active_tty(pid))
-        {
-            return blocked(reason);
-        }
-        if self.config.enhanced_session_safety {
-            let mut analyzer = SessionAnalyzer::with_config(SessionConfig {
-                max_ancestry_depth: 20,
-                protect_same_session: self.config.protect_same_session,
-                protect_parent_shells: self.config.protect_parent_shells,
-                protect_multiplexers: self.config.protect_multiplexers,
-                protect_ssh_chains: self.config.protect_ssh_chains,
-                protect_foreground_groups: true,
-            });
-            let result = match analyzer.analyze(pid, std::process::id()) {
-                Ok(result) => result,
-                Err(error) => {
-                    return blocked(format!("session safety evidence unavailable: {error}"));
-                }
-            };
-            if !detached_service_session_is_safe(&result) {
-                return blocked(format!(
-                    "protected session chain: {}",
-                    result
-                        .protection_types
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            }
-        }
-        PreCheckResult::Passed
+        self.config
+            .session_precheck(pid, None, true, || self.has_active_tty(pid))
     }
 
     #[cfg(target_os = "linux")]
@@ -3376,7 +3447,6 @@ impl LivePreCheckProvider {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn detached_service_session_is_safe(result: &crate::supervision::session::SessionResult) -> bool {
     result.tty_nr.is_none()
         && (!result.is_protected || !result.protection_types.is_empty())
@@ -3681,80 +3751,8 @@ impl PreCheckProvider for LivePreCheckProvider {
     }
 
     fn check_session_safety(&self, pid: u32, sid: Option<u32>) -> PreCheckResult {
-        trace!(pid, ?sid, "checking session safety");
-
-        if let Some(reason) = observed_session_refusal(pid, sid, false, || {
-            if self.config.block_if_active_tty {
-                self.has_active_tty(pid)
-            } else {
-                Ok(false)
-            }
-        }) {
-            return PreCheckResult::Blocked {
-                check: PreCheck::CheckSessionSafety,
-                reason,
-            };
-        }
-
-        // Enhanced session safety checks using SessionAnalyzer
-        if self.config.enhanced_session_safety {
-            let session_config = SessionConfig {
-                max_ancestry_depth: 20,
-                protect_same_session: self.config.protect_same_session,
-                protect_parent_shells: self.config.protect_parent_shells,
-                protect_multiplexers: self.config.protect_multiplexers,
-                protect_ssh_chains: self.config.protect_ssh_chains,
-                protect_foreground_groups: true,
-            };
-
-            let mut analyzer = SessionAnalyzer::with_config(session_config);
-            let pt_pid = std::process::id();
-            match analyzer.analyze(pid, pt_pid) {
-                Ok(result) => {
-                    if result.is_protected {
-                        // Build a descriptive reason based on protection types
-                        let protection_desc: Vec<&str> = result
-                            .protection_types
-                            .iter()
-                            .map(|p| match p {
-                                SessionProtectionType::SessionLeader => "session leader",
-                                SessionProtectionType::SameSession => "same session as pt",
-                                SessionProtectionType::ParentShell => "parent shell of pt",
-                                SessionProtectionType::TmuxServer => "tmux server",
-                                SessionProtectionType::TmuxClient => "tmux client",
-                                SessionProtectionType::ScreenServer => "screen server",
-                                SessionProtectionType::ScreenClient => "screen client",
-                                SessionProtectionType::SshChain => "SSH connection chain",
-                                SessionProtectionType::ForegroundGroup => {
-                                    "foreground process group"
-                                }
-                                SessionProtectionType::TtyController => "TTY controller",
-                            })
-                            .collect();
-
-                        let reason = if let Some(r) = result.reason {
-                            r
-                        } else {
-                            format!("protected session chain: {}", protection_desc.join(", "))
-                        };
-
-                        debug!(pid, protections = ?result.protection_types, "process is session-protected");
-                        return PreCheckResult::Blocked {
-                            check: PreCheck::CheckSessionSafety,
-                            reason,
-                        };
-                    }
-                }
-                Err(error) => {
-                    return PreCheckResult::Blocked {
-                        check: PreCheck::CheckSessionSafety,
-                        reason: format!("session safety evidence unavailable: {error}"),
-                    };
-                }
-            }
-        }
-
-        PreCheckResult::Passed
+        self.config
+            .session_precheck(pid, sid, false, || self.has_active_tty(pid))
     }
 
     fn check_process_state(&self, pid: u32) -> PreCheckResult {
@@ -7096,6 +7094,53 @@ finally:
         }
 
         #[test]
+        fn session_prediction_covers_an_owned_nonleader_in_the_callers_session() {
+            use std::process::{Command, Stdio};
+            let child = DescriptorChild {
+                child: Command::new("sleep")
+                    .arg("30")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+                reader: None,
+            };
+            let pid = child.child.id();
+            let scan = crate::collect::quick_scan(&crate::collect::QuickScanOptions {
+                pids: vec![pid],
+                ..Default::default()
+            })
+            .unwrap();
+            let record = scan.processes.iter().find(|p| p.pid.0 == pid).unwrap();
+            assert_ne!(record.sid, Some(pid));
+            // Disable unrelated terminal and inherited-environment tests. A
+            // foreground sibling may still have an additional refusal on a pty.
+            let config = LivePreCheckConfig {
+                block_if_active_tty: false,
+                protect_multiplexers: false,
+                protect_ssh_chains: false,
+                ..Default::default()
+            };
+            assert_eq!(
+                config.session_config().max_ancestry_depth,
+                SessionConfig::default().max_ancestry_depth
+            );
+            let predicted = config.planned_session_refusal(record, false).unwrap();
+            assert!(predicted.contains("same session"), "{predicted}");
+            let live = LivePreCheckProvider::new(None, config.clone()).unwrap();
+            assert!(matches!(live.check_session_safety(pid, record.sid),
+                PreCheckResult::Blocked { check: PreCheck::CheckSessionSafety, reason }
+                    if reason == predicted));
+            let mut replaced = record.clone();
+            replaced.uid = record.uid.wrapping_add(1);
+            assert!(config
+                .planned_session_refusal(&replaced, false)
+                .unwrap()
+                .contains("identity changed"));
+        }
+
+        #[test]
         fn plan_and_apply_agree_on_owned_session_leaders() {
             let child = descriptor_child(std::fs::File::open("/dev/null").unwrap(), false);
             let pid = child.child.id();
@@ -7110,17 +7155,23 @@ finally:
                 .find(|record| record.pid.0 == pid)
                 .unwrap();
             assert_eq!(record.sid, Some(pid));
-            let planned = observed_session_refusal(pid, record.sid, false, || Ok(record.has_tty()));
+            let planned = LivePreCheckConfig::default().planned_session_refusal(record, false);
             let live = LivePreCheckProvider::new(None, LivePreCheckConfig::default()).unwrap();
             assert!(matches!(
                 live.check_session_safety(pid, record.sid),
                 PreCheckResult::Blocked { check: PreCheck::CheckSessionSafety, reason }
                     if Some(&reason) == planned.as_ref() && reason == "process is session leader"
             ));
-            assert_eq!(
-                observed_session_refusal(pid, record.sid, true, || Ok(false)),
-                None
-            );
+            // A detached leader of a bound service is the one exception. It
+            // remains an actionable prediction when the other protections pass.
+            let config = LivePreCheckConfig {
+                protect_ssh_chains: false,
+                protect_multiplexers: false,
+                ..Default::default()
+            };
+            let live = LivePreCheckProvider::new(None, config.clone()).unwrap();
+            assert_eq!(config.planned_session_refusal(record, true), None);
+            assert!(live.check_bound_restart_session(pid).is_passed());
             assert_eq!(
                 observed_session_refusal(pid, record.sid, true, || Ok(true)).as_deref(),
                 Some("interactive service has an active TTY"),
