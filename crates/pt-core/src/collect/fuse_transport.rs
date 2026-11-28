@@ -281,7 +281,7 @@ fn index_peers(table: &str) -> PeerTable {
 }
 
 fn read_peer_table() -> Option<PeerTable> {
-    use super::tool_runner::{ToolConfig, ToolRunner};
+    use super::tool_runner::{ToolConfig, ToolRunner, ToolSpec};
     let ss = ["/usr/bin/ss", "/usr/sbin/ss", "/bin/ss", "/sbin/ss"]
         .into_iter()
         .find(|path| Path::new(path).is_file())?;
@@ -291,7 +291,14 @@ fn read_peer_table() -> Option<PeerTable> {
         max_output_bytes: 512 * 1024,
         ..Default::default()
     });
-    let table = runner.run_tool(ss, &["-H", "-x", "-n", "-p"], None).ok()?;
+    // ss pads every row to the widest `users:(...)` list. One process holding
+    // many descriptors turned a 606-socket table into 680 KB on a dev host,
+    // past the cap, so the table was dropped and no transport resolved to its
+    // FUSE server. A one-column "terminal" disables the padding: same rows,
+    // same fields, 45 KB.
+    let spec = ToolSpec::new(ss, ["-H", "-x", "-n", "-p"].map(String::from).to_vec())
+        .with_env("COLUMNS", "1");
+    let table = runner.run(&spec).ok()?;
     if !table.success() || table.truncated || !table.stderr.is_empty() {
         return None;
     }
@@ -693,6 +700,49 @@ mod tests {
         );
         drop(child.0.stdin.take());
         child.0.wait().unwrap();
+    }
+
+    /// ss pads every row to the widest owner list, so one process holding many
+    /// descriptors of a socket pushed the table past the output cap and it was
+    /// discarded: no transport could resolve to its FUSE server. Build that
+    /// shape (a wide owner list across 120+ rows, ~950 KB padded) and require
+    /// the real table to resolve this process's own socketpair.
+    #[test]
+    fn peer_table_resolves_owners_despite_a_wide_owner_list() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        if !["/usr/bin/ss", "/usr/sbin/ss", "/bin/ss", "/sbin/ss"]
+            .iter()
+            .any(|path| Path::new(path).is_file())
+        {
+            eprintln!("skipping: ss is not installed");
+            return;
+        }
+        let inode = |stream: &UnixStream| {
+            let fd = u32::try_from(stream.as_raw_fd()).expect("open descriptor");
+            socket_inode(std::process::id(), fd).expect("socket inode")
+        };
+        let (held, target) = UnixStream::pair().expect("socketpair");
+        let wide: Vec<UnixStream> = (0..200).map(|_| held.try_clone().expect("dup")).collect();
+        let rows: Vec<_> = (0..60)
+            .map(|_| UnixStream::pair().expect("socketpair"))
+            .collect();
+
+        // A loaded host can exceed the 300 ms tool deadline; the padding
+        // failure is deterministic, so retrying cannot hide it.
+        let table = (0..3)
+            .find_map(|_| read_peer_table())
+            .expect("the socket table fits the output cap");
+        let owners = table
+            .get(&inode(&target))
+            .expect("the target's peer row is indexed");
+        assert!(
+            owners
+                .iter()
+                .any(|peer| peer.pid == std::process::id() && peer.server_inode == inode(&held)),
+            "{owners:?}"
+        );
+        drop((wide, rows));
     }
 
     #[test]
