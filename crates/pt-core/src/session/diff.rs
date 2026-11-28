@@ -207,7 +207,9 @@ pub fn compute_diff(
 
     // Processes in new snapshot: either New or Changed/Unchanged.
     for (key, new_proc) in &new_proc_map {
-        if unverified_pids.contains(&new_proc.pid) || config.decision_skipped_pids.contains(&new_proc.pid) {
+        if unverified_pids.contains(&new_proc.pid)
+            || config.decision_skipped_pids.contains(&new_proc.pid)
+        {
             continue;
         }
         let new_inf = new_inf_map.get(key);
@@ -248,7 +250,10 @@ pub fn compute_diff(
 
     // Processes only in old snapshot: Resolved.
     for (key, old_proc) in &old_proc_map {
-        if !unverified_pids.contains(&old_proc.pid) && !config.decision_skipped_pids.contains(&old_proc.pid) && !new_proc_map.contains_key(key) {
+        if !unverified_pids.contains(&old_proc.pid)
+            && !config.decision_skipped_pids.contains(&old_proc.pid)
+            && !new_proc_map.contains_key(key)
+        {
             let old_inf = old_inf_map.get(key);
             deltas.push(ProcessDelta {
                 pid: old_proc.pid,

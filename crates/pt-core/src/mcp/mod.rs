@@ -5,8 +5,8 @@
 
 mod plan_response;
 pub mod protocol;
-mod response_budget;
 pub mod resources;
+mod response_budget;
 mod scan_response;
 pub mod server;
 pub mod tools;

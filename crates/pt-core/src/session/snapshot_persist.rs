@@ -1264,7 +1264,12 @@ pub fn load_recorded_explanation_snapshot(
     Ok(RecordedExplanationSnapshot {
         candidates,
         protected: BTreeMap::new(),
-        decision_skipped: inference.payload.decision_skipped.into_iter().map(|record| (record.pid, record)).collect(),
+        decision_skipped: inference
+            .payload
+            .decision_skipped
+            .into_iter()
+            .map(|record| (record.pid, record))
+            .collect(),
         source: serde_json::json!({
             "artifact": INFERENCE_FILE,
             "session_id": inference.session_id,

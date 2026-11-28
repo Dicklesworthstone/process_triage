@@ -308,7 +308,9 @@ fn ensure_restart_subject(target: &ProcessIdentity) -> Result<(), ActionError> {
         ));
     }
     let fuse = super::prechecks::fuse_target_precheck(
-        pid, &stat.comm, crate::collect::protected::holds_fuse_device(pid),
+        pid,
+        &stat.comm,
+        crate::collect::protected::holds_fuse_device(pid),
         Action::Restart,
     );
     if let super::prechecks::PreCheckResult::Blocked { reason, .. } = fuse {

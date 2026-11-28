@@ -1924,9 +1924,18 @@ fn actual_mcp_plan_validates_scope_and_goal_before_loading_config() {
     std::fs::write(config.join("policy.json"), b"{").unwrap();
     let session = pt_common::SessionId::new();
     let invalid = [
-        (serde_json::json!({"fields":["unknown"]}), "unknown plan field"),
-        (serde_json::json!({"detail":"full","fields":["agent_activity"]}), "fields"),
-        (serde_json::json!({"max_response_bytes":4095}), "max_response_bytes"),
+        (
+            serde_json::json!({"fields":["unknown"]}),
+            "unknown plan field",
+        ),
+        (
+            serde_json::json!({"detail":"full","fields":["agent_activity"]}),
+            "fields",
+        ),
+        (
+            serde_json::json!({"max_response_bytes":4095}),
+            "max_response_bytes",
+        ),
         (serde_json::json!({"pids": []}), "pids"),
         (serde_json::json!({"pids": [42, 42]}), "pids"),
         (serde_json::json!({"goal": "free port 0"}), "goal"),
@@ -1991,7 +2000,9 @@ fn actual_mcp_plan_validates_scope_and_goal_before_loading_config() {
         .unwrap();
     let properties = &definition["inputSchema"]["properties"];
     for field in [
-        "detail", "fields", "max_response_bytes",
+        "detail",
+        "fields",
+        "max_response_bytes",
         "goal",
         "pids",
         "max_candidates",

@@ -2800,11 +2800,11 @@ fn run_interactive_tui(
         .unwrap_or("not_needed");
     app.set_status(decision_warning.unwrap_or_else(|| {
         format!(
-        "Session {} • {} candidates • deep {}",
-        session_id.0,
-        app.process_table.rows.len(),
-        deep_status,
-    )
+            "Session {} • {} candidates • deep {}",
+            session_id.0,
+            app.process_table.rows.len(),
+            deep_status,
+        )
     }));
 
     // ftui runtime path: terminal setup/teardown handled by Program RAII.
@@ -4382,7 +4382,9 @@ fn process_policy_candidate(
     if enforcer.requires_builtin_placement() {
         if let pt_core::action::prechecks::PreCheckResult::Blocked { reason, .. } =
             pt_core::action::prechecks::fuse_target_precheck(
-                proc.pid.0, &proc.comm, pt_core::collect::protected::holds_fuse_device(proc.pid.0),
+                proc.pid.0,
+                &proc.comm,
+                pt_core::collect::protected::holds_fuse_device(proc.pid.0),
                 action,
             )
         {
@@ -4490,9 +4492,11 @@ fn planned_zombie_parent_refusal(
     }
     #[cfg(target_os = "linux")]
     if protection.filter.builtin_enabled() || enforcer.requires_builtin_placement() {
-        if let pt_core::action::prechecks::PreCheckResult::Blocked { reason, .. } =
-            enforcer.planning_fuse_target_precheck(
-                parent.pid.0, &parent.comm, pt_core::collect::protected::holds_fuse_device(parent.pid.0),
+        if let pt_core::action::prechecks::PreCheckResult::Blocked { reason, .. } = enforcer
+            .planning_fuse_target_precheck(
+                parent.pid.0,
+                &parent.comm,
+                pt_core::collect::protected::holds_fuse_device(parent.pid.0),
                 Action::Restart,
             )
         {
@@ -9379,7 +9383,9 @@ fn build_tui_rows(
         };
 
         let Some(score) = decision_or_record(
-            scorer.score(proc, evidence).ok_or("Process scoring unavailable"),
+            scorer
+                .score(proc, evidence)
+                .ok_or("Process scoring unavailable"),
             proc,
             "scoring",
             &mut decision_skipped,
@@ -9581,9 +9587,9 @@ fn build_tui_rows(
                 supervisor_restart: scorer.supervisor_restart_for(proc).cloned(),
                 memory_cap: memory_cap.clone(),
                 agent_child_review: agent_child_review.map(|observation| TuiAgentChildReview {
-                        observation,
-                        reason: None,
-                    }),
+                    observation,
+                    reason: None,
+                }),
             },
         );
 
@@ -29373,7 +29379,10 @@ mod process_tree_safety_tests {
                 process, None, &score, &decision, &policy, &enforcer, robot,
             );
             assert_eq!(advice.action, "review");
-            assert!(advice.fuse_refusal.as_deref().is_some_and(|reason| reason.contains("builtin.sftp_transport")));
+            assert!(advice
+                .fuse_refusal
+                .as_deref()
+                .is_some_and(|reason| reason.contains("builtin.sftp_transport")));
             assert!(
                 advice.rationale.contains("builtin.sftp_transport"),
                 "{}",
@@ -37311,14 +37320,20 @@ fn candidate_recommendation(
         Vec::new()
     };
     #[cfg(target_os = "linux")]
-    let fuse_refusal = if let Some(subject) = subject.filter(|_| enforcer.requires_builtin_placement()) {
-        match enforcer.planning_fuse_target_precheck(subject.pid.0, &subject.comm, fuse_server, evidence_action) {
-            pt_core::action::prechecks::PreCheckResult::Blocked { reason, .. } => Some(reason),
-            _ => None,
-        }
-    } else {
-        None
-    };
+    let fuse_refusal =
+        if let Some(subject) = subject.filter(|_| enforcer.requires_builtin_placement()) {
+            match enforcer.planning_fuse_target_precheck(
+                subject.pid.0,
+                &subject.comm,
+                fuse_server,
+                evidence_action,
+            ) {
+                pt_core::action::prechecks::PreCheckResult::Blocked { reason, .. } => Some(reason),
+                _ => None,
+            }
+        } else {
+            None
+        };
     #[cfg(not(target_os = "linux"))]
     let fuse_refusal: Option<String> = None;
     let group = subject
@@ -38614,7 +38629,9 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         // One scoring path for every surface: learned verdicts, signatures (and their
         // fast path), desktop-application ownership and provenance.
         let Some(score) = decision_or_record(
-            scorer.score(proc, evidence).ok_or("Process scoring unavailable"),
+            scorer
+                .score(proc, evidence)
+                .ok_or("Process scoring unavailable"),
             proc,
             "scoring",
             &mut decision_skipped,
@@ -38948,7 +38965,9 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         });
         // Match mandatory live check ordering: infrastructure protection
         // precedes the session and human-supervision checks.
-        let first_refusal = advice.fuse_refusal.as_ref()
+        let first_refusal = advice
+            .fuse_refusal
+            .as_ref()
             .map(|reason| ("check_not_protected", reason))
             .or_else(|| advice.session_refusal.as_ref().map(|reason| ("check_session_safety", reason)))
             .or_else(|| policy_result.violation.as_ref()
@@ -39049,15 +39068,21 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             candidate["blast_radius"]["gpu"] = shared_devices;
         }
 
-        let check_required = !matches!(decision_outcome.optimal_action, Action::Keep | Action::Resume | Action::Unquarantine);
-        let supervision_refusal = check_required.then(|| {
-            let info = &candidate["supervisor"];
-            if info["status"] == "unknown" {
-                info["reason"].as_str()
-            } else {
-                info["human_supervision_refusal"].as_str()
-            }
-        }).flatten().map(str::to_owned);
+        let check_required = !matches!(
+            decision_outcome.optimal_action,
+            Action::Keep | Action::Resume | Action::Unquarantine
+        );
+        let supervision_refusal = check_required
+            .then(|| {
+                let info = &candidate["supervisor"];
+                if info["status"] == "unknown" {
+                    info["reason"].as_str()
+                } else {
+                    info["human_supervision_refusal"].as_str()
+                }
+            })
+            .flatten()
+            .map(str::to_owned);
         if let Some(reason) = &supervision_refusal {
             if candidate.get("predicted_refusal").is_none() {
                 candidate["predicted_refusal"] = serde_json::json!({
@@ -40346,7 +40371,8 @@ fn run_agent_explain(global: &GlobalOpts, args: &AgentExplainArgs) -> ExitCode {
         activity_window_ms = recorded.activity_window_ms;
         for pid in &pids_to_explain {
             if let Some(record) = recorded.decision_skipped.get(pid) {
-                let (status, explanation) = recorded_skipped_explanation(record, target.as_ref().map(|(_, id)| id));
+                let (status, explanation) =
+                    recorded_skipped_explanation(record, target.as_ref().map(|(_, id)| id));
                 exit_code = status;
                 explanations.push(explanation);
                 continue;
@@ -44569,7 +44595,9 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
     let goal_windows_comparable = attach_measured_goal_resources(
         &mut before_snapshot,
         &mut after_snapshot,
-        resource_observation.as_ref().and_then(|run| run.resource_delta.as_ref()),
+        resource_observation
+            .as_ref()
+            .and_then(|run| run.resource_delta.as_ref()),
     );
     let (goal_executions, goal_evidence_error) =
         match successful_goal_action_outcomes(&plan, &outcomes) {
@@ -45463,7 +45491,11 @@ fn output_apply_nothing(
         OutputFormat::Jsonl => println!("{}", global.process_output_value(result)),
         OutputFormat::Exitcode => {}
         _ => {
-            println!("[{}] apply: nothing to do; {} previously completed actions", sid, resumed_outcomes.len());
+            println!(
+                "[{}] apply: nothing to do; {} previously completed actions",
+                sid,
+                resumed_outcomes.len()
+            );
             print_goal_attainment(attainment.as_ref());
         }
     }

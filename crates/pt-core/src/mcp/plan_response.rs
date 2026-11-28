@@ -397,7 +397,8 @@ mod tests {
         for n in [0, 1] {
             let mut doc = plan(n, 1);
             let clean = Some(i32::from(n > 0));
-            let legacy = json!({"summary":{"total_processes_scanned":n}, "candidates":doc["candidates"]});
+            let legacy =
+                json!({"summary":{"total_processes_scanned":n}, "candidates":doc["candidates"]});
             assert!(check_worker_coverage(&legacy, n, clean));
             assert!(!check_worker_coverage(&legacy, n, Some(3)));
             assert!(check_worker_coverage(&doc, n, Some(3)));
@@ -433,7 +434,6 @@ mod tests {
             let complete = plan(n, 0);
             assert!(check_worker_coverage(&complete, n, clean));
             assert!(!check_worker_coverage(&complete, n, Some(3)));
-
         }
     }
 

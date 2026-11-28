@@ -1172,7 +1172,14 @@ fn tool_scan(params: &serde_json::Value) -> Result<Vec<ToolContent>, String> {
     for key in object.keys() {
         if !matches!(
             key.as_str(),
-            "deep" | "min_score" | "min_age" | "window_ms" | "probe_budget_ms" | "max_response_bytes" | "limit" | "full_cmd"
+            "deep"
+                | "min_score"
+                | "min_age"
+                | "window_ms"
+                | "probe_budget_ms"
+                | "max_response_bytes"
+                | "limit"
+                | "full_cmd"
         ) {
             return Err(format!("unknown pt_scan argument: {key}"));
         }
@@ -1249,46 +1256,47 @@ fn tool_scan(params: &serde_json::Value) -> Result<Vec<ToolContent>, String> {
     let matching_processes = candidates.len();
 
     let duration_ms = scan_started.elapsed().as_millis();
-    let process_snapshots = candidates
-        .iter()
-        .map(|(p, score, posterior, protected, top_signature)| {
-            let activity = evaluator.scorer.activity_for(p);
-            let (cmd, cmd_truncated, cmd_sha256) = output.command(&p.cmd);
-            serde_json::json!({
-                "pid": p.pid.0,
-                "ppid": p.ppid.0,
-                "comm": p.comm,
-                "cmd": cmd,
-                "cmd_truncated": cmd_truncated,
-                "cmd_sha256": cmd_sha256,
-                "state": format!("{}", p.state),
-                "decision_state": p.decision_state(activity.as_ref()).0.to_string(),
-                "uid": p.uid,
-                "user": p.user,
-                "start_id": p.start_id,
-                "start_time_unix": p.start_time_unix,
-                "cpu_pct": reported_cpu_percent(p, activity.as_ref()),
-                "cpu_lifetime_pct": p.cpu_percent,
-                "io_activity": activity.as_ref().and_then(|sample| sample.io_active),
-                "activity": activity,
-                "agent_liveness": crate::scoring::agent_liveness(
-                    p,
-                    evaluator.scorer.agent_activity_for(p),
-                ),
-                "rss_bytes": p.rss_bytes,
-                "vsz_bytes": p.vsz_bytes,
-                "elapsed_sec": p.elapsed.as_secs(),
-                "tty": p.tty,
-                "deep_evidence": evaluator.deep_evidence(p),
-                "work": evaluator.scorer.workload_diagnosis_for(p),
-                "score": score,
-                "suspicion_score": posterior.suspicion_score(),
-                "posterior": posterior,
-                "protected": protected,
-                "supervisor_restart": evaluator.supervisor_restart(p),
-                "top_signature": top_signature,
-            })
-        });
+    let process_snapshots =
+        candidates
+            .iter()
+            .map(|(p, score, posterior, protected, top_signature)| {
+                let activity = evaluator.scorer.activity_for(p);
+                let (cmd, cmd_truncated, cmd_sha256) = output.command(&p.cmd);
+                serde_json::json!({
+                    "pid": p.pid.0,
+                    "ppid": p.ppid.0,
+                    "comm": p.comm,
+                    "cmd": cmd,
+                    "cmd_truncated": cmd_truncated,
+                    "cmd_sha256": cmd_sha256,
+                    "state": format!("{}", p.state),
+                    "decision_state": p.decision_state(activity.as_ref()).0.to_string(),
+                    "uid": p.uid,
+                    "user": p.user,
+                    "start_id": p.start_id,
+                    "start_time_unix": p.start_time_unix,
+                    "cpu_pct": reported_cpu_percent(p, activity.as_ref()),
+                    "cpu_lifetime_pct": p.cpu_percent,
+                    "io_activity": activity.as_ref().and_then(|sample| sample.io_active),
+                    "activity": activity,
+                    "agent_liveness": crate::scoring::agent_liveness(
+                        p,
+                        evaluator.scorer.agent_activity_for(p),
+                    ),
+                    "rss_bytes": p.rss_bytes,
+                    "vsz_bytes": p.vsz_bytes,
+                    "elapsed_sec": p.elapsed.as_secs(),
+                    "tty": p.tty,
+                    "deep_evidence": evaluator.deep_evidence(p),
+                    "work": evaluator.scorer.workload_diagnosis_for(p),
+                    "score": score,
+                    "suspicion_score": posterior.suspicion_score(),
+                    "posterior": posterior,
+                    "protected": protected,
+                    "supervisor_restart": evaluator.supervisor_restart(p),
+                    "top_signature": top_signature,
+                })
+            });
     let metadata = serde_json::json!({
         "scanned_at": scan_result.metadata.started_at,
         "duration_ms": duration_ms,

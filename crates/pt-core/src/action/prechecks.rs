@@ -3289,7 +3289,9 @@ impl LivePreCheckProvider {
                 #[cfg(target_os = "linux")]
                 {
                     let result = fuse_target_precheck(
-                        pid, &comm, crate::collect::protected::holds_fuse_device(pid),
+                        pid,
+                        &comm,
+                        crate::collect::protected::holds_fuse_device(pid),
                         action,
                     );
                     if !result.is_passed() {

@@ -500,7 +500,9 @@ fn ensure_cgroup_target_for_action(
             let comm = ensure_cgroup_identity(target)?;
             if let Some(action) = action {
                 ensure_cgroup_fuse_evidence(
-                    target.pid.0, &comm, action,
+                    target.pid.0,
+                    &comm,
+                    action,
                     crate::collect::protected::holds_fuse_device(target.pid.0),
                 )?;
             }
@@ -1318,7 +1320,12 @@ mod tests {
                 let result = ensure_cgroup_target_with(
                     || {
                         checks.set(checks.get() + 1);
-                        ensure_cgroup_fuse_evidence(std::process::id(), "fixture", action, evidence.get())
+                        ensure_cgroup_fuse_evidence(
+                            std::process::id(),
+                            "fixture",
+                            action,
+                            evidence.get(),
+                        )
                     },
                     || Ok("/owned/leaf".to_string()),
                     |_| {
@@ -1349,7 +1356,13 @@ mod tests {
             Action::Quarantine,
             Action::CapMemory,
         ] {
-            assert!(ensure_cgroup_fuse_evidence(std::process::id(), "fixture", action, Some(false)).is_ok());
+            assert!(ensure_cgroup_fuse_evidence(
+                std::process::id(),
+                "fixture",
+                action,
+                Some(false)
+            )
+            .is_ok());
         }
         for action in [Action::Unfreeze, Action::Unquarantine] {
             for evidence in [Some(false), Some(true), None] {
