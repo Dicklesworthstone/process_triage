@@ -3396,8 +3396,7 @@ mod tests {
             "0",
             "max",
         );
-        let observed =
-            linux_cgroup_usage::collect_pid_from(100, &proc_root, |_| Ok(())).unwrap();
+        let observed = linux_cgroup_usage::collect_pid_from(100, &proc_root, |_| Ok(())).unwrap();
         assert!(observed.available);
         assert_eq!(observed.path, AGENT_SCOPE);
         assert_eq!(observed.memory_current_bytes, Some(100));
@@ -3405,7 +3404,10 @@ mod tests {
         let binding = observed.binding.as_ref().unwrap();
         assert_eq!(binding.witness.pid, 100);
         assert_eq!(binding.witness.uid, 2000);
-        assert_eq!(binding.witness.start_id, StartId::from_linux("boot", 777, 100));
+        assert_eq!(
+            binding.witness.start_id,
+            StartId::from_linux("boot", 777, 100)
+        );
         let headroom = observed.memory_headroom.as_ref().unwrap();
         assert!(headroom.hierarchy_complete && headroom.max_complete);
         let constraint = headroom.tightest_max.as_ref().unwrap();
@@ -3426,8 +3428,7 @@ mod tests {
         std::fs::write(leaf.join("memory.current"), "not a counter\n").unwrap();
         let parent = mount.join("user.slice/user-1000.slice");
         write_memory_scope(&parent, "950", "max", "1000", "0", "max");
-        let observed =
-            linux_cgroup_usage::collect_pid_from(100, &proc_root, |_| Ok(())).unwrap();
+        let observed = linux_cgroup_usage::collect_pid_from(100, &proc_root, |_| Ok(())).unwrap();
         assert!(observed.available);
         assert_eq!(observed.memory_current_bytes, None);
         assert_eq!(observed.memory_swap_current_bytes, Some(0));
@@ -3443,12 +3444,14 @@ mod tests {
         assert_eq!(warnings[0].headroom_bytes, 50);
 
         std::fs::write(parent.join("memory.max"), "unreadable limit\n").unwrap();
-        let observed =
-            linux_cgroup_usage::collect_pid_from(100, &proc_root, |_| Ok(())).unwrap();
+        let observed = linux_cgroup_usage::collect_pid_from(100, &proc_root, |_| Ok(())).unwrap();
         let headroom = observed.memory_headroom.as_ref().unwrap();
         assert!(!headroom.max_complete);
         assert!(headroom.tightest_max.is_none());
-        assert!(headroom.scopes.iter().any(|scope| scope.memory_max.is_none()));
+        assert!(headroom
+            .scopes
+            .iter()
+            .any(|scope| scope.memory_max.is_none()));
     }
 
     #[test]
@@ -3482,11 +3485,10 @@ mod tests {
                 match change {
                     "birth" => write_proc_fixture(&proc_root, &process, 101, 1000),
                     "owner" => write_proc_fixture(&proc_root, &process, 100, 2000),
-                    "effective_owner" => std::fs::write(
-                        proc_root.join("100/status"),
-                        "Uid:\t1000 2000 1000 1000\n",
-                    )
-                    .unwrap(),
+                    "effective_owner" => {
+                        std::fs::write(proc_root.join("100/status"), "Uid:\t1000 2000 1000 1000\n")
+                            .unwrap()
+                    }
                     "parent" => {
                         let mut reparented = process.clone();
                         reparented.ppid = ProcessId(2);
@@ -3572,7 +3574,10 @@ mod tests {
                 Ok(())
             })
             .unwrap_err();
-            assert!(error.contains("observation size limit"), "{filename}: {error}");
+            assert!(
+                error.contains("observation size limit"),
+                "{filename}: {error}"
+            );
             assert!(!opened.get(), "oversized identity must not open a cgroup");
         }
     }
@@ -3593,10 +3598,8 @@ mod tests {
         let leaf_inode = std::fs::metadata(&directory).unwrap().ino();
         write_memory_scope(parent, "950", "900", "1000", "0", "max");
         let replaced = std::cell::Cell::new(false);
-        let observed = linux_cgroup_usage::collect_pid_from(
-            100,
-            &fixture.path().join("proc"),
-            |handle| {
+        let observed =
+            linux_cgroup_usage::collect_pid_from(100, &fixture.path().join("proc"), |handle| {
                 if handle.metadata().unwrap().ino() == grandparent_inode && !replaced.replace(true)
                 {
                     let previous = parent.with_extension("previous");
@@ -3607,9 +3610,8 @@ mod tests {
                     write_memory_scope(parent, "0", "max", "max", "0", "max");
                 }
                 Ok(())
-            },
-        )
-        .unwrap();
+            })
+            .unwrap();
         assert!(replaced.get());
         assert_eq!(std::fs::metadata(&directory).unwrap().ino(), leaf_inode);
         assert!(observed.available);

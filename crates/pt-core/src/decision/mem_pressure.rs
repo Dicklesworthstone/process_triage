@@ -1899,7 +1899,10 @@ mod cgroup_memory_forecast_tests {
             start + Duration::from_secs(420),
         );
         assert!(!stale.active_risks[0].evidence_current);
-        assert!(stale.transitions.iter().all(|change| change.change != "recovered"));
+        assert!(stale
+            .transitions
+            .iter()
+            .all(|change| change.change != "recovered"));
 
         for index in 0..7 {
             let seconds = 480 + index * 60;
@@ -1917,7 +1920,10 @@ mod cgroup_memory_forecast_tests {
                 }
             } else {
                 assert!(current.active_risks.is_empty());
-                assert!(current.transitions.iter().any(|change| change.change == "recovered"));
+                assert!(current
+                    .transitions
+                    .iter()
+                    .any(|change| change.change == "recovered"));
             }
         }
     }

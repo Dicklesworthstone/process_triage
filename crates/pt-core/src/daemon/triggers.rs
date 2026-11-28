@@ -343,9 +343,7 @@ impl MemoryForecastTriggerState {
         }
         for (key, episode) in &self.episodes {
             episode.risk.validate()?;
-            if key != &episode.risk.scope_id
-                || episode.announced_severity == Some(Severity::Ok)
-            {
+            if key != &episode.risk.scope_id || episode.announced_severity == Some(Severity::Ok) {
                 return Err("retained memory forecast delivery state is invalid".into());
             }
         }
@@ -375,8 +373,8 @@ impl MemoryForecastTriggerState {
                     })
             {
                 if let Some(removed) = self.episodes.remove(&transition.risk.scope_id) {
-                    retained_bytes =
-                        retained_bytes.saturating_sub(memory_forecast_episode_bytes(&removed.risk)?);
+                    retained_bytes = retained_bytes
+                        .saturating_sub(memory_forecast_episode_bytes(&removed.risk)?);
                 }
             }
         }
@@ -418,8 +416,9 @@ impl MemoryForecastTriggerState {
             }
         }
         if !report.complete && self.unavailable_reason.is_none() {
-            self.unavailable_reason =
-                Some("memory forecast observations are incomplete; recovery remains unknown".into());
+            self.unavailable_reason = Some(
+                "memory forecast observations are incomplete; recovery remains unknown".into(),
+            );
         }
         Ok(())
     }
@@ -476,15 +475,11 @@ impl MemoryForecastTriggerState {
     /// inbox. Deferred and failed planners never consume this pending warning.
     pub fn acknowledge(&mut self, fired: &[FiredTrigger]) {
         for trigger in fired {
-            let Some(risk) = trigger
-                .memory_forecast
-                .as_ref()
-                .filter(|risk| {
-                    trigger.kind == TriggerKind::MemoryForecast
-                        && risk.evidence_current
-                        && risk.validate().is_ok()
-                })
-            else {
+            let Some(risk) = trigger.memory_forecast.as_ref().filter(|risk| {
+                trigger.kind == TriggerKind::MemoryForecast
+                    && risk.evidence_current
+                    && risk.validate().is_ok()
+            }) else {
                 continue;
             };
             if let Some(episode) = self.episodes.get_mut(&risk.scope_id) {

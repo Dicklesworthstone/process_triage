@@ -981,7 +981,9 @@ impl SupervisorActionRunner {
             .as_deref()
             .filter(|domain| !domain.trim().is_empty())
             .ok_or_else(|| {
-                SupervisorActionError::ProtectedUnit("launchd service domain was not supplied".into())
+                SupervisorActionError::ProtectedUnit(
+                    "launchd service domain was not supplied".into(),
+                )
             })?;
 
         // Build the service-target for kickstart/kill commands

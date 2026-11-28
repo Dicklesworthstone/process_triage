@@ -139,7 +139,10 @@ pub fn collect_oomd_policy(
     #[cfg(target_os = "linux")]
     {
         live_oomd_policy::collect(
-            table.units.iter().filter_map(|unit| unit.cgroup_usage.as_ref()),
+            table
+                .units
+                .iter()
+                .filter_map(|unit| unit.cgroup_usage.as_ref()),
             budget,
         )
     }
@@ -147,7 +150,9 @@ pub fn collect_oomd_policy(
     {
         let _ = (table, budget);
         let mut report = OomdPolicySnapshot::new();
-        report.unavailable.push("live oomd policy requires Linux".into());
+        report
+            .unavailable
+            .push("live oomd policy requires Linux".into());
         report
     }
 }
@@ -166,7 +171,9 @@ pub fn collect_oomd_policy_for_usage(
     {
         let _ = (usage, budget);
         let mut report = OomdPolicySnapshot::new();
-        report.unavailable.push("live oomd policy requires Linux".into());
+        report
+            .unavailable
+            .push("live oomd policy requires Linux".into());
         report
     }
 }
@@ -197,7 +204,12 @@ mod live_oomd_policy {
     const PROPERTIES: &str = "--property=Id,LoadState,ActiveState,SubState,MainPID,ControlGroup,InvocationID,ManagedOOMMemoryPressure,ManagedOOMMemoryPressureLimit,ManagedOOMMemoryPressureDurationUSec,ManagedOOMSwap,ManagedOOMPreference,MemoryMin,MemoryLow,MemoryHigh,MemoryMax,EffectiveMemoryMax,OOMPolicy,OOMScoreAdjust,OOMRules";
 
     fn unavailable(reasons: &mut Vec<String>, reason: impl AsRef<str>) {
-        let reason: String = reason.as_ref().chars().filter(|c| !c.is_control()).take(512).collect();
+        let reason: String = reason
+            .as_ref()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(512)
+            .collect();
         if reasons.len() < MAX_DIAGNOSTICS && !reasons.contains(&reason) {
             reasons.push(reason);
         }
@@ -217,12 +229,12 @@ mod live_oomd_policy {
         }
         if unit.len() > 255
             || unit.starts_with(['-', '.'])
-            || ![".service", ".scope", ".slice"].iter().any(|suffix| {
-                unit.len() > suffix.len() && unit.ends_with(*suffix)
-            })
-            || [".service", ".scope", ".slice"].iter().any(|suffix| {
-                unit.ends_with(&format!("@{suffix}"))
-            })
+            || ![".service", ".scope", ".slice"]
+                .iter()
+                .any(|suffix| unit.len() > suffix.len() && unit.ends_with(*suffix))
+            || [".service", ".scope", ".slice"]
+                .iter()
+                .any(|suffix| unit.ends_with(&format!("@{suffix}")))
         {
             return false;
         }
@@ -250,19 +262,29 @@ mod live_oomd_policy {
             return Err("cgroup path is not a bounded absolute path".into());
         }
         let parts: Vec<&str> = path[1..].split('/').collect();
-        if parts.iter().any(|part| part.is_empty() || matches!(*part, "." | "..")) {
+        if parts
+            .iter()
+            .any(|part| part.is_empty() || matches!(*part, "." | ".."))
+        {
             return Err("cgroup path contains an invalid component".into());
         }
         let unit = *parts.last().ok_or("cgroup unit name unavailable")?;
         if !literal_unit(unit) || unit == "-.slice" {
-            return Err("observed cgroup does not name a literal systemd service, scope or slice".into());
+            return Err(
+                "observed cgroup does not name a literal systemd service, scope or slice".into(),
+            );
         }
         let mut manager = OomdManager::System;
         for part in &parts[..parts.len() - 1] {
-            let Some(uid) = part.strip_prefix("user@").and_then(|s| s.strip_suffix(".service")) else {
+            let Some(uid) = part
+                .strip_prefix("user@")
+                .and_then(|s| s.strip_suffix(".service"))
+            else {
                 continue;
             };
-            let parsed = uid.parse::<u32>().map_err(|_| "user manager UID unavailable")?;
+            let parsed = uid
+                .parse::<u32>()
+                .map_err(|_| "user manager UID unavailable")?;
             if uid != parsed.to_string() || !matches!(manager, OomdManager::System) {
                 return Err("user manager identity is ambiguous".into());
             }
@@ -275,7 +297,10 @@ mod live_oomd_policy {
 
     /// A separate property block must name exactly one requested unit. Aliases,
     /// duplicate properties and a partial/oversized response cannot be evidence.
-    fn parse_batch(output: &str, requested: &[String]) -> Result<BTreeMap<String, Properties>, String> {
+    fn parse_batch(
+        output: &str,
+        requested: &[String],
+    ) -> Result<BTreeMap<String, Properties>, String> {
         if output.len() > MAX_OUTPUT || !output.ends_with('\n') || requested.len() > MAX_UNITS + 2 {
             return Err("systemd policy response exceeded its bounded size".into());
         }
@@ -284,7 +309,10 @@ mod live_oomd_policy {
             return Err("duplicate systemd policy request".into());
         }
         let allowed_properties: BTreeSet<&str> = PROPERTIES
-            .strip_prefix("--property=").expect("constant property prefix").split(',').collect();
+            .strip_prefix("--property=")
+            .expect("constant property prefix")
+            .split(',')
+            .collect();
         let mut result = BTreeMap::new();
         let mut properties = Properties::new();
         for line in output.lines().chain(std::iter::once("")) {
@@ -292,16 +320,25 @@ mod live_oomd_policy {
                 if properties.is_empty() {
                     continue;
                 }
-                let id = properties.get("Id").ok_or("systemd policy block has no Id")?.clone();
+                let id = properties
+                    .get("Id")
+                    .ok_or("systemd policy block has no Id")?
+                    .clone();
                 if !allowed.contains(id.as_str()) || result.contains_key(&id) {
                     return Err("systemd returned an alias, duplicate or unrequested unit".into());
                 }
                 result.insert(id, std::mem::take(&mut properties));
                 continue;
             }
-            let (key, value) = line.split_once('=').ok_or("malformed systemd policy property")?;
-            if !allowed_properties.contains(key) || value.len() > 4096 || value.contains('\0')
-                || properties.insert(key.to_string(), value.to_string()).is_some()
+            let (key, value) = line
+                .split_once('=')
+                .ok_or("malformed systemd policy property")?;
+            if !allowed_properties.contains(key)
+                || value.len() > 4096
+                || value.contains('\0')
+                || properties
+                    .insert(key.to_string(), value.to_string())
+                    .is_some()
             {
                 return Err("duplicate, unexpected or oversized systemd policy property".into());
             }
@@ -313,7 +350,9 @@ mod live_oomd_policy {
     }
 
     fn property<'a>(properties: &'a Properties, name: &str) -> Result<&'a str, String> {
-        properties.get(name).map(String::as_str)
+        properties
+            .get(name)
+            .map(String::as_str)
             .ok_or_else(|| format!("{name}: live property unavailable"))
     }
 
@@ -333,7 +372,9 @@ mod live_oomd_policy {
         Some(if raw == 0 {
             OomdPressureLimit::Inherit
         } else {
-            OomdPressureLimit::Percent { value: f64::from(raw) * 100.0 / f64::from(u32::MAX) }
+            OomdPressureLimit::Percent {
+                value: f64::from(raw) * 100.0 / f64::from(u32::MAX),
+            }
         })
     }
 
@@ -406,7 +447,10 @@ mod live_oomd_policy {
         match properties.get(key).and_then(|value| parse(value)) {
             Some(value) => Some(value),
             None => {
-                unavailable(reasons, format!("{key}: live property unavailable or unsupported"));
+                unavailable(
+                    reasons,
+                    format!("{key}: live property unavailable or unsupported"),
+                );
                 None
             }
         }
@@ -414,12 +458,19 @@ mod live_oomd_policy {
 
     fn invocation(properties: &Properties, reasons: &mut Vec<String>) -> Option<String> {
         match properties.get("InvocationID") {
-            Some(value) if value.is_empty() || (value.len() == 32 && value.bytes().all(|b| b == b'0')) => None,
+            Some(value)
+                if value.is_empty() || (value.len() == 32 && value.bytes().all(|b| b == b'0')) =>
+            {
+                None
+            }
             Some(value) if value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit()) => {
                 Some(value.clone())
             }
             _ => {
-                unavailable(reasons, "InvocationID: live identity unavailable or malformed");
+                unavailable(
+                    reasons,
+                    "InvocationID: live identity unavailable or malformed",
+                );
                 None
             }
         }
@@ -434,13 +485,23 @@ mod live_oomd_policy {
             load_state: property(properties, "LoadState")?.to_string(),
             active_state: property(properties, "ActiveState")?.to_string(),
             sub_state: property(properties, "SubState")?.to_string(),
-            main_pid: Some(property(properties, "MainPID")?.parse::<u32>()
-                .map_err(|_| "oomd MainPID is malformed")?).filter(|pid| *pid > 0),
+            main_pid: Some(
+                property(properties, "MainPID")?
+                    .parse::<u32>()
+                    .map_err(|_| "oomd MainPID is malformed")?,
+            )
+            .filter(|pid| *pid > 0),
             invocation_id: invocation(properties, &mut reasons),
         };
         if !reasons.is_empty()
-            || !matches!(state.load_state.as_str(), "loaded" | "not-found" | "masked" | "error")
-            || !matches!(state.active_state.as_str(), "active" | "reloading" | "inactive" | "failed" | "activating" | "deactivating")
+            || !matches!(
+                state.load_state.as_str(),
+                "loaded" | "not-found" | "masked" | "error"
+            )
+            || !matches!(
+                state.active_state.as_str(),
+                "active" | "reloading" | "inactive" | "failed" | "activating" | "deactivating"
+            )
         {
             return Err("oomd service state is incomplete or unsupported".into());
         }
@@ -468,16 +529,25 @@ mod live_oomd_policy {
         ) -> Result<Self, String> {
             let (manager, unit) = unit_for_path(path)?;
             if inode == 0 || !Path::new(&usage.path).starts_with(path) {
-                return Err("memory scope is not an identified ancestor of the observed workload".into());
+                return Err(
+                    "memory scope is not an identified ancestor of the observed workload".into(),
+                );
             }
             Ok(Self {
-                unit, manager, path: path.to_string(), device, inode,
-                usage_path: usage.path.clone(), binding: binding.clone(),
+                unit,
+                manager,
+                path: path.to_string(),
+                device,
+                inode,
+                usage_path: usage.path.clone(),
+                binding: binding.clone(),
             })
         }
 
         fn same_scope(&self, other: &Self) -> bool {
-            self.path == other.path && self.device == other.device && self.inode == other.inode
+            self.path == other.path
+                && self.device == other.device
+                && self.inode == other.inode
                 && self.binding.boot_id == other.binding.boot_id
                 && self.binding.mount_namespace == other.binding.mount_namespace
                 && self.binding.cgroup_namespace == other.binding.cgroup_namespace
@@ -485,19 +555,35 @@ mod live_oomd_policy {
 
         fn observation(&self) -> OomdUnitPolicy {
             OomdUnitPolicy {
-                unit: self.unit.clone(), manager: self.manager,
-                cgroup_path: self.path.clone(), binding: None, available: false,
-                active_state: None, invocation_id: None,
-                managed_oom_memory_pressure: None, managed_oom_swap: None,
-                pressure_limit: None, pressure_duration: None, preference: None,
-                memory_min: None, memory_low: None, memory_high: None, memory_max: None,
-                effective_memory_max: None, oom_policy: None, oom_score_adjust: None,
-                custom_oom_rules_present: None, unavailable: Vec::new(),
+                unit: self.unit.clone(),
+                manager: self.manager,
+                cgroup_path: self.path.clone(),
+                binding: None,
+                available: false,
+                active_state: None,
+                invocation_id: None,
+                managed_oom_memory_pressure: None,
+                managed_oom_swap: None,
+                pressure_limit: None,
+                pressure_duration: None,
+                preference: None,
+                memory_min: None,
+                memory_low: None,
+                memory_high: None,
+                memory_max: None,
+                effective_memory_max: None,
+                oom_policy: None,
+                oom_score_adjust: None,
+                custom_oom_rules_present: None,
+                unavailable: Vec::new(),
             }
         }
     }
 
-    fn unit_policy(candidate: &Candidate, properties: &Properties) -> Result<OomdUnitPolicy, String> {
+    fn unit_policy(
+        candidate: &Candidate,
+        properties: &Properties,
+    ) -> Result<OomdUnitPolicy, String> {
         if property(properties, "Id")? != candidate.unit
             || property(properties, "ControlGroup")? != candidate.path
             || property(properties, "LoadState")? != "loaded"
@@ -506,47 +592,107 @@ mod live_oomd_policy {
         }
         let mut result = candidate.observation();
         let active = property(properties, "ActiveState")?;
-        if !matches!(active, "active" | "reloading" | "inactive" | "failed" | "activating" | "deactivating") {
+        if !matches!(
+            active,
+            "active" | "reloading" | "inactive" | "failed" | "activating" | "deactivating"
+        ) {
             return Err("systemd unit active state is unsupported".into());
         }
         result.active_state = Some(active.to_string());
         result.invocation_id = invocation(properties, &mut result.unavailable);
-        result.managed_oom_memory_pressure =
-            optional(properties, "ManagedOOMMemoryPressure", mode, &mut result.unavailable);
+        result.managed_oom_memory_pressure = optional(
+            properties,
+            "ManagedOOMMemoryPressure",
+            mode,
+            &mut result.unavailable,
+        );
         result.managed_oom_swap =
             optional(properties, "ManagedOOMSwap", mode, &mut result.unavailable);
-        result.pressure_limit =
-            optional(properties, "ManagedOOMMemoryPressureLimit", pressure_limit, &mut result.unavailable);
-        result.pressure_duration =
-            optional(properties, "ManagedOOMMemoryPressureDurationUSec", pressure_duration, &mut result.unavailable);
-        result.preference =
-            optional(properties, "ManagedOOMPreference", preference, &mut result.unavailable);
-        result.memory_min = optional(properties, "MemoryMin", memory_limit, &mut result.unavailable);
-        result.memory_low = optional(properties, "MemoryLow", memory_limit, &mut result.unavailable);
-        result.memory_high = optional(properties, "MemoryHigh", memory_limit, &mut result.unavailable);
-        result.memory_max = optional(properties, "MemoryMax", memory_limit, &mut result.unavailable);
-        result.effective_memory_max =
-            optional(properties, "EffectiveMemoryMax", memory_limit, &mut result.unavailable);
-        result.custom_oom_rules_present =
-            optional(properties, "OOMRules", |value| (value != "[unprintable]").then_some(!value.is_empty()), &mut result.unavailable);
+        result.pressure_limit = optional(
+            properties,
+            "ManagedOOMMemoryPressureLimit",
+            pressure_limit,
+            &mut result.unavailable,
+        );
+        result.pressure_duration = optional(
+            properties,
+            "ManagedOOMMemoryPressureDurationUSec",
+            pressure_duration,
+            &mut result.unavailable,
+        );
+        result.preference = optional(
+            properties,
+            "ManagedOOMPreference",
+            preference,
+            &mut result.unavailable,
+        );
+        result.memory_min = optional(
+            properties,
+            "MemoryMin",
+            memory_limit,
+            &mut result.unavailable,
+        );
+        result.memory_low = optional(
+            properties,
+            "MemoryLow",
+            memory_limit,
+            &mut result.unavailable,
+        );
+        result.memory_high = optional(
+            properties,
+            "MemoryHigh",
+            memory_limit,
+            &mut result.unavailable,
+        );
+        result.memory_max = optional(
+            properties,
+            "MemoryMax",
+            memory_limit,
+            &mut result.unavailable,
+        );
+        result.effective_memory_max = optional(
+            properties,
+            "EffectiveMemoryMax",
+            memory_limit,
+            &mut result.unavailable,
+        );
+        result.custom_oom_rules_present = optional(
+            properties,
+            "OOMRules",
+            |value| (value != "[unprintable]").then_some(!value.is_empty()),
+            &mut result.unavailable,
+        );
         if candidate.unit.ends_with(".service") || candidate.unit.ends_with(".scope") {
             result.oom_policy = optional(
-                properties, "OOMPolicy",
+                properties,
+                "OOMPolicy",
                 |value| matches!(value, "continue" | "stop" | "kill").then(|| value.to_string()),
                 &mut result.unavailable,
             );
         }
         if candidate.unit.ends_with(".service") {
             result.oom_score_adjust = optional(
-                properties, "OOMScoreAdjust",
-                |value| value.parse::<i32>().ok().filter(|value| (-1000..=1000).contains(value)),
+                properties,
+                "OOMScoreAdjust",
+                |value| {
+                    value
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|value| (-1000..=1000).contains(value))
+                },
                 &mut result.unavailable,
             );
         }
         if result.custom_oom_rules_present == Some(true) {
-            unavailable(&mut result.unavailable, "custom OOMRules are configured; their conditions and actions are not evaluated");
+            unavailable(
+                &mut result.unavailable,
+                "custom OOMRules are configured; their conditions and actions are not evaluated",
+            );
         }
-        if matches!(result.preference, Some(ManagedOomPreference::Avoid | ManagedOomPreference::Omit)) {
+        if matches!(
+            result.preference,
+            Some(ManagedOomPreference::Avoid | ManagedOomPreference::Omit)
+        ) {
             unavailable(&mut result.unavailable, "oomd preference eligibility also depends on ownership; this setting does not establish immunity");
         }
         // The caller marks this available only after the final physical checks.
@@ -560,7 +706,10 @@ mod live_oomd_policy {
 
     fn namespace(path: &Path) -> Result<CgroupNamespaceIdentity, String> {
         let value = std::fs::metadata(path).map_err(|_| "namespace identity unavailable")?;
-        Ok(CgroupNamespaceIdentity { device: value.dev(), inode: value.ino() })
+        Ok(CgroupNamespaceIdentity {
+            device: value.dev(),
+            inode: value.ino(),
+        })
     }
 
     struct Context {
@@ -575,7 +724,9 @@ mod live_oomd_policy {
 
     impl Context {
         fn read(proc_root: &Path) -> Result<Self, String> {
-            let boot = read_text(&proc_root.join("sys/kernel/random/boot_id"), 128)?.trim().to_string();
+            let boot = read_text(&proc_root.join("sys/kernel/random/boot_id"), 128)?
+                .trim()
+                .to_string();
             uuid::Uuid::parse_str(&boot).map_err(|_| "boot identity is malformed")?;
             let cgroup_namespace = namespace(&proc_root.join("self/ns/cgroup"))?;
             // A foreign/virtualized hierarchy must not be joined to properties
@@ -583,13 +734,17 @@ mod live_oomd_policy {
             if read_text(&proc_root.join("1/comm"), 64)?.trim() != "systemd"
                 || namespace(&proc_root.join("1/ns/cgroup"))? != cgroup_namespace
             {
-                return Err("the local system manager and reader do not share an observed cgroup namespace".into());
+                return Err(
+                    "the local system manager and reader do not share an observed cgroup namespace"
+                        .into(),
+                );
             }
             let manager = std::fs::symlink_metadata(proc_root.join("1"))
                 .map_err(|_| "system manager process identity unavailable")?;
             let stat = read_text(&proc_root.join("1/stat"), 8192)?;
             let manager_birth = parse_required_proc_stat_content(1, &stat)
-                .map_err(|_| "system manager birth identity unavailable")?.starttime;
+                .map_err(|_| "system manager birth identity unavailable")?
+                .starttime;
             if !manager.is_dir() || manager_birth == 0 {
                 return Err("system manager process identity is incomplete".into());
             }
@@ -598,17 +753,21 @@ mod live_oomd_policy {
                 mountinfo: read_text(&proc_root.join("self/mountinfo"), 1024 * 1024)?,
                 mount_namespace: namespace(&proc_root.join("self/ns/mnt"))?,
                 cgroup_namespace,
-                manager_birth, manager_device: manager.dev(), manager_inode: manager.ino(),
+                manager_birth,
+                manager_device: manager.dev(),
+                manager_inode: manager.ino(),
             })
         }
 
         fn matches_binding(&self, binding: &CgroupUsageBinding) -> bool {
-            self.boot == binding.boot_id && self.mount_namespace == binding.mount_namespace
+            self.boot == binding.boot_id
+                && self.mount_namespace == binding.mount_namespace
                 && self.cgroup_namespace == binding.cgroup_namespace
         }
 
         fn same_reader_and_manager(&self, other: &Self) -> bool {
-            self.boot == other.boot && self.mount_namespace == other.mount_namespace
+            self.boot == other.boot
+                && self.mount_namespace == other.mount_namespace
                 && self.cgroup_namespace == other.cgroup_namespace
                 && self.manager_birth == other.manager_birth
                 && self.manager_device == other.manager_device
@@ -617,8 +776,11 @@ mod live_oomd_policy {
     }
 
     fn same_directory(directory: &File, path: &Path) -> Result<(), String> {
-        let original = directory.metadata().map_err(|_| "pinned directory metadata unavailable")?;
-        let current = std::fs::symlink_metadata(path).map_err(|_| "observed directory path disappeared")?;
+        let original = directory
+            .metadata()
+            .map_err(|_| "pinned directory metadata unavailable")?;
+        let current =
+            std::fs::symlink_metadata(path).map_err(|_| "observed directory path disappeared")?;
         if !current.is_dir() || original.dev() != current.dev() || original.ino() != current.ino() {
             return Err("observed directory path was replaced".into());
         }
@@ -654,7 +816,10 @@ mod live_oomd_policy {
                 return Err("cgroup accounting witness moved outside its observed subtree".into());
             }
             let result = Self {
-                directory, path, identity: candidate.binding.witness.clone(), membership,
+                directory,
+                path,
+                identity: candidate.binding.witness.clone(),
+                membership,
             };
             result.validate(context)?;
             Ok(result)
@@ -663,8 +828,11 @@ mod live_oomd_policy {
         fn membership(directory: &File) -> Result<String, String> {
             let text = read_text(&directory_path(directory, "cgroup"), 64 * 1024)?;
             let mut entries = text.lines().filter_map(|line| line.strip_prefix("0::"));
-            let path = entries.next().ok_or("witness has no cgroup-v2 membership")?;
-            if entries.next().is_some() || !path.starts_with('/')
+            let path = entries
+                .next()
+                .ok_or("witness has no cgroup-v2 membership")?;
+            if entries.next().is_some()
+                || !path.starts_with('/')
                 || path.chars().any(char::is_control)
                 || path.split('/').any(|part| matches!(part, "." | ".."))
             {
@@ -679,18 +847,26 @@ mod live_oomd_policy {
             let stat = parse_required_proc_stat_content(self.identity.pid, &stat)
                 .map_err(|_| "cgroup witness birth evidence unavailable")?;
             let status = read_text(&directory_path(&self.directory, "status"), 64 * 1024)?;
-            let uid = status.lines().find_map(|line| line.strip_prefix("Uid:"))
+            let uid = status
+                .lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
                 .and_then(|line| line.split_whitespace().next())
                 .and_then(|value| value.parse::<u32>().ok());
             if stat.starttime == 0
-                || self.identity.start_id != pt_common::StartId::from_linux(
-                    &context.boot, stat.starttime, self.identity.pid,
-                )
+                || self.identity.start_id
+                    != pt_common::StartId::from_linux(
+                        &context.boot,
+                        stat.starttime,
+                        self.identity.pid,
+                    )
                 || uid != Some(self.identity.uid)
-                || namespace(&directory_path(&self.directory, "ns/cgroup"))? != context.cgroup_namespace
+                || namespace(&directory_path(&self.directory, "ns/cgroup"))?
+                    != context.cgroup_namespace
                 || Self::membership(&self.directory)? != self.membership
             {
-                return Err("cgroup witness identity, owner, namespace or placement changed".into());
+                return Err(
+                    "cgroup witness identity, owner, namespace or placement changed".into(),
+                );
             }
             same_directory(&self.directory, &self.path)
         }
@@ -712,10 +888,13 @@ mod live_oomd_policy {
             verify: impl Fn(&File) -> Result<(), String>,
         ) -> Result<Self, String> {
             if !context.matches_binding(&candidate.binding) {
-                return Err("cgroup evidence belongs to a different reader boot or namespace".into());
+                return Err(
+                    "cgroup evidence belongs to a different reader boot or namespace".into(),
+                );
             }
             let mount = resolve_cgroup_mount(&candidate.path, &context.mountinfo, "cgroup2", None)?;
-            let leaf_mount = resolve_cgroup_mount(&candidate.usage_path, &context.mountinfo, "cgroup2", None)?;
+            let leaf_mount =
+                resolve_cgroup_mount(&candidate.usage_path, &context.mountinfo, "cgroup2", None)?;
             for observed in [&mount, &leaf_mount] {
                 if observed.mount_root != Path::new(&candidate.binding.mount_root)
                     || observed.mount_point != Path::new(&candidate.binding.mount_point)
@@ -723,20 +902,32 @@ mod live_oomd_policy {
                     return Err("cgroup mount mapping changed since accounting".into());
                 }
             }
-            let directory = open_directory(&mount.directory).map_err(|reason| reason.to_string())?;
+            let directory =
+                open_directory(&mount.directory).map_err(|reason| reason.to_string())?;
             verify(&directory)?;
-            let scope_meta = directory.metadata().map_err(|_| "cgroup scope metadata unavailable")?;
-            let leaf = open_directory(&leaf_mount.directory).map_err(|reason| reason.to_string())?;
+            let scope_meta = directory
+                .metadata()
+                .map_err(|_| "cgroup scope metadata unavailable")?;
+            let leaf =
+                open_directory(&leaf_mount.directory).map_err(|reason| reason.to_string())?;
             verify(&leaf)?;
-            let leaf_meta = leaf.metadata().map_err(|_| "cgroup leaf metadata unavailable")?;
-            if scope_meta.dev() != candidate.device || scope_meta.ino() != candidate.inode
+            let leaf_meta = leaf
+                .metadata()
+                .map_err(|_| "cgroup leaf metadata unavailable")?;
+            if scope_meta.dev() != candidate.device
+                || scope_meta.ino() != candidate.inode
                 || leaf_meta.dev() != candidate.binding.directory_device
                 || leaf_meta.ino() != candidate.binding.directory_inode
             {
-                return Err("cgroup scope or accounting leaf was replaced since observation".into());
+                return Err(
+                    "cgroup scope or accounting leaf was replaced since observation".into(),
+                );
             }
             let result = Self {
-                directory, path: mount.directory, leaf, leaf_path: leaf_mount.directory,
+                directory,
+                path: mount.directory,
+                leaf,
+                leaf_path: leaf_mount.directory,
                 witness: WitnessPin::new(candidate, context, proc_root)?,
             };
             result.validate(candidate, context)?;
@@ -756,7 +947,9 @@ mod live_oomd_policy {
                     || mount.mount_root != Path::new(&candidate.binding.mount_root)
                     || mount.mount_point != Path::new(&candidate.binding.mount_point)
                 {
-                    return Err("cgroup mount mapping changed during systemd policy observation".into());
+                    return Err(
+                        "cgroup mount mapping changed during systemd policy observation".into(),
+                    );
                 }
             }
             same_directory(&self.directory, &self.path)?;
@@ -777,10 +970,12 @@ mod live_oomd_policy {
             OomdManager::User { uid } => run_user_systemctl(uid, &args, timeout)?,
             OomdManager::System => {
                 let started = Instant::now();
-                let program = ["/usr/bin/systemctl", "/bin/systemctl"].into_iter()
+                let program = ["/usr/bin/systemctl", "/bin/systemctl"]
+                    .into_iter()
                     .find(|path| Path::new(path).is_file())
                     .ok_or("systemctl is unavailable")?;
-                let command_timeout = timeout.checked_sub(Duration::from_millis(600))
+                let command_timeout = timeout
+                    .checked_sub(Duration::from_millis(600))
                     .filter(|remaining| *remaining >= Duration::from_millis(1))
                     .ok_or("systemctl policy budget exhausted before invocation")?;
                 let mut system_args = vec!["--system", "--no-pager", "--no-ask-password"];
@@ -793,13 +988,16 @@ mod live_oomd_policy {
                     use_ionice: false,
                     ..ToolConfig::default()
                 });
-                let output = runner.run_tool(program, &system_args, Some(command_timeout))
+                let output = runner
+                    .run_tool(program, &system_args, Some(command_timeout))
                     .map_err(|_| "systemctl live policy query failed")?;
                 if started.elapsed() >= timeout || output.timed_out {
                     return Err("systemctl live policy query exhausted its budget".into());
                 }
                 if output.truncated || !output.success() {
-                    return Err("systemctl live policy query failed or returned incomplete output".into());
+                    return Err(
+                        "systemctl live policy query failed or returned incomplete output".into(),
+                    );
                 }
                 output
             }
@@ -817,13 +1015,22 @@ mod live_oomd_policy {
     ) {
         let key = (candidate.manager, candidate.unit.clone());
         if let Some(prior) = candidates.get_mut(&key) {
-            if prior.as_ref().is_some_and(|prior| !prior.same_scope(&candidate)) {
+            if prior
+                .as_ref()
+                .is_some_and(|prior| !prior.same_scope(&candidate))
+            {
                 *prior = None;
-                unavailable(&mut report.unavailable, "one manager unit maps to conflicting physical cgroups in this census");
+                unavailable(
+                    &mut report.unavailable,
+                    "one manager unit maps to conflicting physical cgroups in this census",
+                );
             }
         } else if candidates.len() >= MAX_CANDIDATES {
             report.omitted_units = report.omitted_units.saturating_add(1);
-            unavailable(&mut report.unavailable, "systemd ancestor candidate budget exhausted");
+            unavailable(
+                &mut report.unavailable,
+                "systemd ancestor candidate budget exhausted",
+            );
         } else {
             candidates.insert(key, Some(candidate));
         }
@@ -839,26 +1046,41 @@ mod live_oomd_policy {
         for (index, usage) in usages.enumerate() {
             if index >= 256 || deadline_check(deadline).is_err() {
                 report.omitted_units = report.omitted_units.saturating_add(1);
-                unavailable(&mut report.unavailable, "systemd workload observation budget exhausted");
+                unavailable(
+                    &mut report.unavailable,
+                    "systemd workload observation budget exhausted",
+                );
                 break;
             }
-            let Some(binding) = usage.binding.as_ref().filter(|binding| {
-                context.matches_binding(binding)
-            }) else {
-                unavailable(&mut report.unavailable, "some workloads lack current bound cgroup accounting");
+            let Some(binding) = usage
+                .binding
+                .as_ref()
+                .filter(|binding| context.matches_binding(binding))
+            else {
+                unavailable(
+                    &mut report.unavailable,
+                    "some workloads lack current bound cgroup accounting",
+                );
                 continue;
             };
             if !usage.available {
                 unavailable(&mut report.unavailable, "leaf counters are unavailable; independently bound ancestor policies are still inspected");
             }
             match Candidate::new(
-                &usage.path, binding.directory_device, binding.directory_inode, usage, binding,
+                &usage.path,
+                binding.directory_device,
+                binding.directory_inode,
+                usage,
+                binding,
             ) {
                 Ok(candidate) => insert_candidate(&mut candidates, candidate, report),
                 Err(reason) => unavailable(&mut report.unavailable, reason),
             }
             let Some(headroom) = &usage.memory_headroom else {
-                unavailable(&mut report.unavailable, "memory ancestry unavailable; ancestor oomd policy coverage is incomplete");
+                unavailable(
+                    &mut report.unavailable,
+                    "memory ancestry unavailable; ancestor oomd policy coverage is incomplete",
+                );
                 continue;
             };
             if !headroom.hierarchy_complete || headroom.scopes.len() > 32 {
@@ -866,7 +1088,11 @@ mod live_oomd_policy {
             }
             for scope in headroom.scopes.iter().take(32) {
                 match Candidate::new(
-                    &scope.path, scope.directory_device, scope.directory_inode, usage, binding,
+                    &scope.path,
+                    scope.directory_device,
+                    scope.directory_inode,
+                    usage,
+                    binding,
                 ) {
                     Ok(candidate) => insert_candidate(&mut candidates, candidate, report),
                     Err(reason) => unavailable(&mut report.unavailable, reason),
@@ -874,13 +1100,17 @@ mod live_oomd_policy {
             }
             // The hierarchy root has no memory.current, so it is deliberately
             // absent from memory scopes. Its ManagedOOMSwap policy still matters.
-            if headroom.hierarchy_complete && binding.mount_root == "/"
+            if headroom.hierarchy_complete
+                && binding.mount_root == "/"
                 && !candidates.contains_key(&(OomdManager::System, "-.slice".to_string()))
             {
                 let root = (|| {
                     let mount = resolve_cgroup_mount("/", &context.mountinfo, "cgroup2", None)?;
-                    let directory = open_directory(&mount.directory).map_err(|reason| reason.to_string())?;
-                    let metadata = directory.metadata().map_err(|_| "root cgroup identity unavailable")?;
+                    let directory =
+                        open_directory(&mount.directory).map_err(|reason| reason.to_string())?;
+                    let metadata = directory
+                        .metadata()
+                        .map_err(|_| "root cgroup identity unavailable")?;
                     Candidate::new("/", metadata.dev(), metadata.ino(), usage, binding)
                 })();
                 match root {
@@ -891,14 +1121,22 @@ mod live_oomd_policy {
         }
         let mut result: Vec<Candidate> = candidates.into_values().flatten().collect();
         result.sort_by(|left, right| {
-            left.path.matches('/').count().cmp(&right.path.matches('/').count())
+            left.path
+                .matches('/')
+                .count()
+                .cmp(&right.path.matches('/').count())
                 .then_with(|| left.path.cmp(&right.path))
                 .then_with(|| left.manager.cmp(&right.manager))
         });
         if result.len() > MAX_UNITS {
-            report.omitted_units = report.omitted_units.saturating_add(result.len() - MAX_UNITS);
+            report.omitted_units = report
+                .omitted_units
+                .saturating_add(result.len() - MAX_UNITS);
             result.truncate(MAX_UNITS);
-            unavailable(&mut report.unavailable, "systemd policy unit budget exhausted; shallow ancestors were prioritized");
+            unavailable(
+                &mut report.unavailable,
+                "systemd policy unit budget exhausted; shallow ancestors were prioritized",
+            );
         }
         result
     }
@@ -916,12 +1154,16 @@ mod live_oomd_policy {
             || property(properties, "LoadState")? != "loaded"
             || property(properties, "ActiveState")? != "active"
             || !group.starts_with('/')
-            || Path::new(group).file_name().and_then(|name| name.to_str()) != Some(expected.as_str())
-            || candidates.iter().any(|candidate| !Path::new(&candidate.path).starts_with(group))
+            || Path::new(group).file_name().and_then(|name| name.to_str())
+                != Some(expected.as_str())
+            || candidates
+                .iter()
+                .any(|candidate| !Path::new(&candidate.path).starts_with(group))
         {
             return Err("current-user manager is not bound to the observed ancestor".into());
         }
-        let pid = property(properties, "MainPID")?.parse::<u32>()
+        let pid = property(properties, "MainPID")?
+            .parse::<u32>()
             .map_err(|_| "current-user manager PID unavailable")?;
         if pid <= 1 {
             return Err("current-user manager has no live PID".into());
@@ -939,9 +1181,11 @@ mod live_oomd_policy {
             return Err("current-user manager is outside the reported cgroup".into());
         }
         let pin = WitnessPin {
-            directory, path,
+            directory,
+            path,
             identity: AttributionIdentity {
-                pid, uid,
+                pid,
+                uid,
                 start_id: pt_common::StartId::from_linux(&context.boot, stat.starttime, pid),
             },
             membership,
@@ -961,7 +1205,9 @@ mod live_oomd_policy {
 
     fn finish(report: &mut OomdPolicySnapshot, started: Instant) {
         report.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        report.observed_at_ms = SystemTime::now().duration_since(UNIX_EPOCH).ok()
+        report.observed_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
             .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok());
     }
 
@@ -1013,21 +1259,32 @@ mod live_oomd_policy {
         }
         // SAFETY: geteuid only reads the current process credentials.
         let uid = unsafe { libc::geteuid() };
-        let user_indices: Vec<usize> = candidates.iter().enumerate()
+        let user_indices: Vec<usize> = candidates
+            .iter()
+            .enumerate()
             .filter_map(|(index, candidate)| {
-                (matches!(candidate.manager, OomdManager::User { uid: owner } if owner == uid) && pins[index].is_some()).then_some(index)
-            }).collect();
+                (matches!(candidate.manager, OomdManager::User { uid: owner } if owner == uid)
+                    && pins[index].is_some())
+                .then_some(index)
+            })
+            .collect();
         let mut system_properties: Option<BTreeMap<String, Properties>> = None;
         let mut received = vec![false; candidates.len()];
         for manager in [OomdManager::System, OomdManager::User { uid }] {
-            let indices: Vec<usize> = candidates.iter().enumerate()
+            let indices: Vec<usize> = candidates
+                .iter()
+                .enumerate()
                 .filter_map(|(index, candidate)| {
                     (candidate.manager == manager && pins[index].is_some()).then_some(index)
-                }).collect();
+                })
+                .collect();
             if indices.is_empty() && manager != OomdManager::System {
                 continue;
             }
-            let mut names: BTreeSet<String> = indices.iter().map(|index| candidates[*index].unit.clone()).collect();
+            let mut names: BTreeSet<String> = indices
+                .iter()
+                .map(|index| candidates[*index].unit.clone())
+                .collect();
             let manager_pin = match manager {
                 OomdManager::System => {
                     names.insert(OOMD_UNIT.to_string());
@@ -1037,11 +1294,18 @@ mod live_oomd_policy {
                     Ok(None)
                 }
                 OomdManager::User { uid } => {
-                    let selected: Vec<&Candidate> = indices.iter().map(|index| &candidates[*index]).collect();
-                    system_properties.as_ref()
+                    let selected: Vec<&Candidate> =
+                        indices.iter().map(|index| &candidates[*index]).collect();
+                    system_properties
+                        .as_ref()
                         .and_then(|properties| properties.get(&format!("user@{uid}.service")))
-                        .ok_or_else(|| "system-manager evidence for this user manager is unavailable".to_string())
-                        .and_then(|properties| user_manager_pin(properties, uid, &context, proc_root, &selected))
+                        .ok_or_else(|| {
+                            "system-manager evidence for this user manager is unavailable"
+                                .to_string()
+                        })
+                        .and_then(|properties| {
+                            user_manager_pin(properties, uid, &context, proc_root, &selected)
+                        })
                         .map(Some)
                 }
             };
@@ -1049,7 +1313,11 @@ mod live_oomd_policy {
                 deadline_check(deadline)?;
                 let manager_pin = manager_pin?;
                 let names: Vec<String> = names.into_iter().collect();
-                let output = query(manager, &names, deadline.saturating_duration_since(Instant::now()))?;
+                let output = query(
+                    manager,
+                    &names,
+                    deadline.saturating_duration_since(Instant::now()),
+                )?;
                 deadline_check(deadline)?;
                 if let Some(pin) = manager_pin {
                     pin.validate(&context)?;
@@ -1059,7 +1327,9 @@ mod live_oomd_policy {
             match response {
                 Ok(properties) => {
                     if manager == OomdManager::System {
-                        match properties.get(OOMD_UNIT).ok_or_else(|| "oomd service state unavailable".into())
+                        match properties
+                            .get(OOMD_UNIT)
+                            .ok_or_else(|| "oomd service state unavailable".into())
                             .and_then(daemon_state)
                         {
                             Ok(state) => report.daemon = Some(state),
@@ -1067,7 +1337,8 @@ mod live_oomd_policy {
                         }
                     }
                     for index in indices {
-                        match properties.get(&candidates[index].unit)
+                        match properties
+                            .get(&candidates[index].unit)
                             .ok_or_else(|| "requested systemd policy is missing".into())
                             .and_then(|properties| unit_policy(&candidates[index], properties))
                         {
@@ -1075,7 +1346,9 @@ mod live_oomd_policy {
                                 report.units[index] = unit;
                                 received[index] = true;
                             }
-                            Err(reason) => invalidate(&mut report.units[index], &candidates[index], reason),
+                            Err(reason) => {
+                                invalidate(&mut report.units[index], &candidates[index], reason)
+                            }
                         }
                     }
                     if manager == OomdManager::System {
@@ -1090,14 +1363,16 @@ mod live_oomd_policy {
                 }
             }
         }
-        let after = deadline_check(deadline).and_then(|()| Context::read(proc_root)).and_then(|after| {
-            deadline_check(deadline)?;
-            if context.same_reader_and_manager(&after) {
-                Ok(after)
-            } else {
-                Err("reader or system manager identity changed during the policy query".into())
-            }
-        });
+        let after = deadline_check(deadline)
+            .and_then(|()| Context::read(proc_root))
+            .and_then(|after| {
+                deadline_check(deadline)?;
+                if context.same_reader_and_manager(&after) {
+                    Ok(after)
+                } else {
+                    Err("reader or system manager identity changed during the policy query".into())
+                }
+            });
         if after.is_err() {
             report.daemon = None;
         }
@@ -1112,7 +1387,9 @@ mod live_oomd_policy {
             let valid = deadline_check(deadline)
                 .and_then(|()| after.as_ref().map_err(Clone::clone))
                 .and_then(|after| {
-                    pins[index].as_ref().ok_or_else(|| "cgroup policy observation pin unavailable".to_string())?
+                    pins[index]
+                        .as_ref()
+                        .ok_or_else(|| "cgroup policy observation pin unavailable".to_string())?
                         .validate(candidate, after)
                 })
                 .and_then(|()| deadline_check(deadline));
@@ -1161,15 +1438,17 @@ mod live_oomd_policy {
         }
 
         fn response(units: &[String]) -> String {
-            units.iter().map(|unit| {
-                match unit.as_str() {
+            units
+                .iter()
+                .map(|unit| match unit.as_str() {
                     "-.slice" => properties(unit, "/"),
                     "system.slice" => properties(unit, "/system.slice"),
                     "fixture.service" => properties(unit, GROUP),
                     OOMD_UNIT => properties(unit, "/system.slice/systemd-oomd.service"),
                     _ => panic!("unexpected fixture query {unit}"),
-                }
-            }).collect::<Vec<_>>().join("\n")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
         }
 
         struct Fixture {
@@ -1192,8 +1471,12 @@ mod live_oomd_policy {
                 fs::write(proc_root.join("self/ns/cgroup"), "").unwrap();
                 fs::write(
                     proc_root.join("self/mountinfo"),
-                    format!("36 25 0:42 / {} rw - cgroup2 cgroup rw\n", cgroup_root.display()),
-                ).unwrap();
+                    format!(
+                        "36 25 0:42 / {} rw - cgroup2 cgroup rw\n",
+                        cgroup_root.display()
+                    ),
+                )
+                .unwrap();
                 for (pid, comm, birth, uid, membership) in [
                     (1, "systemd", 50, 0, "/init.scope"),
                     (42, "fixture", 100, 1000, GROUP),
@@ -1202,32 +1485,46 @@ mod live_oomd_policy {
                     fs::create_dir_all(process.join("ns")).unwrap();
                     fs::write(process.join("comm"), format!("{comm}\n")).unwrap();
                     fs::write(process.join("stat"), stat(pid, comm, birth)).unwrap();
-                    fs::write(process.join("status"), format!("Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n")).unwrap();
+                    fs::write(
+                        process.join("status"),
+                        format!("Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+                    )
+                    .unwrap();
                     fs::write(process.join("cgroup"), format!("0::{membership}\n")).unwrap();
-                    fs::hard_link(proc_root.join("self/ns/cgroup"), process.join("ns/cgroup")).unwrap();
+                    fs::hard_link(proc_root.join("self/ns/cgroup"), process.join("ns/cgroup"))
+                        .unwrap();
                 }
                 let context = Context::read(&proc_root).unwrap();
                 let metadata = fs::metadata(&leaf).unwrap();
                 let binding = CgroupUsageBinding {
-                    directory_device: metadata.dev(), directory_inode: metadata.ino(),
-                    mount_root: "/".into(), mount_point: cgroup_root.to_str().unwrap().into(),
+                    directory_device: metadata.dev(),
+                    directory_inode: metadata.ino(),
+                    mount_root: "/".into(),
+                    mount_point: cgroup_root.to_str().unwrap().into(),
                     mount_namespace: context.mount_namespace.clone(),
                     cgroup_namespace: context.cgroup_namespace.clone(),
                     boot_id: BOOT.into(),
                     witness: AttributionIdentity {
-                        pid: 42, uid: 1000,
+                        pid: 42,
+                        uid: 1000,
                         start_id: pt_common::StartId::from_linux(BOOT, 100, 42),
                     },
                 };
                 let scope = |path: &str, current| {
-                    let metadata = fs::metadata(cgroup_root.join(path.trim_start_matches('/'))).unwrap();
+                    let metadata =
+                        fs::metadata(cgroup_root.join(path.trim_start_matches('/'))).unwrap();
                     CgroupMemoryScope {
-                        path: path.into(), directory_device: metadata.dev(), directory_inode: metadata.ino(),
+                        path: path.into(),
+                        directory_device: metadata.dev(),
+                        directory_inode: metadata.ino(),
                         memory_current_bytes: current,
                         memory_high: Some(CgroupMemoryLimit::Unlimited),
                         memory_max: Some(CgroupMemoryLimit::Finite { bytes: 1024 * 1024 }),
-                        swap_current_bytes: Some(0), swap_max: Some(CgroupMemoryLimit::Finite { bytes: 0 }),
-                        high_headroom_bytes: None, max_headroom_bytes: None, swap_headroom_bytes: Some(0),
+                        swap_current_bytes: Some(0),
+                        swap_max: Some(CgroupMemoryLimit::Finite { bytes: 0 }),
+                        high_headroom_bytes: None,
+                        max_headroom_bytes: None,
+                        swap_headroom_bytes: Some(0),
                         unavailable: Vec::new(),
                     }
                 };
@@ -1238,21 +1535,39 @@ mod live_oomd_policy {
                     scope("/system.slice", Some(32_768)),
                 ];
                 let usage = CgroupResourceUsage {
-                    available: leaf_available, path: GROUP.into(), scope: "cgroup_subtree",
-                    observed_at_ms: Some(1), binding: Some(binding),
-                    memory_current_bytes: leaf_available.then_some(4096), memory_peak_bytes: None,
-                    memory_swap_current_bytes: None, memory_headroom: Some(headroom),
-                    cpu_stat: None, cpu_rates: None, cpu_pressure: None, memory_pressure: None,
-                    io_pressure: None, unavailable: Vec::new(),
+                    available: leaf_available,
+                    path: GROUP.into(),
+                    scope: "cgroup_subtree",
+                    observed_at_ms: Some(1),
+                    binding: Some(binding),
+                    memory_current_bytes: leaf_available.then_some(4096),
+                    memory_peak_bytes: None,
+                    memory_swap_current_bytes: None,
+                    memory_headroom: Some(headroom),
+                    cpu_stat: None,
+                    cpu_rates: None,
+                    cpu_pressure: None,
+                    memory_pressure: None,
+                    io_pressure: None,
+                    unavailable: Vec::new(),
                 };
-                Self { proc_root, cgroup_root, usage }
+                Self {
+                    proc_root,
+                    cgroup_root,
+                    usage,
+                }
             }
 
             fn candidate(&self) -> Candidate {
                 let binding = self.usage.binding.as_ref().unwrap();
                 Candidate::new(
-                    GROUP, binding.directory_device, binding.directory_inode, &self.usage, binding,
-                ).unwrap()
+                    GROUP,
+                    binding.directory_device,
+                    binding.directory_inode,
+                    &self.usage,
+                    binding,
+                )
+                .unwrap()
             }
         }
 
@@ -1266,16 +1581,37 @@ mod live_oomd_policy {
                 panic!("expected a live percentage override")
             };
             assert!((value - 50.0).abs() < 0.000_001);
-            assert_eq!(policy.pressure_duration, Some(OomdPressureDuration::Seconds { value: 90.0 }));
+            assert_eq!(
+                policy.pressure_duration,
+                Some(OomdPressureDuration::Seconds { value: 90.0 })
+            );
             assert_eq!(policy.memory_max, Some(CgroupMemoryLimit::Unlimited));
-            assert_eq!(policy.effective_memory_max, Some(CgroupMemoryLimit::Finite { bytes: 1_048_576 }));
-            assert_eq!(policy.memory_low, Some(CgroupMemoryLimit::Finite { bytes: 4096 }));
+            assert_eq!(
+                policy.effective_memory_max,
+                Some(CgroupMemoryLimit::Finite { bytes: 1_048_576 })
+            );
+            assert_eq!(
+                policy.memory_low,
+                Some(CgroupMemoryLimit::Finite { bytes: 4096 })
+            );
             assert_eq!(policy.oom_score_adjust, Some(-500));
-            assert!(!policy.available, "property parsing alone cannot validate physical identity");
+            assert!(
+                !policy.available,
+                "property parsing alone cannot validate physical identity"
+            );
             assert_eq!(pressure_limit("0"), Some(OomdPressureLimit::Inherit));
-            assert_eq!(pressure_limit("4294967295"), Some(OomdPressureLimit::Percent { value: 100.0 }));
-            assert!(pressure_limit("60%").is_none(), "display integers must not be mistaken for percentages");
-            assert_eq!(pressure_duration("[not set]"), Some(OomdPressureDuration::Inherit));
+            assert_eq!(
+                pressure_limit("4294967295"),
+                Some(OomdPressureLimit::Percent { value: 100.0 })
+            );
+            assert!(
+                pressure_limit("60%").is_none(),
+                "display integers must not be mistaken for percentages"
+            );
+            assert_eq!(
+                pressure_duration("[not set]"),
+                Some(OomdPressureDuration::Inherit)
+            );
             assert!(pressure_duration("500ms").is_none());
             assert!(pressure_duration("NaNs").is_none());
         }
@@ -1313,11 +1649,20 @@ mod live_oomd_policy {
             assert!(policy.managed_oom_swap.is_none());
             assert_eq!(policy.preference, Some(ManagedOomPreference::Omit));
             assert_eq!(policy.custom_oom_rules_present, Some(true));
-            assert!(policy.unavailable.iter().any(|reason| reason.contains("not evaluated")));
-            assert!(policy.unavailable.iter().any(|reason| reason.contains("immunity")));
+            assert!(policy
+                .unavailable
+                .iter()
+                .any(|reason| reason.contains("not evaluated")));
+            assert!(policy
+                .unavailable
+                .iter()
+                .any(|reason| reason.contains("immunity")));
             let snapshot = OomdPolicySnapshot::new();
             assert!(!snapshot.complete && !snapshot.automatic_action_authorized);
-            assert!(!snapshot.global_thresholds_available && !snapshot.custom_oom_rules_semantics_available);
+            assert!(
+                !snapshot.global_thresholds_available
+                    && !snapshot.custom_oom_rules_semantics_available
+            );
         }
 
         #[test]
@@ -1333,7 +1678,9 @@ mod live_oomd_policy {
             ] {
                 assert!(parse_batch(&invalid, &requested).is_err());
             }
-            assert!(parse_batch(&text, &["fixture.service".into(), "other.service".into()]).is_err());
+            assert!(
+                parse_batch(&text, &["fixture.service".into(), "other.service".into()]).is_err()
+            );
             assert!(parse_batch(&"a".repeat(MAX_OUTPUT + 1), &requested).is_err());
             let candidate = Fixture::new(true).candidate();
             let wrong_scope = text.replace(GROUP, "/system.slice/other.service");
@@ -1343,19 +1690,31 @@ mod live_oomd_policy {
 
         #[test]
         fn unit_selection_keeps_manager_identity_and_literal_names() {
-            assert_eq!(unit_for_path("/").unwrap(), (OomdManager::System, "-.slice".into()));
+            assert_eq!(
+                unit_for_path("/").unwrap(),
+                (OomdManager::System, "-.slice".into())
+            );
             assert_eq!(
                 unit_for_path("/user.slice/user-1000.slice/user@1000.service").unwrap(),
                 (OomdManager::System, "user@1000.service".into()),
             );
             assert_eq!(
-                unit_for_path("/user.slice/user-1000.slice/user@1000.service/app.slice/app-foo\\x2dbar.scope").unwrap(),
-                (OomdManager::User { uid: 1000 }, "app-foo\\x2dbar.scope".into()),
+                unit_for_path(
+                    "/user.slice/user-1000.slice/user@1000.service/app.slice/app-foo\\x2dbar.scope"
+                )
+                .unwrap(),
+                (
+                    OomdManager::User { uid: 1000 },
+                    "app-foo\\x2dbar.scope".into()
+                ),
             );
             for invalid in [
-                "/system.slice/evil*.service", "/system.slice/../fixture.service",
-                "/system.slice/--all.service", "/system.slice/fixture@.service",
-                "/system.slice/bad\\xzz.service", "/system.slice//fixture.service",
+                "/system.slice/evil*.service",
+                "/system.slice/../fixture.service",
+                "/system.slice/--all.service",
+                "/system.slice/fixture@.service",
+                "/system.slice/bad\\xzz.service",
+                "/system.slice//fixture.service",
                 "/user@name.service/fixture.service",
             ] {
                 assert!(unit_for_path(invalid).is_err(), "{invalid}");
@@ -1368,8 +1727,10 @@ mod live_oomd_policy {
                 let fixture = Fixture::new(leaf_available);
                 let calls = Cell::new(0);
                 let report = collect_from(
-                    [&fixture.usage, &fixture.usage].into_iter(), Duration::from_secs(2),
-                    &fixture.proc_root, |_| Ok(()),
+                    [&fixture.usage, &fixture.usage].into_iter(),
+                    Duration::from_secs(2),
+                    &fixture.proc_root,
+                    |_| Ok(()),
                     |manager, units, timeout| {
                         assert_eq!(manager, OomdManager::System);
                         assert!(timeout > Duration::ZERO && timeout <= Duration::from_secs(2));
@@ -1378,14 +1739,31 @@ mod live_oomd_policy {
                     },
                 );
                 assert_eq!(calls.get(), 1);
-                assert_eq!(report.units.len(), 3, "shared ancestry must be queried once");
-                assert!(report.units.iter().all(|unit| unit.available && unit.binding.is_some()));
+                assert_eq!(
+                    report.units.len(),
+                    3,
+                    "shared ancestry must be queried once"
+                );
+                assert!(report
+                    .units
+                    .iter()
+                    .all(|unit| unit.available && unit.binding.is_some()));
                 assert!(report.units.iter().any(|unit| unit.unit == "-.slice"));
-                let parent = report.units.iter().find(|unit| unit.unit == "system.slice").unwrap();
-                assert_eq!(parent.managed_oom_memory_pressure, Some(ManagedOomMode::Kill));
+                let parent = report
+                    .units
+                    .iter()
+                    .find(|unit| unit.unit == "system.slice")
+                    .unwrap();
+                assert_eq!(
+                    parent.managed_oom_memory_pressure,
+                    Some(ManagedOomMode::Kill)
+                );
                 assert!(!report.complete && !report.automatic_action_authorized);
                 if !leaf_available {
-                    assert!(report.unavailable.iter().any(|reason| reason.contains("leaf counters")));
+                    assert!(report
+                        .unavailable
+                        .iter()
+                        .any(|reason| reason.contains("leaf counters")));
                 }
                 serde_json::to_string(&report).unwrap();
             }
@@ -1393,67 +1771,113 @@ mod live_oomd_policy {
 
         #[test]
         fn changed_directories_processes_namespaces_and_mounts_invalidate_policy() {
-            for change in ["directory", "birth", "placement", "namespace", "mount", "reader"] {
+            for change in [
+                "directory",
+                "birth",
+                "placement",
+                "namespace",
+                "mount",
+                "reader",
+            ] {
                 let fixture = Fixture::new(true);
                 let calls = Cell::new(0);
                 let report = collect_from(
-                    std::iter::once(&fixture.usage), Duration::from_secs(2),
-                    &fixture.proc_root, |_| Ok(()),
+                    std::iter::once(&fixture.usage),
+                    Duration::from_secs(2),
+                    &fixture.proc_root,
+                    |_| Ok(()),
                     |_, units, _| {
                         calls.set(calls.get() + 1);
                         let output = response(units);
                         match change {
                             "directory" => {
                                 let path = fixture.cgroup_root.join("system.slice/fixture.service");
-                                fs::rename(&path, fixture.cgroup_root.join("system.slice/retained.service")).unwrap();
+                                fs::rename(
+                                    &path,
+                                    fixture.cgroup_root.join("system.slice/retained.service"),
+                                )
+                                .unwrap();
                                 fs::create_dir(&path).unwrap();
                             }
-                            "birth" => fs::write(fixture.proc_root.join("42/stat"), stat(42, "fixture", 101)).unwrap(),
-                            "placement" => fs::write(fixture.proc_root.join("42/cgroup"), "0::/other.scope\n").unwrap(),
+                            "birth" => fs::write(
+                                fixture.proc_root.join("42/stat"),
+                                stat(42, "fixture", 101),
+                            )
+                            .unwrap(),
+                            "placement" => {
+                                fs::write(fixture.proc_root.join("42/cgroup"), "0::/other.scope\n")
+                                    .unwrap()
+                            }
                             "namespace" => {
                                 let path = fixture.proc_root.join("42/ns/cgroup");
-                                fs::rename(&path, fixture.proc_root.join("42/ns/retained-cgroup")).unwrap();
+                                fs::rename(&path, fixture.proc_root.join("42/ns/retained-cgroup"))
+                                    .unwrap();
                                 fs::write(path, "new namespace").unwrap();
                             }
                             "mount" => fs::write(
                                 fixture.proc_root.join("self/mountinfo"),
-                                format!("36 25 0:42 / {} rw - cgroup2 cgroup rw\n", fixture.cgroup_root.join("system.slice").display()),
-                            ).unwrap(),
+                                format!(
+                                    "36 25 0:42 / {} rw - cgroup2 cgroup rw\n",
+                                    fixture.cgroup_root.join("system.slice").display()
+                                ),
+                            )
+                            .unwrap(),
                             _ => {
                                 let path = fixture.proc_root.join("self/ns/mnt");
-                                fs::rename(&path, fixture.proc_root.join("self/ns/retained-mnt")).unwrap();
+                                fs::rename(&path, fixture.proc_root.join("self/ns/retained-mnt"))
+                                    .unwrap();
                                 fs::write(path, "new namespace").unwrap();
                             }
                         }
                         Ok(output)
                     },
                 );
-                assert_eq!(calls.get(), 1, "{change}: the query must be reached before invalidation");
+                assert_eq!(
+                    calls.get(),
+                    1,
+                    "{change}: the query must be reached before invalidation"
+                );
                 assert_eq!(report.units.len(), 3);
-                assert!(report.units.iter().all(|unit| !unit.available && unit.binding.is_none()), "{change}");
+                assert!(
+                    report
+                        .units
+                        .iter()
+                        .all(|unit| !unit.available && unit.binding.is_none()),
+                    "{change}"
+                );
             }
         }
 
         #[test]
         fn exhausted_budget_and_failed_queries_never_manufacture_policy() {
             let report = collect_from(
-                std::iter::empty(), Duration::ZERO, Path::new("/unavailable-proc"),
+                std::iter::empty(),
+                Duration::ZERO,
+                Path::new("/unavailable-proc"),
                 |_| panic!("expired observation must not open a cgroup"),
                 |_, _, _| panic!("expired observation must not invoke systemctl"),
             );
             assert!(report.units.is_empty() && report.daemon.is_none());
-            assert!(report.unavailable.iter().any(|reason| reason.contains("budget")));
+            assert!(report
+                .unavailable
+                .iter()
+                .any(|reason| reason.contains("budget")));
             let fixture = Fixture::new(true);
             let report = collect_from(
-                std::iter::once(&fixture.usage), Duration::from_secs(2), &fixture.proc_root,
-                |_| Ok(()), |_, _, _| Err("system manager inaccessible".into()),
+                std::iter::once(&fixture.usage),
+                Duration::from_secs(2),
+                &fixture.proc_root,
+                |_| Ok(()),
+                |_, _, _| Err("system manager inaccessible".into()),
             );
             assert!(report.daemon.is_none());
             assert_eq!(report.units.len(), 3);
-            assert!(report.units.iter().all(|unit| !unit.available && unit.managed_oom_memory_pressure.is_none()));
+            assert!(report
+                .units
+                .iter()
+                .all(|unit| !unit.available && unit.managed_oom_memory_pressure.is_none()));
         }
     }
-
 }
 
 /// Ready-to-restart service state from the current user's actual systemd manager.

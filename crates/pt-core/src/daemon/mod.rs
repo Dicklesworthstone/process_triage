@@ -24,8 +24,7 @@ use std::collections::VecDeque;
 use crate::collect::pressure::{pressure_window_with_elapsed, PressureSnapshot};
 use crate::decision::mem_pressure::{
     CgroupMemoryRiskReport, MemPressureConfig, MemPressureMonitor, MemorySignals, PressureAction,
-    PressureEvaluation,
-    PressureMode,
+    PressureEvaluation, PressureMode,
 };
 use crate::decision::pressure_regime::{
     regime_evidence_available, ProcessCensus, Regime, RegimeKind, Severity,
@@ -1280,9 +1279,11 @@ impl DaemonState {
                 // Retained missing scopes must also survive the next checkpoint
                 // used to seed the live tracker, even if a caller supplied an
                 // empty cold report. Absence is never a recovery transition.
-                let retained_missing = self.memory_forecast.episodes.keys().any(|key| {
-                    !report.active_risks.iter().any(|risk| &risk.scope_id == key)
-                });
+                let retained_missing = self
+                    .memory_forecast
+                    .episodes
+                    .keys()
+                    .any(|key| !report.active_risks.iter().any(|risk| &risk.scope_id == key));
                 let omitted = report
                     .active_risks
                     .iter()
@@ -1293,8 +1294,7 @@ impl DaemonState {
                             .is_none_or(|episode| episode.risk != **risk)
                     })
                     .count();
-                report.omitted_observations =
-                    report.omitted_observations.saturating_add(omitted);
+                report.omitted_observations = report.omitted_observations.saturating_add(omitted);
                 if omitted > 0 {
                     report.complete = false;
                 }
@@ -1311,9 +1311,7 @@ impl DaemonState {
                     .values()
                     .map(|episode| episode.risk.clone())
                     .collect();
-                report.tracked_controls = report
-                    .tracked_controls
-                    .max(report.active_risks.len());
+                report.tracked_controls = report.tracked_controls.max(report.active_risks.len());
                 if retained_missing {
                     report.complete = false;
                     if report.unavailable.len() < 16 {
@@ -1447,7 +1445,10 @@ impl DaemonState {
             .unwrap_or(base);
         let requested = self.memory_pressure.scan_interval_secs();
         if requested.is_finite() && requested > 0.0 {
-            (requested.ceil() as u64).max(1).min(base).min(forecast_interval)
+            (requested.ceil() as u64)
+                .max(1)
+                .min(base)
+                .min(forecast_interval)
         } else {
             base.min(forecast_interval)
         }
@@ -3116,7 +3117,12 @@ mod tests {
                 path: "/user.slice/user-1000.slice".into(),
                 control: "memory.max".into(),
                 severity,
-                source: if critical { "observed_limit" } else { "forecast" }.into(),
+                source: if critical {
+                    "observed_limit"
+                } else {
+                    "forecast"
+                }
+                .into(),
                 evidence_current: true,
                 observed_at_ms: 1001 + tick * 60_000,
                 current_bytes,
@@ -3247,21 +3253,29 @@ mod tests {
         delivered.observe_memory_forecast(cgroup_forecast_report(2, Severity::Warn));
         assert!(delivered.memory_forecast.pending_triggers().is_empty());
         assert_eq!(
-            delivered.memory_forecast.episodes.values().next().unwrap().announced_severity,
+            delivered
+                .memory_forecast
+                .episodes
+                .values()
+                .next()
+                .unwrap()
+                .announced_severity,
             Some(Severity::Warn),
         );
 
         // A caller accidentally starting a cold tracker cannot discard the
         // historical identity needed for the following restart to be safe.
-        let cold = CgroupMemoryRiskTracker::default()
-            .observe_usage(&[], std::time::Instant::now());
+        let cold = CgroupMemoryRiskTracker::default().observe_usage(&[], std::time::Instant::now());
         delivered.observe_memory_forecast(cold);
         let checkpoint = delivered.last_memory_forecast.as_ref().unwrap();
         assert_eq!(checkpoint.active_risks.len(), 1);
         assert!(!checkpoint.active_risks[0].evidence_current);
         let mut resumed = CgroupMemoryRiskTracker::restore_active(checkpoint).unwrap();
         assert_eq!(
-            resumed.observe_usage(&[], std::time::Instant::now()).active_risks.len(),
+            resumed
+                .observe_usage(&[], std::time::Instant::now())
+                .active_risks
+                .len(),
             1,
         );
     }
@@ -3284,7 +3298,8 @@ mod tests {
             });
             state.observe_memory_forecast(closing.clone());
             assert_eq!(
-                state.memory_forecast.episodes.len(), 1,
+                state.memory_forecast.episodes.len(),
+                1,
                 "replayed closing evidence cannot retire a newer episode",
             );
             let mut absent = closing.clone();
@@ -3293,11 +3308,18 @@ mod tests {
             assert_eq!(state.memory_forecast.episodes.len(), 1);
 
             closing.complete = false;
-            closing.unavailable.push("an unrelated control is unreadable".into());
+            closing
+                .unavailable
+                .push("an unrelated control is unreadable".into());
             closing.transitions[0].risk.observed_at_ms += 60_000;
             state.observe_memory_forecast(closing);
             assert!(state.memory_forecast.episodes.is_empty());
-            assert!(state.last_memory_forecast.as_ref().unwrap().active_risks.is_empty());
+            assert!(state
+                .last_memory_forecast
+                .as_ref()
+                .unwrap()
+                .active_risks
+                .is_empty());
             state.observe_memory_forecast(cgroup_forecast_report(3, Severity::Warn));
             assert_eq!(state.memory_forecast.pending_triggers().len(), 1);
         }
@@ -3324,7 +3346,13 @@ mod tests {
         assert_eq!(clean.memory_forecast.episodes.len(), 1);
         assert!(clean.memory_forecast.pending_triggers().is_empty());
         assert_eq!(clean.next_tick_interval_secs(&config), 60);
-        assert!(!clean.last_memory_forecast.as_ref().unwrap().automatic_action_authorized);
+        assert!(
+            !clean
+                .last_memory_forecast
+                .as_ref()
+                .unwrap()
+                .automatic_action_authorized
+        );
         assert_eq!(
             clean.recent_events.back().unwrap().event_type,
             DaemonEventType::MemoryForecastUnavailable,
@@ -3346,7 +3374,10 @@ mod tests {
             omitted |= retained.omitted_observations > 0;
             assert!(serde_json::to_vec(&state).unwrap().len() < 512 * 1024);
         }
-        assert!(omitted, "retained historical scopes must obey the byte budget");
+        assert!(
+            omitted,
+            "retained historical scopes must obey the byte budget"
+        );
         assert!(state.memory_forecast.unavailable_reason.is_some());
         assert!(state.memory_forecast.episodes.len() < 90);
     }

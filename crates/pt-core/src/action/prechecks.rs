@@ -470,7 +470,10 @@ impl fmt::Display for SupervisorInfo {
 fn launchd_supervision(
     pid: u32,
     mut observe: impl FnMut(u32) -> Result<crate::collect::proc_parsers::ProcessStat, String>,
-    list: impl FnOnce() -> Result<std::collections::HashMap<u32, crate::collect::macos::LaunchdService>, String>,
+    list: impl FnOnce() -> Result<
+        std::collections::HashMap<u32, crate::collect::macos::LaunchdService>,
+        String,
+    >,
 ) -> Result<Option<SupervisorInfo>, String> {
     let before = observe(pid)?;
     let mut services = list().map_err(|error| format!("launchctl list: {error}"))?;
@@ -481,7 +484,9 @@ fn launchd_supervision(
         || after.ppid != before.ppid
         || after.comm != before.comm
     {
-        return Err(format!("identity changed during launchd observation for PID {pid}"));
+        return Err(format!(
+            "identity changed during launchd observation for PID {pid}"
+        ));
     }
     // launchd is also the adopter of ordinary orphans. Its parent PID alone
     // cannot distinguish these from jobs running in another bootstrap domain.
@@ -6007,29 +6012,57 @@ mod tests {
             ..ProcessStat::default()
         };
         let stable = |_| Ok(target.clone());
-        let listing = || Ok(HashMap::from([(42, LaunchdService {
-            pid: Some(42),
-            label: "com.example.agent".to_string(),
-            last_exit_status: Some(0),
-        })]));
+        let listing = || {
+            Ok(HashMap::from([(
+                42,
+                LaunchdService {
+                    pid: Some(42),
+                    label: "com.example.agent".to_string(),
+                    last_exit_status: Some(0),
+                },
+            )]))
+        };
         let info = launchd_supervision(42, stable, listing).unwrap().unwrap();
-        assert!(matches!(info.recommended_action, SupervisorAction::ReviewUnit));
+        assert!(matches!(
+            info.recommended_action,
+            SupervisorAction::ReviewUnit
+        ));
         assert_eq!(info.unit_name.as_deref(), Some("com.example.agent"));
         let plan = crate::action::supervisor::plan_action_from_supervisor_info("review", 42, &info);
         assert!(plan.blocked);
-        assert_eq!(plan.block_reason.as_deref(), Some(plan.display_command.as_str()));
+        assert_eq!(
+            plan.block_reason.as_deref(),
+            Some(plan.display_command.as_str())
+        );
         assert!(!plan.display_command.contains("bootout"));
-        assert!(launchd_supervision(42, stable, || Ok(HashMap::new())).unwrap().is_none());
-        let adopted = |_| Ok(ProcessStat { ppid: 1, ..target.clone() });
+        assert!(launchd_supervision(42, stable, || Ok(HashMap::new()))
+            .unwrap()
+            .is_none());
+        let adopted = |_| {
+            Ok(ProcessStat {
+                ppid: 1,
+                ..target.clone()
+            })
+        };
         assert!(launchd_supervision(42, adopted, || Ok(HashMap::new()))
-            .unwrap_err().contains("ownership"));
+            .unwrap_err()
+            .contains("ownership"));
         assert!(launchd_supervision(42, adopted, listing).unwrap().is_some());
-        assert!(launchd_supervision(42, stable, || Err("incomplete listing".into()))
-            .unwrap_err().contains("incomplete listing"));
+        assert!(
+            launchd_supervision(42, stable, || Err("incomplete listing".into()))
+                .unwrap_err()
+                .contains("incomplete listing")
+        );
         for second in [
             Err("process exited".to_string()),
-            Ok(ProcessStat { starttime: 200, ..target.clone() }),
-            Ok(ProcessStat { ppid: 9, ..target.clone() }),
+            Ok(ProcessStat {
+                starttime: 200,
+                ..target.clone()
+            }),
+            Ok(ProcessStat {
+                ppid: 9,
+                ..target.clone()
+            }),
         ] {
             let mut observations = [Ok(target.clone()), second].into_iter();
             assert!(launchd_supervision(42, |_| observations.next().unwrap(), listing).is_err());

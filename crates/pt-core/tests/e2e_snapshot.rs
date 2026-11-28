@@ -1171,9 +1171,17 @@ mod snapshot_completion {
         assert!(report["session_dir"].is_null());
         assert!(report["system_state"]["pressure"]["sampled_at_ms"].is_u64());
         assert!(report["system_state"]["io_accounting"]["member_measurements_artifact"].is_null());
-        assert!(report["errors"].as_array().unwrap().iter().any(|error|
-            error["stage"] == "persistence" && error["artifact"] == "session directory"));
-        assert_eq!(std::fs::read(directory.path().join("data")).unwrap(), b"occupied");
+        assert!(report["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |error| error["stage"] == "persistence" && error["artifact"] == "session directory"
+            ));
+        assert_eq!(
+            std::fs::read(directory.path().join("data")).unwrap(),
+            b"occupied"
+        );
     }
 
     #[test]

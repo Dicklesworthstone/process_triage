@@ -217,22 +217,33 @@ fn validate_envelope(document: &Value, kind: InspectionKind) -> Result<(), Strin
 /// a required artifact write fails. Require agreement with the SSH exit code
 /// and explicit failure evidence before accepting such a document.
 fn snapshot_status(document: &Value, exit: i32) -> Result<InspectionStatus, String> {
-    if document.get("exit_code").is_some_and(|code| code.as_i64() != Some(i64::from(exit))) {
+    if document
+        .get("exit_code")
+        .is_some_and(|code| code.as_i64() != Some(i64::from(exit)))
+    {
         return Err("snapshot exit_code disagrees with SSH exit status".into());
     }
     if exit == 0 && document["status"] == "ok" {
         // Older successful snapshots omitted the completion fields.
-        if document.get("complete").is_some_and(|v| v.as_bool() != Some(true))
-            || document["scan"].get("complete").is_some_and(|v| v.as_bool() != Some(true))
-            || document.get("errors").is_some_and(|v| v.as_array().is_none_or(|errors| !errors.is_empty()))
+        if document
+            .get("complete")
+            .is_some_and(|v| v.as_bool() != Some(true))
+            || document["scan"]
+                .get("complete")
+                .is_some_and(|v| v.as_bool() != Some(true))
+            || document
+                .get("errors")
+                .is_some_and(|v| v.as_array().is_none_or(|errors| !errors.is_empty()))
         {
             return Err("successful snapshot contains contradictory completion evidence".into());
         }
         return Ok(InspectionStatus::Completed);
     }
-    let scan_complete = document["scan"]["complete"].as_bool()
+    let scan_complete = document["scan"]["complete"]
+        .as_bool()
         .ok_or("incomplete snapshot has no census completion flag")?;
-    let errors = document["errors"].as_array()
+    let errors = document["errors"]
+        .as_array()
         .filter(|errors| !errors.is_empty())
         .ok_or("incomplete snapshot has no failure evidence")?;
     let mut scan_failed = false;
@@ -243,7 +254,13 @@ fn snapshot_status(document: &Value, exit: i32) -> Result<InspectionStatus, Stri
         }
         match error["stage"].as_str() {
             Some("scan") if !scan_complete => scan_failed = true,
-            Some("persistence") if error["artifact"].as_str().is_some_and(|path| !path.is_empty()) => write_failed = true,
+            Some("persistence")
+                if error["artifact"]
+                    .as_str()
+                    .is_some_and(|path| !path.is_empty()) =>
+            {
+                write_failed = true
+            }
             _ => return Err("invalid failure stage for a minimal snapshot".into()),
         }
     }
@@ -253,7 +270,8 @@ fn snapshot_status(document: &Value, exit: i32) -> Result<InspectionStatus, Stri
         (11 | 20 | 22, Some("error")) => scan_failed && !write_failed,
         _ => false,
     };
-    if !valid_status || document["exit_code"].as_i64() != Some(i64::from(exit))
+    if !valid_status
+        || document["exit_code"].as_i64() != Some(i64::from(exit))
         || document["complete"].as_bool() != Some(false)
         || document["minimal"].as_bool() != Some(true)
         || document["read_only"].as_bool() != Some(true)
@@ -539,7 +557,10 @@ fn parse_output(host: &str, kind: InspectionKind, output: &ToolOutput) -> HostIn
                     for diagnostic in document["errors"].as_array().into_iter().flatten() {
                         result.warnings.push(format!(
                             "remote snapshot {}: {}",
-                            diagnostic["artifact"].as_str().or_else(|| diagnostic["stage"].as_str()).unwrap_or("error"),
+                            diagnostic["artifact"]
+                                .as_str()
+                                .or_else(|| diagnostic["stage"].as_str())
+                                .unwrap_or("error"),
                             diagnostic["message"].as_str().unwrap_or_default()
                         ));
                     }
@@ -622,7 +643,12 @@ where
         config.parallel,
         max_consecutive_failures,
         |host| inspect(host, config, kind),
-        |result| matches!(result.status, InspectionStatus::Completed | InspectionStatus::Partial),
+        |result| {
+            matches!(
+                result.status,
+                InspectionStatus::Completed | InspectionStatus::Partial
+            )
+        },
         |host, duration_ms| {
             HostInspection::failed(host, "fleet inspection worker panicked", duration_ms)
         },
@@ -655,7 +681,10 @@ where
             .iter()
             .filter(|r| r.status == InspectionStatus::Completed)
             .count(),
-        partial: results.iter().filter(|r| r.status == InspectionStatus::Partial).count(),
+        partial: results
+            .iter()
+            .filter(|r| r.status == InspectionStatus::Partial)
+            .count(),
         failed: results
             .iter()
             .filter(|r| r.status == InspectionStatus::Failed)
@@ -1017,12 +1046,26 @@ mod tests {
         doc["scan"] = json!({"complete": false, "warnings": ["procfs unavailable"]});
         doc["errors"] = json!([{"stage":"scan","message":"incomplete census"}]);
         // A partial producer cannot certify counts even when it sends a census.
-        let config = SshScanConfig { parallel: 1, ..Default::default() };
+        let config = SshScanConfig {
+            parallel: 1,
+            ..Default::default()
+        };
         let report = inspect_fleet_with(
-            &["first".into(), "second".into()], &config, InspectionKind::Health, 1,
+            &["first".into(), "second".into()],
+            &config,
+            InspectionKind::Health,
+            1,
             |host, _, kind| parse_output(host, kind, &output(&doc, 3)),
         );
-        assert_eq!((report.partial, report.completed, report.failed, report.skipped), (2, 0, 0, 0));
+        assert_eq!(
+            (
+                report.partial,
+                report.completed,
+                report.failed,
+                report.skipped
+            ),
+            (2, 0, 0, 0)
+        );
         assert!(!report.circuit_open);
         for host in &report.results {
             assert_eq!(host.status, InspectionStatus::Partial);
@@ -1030,7 +1073,10 @@ mod tests {
             assert_eq!(host.observed_status, HostHealthStatus::Crit);
             assert!(host.health.as_ref().unwrap().census.is_none());
             assert_eq!(host.exit_code, Some(3));
-            assert!(host.warnings.iter().any(|warning| warning.contains("incomplete census")));
+            assert!(host
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("incomplete census")));
         }
         doc["system_state"] = snapshot(0.0)["system_state"].clone();
         let quiet = parse_output("quiet", InspectionKind::Health, &output(&doc, 3));
@@ -1039,17 +1085,30 @@ mod tests {
             let mut failed_scan = doc.clone();
             failed_scan["status"] = json!("error");
             failed_scan["exit_code"] = json!(exit);
-            assert_eq!(parse_output("interrupted", InspectionKind::Health, &output(&failed_scan, exit)).status,
-                InspectionStatus::Partial);
+            assert_eq!(
+                parse_output(
+                    "interrupted",
+                    InspectionKind::Health,
+                    &output(&failed_scan, exit)
+                )
+                .status,
+                InspectionStatus::Partial
+            );
         }
         for (key, value) in [
-            ("complete", json!(true)), ("errors", json!([])), ("exit_code", json!(0)),
-            ("scan", json!({"complete": true})), ("minimal", json!(false)),
+            ("complete", json!(true)),
+            ("errors", json!([])),
+            ("exit_code", json!(0)),
+            ("scan", json!({"complete": true})),
+            ("minimal", json!(false)),
         ] {
             let mut bad = doc.clone();
             bad[key] = value;
-            assert_eq!(parse_output("bad", InspectionKind::Health, &output(&bad, 3)).status,
-                InspectionStatus::Failed, "{key}");
+            assert_eq!(
+                parse_output("bad", InspectionKind::Health, &output(&bad, 3)).status,
+                InspectionStatus::Failed,
+                "{key}"
+            );
         }
     }
 
@@ -1062,17 +1121,25 @@ mod tests {
         doc["read_only"] = json!(true);
         doc["complete"] = json!(false);
         doc["scan"] = json!({"complete": true});
-        doc["errors"] = json!([{"stage":"persistence","artifact":"scan/health.json","message":"disk full"}]);
+        doc["errors"] =
+            json!([{"stage":"persistence","artifact":"scan/health.json","message":"disk full"}]);
         let host = parse_output("disk-full", InspectionKind::Health, &output(&doc, 21));
         assert_eq!(host.status, InspectionStatus::Partial);
         assert_eq!(host.observed_status, HostHealthStatus::Crit);
         assert!(host.health.unwrap().census.is_some());
-        assert!(host.warnings.iter().any(|warning| warning.contains("scan/health.json: disk full")));
-        assert_eq!(parse_output("bad", InspectionKind::Health, &output(&doc, 255)).status,
-            InspectionStatus::Failed);
+        assert!(host
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("scan/health.json: disk full")));
+        assert_eq!(
+            parse_output("bad", InspectionKind::Health, &output(&doc, 255)).status,
+            InspectionStatus::Failed
+        );
         doc["status"] = json!("ok");
-        assert_eq!(parse_output("bad", InspectionKind::Health, &output(&doc, 0)).status,
-            InspectionStatus::Failed);
+        assert_eq!(
+            parse_output("bad", InspectionKind::Health, &output(&doc, 0)).status,
+            InspectionStatus::Failed
+        );
     }
 
     #[test]
