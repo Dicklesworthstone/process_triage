@@ -3,13 +3,14 @@
 //! Benchmarks `decide_action`, `decide_from_belief`, and `compute_loss_table`
 //! which are called for every process candidate during triage.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use pt_core::config::Policy;
 use pt_core::decision::expected_loss::{ActionFeasibility, DecisionOutcome};
 use pt_core::decision::myopic_policy::{compute_loss_table, decide_from_belief, MyopicDecision};
 use pt_core::decision::{decide_action, Action};
 use pt_core::inference::belief_state::BeliefState;
 use pt_core::inference::ClassScores;
+use std::hint::black_box;
 
 fn abandoned_posterior() -> ClassScores {
     ClassScores {

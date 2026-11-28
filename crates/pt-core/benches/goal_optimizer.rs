@@ -3,10 +3,11 @@
 //! Benchmarks `optimize_greedy` and `optimize_dp` at varying candidate set
 //! sizes to characterise scaling behaviour.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use pt_core::decision::goal_optimizer::{
     local_search_improve, optimize_dp, optimize_greedy, OptCandidate, ResourceGoal,
 };
+use std::hint::black_box;
 
 fn make_goals(n: usize) -> Vec<ResourceGoal> {
     (0..n)

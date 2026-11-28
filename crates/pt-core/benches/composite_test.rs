@@ -4,11 +4,12 @@
 //! `glr_bernoulli`, `MixtureSprtState::update`, and `needs_composite_test`
 //! — sequential testing hotpaths used during evidence accumulation.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use pt_core::decision::composite_test::{
     glr_bernoulli, mixture_sprt_bernoulli, mixture_sprt_multiclass, needs_composite_test,
     GlrConfig, MixtureSprtConfig, MixtureSprtState,
 };
+use std::hint::black_box;
 
 fn bench_mixture_sprt_bernoulli(c: &mut Criterion) {
     let config = MixtureSprtConfig::default();

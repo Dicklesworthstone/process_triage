@@ -3,9 +3,10 @@
 //! Benchmarks `PolicyEnforcer::check_action` with varying candidate profiles
 //! and policy complexity.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use pt_core::config::Policy;
 use pt_core::decision::{Action, PolicyEnforcer, ProcessCandidate};
+use std::hint::black_box;
 
 fn simple_candidate(pid: i32) -> ProcessCandidate {
     ProcessCandidate {

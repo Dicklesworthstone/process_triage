@@ -4,7 +4,7 @@
 //! `compute_load_adjustment`, `apply_load_to_loss_matrix`, `resolve_alpha`,
 //! and `apply_martingale_gates` — decision-pipeline hotpaths.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use pt_core::config::policy::{LoadAwareDecision, Policy};
 use pt_core::config::priors::{
     BetaParams, CausalInterventions, ClassParams, ClassPriors, GammaParams, InterventionPriors,
@@ -23,6 +23,7 @@ use pt_core::decision::martingale_gates::{
 };
 use pt_core::inference::martingale::{MartingaleAnalyzer, MartingaleConfig};
 use pt_core::inference::ClassScores;
+use std::hint::black_box;
 
 // ── Helpers ──────────────────────────────────────────────────────────
 

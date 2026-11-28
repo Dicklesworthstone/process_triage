@@ -6,7 +6,7 @@
 //! `FleetFdrCoordinator` (submit_e_value/rebalance/pool_evidence/compute_fdr)
 //! — safety-gating and fleet-coordination hotpaths.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use pt_core::decision::escalation::{
     EscalationConfig, EscalationManager, EscalationTrigger, Severity, TriggerType,
 };
@@ -17,6 +17,7 @@ use pt_core::decision::fleet_pattern::{
 use pt_core::decision::fleet_registry::{
     FleetRegistry, FleetRegistryConfig, Heartbeat, HostCapabilities, HostRole,
 };
+use std::hint::black_box;
 
 // ── Helpers ──────────────────────────────────────────────────────────
 

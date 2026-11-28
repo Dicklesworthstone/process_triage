@@ -7,12 +7,13 @@
 //! (worst-case loss, LFP, stability), and `CompoundPoissonAnalyzer`
 //! (observe/analyze/evidence) — inference-engine hotpaths.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use pt_core::inference::compound_poisson::{
     BurstEvent, CompoundPoissonAnalyzer, CompoundPoissonConfig,
 };
 use pt_core::inference::hsmm::{HsmmAnalyzer, HsmmConfig};
 use pt_core::inference::robust::{CredalSet, MinimaxConfig, MinimaxGate, RobustConfig, RobustGate};
+use std::hint::black_box;
 
 // ── Helpers ──────────────────────────────────────────────────────────
 

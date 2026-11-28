@@ -77,7 +77,7 @@ fleet-dns = []      # Enable DNS-based fleet discovery (scaffold)
 
 [dev-dependencies]
 assert_cmd = "2"
-criterion = "0.5"
+criterion = "0.8"
 predicates = "3"
 tempfile = "3"
 regex = "1.13.2"

@@ -6,7 +6,7 @@
 //! `estimate_port_contribution`, `estimate_fd_contribution`, `parse_goal`, and
 //! `Goal::canonical` — decision-pipeline and goal-optimizer hotpaths.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use pt_core::config::policy::Policy;
 use pt_core::config::priors::{
     BetaParams, CausalInterventions, ClassParams, ClassPriors, InterventionPriors, Priors,
@@ -23,6 +23,7 @@ use pt_core::decision::goal_contribution::{
 };
 use pt_core::decision::goal_parser::{parse_goal, Goal};
 use pt_core::inference::ClassScores;
+use std::hint::black_box;
 
 // ── Helpers ──────────────────────────────────────────────────────────
 

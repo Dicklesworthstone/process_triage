@@ -3,7 +3,7 @@
 //! Benchmarks `decide_sequential`, `prioritize_by_esn`, and
 //! `ConstraintChecker::check_candidate` — decision-orchestration hotpaths.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use pt_core::config::policy::RobotMode;
 use pt_core::config::Policy;
 use pt_core::decision::expected_loss::ActionFeasibility;
@@ -13,6 +13,7 @@ use pt_core::decision::robot_constraints::{
 use pt_core::decision::sequential::{decide_sequential, prioritize_by_esn, EsnCandidate};
 use pt_core::decision::voi::{ProbeCostModel, ProbeType};
 use pt_core::inference::ClassScores;
+use std::hint::black_box;
 
 // ── Posteriors ───────────────────────────────────────────────────────────
 

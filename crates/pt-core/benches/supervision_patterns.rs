@@ -5,7 +5,7 @@
 //! `CommandNormalizer` (normalize/generate_candidates), and `PatternStats`
 //! (record_match/acceptance_rate/lifecycle) — supervision-engine hotpaths.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use pt_core::supervision::pattern_learning::CommandNormalizer;
 use pt_core::supervision::pattern_persistence::{
     AllPatternStats, DisabledPatterns, PatternLifecycle, PatternStats,
@@ -13,6 +13,7 @@ use pt_core::supervision::pattern_persistence::{
 use pt_core::supervision::signature::ProcessMatchContext;
 use pt_core::supervision::SignatureDatabase;
 use std::collections::HashMap;
+use std::hint::black_box;
 
 // ── Helpers ──────────────────────────────────────────────────────────
 

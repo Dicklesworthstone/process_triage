@@ -3,8 +3,9 @@
 //! These benchmarks intentionally avoid touching real `/proc` so they can run
 //! deterministically in CI and on developer machines.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use pt_core::collect::proc_parsers::{parse_io_content, parse_proc_stat_content};
+use std::hint::black_box;
 
 fn bench_parse_proc_stat_content(c: &mut Criterion) {
     // Minimum viable `/proc/<pid>/stat` content for fields accessed in parse_proc_stat_content.

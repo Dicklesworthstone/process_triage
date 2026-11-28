@@ -4,8 +4,9 @@
 //! non-deterministic in CI. This benchmark parses a deterministic, synthetic
 //! `ps`-like output string instead.
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
 use pt_core::collect::parse_ps_output_synthetic_linux;
+use std::hint::black_box;
 
 fn build_synthetic_ps_output_10k() -> String {
     // Header is optional; parser should skip it if present.

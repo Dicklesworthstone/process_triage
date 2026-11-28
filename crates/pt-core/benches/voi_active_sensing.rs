@@ -4,13 +4,14 @@
 //! `allocate_probes` — the hotpaths used to decide whether to gather more
 //! evidence or act immediately on a process candidate.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use pt_core::config::Policy;
 use pt_core::decision::active_sensing::{ActiveSensingPolicy, ProbeBudget, ProbeCandidate};
 use pt_core::decision::expected_loss::ActionFeasibility;
 use pt_core::decision::voi::{ProbeCostModel, ProbeType, VoiAnalysis};
 use pt_core::decision::{allocate_probes, compute_voi, select_probe_by_information_gain};
 use pt_core::inference::ClassScores;
+use std::hint::black_box;
 
 fn abandoned_posterior() -> ClassScores {
     ClassScores {

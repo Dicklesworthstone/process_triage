@@ -3,7 +3,7 @@
 //! Benchmarks `greedy_select_k`, `greedy_select_with_budget`, `coverage_utility`,
 //! `compute_cvar`, and `decide_with_cvar` — risk-sensitive decision hotpaths.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use pt_core::config::Policy;
 use pt_core::decision::cvar::{compute_cvar, decide_with_cvar};
 use pt_core::decision::expected_loss::Action;
@@ -13,6 +13,7 @@ use pt_core::decision::submodular::{
 use pt_core::decision::voi::ProbeType;
 use pt_core::inference::ClassScores;
 use std::collections::HashMap;
+use std::hint::black_box;
 
 fn make_feature_weights(n: usize) -> HashMap<FeatureKey, f64> {
     (0..n)

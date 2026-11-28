@@ -4,11 +4,12 @@
 //! `by_correction_factor`, and `AlphaInvestingPolicy::alpha_spend_for_wealth`
 //! — kill-set gating hotpaths.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use pt_core::decision::alpha_investing::AlphaInvestingPolicy;
 use pt_core::decision::fdr_selection::{
     by_correction_factor, select_fdr, FdrCandidate, FdrMethod, TargetIdentity,
 };
+use std::hint::black_box;
 
 fn make_candidate(pid: i32, e_value: f64) -> FdrCandidate {
     FdrCandidate {

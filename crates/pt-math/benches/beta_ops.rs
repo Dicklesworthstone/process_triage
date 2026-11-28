@@ -2,11 +2,12 @@
 //!
 //! Focus on pure numerical kernels that show up in inference loops.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use pt_math::math::beta::{beta_inv_cdf, log_beta_pdf};
 use pt_math::math::posterior::{normalize_log_probs, normalize_log_probs_array};
 use pt_math::math::precomputed::{CachedBetaPrior, CachedGammaPrior};
 use pt_math::math::stable::{log_gamma, log_sum_exp, log_sum_exp_array};
+use std::hint::black_box;
 
 fn bench_beta_kernels(c: &mut Criterion) {
     let mut group = c.benchmark_group("beta");

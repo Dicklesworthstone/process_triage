@@ -3,7 +3,7 @@
 //! Benchmarks the hotpaths used to maintain continuous-time belief states
 //! and compute optimal scheduling indices for probe prioritization.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use pt_core::config::Policy;
 use pt_core::decision::expected_loss::ActionFeasibility;
 use pt_core::decision::wonham_gittins::{
@@ -11,6 +11,7 @@ use pt_core::decision::wonham_gittins::{
     WonhamConfig, WonhamFilter,
 };
 use pt_core::inference::belief_state::{BeliefState, ObservationLikelihood, TransitionModel};
+use std::hint::black_box;
 
 // ── Belief fixtures ─────────────────────────────────────────────────────
 

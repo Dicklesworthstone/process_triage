@@ -4,11 +4,12 @@
 //! and `measure_progress` (observed vs expected delta classification)
 //! — goal-optimizer hotpaths.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use pt_core::decision::goal_plan::{optimize_goal_plan, PlanCandidate, PlanConstraints};
 use pt_core::decision::goal_progress::{
     measure_progress, ActionOutcome, GoalMetric, MetricSnapshot, ProgressConfig,
 };
+use std::hint::black_box;
 
 // ── Helpers ──────────────────────────────────────────────────────────
 

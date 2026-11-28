@@ -10,7 +10,7 @@
 //! provenance subsystem so regressions are caught before they reach
 //! production scan paths.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use pt_common::{
     CandidateBlastRadiusOutput, CandidateProvenanceOutput, LockMechanism, NarrativeVerbosity,
     ProvenanceFeatureContribution, ProvenanceNarrative, ProvenanceRedactionState,
@@ -21,6 +21,7 @@ use pt_core::collect::shared_resource_graph::SharedResourceGraph;
 use pt_core::decision::blast_radius_estimator::{
     estimate_blast_radius, BlastRadiusEstimatorConfig,
 };
+use std::hint::black_box;
 
 // ---------------------------------------------------------------------------
 // Helpers

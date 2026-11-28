@@ -3,9 +3,10 @@
 //! These benchmarks intentionally avoid scanning real processes so they can run
 //! deterministically in CI and on developer machines.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use pt_core::config::Priors;
 use pt_core::inference::posterior::{compute_posterior, CpuEvidence, Evidence};
+use std::hint::black_box;
 
 fn example_evidence_idle_orphan() -> Evidence {
     Evidence {

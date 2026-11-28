@@ -5,10 +5,11 @@
 //! `RespawnTracker::all_loops`, and `discount_kill_utility`
 //! — runtime safety-gating hotpaths.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use pt_core::decision::mem_pressure::{MemPressureConfig, MemPressureMonitor, MemorySignals};
 use pt_core::decision::rate_limit::{RateLimitConfig, SlidingWindowRateLimiter};
 use pt_core::decision::respawn_loop::{discount_kill_utility, RespawnLoopConfig, RespawnTracker};
+use std::hint::black_box;
 
 // ── Helpers ──────────────────────────────────────────────────────────
 

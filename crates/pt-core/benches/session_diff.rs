@@ -3,9 +3,10 @@
 //! These benchmarks avoid scanning real processes so they can run deterministically
 //! in CI and on developer machines.
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
 use pt_core::session::diff::{compute_diff, DiffConfig};
 use pt_core::session::snapshot_persist::{PersistedInference, PersistedProcess};
+use std::hint::black_box;
 
 fn make_process(pid: u32, start_id: String, elapsed_secs: u64) -> PersistedProcess {
     PersistedProcess {

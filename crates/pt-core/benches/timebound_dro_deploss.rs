@@ -4,7 +4,7 @@
 //! `decide_with_dro`, `compute_impact_score`, `compute_inflation`, and
 //! `compute_dependency_scaling` — risk-gating and loss-scaling hotpaths.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use pt_core::collect::{CriticalFile, CriticalFileCategory, DetectionStrength};
 use pt_core::config::policy::DecisionTimeBound;
 use pt_core::config::Policy;
@@ -17,6 +17,7 @@ use pt_core::decision::dro::{
 use pt_core::decision::expected_loss::Action;
 use pt_core::decision::time_bound::{apply_time_bound, compute_t_max, TMaxInput};
 use pt_core::inference::ClassScores;
+use std::hint::black_box;
 
 // ── Time-bound benchmarks ───────────────────────────────────────────
 

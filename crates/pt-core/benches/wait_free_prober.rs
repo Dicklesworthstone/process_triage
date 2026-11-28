@@ -1,7 +1,9 @@
 #[cfg(target_os = "linux")]
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
 #[cfg(target_os = "linux")]
 use pt_core::collect::{deep_scan, DeepScanOptions};
+#[cfg(target_os = "linux")]
+use std::hint::black_box;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 

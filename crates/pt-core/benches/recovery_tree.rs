@@ -6,12 +6,13 @@
 //! classify_failure/generate_hint), and `RequirementContext` (is_met/all_met)
 //! — recovery-engine hotpaths.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use pt_core::action::{
     ActionAttempt, ActionStatus, AttemptResult, FailureCategory, NoopRequirementChecker,
     RecoveryExecutor, RecoverySession, RecoveryTreeDatabase, Requirement, RequirementContext,
 };
 use pt_core::decision::Action;
+use std::hint::black_box;
 
 // ── Helpers ──────────────────────────────────────────────────────────
 

@@ -3,9 +3,10 @@
 //! Focuses on `daemon::triggers::evaluate_triggers`, which runs every daemon
 //! tick and should remain cheap under steady-state, bursty, and mixed loads.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use pt_core::daemon::triggers::{evaluate_triggers, TriggerConfig, TriggerState};
 use pt_core::daemon::TickMetrics;
+use std::hint::black_box;
 
 fn tick(
     load_avg_1: f64,
