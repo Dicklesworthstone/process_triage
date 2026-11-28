@@ -21814,7 +21814,10 @@ fn run_daemon_status(global: &GlobalOpts) -> ExitCode {
                     );
                 }
                 if let Some(reason) = &state.daemon.memory_forecast.unavailable_reason {
-                    println!("Memory forecast evidence: {}.", fleet_inspection_text(reason));
+                    println!(
+                        "Memory forecast evidence: {}.",
+                        fleet_inspection_text(reason)
+                    );
                 }
                 if let Some(config) = config
                     .as_ref()
@@ -24922,7 +24925,11 @@ mod daemon_pressure_tests {
         assert_eq!(persisted[0].candidates, Some(0));
         assert!(persisted[0].memory_pressure.is_none());
         assert!(persisted[0].pressure_regimes.is_empty());
-        assert!(persisted[0].message.as_ref().unwrap().contains("General memory-relief review"));
+        assert!(persisted[0]
+            .message
+            .as_ref()
+            .unwrap()
+            .contains("General memory-relief review"));
         let config = DaemonConfig::default();
         let mut manager = EscalationManager::new(config.notification_ladder.clone());
         let now = daemon_now_secs();
@@ -24939,9 +24946,7 @@ mod daemon_pressure_tests {
 
     #[test]
     fn daemon_status_withdraws_stopped_stale_and_future_dated_estimates() {
-        use pt_core::decision::mem_pressure::{
-            CgroupMemoryForecast, CgroupMemoryRiskReport,
-        };
+        use pt_core::decision::mem_pressure::{CgroupMemoryForecast, CgroupMemoryRiskReport};
         let mut risk = memory_forecast_trigger().memory_forecast.unwrap();
         risk.source = "forecast".into();
         risk.current_bytes = 70;
@@ -24992,9 +24997,10 @@ mod daemon_pressure_tests {
         let report = collect_daemon_memory_forecast(&mut tracker, 0);
         assert!(!report.complete);
         assert!(report.active_risks.is_empty());
-        assert!(report.unavailable.iter().any(|reason| {
-            reason.contains("daemon cgroup observation unavailable")
-        }));
+        assert!(report
+            .unavailable
+            .iter()
+            .any(|reason| { reason.contains("daemon cgroup observation unavailable") }));
     }
 
     #[test]
@@ -27907,16 +27913,22 @@ mod process_tree_safety_tests {
         let successful =
             super::successful_goal_action_outcomes(&plan, std::slice::from_ref(&payload)).unwrap();
         assert_eq!(successful.len(), 1);
-        assert_eq!(super::detect_respawn_for_goal_progress(
-            action,
-            &successful[0],
-            &[replacement.clone(), parent.clone()]
-        ), Some(true));
-        assert_eq!(super::detect_respawn_for_goal_progress(
-            action,
-            &successful[0],
-            std::slice::from_ref(&replacement)
-        ), None);
+        assert_eq!(
+            super::detect_respawn_for_goal_progress(
+                action,
+                &successful[0],
+                &[replacement.clone(), parent.clone()]
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            super::detect_respawn_for_goal_progress(
+                action,
+                &successful[0],
+                std::slice::from_ref(&replacement)
+            ),
+            None
+        );
         for variant in ["parent", "uid", "substring", "preexisting"] {
             let mut unrelated = replacement.clone();
             match variant {
@@ -37534,12 +37546,17 @@ fn print_oomd_policy(report: &serde_json::Value) {
             "  Loaded oomd policy: {} at {} (pressure={}, swap={})",
             fleet_inspection_text(unit["unit"].as_str().unwrap_or("unknown")),
             fleet_inspection_text(unit["cgroup_path"].as_str().unwrap_or("unknown")),
-            unit["managed_oom_memory_pressure"].as_str().unwrap_or("unknown"),
+            unit["managed_oom_memory_pressure"]
+                .as_str()
+                .unwrap_or("unknown"),
             unit["managed_oom_swap"].as_str().unwrap_or("unknown"),
         );
     }
     if monitored.len() > 8 {
-        println!("  {} more loaded oomd monitoring policies in JSON.", monitored.len() - 8);
+        println!(
+            "  {} more loaded oomd monitoring policies in JSON.",
+            monitored.len() - 8
+        );
     }
     println!("  Live oomd global thresholds and custom-rule evaluation are unavailable; ancestor selection remains possible. This is policy context, not a prediction of an oomd action.");
 }
@@ -38925,11 +38942,8 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
     }
     // Zombies are routed to their parent, so the plan names it and says whether
     // it is protected.
-    let processes_by_pid: HashMap<u32, &ProcessRecord> = scan_result
-        .processes
-        .iter()
-        .map(|p| (p.pid.0, p))
-        .collect();
+    let processes_by_pid: HashMap<u32, &ProcessRecord> =
+        scan_result.processes.iter().map(|p| (p.pid.0, p)).collect();
     let protected_rule_by_pid: HashMap<u32, &str> = filter_result
         .filtered
         .iter()
@@ -46417,7 +46431,15 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
         for outcome in &report.action_outcomes {
             if outcome.outcome == VerifyOutcome::Respawned {
                 respawned_count += 1;
-            } else if matches!(outcome.actual.as_deref(), Some("ambiguous_respawn" | "respawn_lineage_unverified" | "respawn_target_state_unverified" | "respawn_execution_unverified")) {
+            } else if matches!(
+                outcome.actual.as_deref(),
+                Some(
+                    "ambiguous_respawn"
+                        | "respawn_lineage_unverified"
+                        | "respawn_target_state_unverified"
+                        | "respawn_execution_unverified"
+                )
+            ) {
                 unknown_respawn_count += 1;
             }
         }
@@ -46457,7 +46479,6 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
             return ExitCode::IoError;
         }
     }
-
 
     let exit_code = match report.verification.overall_status.as_str() {
         "success" => ExitCode::Clean,
@@ -50167,8 +50188,8 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
                     refresh_error.as_deref(),
                     &timestamp,
                 );
-                let memory_forecast = memory_forecast_watch
-                    .observe_usage(&[], std::time::Instant::now());
+                let memory_forecast =
+                    memory_forecast_watch.observe_usage(&[], std::time::Instant::now());
                 if let Some(event) = watch_memory_forecast_event(&memory_forecast, &timestamp) {
                     events.push(event);
                 }
@@ -50844,10 +50865,7 @@ fn attach_watch_oomd_policy(
     cached: &mut Option<pt_core::collect::systemd::OomdPolicySnapshot>,
 ) {
     let policy = cached.get_or_insert_with(|| {
-        pt_core::collect::systemd::collect_oomd_policy(
-            table,
-            std::time::Duration::from_secs(2),
-        )
+        pt_core::collect::systemd::collect_oomd_policy(table, std::time::Duration::from_secs(2))
     });
     event["oomd_policy"] = serde_json::json!(policy);
 }
