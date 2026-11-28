@@ -3899,19 +3899,100 @@ fn session_replan_block_reason(handle: &SessionHandle) -> Result<Option<&'static
     }
 }
 
-/// Once controls depend on exact plan bytes, keep those bytes available for
-/// undo and replay. Serialize this check with all journaled controller writers.
-fn lock_canonical_session_plan(handle: &SessionHandle) -> Result<GlobalLock, String> {
+/// Try the data directory's execution lock without waiting. `Ok(None)` means
+/// another command (apply, undo, recovery) holds it; `Err` is an I/O failure.
+fn try_lock_canonical_session_plan(handle: &SessionHandle) -> Result<Option<GlobalLock>, String> {
     let data_dir = handle
         .dir
         .parent()
         .and_then(Path::parent)
         .ok_or("cannot resolve session execution data directory")?;
     GlobalLock::try_acquire(&data_dir.join(".execution-policy-lock"))
-        .map_err(|error| format!("cannot lock canonical plan write: {error}"))?
-        .ok_or_else(|| {
-            "cannot replace a plan while another command is executing or restoring actions".into()
-        })
+        .map_err(|error| format!("cannot lock canonical plan write: {error}"))
+}
+
+/// Once controls depend on exact plan bytes, keep those bytes available for
+/// undo and replay. Serialize this check with all journaled controller writers.
+fn lock_canonical_session_plan(handle: &SessionHandle) -> Result<GlobalLock, String> {
+    try_lock_canonical_session_plan(handle)?.ok_or_else(|| {
+        "cannot replace a plan while another command is executing or restoring actions".into()
+    })
+}
+
+/// How long `agent plan` waits to publish while another command holds the
+/// execution lock. The lock serializes publication with apply, undo and
+/// recovery; it is not a refusal of the new plan, so failing at once made every
+/// plan started during someone else's apply exit as if policy had blocked it.
+const PLAN_PUBLICATION_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Wait up to `wait` for the execution lock before publishing a new plan.
+/// `Ok(None)` means another command still held it when the wait ran out.
+fn wait_for_canonical_session_plan_lock(
+    handle: &SessionHandle,
+    wait: std::time::Duration,
+) -> Result<Option<GlobalLock>, String> {
+    let deadline = std::time::Instant::now() + wait;
+    let mut pause = std::time::Duration::from_millis(25);
+    loop {
+        if let Some(lock) = try_lock_canonical_session_plan(handle)? {
+            return Ok(Some(lock));
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(pause.min(deadline - now));
+        pause = (pause * 2).min(std::time::Duration::from_millis(500));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod plan_publication_lock_tests {
+    use super::*;
+
+    fn fresh_session() -> (tempfile::TempDir, SessionHandle) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::at_data_dir(directory.path());
+        let id = SessionId::new();
+        let manifest = SessionManifest::new(&id, None, SessionMode::RobotPlan, None);
+        let handle = store.create(&manifest).unwrap();
+        (directory, handle)
+    }
+
+    /// A plan started while apply holds the execution lock publishes as soon as
+    /// the lock is released, instead of failing immediately.
+    #[test]
+    fn plan_publication_waits_for_a_concurrent_execution_lock() {
+        let (_directory, handle) = fresh_session();
+        let held = lock_canonical_session_plan(&handle).unwrap();
+        let release_after = std::time::Duration::from_millis(300);
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(release_after);
+            drop(held);
+        });
+        let started = std::time::Instant::now();
+        let lock =
+            wait_for_canonical_session_plan_lock(&handle, std::time::Duration::from_secs(10))
+                .unwrap();
+        releaser.join().unwrap();
+        assert!(lock.is_some(), "the lock must be acquired once released");
+        assert!(started.elapsed() >= std::time::Duration::from_millis(250));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    /// A lock held past the wait is reported as still held, never as acquired,
+    /// and the immediate variant keeps refusing at once.
+    #[test]
+    fn plan_publication_reports_a_lock_still_held_after_the_wait() {
+        let (_directory, handle) = fresh_session();
+        let _held = lock_canonical_session_plan(&handle).unwrap();
+        let waited =
+            wait_for_canonical_session_plan_lock(&handle, std::time::Duration::from_millis(120))
+                .unwrap();
+        assert!(waited.is_none());
+        let error = lock_canonical_session_plan(&handle).err().unwrap();
+        assert!(error.contains("executing or restoring"), "{error}");
+    }
 }
 
 #[cfg(any(feature = "ui", test))]
@@ -39800,12 +39881,23 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         return ExitCode::InternalError;
     }
     // Apply may have started during the scan. Serialize publication of the
-    // plan, observations and Planned state with execution and its journal.
-    let publication_lock = match lock_canonical_session_plan(&handle) {
-        Ok(lock) => lock,
+    // plan, observations and Planned state with execution and its journal:
+    // wait for a concurrent command instead of failing at once.
+    let publication_lock = match wait_for_canonical_session_plan_lock(
+        &handle,
+        PLAN_PUBLICATION_LOCK_WAIT,
+    ) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            eprintln!(
+                    "agent plan: another command was still executing or restoring actions after {}s; retry when it finishes",
+                    PLAN_PUBLICATION_LOCK_WAIT.as_secs()
+                );
+            return ExitCode::LockError;
+        }
         Err(error) => {
             eprintln!("agent plan: {error}");
-            return ExitCode::PolicyBlocked;
+            return ExitCode::IoError;
         }
     };
     match session_replan_block_reason(&handle) {
