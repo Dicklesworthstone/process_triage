@@ -1,4 +1,4 @@
-//! Linux SSH subsystem transports can survive sshfs daemonization as PID 1's
+//! Linux SSH filesystem transports can survive sshfs daemonization as PID 1's
 //! children. Their socketpair has two different inode numbers. A transport
 //! need not hold /dev/fuse or remain a descendant of the mount server. Other
 //! helpers may keep their transport on any descriptor, including a private
@@ -20,9 +20,9 @@ const DESCRIPTOR_BUDGET: Duration = Duration::from_millis(300);
 const MAX_TASKS: usize = 1024;
 const MAX_DESCRIPTOR_ENTRIES: usize = 50_000;
 
-/// Only an OpenSSH subsystem invocation qualifies. Read the real NUL-delimited
-/// argv: a remote shell command or a quoted ProxyCommand can contain "-s sftp".
-fn is_sftp_subsystem(cmdline: &[u8]) -> Option<bool> {
+/// Parse the OpenSSH argument boundaries before examining the remote command.
+/// A ProxyCommand or an argument to an unrelated remote program can mention SFTP.
+fn is_sftp_transport(cmdline: &[u8]) -> Option<bool> {
     let mut argv = cmdline.strip_suffix(&[0])?.split(|&byte| byte == 0);
     if argv.next()?.is_empty() {
         return None;
@@ -64,7 +64,27 @@ fn is_sftp_subsystem(cmdline: &[u8]) -> Option<bool> {
                 subsystem |= flag == b's';
             }
         } else if destination {
-            return Some(subsystem && arg == b"sftp" && argv.next().is_none());
+            if subsystem {
+                return Some(arg == b"sftp" && argv.next().is_none());
+            }
+            // sshfs -o sftp_server=/path/to/sftp-server runs the server as
+            // a remote command without -s. OpenSSH joins its arguments with
+            // spaces. Match a literal executable and plain arguments only.
+            let mut words = std::iter::once(arg)
+                .chain(argv)
+                .flat_map(|arg| arg.split(|byte| matches!(byte, b' ' | b'\t')))
+                .filter(|word| !word.is_empty());
+            let Some(program) = words.next() else {
+                return Some(false);
+            };
+            return Some(
+                program.starts_with(b"/")
+                    && program.ends_with(b"/sftp-server")
+                    && std::iter::once(program)
+                        .chain(words)
+                        .flatten()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"/._-,:+=@%".contains(byte)),
+            );
         } else {
             destination = true;
         }
@@ -396,7 +416,7 @@ fn confirm_peer(
     ))
 }
 
-/// Absence of owner attribution cannot release an SFTP subsystem transport.
+/// Absence of owner attribution cannot release a recognizable SFTP transport.
 fn unresolved_ssh_refusal(pid: u32, comm: &str) -> Option<String> {
     if comm.trim_end() != "ssh" {
         return None;
@@ -404,14 +424,14 @@ fn unresolved_ssh_refusal(pid: u32, comm: &str) -> Option<String> {
     let path = format!("/proc/{pid}/cmdline");
     match read_bounded(Path::new(&path), 128 * 1024)
         .ok()
-        .and_then(|cmdline| is_sftp_subsystem(&cmdline))
+        .and_then(|cmdline| is_sftp_transport(&cmdline))
     {
         Some(false) => None,
         None => Some(format!(
-            "{RULE}: SSH subsystem arguments unavailable; cannot exclude a live filesystem transport"
+            "{RULE}: SSH arguments unavailable; cannot exclude a live filesystem transport"
         )),
         Some(true) => Some(format!(
-            "{RULE}: mount ownership is unresolved; an orphaned SSH SFTP subsystem can still carry live filesystem traffic; inspect the mount and transport before taking action"
+            "{RULE}: mount ownership is unresolved; an SSH SFTP transport can still carry live filesystem traffic; inspect the mount and transport before taking action"
         )),
     }
 }
@@ -738,8 +758,8 @@ mod tests {
     }
 
     #[test]
-    fn subsystem_parser_respects_argument_and_command_boundaries() {
-        let classify = |args: &[&str]| is_sftp_subsystem((args.join("\0") + "\0").as_bytes());
+    fn sftp_parser_respects_argument_and_command_boundaries() {
+        let classify = |args: &[&str]| is_sftp_transport((args.join("\0") + "\0").as_bytes());
         for args in [
             vec![
                 "ssh",
@@ -753,6 +773,17 @@ mod tests {
             ],
             vec!["ssh", "-Ts", "-p", "2222", "host", "sftp"],
             vec![
+                "ssh",
+                "-x",
+                "-a",
+                "-2",
+                "--",
+                "user@host",
+                "/usr/lib/openssh/sftp-server",
+            ],
+            vec!["ssh", "host", "/usr/libexec/sftp-server -R -l INFO"],
+            vec!["ssh", "host", "/usr/libexec/sftp-server", "-d", "/data"],
+            vec![
                 "/usr/bin/ssh",
                 "-o",
                 "sessionTYPE=subsystem",
@@ -765,6 +796,23 @@ mod tests {
         for args in [
             vec!["ssh", "host", "echo", "-s", "sftp"],
             vec!["ssh", "host", "sftp"],
+            vec!["ssh", "host", "echo", "/usr/libexec/sftp-server"],
+            vec!["ssh", "host", "/tmp/job;/usr/libexec/sftp-server"],
+            vec![
+                "ssh",
+                "host",
+                "/usr/libexec/sftp-server",
+                "&&",
+                "sleep",
+                "60",
+            ],
+            vec!["ssh", "host", "/usr/libexec/sftp-server-backup"],
+            vec![
+                "ssh",
+                "-oProxyCommand=/usr/libexec/sftp-server",
+                "host",
+                "date",
+            ],
             vec!["ssh", "-s", "host", "custom-subsystem"],
             vec!["ssh", "-S", "-s", "host", "sftp"],
             vec![
@@ -777,9 +825,9 @@ mod tests {
         ] {
             assert_eq!(classify(&args), Some(false), "{args:?}");
         }
-        assert_eq!(is_sftp_subsystem(b"ssh\0-s\0host\0sftp"), None);
-        assert_eq!(is_sftp_subsystem(b""), None);
-        assert_eq!(is_sftp_subsystem(b"ssh: rewritten title\0"), None);
+        assert_eq!(is_sftp_transport(b"ssh\0-s\0host\0sftp"), None);
+        assert_eq!(is_sftp_transport(b""), None);
+        assert_eq!(is_sftp_transport(b"ssh: rewritten title\0"), None);
     }
 
     #[test]
@@ -815,7 +863,7 @@ mod tests {
         let keep_peer = peer.try_clone().unwrap();
         let mut child = Command::new("/bin/sh")
             .arg0("ssh")
-            .args(["-c", "read -r line", "host", "/usr/libexec/sftp-server"])
+            .args(["-c", "read -r line", "host", "/opt/custom-fs-helper"])
             .stdin(Stdio::from(OwnedFd::from(transport)))
             .spawn()
             .unwrap();
@@ -864,22 +912,35 @@ mod tests {
 
     #[test]
     fn live_subsystem_with_socketpair_is_refused_without_mount_or_owner_visibility() {
+        check_live_sftp_transport(&["-s", "host", "sftp"]);
+    }
+
+    #[test]
+    fn live_sftp_server_command_is_refused_without_mount_or_owner_visibility() {
+        check_live_sftp_transport(&["--", "host", "/usr/lib/openssh/sftp-server"]);
+    }
+
+    fn check_live_sftp_transport(args: &[&str]) {
         use crate::action::prechecks::{fuse_target_precheck, PreCheckResult};
         use crate::decision::Action;
-        use std::io::{BufRead, BufReader, Write};
+        use std::io::{BufRead, BufReader};
         use std::os::fd::{AsRawFd, OwnedFd};
         use std::os::unix::{net::UnixStream, process::CommandExt};
         use std::process::{Command, Stdio};
 
-        let (mut peer, stdio) = UnixStream::pair().unwrap();
+        let (peer, stdio) = UnixStream::pair().unwrap();
+        // Both the stand-in shell and OpenSSH consume the -c operand.
+        // Everything after it has the SSH transport's actual argv shape.
         let mut child = Command::new("/bin/sh")
             .arg0("ssh")
-            .args(["-s", "host", "sftp"])
+            .args([
+                "-c",
+                "printf ssh >/proc/self/comm; printf 'ready\\n'; read -r finish",
+            ])
+            .args(args)
             .stdin(Stdio::from(OwnedFd::from(stdio)))
             .stdout(Stdio::piped())
             .spawn()
-            .unwrap();
-        peer.write_all(b"printf ssh >/proc/self/comm; printf 'ready\\n'; read -r finish\n")
             .unwrap();
         let mut ready = String::new();
         BufReader::new(child.stdout.take().unwrap())
