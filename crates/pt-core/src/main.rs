@@ -4435,7 +4435,9 @@ fn collect_policy_target_facts(
             .and_then(|evidence| evidence.has_locked_files),
         has_active_tty: Some(proc.has_tty()),
         seconds_since_io: None,
-        cwd_deleted: descriptors.as_ref().and_then(|evidence| evidence.cwd_deleted),
+        cwd_deleted: descriptors
+            .as_ref()
+            .and_then(|evidence| evidence.cwd_deleted),
         process_state: Some(proc.state),
         wchan: None,
         critical_files: descriptors
@@ -38975,10 +38977,19 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             .fuse_refusal
             .as_ref()
             .map(|reason| ("check_not_protected", reason))
-            .or_else(|| advice.session_refusal.as_ref().map(|reason| ("check_session_safety", reason)))
-            .or_else(|| policy_result.violation.as_ref()
-                .filter(|v| v.kind == pt_core::decision::ViolationKind::DataLossGate)
-                .map(|v| ("check_data_loss_gate", &v.message)));
+            .or_else(|| {
+                advice
+                    .session_refusal
+                    .as_ref()
+                    .map(|reason| ("check_session_safety", reason))
+            })
+            .or_else(|| {
+                policy_result
+                    .violation
+                    .as_ref()
+                    .filter(|v| v.kind == pt_core::decision::ViolationKind::DataLossGate)
+                    .map(|v| ("check_data_loss_gate", &v.message))
+            });
         if let Some((check, reason)) = first_refusal {
             candidate["predicted_refusal"] = serde_json::json!({
                 "check": check,

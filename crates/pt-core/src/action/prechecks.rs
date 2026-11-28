@@ -2032,9 +2032,13 @@ pub fn file_policy_evidence(
                 let mut evidence = collect_descriptor_safety_evidence(target.pid.0, inspect_locks)?;
                 evidence.cwd_deleted = {
                     #[cfg(target_os = "linux")]
-                    { inspect_cwd.then(|| deleted_cwd(target.pid.0)).transpose()? }
+                    {
+                        inspect_cwd.then(|| deleted_cwd(target.pid.0)).transpose()?
+                    }
                     #[cfg(not(target_os = "linux"))]
-                    { None }
+                    {
+                        None
+                    }
                 };
                 Ok(evidence)
             },
@@ -2052,7 +2056,10 @@ fn deleted_cwd(pid: u32) -> Result<bool, String> {
     let link = format!("/proc/{pid}/cwd");
     let target = std::fs::read_link(&link)
         .map_err(|error| format!("CWD evidence unavailable: cannot read {link}: {error}"))?;
-    Ok(target.as_os_str().as_encoded_bytes().ends_with(b" (deleted)"))
+    Ok(target
+        .as_os_str()
+        .as_encoded_bytes()
+        .ends_with(b" (deleted)"))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
@@ -6535,9 +6542,19 @@ mod tests {
             let scan = crate::collect::quick_scan(&crate::collect::QuickScanOptions {
                 pids: vec![pid],
                 ..Default::default()
-            }).unwrap();
-            let identity = scan.processes.iter().find(|p| p.pid.0 == pid).unwrap().identity();
-            let observe = |inspect| file_policy_evidence(&identity, false, inspect).unwrap().cwd_deleted;
+            })
+            .unwrap();
+            let identity = scan
+                .processes
+                .iter()
+                .find(|p| p.pid.0 == pid)
+                .unwrap()
+                .identity();
+            let observe = |inspect| {
+                file_policy_evidence(&identity, false, inspect)
+                    .unwrap()
+                    .cwd_deleted
+            };
             assert_eq!(observe(true), Some(false));
             cwd.close().unwrap();
             assert_eq!(observe(true), Some(true));

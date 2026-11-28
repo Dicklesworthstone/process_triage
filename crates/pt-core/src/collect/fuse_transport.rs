@@ -614,17 +614,13 @@ mod tests {
         };
         let mount = |server| (server == owner_pid).then(|| vec!["/owned".to_string()]);
         let lookup = FusePeerLookup::default();
-        assert!(
-            lookup
-                .refusal_with(pid, "custom-helper", read, mount)
-                .unwrap()
-                .contains("builtin.fuse_transport")
-        );
-        assert!(
-            lookup
-                .refusal_with(pid, "custom-helper", read, |_| None)
-                .is_none()
-        );
+        assert!(lookup
+            .refusal_with(pid, "custom-helper", read, mount)
+            .unwrap()
+            .contains("builtin.fuse_transport"));
+        assert!(lookup
+            .refusal_with(pid, "custom-helper", read, |_| None)
+            .is_none());
 
         let target = TargetSockets::collect(
             Path::new(&format!("/proc/{pid}")),
@@ -638,12 +634,10 @@ mod tests {
         output.read_line(&mut line).unwrap();
         assert_eq!(line.trim(), "one_closed");
         assert!(target.contains(remote, Instant::now() + Duration::from_secs(5)));
-        assert!(
-            lookup
-                .refusal_with(pid, "custom-helper", read, mount)
-                .unwrap()
-                .contains("/owned")
-        );
+        assert!(lookup
+            .refusal_with(pid, "custom-helper", read, mount)
+            .unwrap()
+            .contains("/owned"));
         assert_eq!(calls.get(), 1, "one peer query per planning pass");
 
         // Lose the final endpoint while server attribution is being collected.
@@ -688,16 +682,14 @@ mod tests {
             .read_line(&mut line)
             .unwrap();
         assert_eq!(line.trim(), "ready");
-        assert!(
-            FusePeerLookup::default()
-                .refusal_with(
-                    child.0.id(),
-                    "custom-helper",
-                    || panic!("a pipe-only process has no Unix socket peers"),
-                    |_| None,
-                )
-                .is_none()
-        );
+        assert!(FusePeerLookup::default()
+            .refusal_with(
+                child.0.id(),
+                "custom-helper",
+                || panic!("a pipe-only process has no Unix socket peers"),
+                |_| None,
+            )
+            .is_none());
         drop(child.0.stdin.take());
         child.0.wait().unwrap();
     }
@@ -841,12 +833,10 @@ mod tests {
         let mount = |server| (server == owner_pid).then(|| vec!["/owned".to_owned()]);
         let lookup = FusePeerLookup::default();
         for name in ["custom-helper", "ssh"] {
-            assert!(
-                lookup
-                    .refusal_with(pid, name, read, mount)
-                    .unwrap()
-                    .contains("/owned")
-            );
+            assert!(lookup
+                .refusal_with(pid, name, read, mount)
+                .unwrap()
+                .contains("/owned"));
             assert!(
                 lookup.refusal_with(pid, name, read, |_| None).is_none(),
                 "an unrelated ordinary peer does not establish mount protection"
@@ -860,25 +850,21 @@ mod tests {
         // SAFETY: both FDs refer to socket endpoints owned by this test.
         assert_eq!(unsafe { libc::dup2(unrelated.as_raw_fd(), fd) }, fd);
         assert!(lookup.refusal_with(pid, "ssh", read, mount).is_none());
-        assert!(
-            lookup
-                .refusal_with(pid, "other-helper", read, mount)
-                .is_none()
-        );
+        assert!(lookup
+            .refusal_with(pid, "other-helper", read, mount)
+            .is_none());
         assert_eq!(calls.get(), 1);
         let fresh = FusePeerLookup::default();
-        assert!(
-            fresh
-                .refusal_with(pid, "other-helper", || None, mount)
-                .is_none()
-        );
+        assert!(fresh
+            .refusal_with(pid, "other-helper", || None, mount)
+            .is_none());
         drop(keep_peer);
         child.wait().unwrap();
     }
 
     #[test]
     fn live_subsystem_with_socketpair_is_refused_without_mount_or_owner_visibility() {
-        use crate::action::prechecks::{PreCheckResult, fuse_target_precheck};
+        use crate::action::prechecks::{fuse_target_precheck, PreCheckResult};
         use crate::decision::Action;
         use std::io::{BufRead, BufReader, Write};
         use std::os::fd::{AsRawFd, OwnedFd};
@@ -928,15 +914,13 @@ mod tests {
         assert!(description.contains("/stand-in"));
         assert!(description.contains(&format!("PID {}", owner.pid)));
         owner.server_inode = owner.target_inode;
-        assert!(
-            confirm_peer(
-                &target,
-                &owner,
-                mount,
-                Instant::now() + Duration::from_secs(5),
-            )
-            .is_none()
-        );
+        assert!(confirm_peer(
+            &target,
+            &owner,
+            mount,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .is_none());
         let fallback = FusePeerLookup::default()
             .refusal_with(pid, &comm, || None, mount)
             .unwrap();
