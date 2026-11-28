@@ -674,6 +674,7 @@ fn export_artifact_path(engine: &RedactionEngine, path: &str) -> String {
             | "session/context.json"
             | "session/manifest.json"
             | "scan/inventory.json"
+            | "scan/system_state.json"
             | "scan/provenance.json"
             | "scan/provenance_audit.json"
             | "inference/results.json"

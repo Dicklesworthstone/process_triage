@@ -168,6 +168,32 @@ fn verification_text(recorded: &serde_json::Value) -> String {
     )
 }
 
+/// Use the measurement captured by the planner. Some older plans used `system`.
+fn recorded_system_state(recorded: &serde_json::Value) -> Option<&serde_json::Value> {
+    let plan = &recorded["plan"];
+    plan.get("system_state")
+        .filter(|state| state.is_object())
+        .or_else(|| plan.get("system").filter(|state| state.is_object()))
+}
+
+fn pressure_summary(state: &serde_json::Value) -> Option<String> {
+    let assessment = state.get("assessment").filter(|value| value.is_object())?;
+    let worst = summary_text(&assessment["worst"]);
+    let regimes = assessment.get("regimes").and_then(|value| value.as_array());
+    let diagnoses = match regimes {
+        Some(regimes) if regimes.is_empty() => "none recorded".to_string(),
+        Some(regimes) => regimes
+            .iter()
+            .map(|regime| summary_text(&regime["kind"]))
+            .collect::<Vec<_>>()
+            .join(", "),
+        None => "unknown".to_string(),
+    };
+    Some(format!(
+        "Recorded pressure severity: {worst}. Regimes: {diagnoses}."
+    ))
+}
+
 /// Text formats deliberately consume the already redacted, null-aware snapshot
 /// used by HTML. Recommendations and outcome records remain distinct facts.
 fn recorded_text_summary(
@@ -226,6 +252,9 @@ fn recorded_text_summary(
         kill_outcomes,
         verification_text(recorded),
     ];
+    if let Some(summary) = recorded_system_state(recorded).and_then(pressure_summary) {
+        facts.push(summary);
+    }
     if style != TextReportStyle::Terse {
         facts.push(format!(
             "Recorded start: {}; terminal transition: {}.",
@@ -451,7 +480,7 @@ fn archived_snapshot_report<R: Read + Seek>(
             return Err(invalid("duplicate inference PID"));
         }
     }
-    Ok(json!({
+    let mut snapshot = json!({
         "session_id": inference["session_id"],
         "generated_at": inference["generated_at"],
         "host_id": inference["host_id"],
@@ -464,7 +493,15 @@ fn archived_snapshot_report<R: Read + Seek>(
             "host_id": inference["host_id"], "integrity_sha256": inference["integrity_sha256"],
         },
         "candidates": candidates.into_values().collect::<Vec<_>>(),
-    }))
+    });
+    if reader.has_file("scan/system_state.json") {
+        let state: Value = reader.read_json("scan/system_state.json")?;
+        if !state.is_object() {
+            return Err(invalid("system state must contain an object"));
+        }
+        snapshot["system_state"] = state;
+    }
+    Ok(snapshot)
 }
 
 impl ReportGenerator {
@@ -1232,16 +1269,36 @@ impl ReportGenerator {
                 html.push_str("</section>");
             }
         }
-        for (field, title) in [
-            ("goal_progress", "Recorded Goal Progress"),
-            ("system", "Recorded System Pressure"),
-        ] {
-            if let Some(value) = recorded["plan"].get(field).filter(|v| !v.is_null()) {
-                html.push_str(&format!(
-                    "<section class=\"card\"><h2>{title}</h2><pre>{}</pre></section>",
-                    html_escape(&serde_json::to_string_pretty(value)?),
-                ));
+        if let Some(progress) = recorded["plan"]
+            .get("goal_progress")
+            .filter(|v| !v.is_null())
+        {
+            html.push_str(&format!(
+                "<section class=\"card\"><h2>Recorded Goal Progress</h2><pre>{}</pre></section>",
+                html_escape(&serde_json::to_string_pretty(progress)?),
+            ));
+        }
+        if let Some(state) = recorded_system_state(recorded) {
+            html.push_str("<section class=\"card\" id=\"recorded-pressure\"><h2>Recorded System Pressure</h2>");
+            if let Some(summary) = pressure_summary(state) {
+                html.push_str(&format!("<p>{}</p>", html_escape(&summary)));
             }
+            html.push_str("<table><thead><tr><th>Load / CPU capacity</th><th>CPU stall (%)</th><th>Memory stall (%)</th><th>I/O stall (%)</th></tr></thead><tbody><tr>");
+            for field in [
+                "/assessment/load_ratio",
+                "/assessment/cpu_some",
+                "/assessment/memory_some",
+                "/assessment/io_some",
+            ] {
+                html.push_str(&format!("<td>{}</td>", recorded_cell(state, &[field])));
+            }
+            html.push_str(
+                "</tr></tbody></table><details><summary>Recorded measurements</summary><pre>",
+            );
+            html.push_str(&html_escape(&serde_json::to_string_pretty(
+                state.get("assessment").unwrap_or(state),
+            )?));
+            html.push_str("</pre></details></section>");
         }
         html.push_str(&format!(
             "<script type=\"application/json\" id=\"recorded-session-data\">{}</script>",
@@ -1818,6 +1875,10 @@ mod tests {
         let plan = serde_json::json!({
             "summary": {"deep_scan_ms": 17},
             "scan": {"total_processes": 42},
+            "system_state": {"assessment": {
+                "worst": "crit", "regimes": [{"kind": "cpu_contention"}],
+                "cpu_some": 45.0, "memory_some": null, "io_some": 0.0,
+            }},
             "candidates": [{
                 "pid": 4242, "command": "sleep 86402", "score": 97,
                 "recommended_action": "kill",
@@ -1874,6 +1935,7 @@ mod tests {
                 "inline scripts must reach the browser unmodified (JS minification panics)"
             );
             assert!(minified.contains("Recorded Evidence Ledger"));
+            assert!(minified.contains("Recorded pressure severity: crit. Regimes: cpu_contention."));
             // Optional closing tags such as </td> may be omitted after minification.
             assert!(minified.contains("<td>4242"));
         }

@@ -15306,6 +15306,20 @@ fn run_bundle_create(
         }
     }
 
+    match read_session_system_state(&handle) {
+        Ok(Some(state)) => {
+            if let Err(error) = writer.add_json("scan/system_state.json", &state) {
+                eprintln!("bundle create: cannot serialize recorded system state: {error}");
+                return ExitCode::IoError;
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("bundle create: {error}");
+            return ExitCode::IoError;
+        }
+    }
+
     // Optional artifacts may be absent; existing unreadable artifacts must not
     // silently disappear from a successful export.
     for (source, destination, file_type) in [
@@ -33029,6 +33043,24 @@ fn write_system_state_to_session(
 ) -> Result<(), String> {
     pt_core::session::write_json_pretty(&handle.dir.join("scan/system_state.json"), system_state)
         .map_err(|error| format!("persist measured system state: {error}"))
+}
+
+/// Older snapshots may have no host observation. Read the saved JSON without
+/// following substituted links or opening a FIFO, just as for outcome journals.
+fn read_session_system_state(handle: &SessionHandle) -> Result<Option<serde_json::Value>, String> {
+    let path = handle.dir.join("scan/system_state.json");
+    let bytes = pt_core::session::read_jsonl(&path)
+        .map_err(|error| format!("cannot read scan/system_state.json: {error}"))?;
+    bytes
+        .map(|bytes| {
+            let state: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|error| format!("invalid scan/system_state.json: {error}"))?;
+            if !state.is_object() {
+                return Err("scan/system_state.json must contain an object".to_string());
+            }
+            Ok(state)
+        })
+        .transpose()
 }
 
 /// Read /proc/loadavg and return [1min, 5min, 15min].
@@ -52243,7 +52275,7 @@ fn prepare_report_from_session(
             // Use the existing export schema's public artifact-path field while
             // preserving the loader's full recorded provenance for redaction.
             source["artifact_path"] = source["artifact"].clone();
-            serde_json::json!({
+            let mut snapshot = serde_json::json!({
                 "session_id": handle.id.0,
                 "generated_at": source["observed_at"],
                 "host_id": source["host_id"],
@@ -52253,7 +52285,13 @@ fn prepare_report_from_session(
                 },
                 "source": source,
                 "candidates": candidates,
-            })
+            });
+            if let Some(state) = read_session_system_state(handle)
+                .map_err(pt_report::ReportError::MissingData)?
+            {
+                snapshot["system_state"] = state;
+            }
+            snapshot
         }
         Err(error) => return Err(error.into()),
     };

@@ -622,6 +622,16 @@ fn snapshot_without_plan_round_trips_through_bundle_and_report_commands() {
     })).unwrap();
     persist_inventory(&handle, &id.0, host, inventory).unwrap();
     persist_inference(&handle, &id.0, host, inference).unwrap();
+    let system = json!({
+        "assessment": {"worst":"warn", "regimes":[{"kind":"io_bound"}],
+                       "io_some":12.5, "cpu_some":0.0, "memory_some":null},
+        "unavailable":[{"reason":"private-archive-sensor-error"}],
+    });
+    fs::write(
+        handle.dir.join("scan/system_state.json"),
+        system.to_string(),
+    )
+    .unwrap();
     let cli = || {
         let mut cmd = pt_core();
         cmd.env("PROCESS_TRIAGE_DATA", data.path())
@@ -647,6 +657,10 @@ fn snapshot_without_plan_round_trips_through_bundle_and_report_commands() {
             .success();
         let mut archive = pt_bundle::BundleReader::open(&destination).unwrap();
         assert!(archive.verify_all().is_empty());
+        assert_eq!(
+            archive.has_file("scan/system_state.json"),
+            profile != "minimal"
+        );
         for entry in archive.manifest().files.clone() {
             let exported = String::from_utf8(archive.read_verified(&entry.path).unwrap()).unwrap();
             assert!(!exported.contains("AKIAIOSFODNN7EXAMPLE"));
@@ -654,6 +668,21 @@ fn snapshot_without_plan_round_trips_through_bundle_and_report_commands() {
                 assert!(!exported.contains("private-archive"));
             }
         }
+        let local_html = data.path().join(format!("local-{profile}.html"));
+        cli()
+            .args([
+                "agent",
+                "report",
+                "--session",
+                &id.0,
+                "--profile",
+                profile,
+                "--out",
+            ])
+            .arg(&local_html)
+            .assert()
+            .success();
+        let local_html = fs::read_to_string(local_html).unwrap();
         let html = data.path().join(format!("{profile}.html"));
         cli()
             .args(["agent", "report", "--bundle"])
@@ -663,6 +692,15 @@ fn snapshot_without_plan_round_trips_through_bundle_and_report_commands() {
             .assert()
             .success();
         let html = fs::read_to_string(html).unwrap();
+        for output in [&html, &local_html] {
+            assert_eq!(
+                output.contains("Recorded pressure severity: warn. Regimes: io_bound."),
+                profile != "minimal"
+            );
+            if profile != "forensic" {
+                assert!(!output.contains("private-archive-sensor-error"));
+            }
+        }
         let data: Value = serde_json::from_str(
             html.split("id=\"recorded-session-data\">")
                 .nth(1)
