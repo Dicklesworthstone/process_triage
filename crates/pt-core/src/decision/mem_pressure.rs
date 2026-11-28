@@ -5,6 +5,12 @@
 //! without taking destructive action by default.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use crate::calibrate::kalman::{KalmanConfig, KalmanFilter};
+use crate::collect::responsible_units::{CgroupMemoryLimit, ResponsibleUnitTable};
+use crate::decision::pressure_regime::Severity;
 
 /// Memory pressure state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,6 +414,492 @@ impl MemPressureMonitor {
     }
 }
 
+// Advisory bounds, never policy or permission to act. Forecasts use the census
+// already collected by watch; they add no I/O, sleeps or process actions.
+const MEMORY_FORECAST_CONTROLS: usize = 256;
+const MEMORY_FORECAST_HORIZON_SECS: u64 = 600;
+const MEMORY_FORECAST_MIN_SAMPLES: u64 = 5;
+const MEMORY_FORECAST_MIN_SPAN_SECS: u64 = 120;
+const MEMORY_FORECAST_MAX_GAP_SECS: u64 = 300;
+
+/// A local-linear forecast conditional on continued growth. These are nominal
+/// Kalman model intervals, not calibrated coverage or a prediction of oomd.
+#[derive(Debug, Clone, Serialize)]
+pub struct CgroupMemoryForecast {
+    pub horizon_seconds: u64,
+    pub growth_bytes_per_second: f64,
+    pub estimated_seconds_to_limit: f64,
+    pub predicted_bytes_at_horizon: f64,
+    pub nominal_interval_bytes_at_horizon: [f64; 2],
+    pub nominal_standard_deviations: u32,
+}
+
+/// One retained episode for an independently measured cgroup control. Ancestor
+/// usage must not be summed with its leaves or credited to a single PID.
+#[derive(Debug, Clone, Serialize)]
+pub struct CgroupMemoryRisk {
+    pub scope_id: String,
+    pub path: String,
+    pub control: &'static str,
+    pub severity: Severity,
+    pub source: &'static str,
+    pub evidence_current: bool,
+    pub observed_at_ms: u64,
+    pub current_bytes: u64,
+    pub limit_bytes: u64,
+    pub headroom_bytes: u64,
+    pub samples: u64,
+    pub span_seconds: f64,
+    pub forecast: Option<CgroupMemoryForecast>,
+    pub explanation: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CgroupMemoryRiskTransition {
+    /// raised, escalated, recovered, limit_removed, limit_changed,
+    /// evidence_unavailable or evidence_restored.
+    pub change: &'static str,
+    pub risk: CgroupMemoryRisk,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CgroupMemoryRiskReport {
+    pub model: &'static str,
+    pub calibrated: bool,
+    pub automatic_action_authorized: bool,
+    pub horizon_seconds: u64,
+    pub complete: bool,
+    pub observed_controls: usize,
+    pub tracked_controls: usize,
+    pub omitted_observations: usize,
+    pub active_risks: Vec<CgroupMemoryRisk>,
+    pub transitions: Vec<CgroupMemoryRiskTransition>,
+    pub unavailable: Vec<String>,
+}
+
+impl CgroupMemoryRiskReport {
+    fn unavailable(&mut self, reason: &str) {
+        self.complete = false;
+        if self.unavailable.len() < 16 && !self.unavailable.iter().any(|value| value == reason) {
+            self.unavailable.push(reason.into());
+        }
+    }
+}
+
+// boot, mount namespace, cgroup namespace, directory identity, control. The
+// physical scope, not its current witness PID or path, binds repeated samples.
+type MemoryScopeKey = (String, u64, u64, u64, u64, u64, u64, &'static str);
+
+#[derive(Clone)]
+struct MemoryLimitSample {
+    path: String,
+    timestamp_ms: u64,
+    limit: CgroupMemoryLimit,
+    current: Option<u64>,
+}
+
+#[derive(Default)]
+struct MemoryLimitTrend {
+    filter: Option<KalmanFilter>,
+    first_at: Option<Instant>,
+    last_at: Option<Instant>,
+    last_sample_ms: Option<u64>,
+    limit: Option<u64>,
+    recoveries: u32,
+    active: Option<CgroupMemoryRisk>,
+    unavailable: bool,
+}
+
+impl MemoryLimitTrend {
+    fn reset_history(&mut self) {
+        self.filter = None;
+        self.first_at = None;
+        self.last_at = None;
+        self.recoveries = 0;
+    }
+
+    fn interrupt(&mut self, reason: &str, report: &mut CgroupMemoryRiskReport) {
+        self.reset_history();
+        if let Some(risk) = &mut self.active {
+            risk.evidence_current = false;
+            risk.forecast = None;
+            if !self.unavailable {
+                report.transitions.push(CgroupMemoryRiskTransition {
+                    change: "evidence_unavailable",
+                    risk: risk.clone(),
+                    reason: reason.into(),
+                });
+            }
+        }
+        self.unavailable = true;
+        report.unavailable(reason);
+    }
+
+    fn observe(
+        &mut self,
+        key: &MemoryScopeKey,
+        sample: &MemoryLimitSample,
+        now: Instant,
+        report: &mut CgroupMemoryRiskReport,
+    ) {
+        if self
+            .last_sample_ms
+            .is_some_and(|prior| sample.timestamp_ms <= prior)
+        {
+            self.interrupt(
+                "cgroup sample timestamp did not advance; trend history reset",
+                report,
+            );
+            // Preserve the accepted watermark. A series of older snapshots
+            // must not rebuild quiet history after one backwards timestamp.
+            return;
+        }
+        self.last_sample_ms = Some(sample.timestamp_ms);
+        let CgroupMemoryLimit::Finite { bytes: limit } = sample.limit else {
+            if let Some(risk) = self.active.take() {
+                report.transitions.push(CgroupMemoryRiskTransition {
+                    change: "limit_removed",
+                    risk,
+                    reason: "the same observed control now contains max; a limit change is not memory recovery".into(),
+                });
+            }
+            self.reset_history();
+            self.limit = None;
+            return;
+        };
+        let Some(current) = sample.current else {
+            self.interrupt("cgroup memory usage unavailable", report);
+            return;
+        };
+        if self.limit.is_some_and(|prior| prior != limit) {
+            self.reset_history();
+            if let Some(risk) = &self.active {
+                report.transitions.push(CgroupMemoryRiskTransition {
+                    change: "limit_changed",
+                    risk: risk.clone(),
+                    reason: "finite limit changed; incompatible trend history discarded".into(),
+                });
+            }
+        } else if self.last_at.is_some_and(|prior| {
+            now.saturating_duration_since(prior) > Duration::from_secs(MEMORY_FORECAST_MAX_GAP_SECS)
+        }) {
+            self.interrupt(
+                "cgroup observation gap exceeded the forecast budget",
+                report,
+            );
+        }
+        self.limit = Some(limit);
+        self.last_at = Some(now);
+        let span = now
+            .duration_since(*self.first_at.get_or_insert(now))
+            .as_secs_f64();
+        let percent = if limit == 0 {
+            0.0
+        } else {
+            100.0 * current as f64 / limit as f64
+        };
+        // Percentage points and minutes let the existing memory model cover
+        // small containers and large user slices without a byte-scale prior.
+        let filter = self
+            .filter
+            .get_or_insert_with(|| KalmanFilter::new(KalmanConfig::memory()));
+        let estimate = filter.update(percent, span / 60.0);
+        let horizon = filter.predict_future(MEMORY_FORECAST_HORIZON_SECS as f64 / 60.0);
+        let ready = estimate.update_count >= MEMORY_FORECAST_MIN_SAMPLES
+            && span >= MEMORY_FORECAST_MIN_SPAN_SECS as f64;
+        let valid = [
+            estimate.value,
+            estimate.velocity,
+            estimate.velocity_variance,
+            horizon.value,
+            horizon.interval_low,
+            horizon.interval_high,
+        ]
+        .iter()
+        .all(|value| value.is_finite())
+            && estimate.velocity_variance >= 0.0;
+        let forecast = (limit > 0
+            && ready
+            && valid
+            && estimate.velocity > 2.0 * estimate.velocity_variance.sqrt())
+        .then(|| CgroupMemoryForecast {
+            horizon_seconds: MEMORY_FORECAST_HORIZON_SECS,
+            growth_bytes_per_second: estimate.velocity * limit as f64 / 6000.0,
+            estimated_seconds_to_limit: (100.0 - estimate.value).max(0.0) / estimate.velocity
+                * 60.0,
+            predicted_bytes_at_horizon: horizon.value.max(0.0) * limit as f64 / 100.0,
+            nominal_interval_bytes_at_horizon: [
+                horizon.interval_low.max(0.0) * limit as f64 / 100.0,
+                horizon.interval_high.max(0.0) * limit as f64 / 100.0,
+            ],
+            nominal_standard_deviations: 2,
+        });
+        let at_limit = current > 0 && current >= limit;
+        let risky = at_limit || (forecast.is_some() && horizon.interval_low >= 100.0);
+        let quiet = ready
+            && valid
+            && ((limit == 0 && current == 0) || (percent < 85.0 && horizon.interval_high < 100.0));
+        self.recoveries = if quiet {
+            self.recoveries.saturating_add(1)
+        } else {
+            0
+        };
+        let restored = self.unavailable && self.active.is_some();
+        self.unavailable = false;
+        let mut risk = CgroupMemoryRisk {
+            scope_id: format!(
+                "{}:{}:{}:{}:{}:{}:{}:{}",
+                key.0, key.1, key.2, key.3, key.4, key.5, key.6, key.7
+            ),
+            path: sample.path.clone(),
+            control: key.7,
+            severity: if at_limit && key.7 != "memory.high" {
+                Severity::Crit
+            } else {
+                Severity::Warn
+            },
+            source: if at_limit {
+                "observed_limit"
+            } else {
+                "forecast"
+            },
+            evidence_current: true,
+            observed_at_ms: sample.timestamp_ms,
+            current_bytes: current,
+            limit_bytes: limit,
+            headroom_bytes: limit.saturating_sub(current),
+            samples: estimate.update_count,
+            span_seconds: span,
+            forecast,
+            explanation: if at_limit {
+                format!("observed {} boundary reached; memory.high causes reclaim/throttling, and kernel OOM/oomd action is not inferred", key.7)
+            } else if risky {
+                format!("local-linear growth projects crossing {} within ten minutes; interval coverage is uncalibrated", key.7)
+            } else {
+                "memory-limit episode retained pending observed recovery".into()
+            },
+        };
+        if let Some(prior) = &self.active {
+            risk.severity = risk.severity.max(prior.severity);
+            if !risky {
+                risk.source = prior.source;
+            }
+        }
+        if risky {
+            let change = match &self.active {
+                None => Some("raised"),
+                Some(prior) if risk.severity > prior.severity => Some("escalated"),
+                _ => None,
+            };
+            if let Some(change) = change {
+                report.transitions.push(CgroupMemoryRiskTransition {
+                    change,
+                    risk: risk.clone(),
+                    reason: risk.explanation.clone(),
+                });
+            }
+            self.active = Some(risk.clone());
+        } else if self.recoveries >= 3 && self.active.take().is_some() {
+            report.transitions.push(CgroupMemoryRiskTransition {
+                change: "recovered",
+                risk: risk.clone(),
+                reason:
+                    "three observed quiet samples; no remaining projected crossing of this control"
+                        .into(),
+            });
+        }
+        if self.active.is_some() {
+            self.active = Some(risk.clone());
+            if restored {
+                report.transitions.push(CgroupMemoryRiskTransition {
+                    change: "evidence_restored", risk,
+                    reason: "the same physical control is observed again; trend confirmation restarts after missing evidence".into(),
+                });
+            }
+        }
+    }
+}
+
+/// Live-only, bounded forecasts for every observed leaf and ancestor. Missing
+/// samples, changed limits and changed identities never share trend history.
+#[derive(Default)]
+pub struct CgroupMemoryRiskTracker {
+    trends: BTreeMap<MemoryScopeKey, MemoryLimitTrend>,
+    last_clock: Option<Instant>,
+}
+
+impl CgroupMemoryRiskTracker {
+    pub fn observe(
+        &mut self,
+        table: &ResponsibleUnitTable,
+        now: Instant,
+    ) -> CgroupMemoryRiskReport {
+        let mut report = CgroupMemoryRiskReport {
+            model: "local_linear_kalman_percentage_points_per_minute",
+            calibrated: false,
+            automatic_action_authorized: false,
+            horizon_seconds: MEMORY_FORECAST_HORIZON_SECS,
+            complete: !table.units.is_empty() && table.unavailable.is_empty(),
+            observed_controls: 0,
+            tracked_controls: 0,
+            omitted_observations: 0,
+            active_risks: Vec::new(),
+            transitions: Vec::new(),
+            unavailable: Vec::new(),
+        };
+        if self.last_clock.is_some_and(|prior| now <= prior) {
+            for trend in self.trends.values_mut() {
+                trend.interrupt(
+                    "memory observation clock did not advance monotonically",
+                    &mut report,
+                );
+            }
+            report.unavailable("memory observation clock did not advance monotonically");
+            self.finish(&mut report);
+            return report;
+        }
+        self.last_clock = Some(now);
+        let mut samples: BTreeMap<MemoryScopeKey, Option<MemoryLimitSample>> = BTreeMap::new();
+        for unit in &table.units {
+            let Some(usage) = unit.cgroup_usage.as_ref().filter(|usage| usage.available) else {
+                report.unavailable("some workloads lack observed cgroup accounting");
+                continue;
+            };
+            let (Some(binding), Some(headroom), Some(timestamp_ms)) =
+                (&usage.binding, &usage.memory_headroom, usage.observed_at_ms)
+            else {
+                report.unavailable("cgroup identity, hierarchy or sample timestamp unavailable");
+                continue;
+            };
+            if binding.boot_id.is_empty()
+                || binding.mount_namespace.inode == 0
+                || binding.cgroup_namespace.inode == 0
+            {
+                report.unavailable("cgroup boot or namespace identity unavailable");
+                continue;
+            }
+            if !headroom.hierarchy_complete
+                || !headroom.high_complete
+                || !headroom.max_complete
+                || !headroom.swap_complete
+                || headroom.scopes.len() > 32
+            {
+                report.unavailable("some cgroup ancestors or limits were not observed");
+            }
+            for scope in headroom.scopes.iter().take(32) {
+                if scope.directory_inode == 0 {
+                    report.unavailable("cgroup directory identity unavailable");
+                    continue;
+                }
+                for (control, limit, current) in [
+                    ("memory.high", scope.memory_high, scope.memory_current_bytes),
+                    ("memory.max", scope.memory_max, scope.memory_current_bytes),
+                    ("memory.swap.max", scope.swap_max, scope.swap_current_bytes),
+                ] {
+                    let Some(limit) = limit else {
+                        report.unavailable("some cgroup memory controls were unreadable");
+                        continue;
+                    };
+                    let key = (
+                        binding.boot_id.clone(),
+                        binding.mount_namespace.device,
+                        binding.mount_namespace.inode,
+                        binding.cgroup_namespace.device,
+                        binding.cgroup_namespace.inode,
+                        scope.directory_device,
+                        scope.directory_inode,
+                        control,
+                    );
+                    let existing = self.trends.contains_key(&key);
+                    if limit != CgroupMemoryLimit::Unlimited && current.is_none() {
+                        report.unavailable("some cgroup memory usage was unreadable");
+                        continue;
+                    }
+                    if !existing
+                        && (limit == CgroupMemoryLimit::Unlimited
+                            || (limit == CgroupMemoryLimit::Finite { bytes: 0 }
+                                && current == Some(0)))
+                    {
+                        continue;
+                    }
+                    if !existing
+                        && !samples.contains_key(&key)
+                        && samples.len() >= MEMORY_FORECAST_CONTROLS
+                    {
+                        report.omitted_observations += 1;
+                        report.unavailable("cgroup memory forecast control budget exhausted");
+                        continue;
+                    }
+                    let sample = MemoryLimitSample {
+                        path: scope.path.clone(),
+                        timestamp_ms,
+                        limit,
+                        current,
+                    };
+                    if let Some(prior) = samples.get_mut(&key) {
+                        if let Some(value) = prior {
+                            if value.limit != limit {
+                                *prior = None;
+                                report.unavailable("shared cgroup limit changed during the census");
+                            } else if timestamp_ms > value.timestamp_ms
+                                || (timestamp_ms == value.timestamp_ms && current > value.current)
+                            {
+                                *value = sample;
+                            }
+                        }
+                    } else {
+                        samples.insert(key, Some(sample));
+                    }
+                }
+            }
+        }
+        report.observed_controls = samples
+            .values()
+            .filter(|sample| {
+                sample
+                    .as_ref()
+                    .is_some_and(|sample| matches!(sample.limit, CgroupMemoryLimit::Finite { .. }))
+            })
+            .count();
+        self.trends.retain(|key, trend| {
+            if samples.get(key).is_some_and(Option::is_some) {
+                return true;
+            }
+            trend.interrupt(
+                "previously observed control is unavailable; recovery unknown",
+                &mut report,
+            );
+            trend.active.is_some()
+        });
+        for (key, sample) in samples {
+            let Some(sample) = sample else { continue };
+            if !self.trends.contains_key(&key) && self.trends.len() >= MEMORY_FORECAST_CONTROLS {
+                report.omitted_observations += 1;
+                report.unavailable("retained episodes exhausted the cgroup forecast budget");
+                continue;
+            }
+            let trend = self.trends.entry(key.clone()).or_default();
+            trend.observe(&key, &sample, now, &mut report);
+            // Keep a stale unlimited observation from erasing an existing risk.
+            if sample.limit == CgroupMemoryLimit::Unlimited && trend.active.is_none() {
+                self.trends.remove(&key);
+            }
+        }
+        self.finish(&mut report);
+        report
+    }
+
+    fn finish(&self, report: &mut CgroupMemoryRiskReport) {
+        report.tracked_controls = self.trends.len();
+        report.active_risks = self
+            .trends
+            .values()
+            .filter_map(|trend| trend.active.clone())
+            .collect();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -769,5 +1261,421 @@ mod tests {
         };
 
         assert_eq!(signals.swap_utilization(), 1.0);
+    }
+}
+
+#[cfg(test)]
+mod cgroup_memory_forecast_tests {
+    use super::*;
+    use crate::collect::responsible_units::{
+        attribute_responsible_units, AttributionIdentity, AttributionResource,
+        CgroupMemoryHeadroom, CgroupMemoryScope, CgroupNamespaceIdentity, CgroupResourceUsage,
+        CgroupUsageBinding, ObservedTotal, ResponsibleUnit, ResponsibleUnitKind, UnitResourceUsage,
+    };
+
+    const MIB: u64 = 1024 * 1024;
+
+    fn unit(inode: u64, percent: u64) -> ResponsibleUnit {
+        let identity = AttributionIdentity {
+            pid: 41,
+            start_id: pt_common::StartId::from_linux("forecast-test", 100, 41),
+            uid: 1000,
+        };
+        let mut headroom = CgroupMemoryHeadroom::default();
+        headroom.hierarchy_complete = true;
+        headroom.high_complete = true;
+        headroom.max_complete = true;
+        headroom.swap_complete = true;
+        headroom.scopes.push(CgroupMemoryScope {
+            path: format!("/user.slice/unit-{inode}"),
+            directory_device: 2,
+            directory_inode: inode,
+            memory_current_bytes: Some(percent * MIB),
+            memory_high: Some(CgroupMemoryLimit::Unlimited),
+            memory_max: Some(CgroupMemoryLimit::Finite { bytes: 100 * MIB }),
+            swap_current_bytes: Some(0),
+            swap_max: Some(CgroupMemoryLimit::Finite { bytes: 0 }),
+            high_headroom_bytes: None,
+            max_headroom_bytes: Some(100u64.saturating_sub(percent) * MIB),
+            swap_headroom_bytes: Some(0),
+            unavailable: Vec::new(),
+        });
+        ResponsibleUnit {
+            id: format!("unit-{inode}"),
+            kind: ResponsibleUnitKind::TransientScope,
+            label: format!("unit-{inode}"),
+            cgroup_path: Some(format!("/user.slice/unit-{inode}")),
+            root: None,
+            member_count: 1,
+            members: vec![identity.clone()],
+            usage: UnitResourceUsage {
+                cpu_cores: ObservedTotal::default(),
+                cpu_capacity_fraction: None,
+                observed_cpu_capacity_fraction: None,
+                rss_bytes: ObservedTotal::default(),
+                swap_bytes: ObservedTotal::default(),
+                read_bytes_per_second: ObservedTotal::default(),
+                write_bytes_per_second: ObservedTotal::default(),
+                major_faults_per_second: ObservedTotal::default(),
+                leader_run_queue_wait_seconds_per_second: ObservedTotal::default(),
+                leader_blkio_delay_seconds_per_second: ObservedTotal::default(),
+            },
+            cgroup_usage: Some(CgroupResourceUsage {
+                available: true,
+                path: format!("/user.slice/unit-{inode}"),
+                scope: "cgroup_subtree",
+                observed_at_ms: Some(1),
+                binding: Some(CgroupUsageBinding {
+                    directory_device: 2,
+                    directory_inode: inode,
+                    mount_root: "/".into(),
+                    mount_point: "/sys/fs/cgroup".into(),
+                    mount_namespace: CgroupNamespaceIdentity {
+                        device: 1,
+                        inode: 2,
+                    },
+                    cgroup_namespace: CgroupNamespaceIdentity {
+                        device: 1,
+                        inode: 3,
+                    },
+                    boot_id: "forecast-test".into(),
+                    witness: identity,
+                }),
+                memory_current_bytes: Some(percent * MIB),
+                memory_peak_bytes: None,
+                memory_swap_current_bytes: Some(0),
+                memory_headroom: Some(headroom),
+                cpu_stat: None,
+                cpu_rates: None,
+                cpu_pressure: None,
+                memory_pressure: None,
+                io_pressure: None,
+                unavailable: Vec::new(),
+            }),
+            top_processes: Vec::new(),
+            unavailable: Vec::new(),
+        }
+    }
+
+    fn fixture_table(units: Vec<ResponsibleUnit>) -> ResponsibleUnitTable {
+        let mut table =
+            attribute_responsible_units(&[], &[], &[], Some(4), AttributionResource::Memory);
+        table.units = units;
+        table
+    }
+
+    fn sample(table: &mut ResponsibleUnitTable, seconds: u64, percent: u64) {
+        for unit in &mut table.units {
+            let usage = unit.cgroup_usage.as_mut().unwrap();
+            usage.observed_at_ms = Some(seconds * 1000 + 1);
+            usage.memory_current_bytes = Some(percent * MIB);
+            for scope in &mut usage.memory_headroom.as_mut().unwrap().scopes {
+                scope.memory_current_bytes = Some(percent * MIB);
+            }
+        }
+    }
+
+    fn growing_episode(
+        start: Instant,
+    ) -> (
+        CgroupMemoryRiskTracker,
+        ResponsibleUnitTable,
+        CgroupMemoryRiskReport,
+    ) {
+        let mut tracker = CgroupMemoryRiskTracker::default();
+        let mut table = fixture_table(vec![unit(10, 50)]);
+        let mut report = tracker.observe(&table, start);
+        for minute in 1..=5 {
+            sample(&mut table, minute * 60, 50 + minute * 5);
+            report = tracker.observe(&table, start + Duration::from_secs(minute * 60));
+        }
+        assert_eq!(report.active_risks.len(), 1);
+        (tracker, table, report)
+    }
+
+    #[test]
+    fn cgroup_growth_warns_before_ninety_percent_with_five_minutes_lead() {
+        let (_, _, report) = growing_episode(Instant::now());
+        let risk = &report.active_risks[0];
+        assert_eq!(risk.current_bytes, 75 * MIB);
+        assert_eq!(risk.samples, 6);
+        assert_eq!(risk.severity, Severity::Warn);
+        assert_eq!(risk.source, "forecast");
+        let forecast = risk.forecast.as_ref().unwrap();
+        assert!((295.0..310.0).contains(&forecast.estimated_seconds_to_limit));
+        assert!(forecast.nominal_interval_bytes_at_horizon[0] > risk.limit_bytes as f64);
+        assert!((4.9 * MIB as f64 / 60.0..5.1 * MIB as f64 / 60.0)
+            .contains(&forecast.growth_bytes_per_second));
+        assert_eq!(report.transitions[0].change, "raised");
+        assert!(!report.automatic_action_authorized);
+        assert!(!report.calibrated);
+        serde_json::to_string(&report).unwrap();
+    }
+
+    #[test]
+    fn quiet_falling_and_one_sample_values_do_not_invent_growth() {
+        for falling in [false, true] {
+            let start = Instant::now();
+            let mut tracker = CgroupMemoryRiskTracker::default();
+            let mut table = fixture_table(vec![unit(10, 80)]);
+            for minute in 0..20 {
+                sample(
+                    &mut table,
+                    minute * 60,
+                    if falling { 80 - minute * 3 } else { 80 },
+                );
+                let report = tracker.observe(&table, start + Duration::from_secs(minute * 60));
+                assert!(report.active_risks.is_empty());
+                assert!(report.transitions.is_empty());
+            }
+        }
+        let mut tracker = CgroupMemoryRiskTracker::default();
+        let report = tracker.observe(&fixture_table(vec![unit(10, 95)]), Instant::now());
+        assert!(
+            report.active_risks.is_empty(),
+            "near a limit is not evidence of growth"
+        );
+    }
+
+    #[test]
+    fn shared_ancestors_use_their_own_usage_once_per_observation() {
+        let start = Instant::now();
+        let mut table = fixture_table(vec![unit(10, 20), unit(20, 20)]);
+        for unit in &mut table.units {
+            let scopes = &mut unit
+                .cgroup_usage
+                .as_mut()
+                .unwrap()
+                .memory_headroom
+                .as_mut()
+                .unwrap()
+                .scopes;
+            let mut ancestor = scopes[0].clone();
+            ancestor.path = "/user.slice".into();
+            ancestor.directory_inode = 99;
+            ancestor.memory_current_bytes = Some(50 * MIB);
+            scopes.push(ancestor);
+        }
+        let mut tracker = CgroupMemoryRiskTracker::default();
+        for minute in 0..=5 {
+            for unit in &mut table.units {
+                let usage = unit.cgroup_usage.as_mut().unwrap();
+                usage.observed_at_ms = Some(minute * 60_000 + 1);
+                usage.memory_headroom.as_mut().unwrap().scopes[1].memory_current_bytes =
+                    Some((50 + minute * 5) * MIB);
+            }
+            let report = tracker.observe(&table, start + Duration::from_secs(minute * 60));
+            assert_eq!(report.observed_controls, 3);
+            if minute == 5 {
+                assert_eq!(report.active_risks.len(), 1);
+                assert_eq!(report.active_risks[0].path, "/user.slice");
+                assert_eq!(
+                    report.active_risks[0].samples, 6,
+                    "two leaves cannot double sample count"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scope_identity_changes_cannot_pool_growth_history() {
+        for changed in ["boot", "mount_namespace", "cgroup_namespace", "directory"] {
+            let start = Instant::now();
+            let mut tracker = CgroupMemoryRiskTracker::default();
+            let mut table = fixture_table(vec![unit(10, 50)]);
+            for minute in 0..5 {
+                sample(&mut table, minute * 60, 50 + minute * 5);
+                assert!(tracker
+                    .observe(&table, start + Duration::from_secs(minute * 60))
+                    .active_risks
+                    .is_empty());
+            }
+            let usage = table.units[0].cgroup_usage.as_mut().unwrap();
+            let binding = usage.binding.as_mut().unwrap();
+            match changed {
+                "boot" => binding.boot_id = "new-boot".into(),
+                "mount_namespace" => binding.mount_namespace.inode += 1,
+                "cgroup_namespace" => binding.cgroup_namespace.inode += 1,
+                _ => usage.memory_headroom.as_mut().unwrap().scopes[0].directory_inode += 1,
+            }
+            sample(&mut table, 300, 75);
+            let report = tracker.observe(&table, start + Duration::from_secs(300));
+            assert!(
+                report.active_risks.is_empty(),
+                "{changed} reused another scope's history"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_samples_retain_risk_without_eta_and_need_observed_recovery() {
+        let start = Instant::now();
+        let (mut tracker, mut table, _) = growing_episode(start);
+        let absent = fixture_table(Vec::new());
+        let missing = tracker.observe(&absent, start + Duration::from_secs(360));
+        assert_eq!(missing.transitions[0].change, "evidence_unavailable");
+        assert!(!missing.active_risks[0].evidence_current);
+        assert!(missing.active_risks[0].forecast.is_none());
+        let still_missing = tracker.observe(&absent, start + Duration::from_secs(420));
+        assert!(still_missing.transitions.is_empty());
+        for index in 0..7 {
+            let seconds = 480 + index * 60;
+            sample(&mut table, seconds, 40);
+            let report = tracker.observe(&table, start + Duration::from_secs(seconds));
+            if index < 6 {
+                assert_eq!(
+                    report.active_risks.len(),
+                    1,
+                    "warming data cannot establish recovery"
+                );
+            } else {
+                assert!(report.active_risks.is_empty());
+                assert_eq!(report.transitions[0].change, "recovered");
+            }
+        }
+    }
+
+    #[test]
+    fn stale_samples_and_nonadvancing_clocks_cannot_build_or_clear_risk() {
+        let start = Instant::now();
+        let (mut tracker, mut table, _) = growing_episode(start);
+        let stale = tracker.observe(&table, start + Duration::from_secs(360));
+        assert!(!stale.active_risks[0].evidence_current);
+        assert!(stale.active_risks[0].forecast.is_none());
+        sample(&mut table, 420, 10);
+        let bad_clock = tracker.observe(&table, start + Duration::from_secs(360));
+        assert!(!bad_clock.complete);
+        assert_eq!(bad_clock.active_risks.len(), 1);
+        assert!(!bad_clock
+            .transitions
+            .iter()
+            .any(|change| change.change == "recovered"));
+        let restored = tracker.observe(&table, start + Duration::from_secs(420));
+        assert_eq!(restored.active_risks[0].samples, 1);
+        assert!(restored.active_risks[0].forecast.is_none());
+    }
+
+    #[test]
+    fn increasing_stale_snapshots_cannot_recover_an_active_episode() {
+        let start = Instant::now();
+        let (mut tracker, mut table, _) = growing_episode(start);
+        for (index, old_seconds) in (20..=90).step_by(10).enumerate() {
+            sample(&mut table, old_seconds, 10);
+            let now = start + Duration::from_secs(360 + index as u64 * 60);
+            let report = tracker.observe(&table, now);
+            assert_eq!(report.active_risks.len(), 1);
+            assert!(!report.active_risks[0].evidence_current);
+            assert!(report.active_risks[0].forecast.is_none());
+            assert!(!report
+                .transitions
+                .iter()
+                .any(|change| change.change == "recovered"));
+        }
+    }
+
+    #[test]
+    fn changed_limits_and_long_gaps_restart_the_forecast() {
+        let start = Instant::now();
+        let (mut tracker, mut table, _) = growing_episode(start);
+        table.units[0]
+            .cgroup_usage
+            .as_mut()
+            .unwrap()
+            .memory_headroom
+            .as_mut()
+            .unwrap()
+            .scopes[0]
+            .memory_max = Some(CgroupMemoryLimit::Finite { bytes: 200 * MIB });
+        sample(&mut table, 360, 75);
+        let changed = tracker.observe(&table, start + Duration::from_secs(360));
+        assert_eq!(changed.active_risks[0].samples, 1);
+        assert!(changed.active_risks[0].forecast.is_none());
+        assert!(changed
+            .transitions
+            .iter()
+            .any(|change| change.change == "limit_changed"));
+        sample(&mut table, 960, 75);
+        let gap = tracker.observe(&table, start + Duration::from_secs(960));
+        assert_eq!(gap.active_risks[0].samples, 1);
+        assert!(gap.active_risks[0].forecast.is_none());
+        assert!(!gap
+            .transitions
+            .iter()
+            .any(|change| change.change == "recovered"));
+    }
+
+    #[test]
+    fn unlimited_limit_is_a_policy_change_and_requires_a_fresh_sample() {
+        let start = Instant::now();
+        let (mut tracker, mut table, _) = growing_episode(start);
+        table.units[0]
+            .cgroup_usage
+            .as_mut()
+            .unwrap()
+            .memory_headroom
+            .as_mut()
+            .unwrap()
+            .scopes[0]
+            .memory_max = Some(CgroupMemoryLimit::Unlimited);
+        let stale = tracker.observe(&table, start + Duration::from_secs(360));
+        assert_eq!(stale.active_risks.len(), 1);
+        sample(&mut table, 420, 75);
+        let removed = tracker.observe(&table, start + Duration::from_secs(420));
+        assert!(removed.active_risks.is_empty());
+        assert_eq!(removed.transitions[0].change, "limit_removed");
+        assert_eq!(removed.tracked_controls, 0);
+    }
+
+    #[test]
+    fn distinct_controls_and_zero_swap_are_not_pooled() {
+        let start = Instant::now();
+        let mut table = fixture_table(vec![unit(10, 10)]);
+        let scope = &mut table.units[0]
+            .cgroup_usage
+            .as_mut()
+            .unwrap()
+            .memory_headroom
+            .as_mut()
+            .unwrap()
+            .scopes[0];
+        scope.memory_high = Some(CgroupMemoryLimit::Finite { bytes: 8 * MIB });
+        scope.memory_max = Some(CgroupMemoryLimit::Finite { bytes: 9 * MIB });
+        let report = CgroupMemoryRiskTracker::default().observe(&table, start);
+        assert_eq!(report.observed_controls, 2);
+        assert_eq!(report.active_risks.len(), 2);
+        assert_eq!(report.active_risks[0].control, "memory.high");
+        assert_eq!(report.active_risks[0].severity, Severity::Warn);
+        assert_eq!(report.active_risks[1].severity, Severity::Crit);
+        assert!(report
+            .active_risks
+            .iter()
+            .all(|risk| risk.forecast.is_none()));
+    }
+
+    #[test]
+    fn inconsistent_shared_limits_and_budget_exhaustion_are_explicit() {
+        let start = Instant::now();
+        let mut duplicates = fixture_table(vec![unit(10, 100), unit(10, 100)]);
+        duplicates.units[1]
+            .cgroup_usage
+            .as_mut()
+            .unwrap()
+            .memory_headroom
+            .as_mut()
+            .unwrap()
+            .scopes[0]
+            .memory_max = Some(CgroupMemoryLimit::Finite { bytes: 200 * MIB });
+        let report = CgroupMemoryRiskTracker::default().observe(&duplicates, start);
+        assert!(report.active_risks.is_empty());
+        assert!(!report.complete);
+        assert!(report
+            .unavailable
+            .iter()
+            .any(|reason| reason.contains("shared cgroup")));
+        let many = fixture_table((1..=300).map(|inode| unit(inode, 10)).collect());
+        let report = CgroupMemoryRiskTracker::default().observe(&many, start);
+        assert!(report.tracked_controls <= 256);
+        assert!(report.omitted_observations > 0);
+        assert!(!report.complete);
     }
 }

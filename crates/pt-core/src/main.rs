@@ -49451,6 +49451,8 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
     let mut pressure_watch = WatchPressureState::new();
     let mut workload_watch = WatchWorkloadState::default();
     let mut memory_limit_watch = WatchMemoryLimitState::default();
+    let mut memory_forecast_watch =
+        pt_core::decision::mem_pressure::CgroupMemoryRiskTracker::default();
     let mut agent_activity_watch = WatchAgentActivityState::default();
     let mut candidates = WatchCandidateTracker::default();
     let interval = Duration::from_secs(args.interval.max(1));
@@ -49566,6 +49568,10 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
         let pressure = PlanningPressure::from_system_state(&system_state);
         let responsible_units =
             collect_responsible_units(&scan_result, &scorer, &pressure, &cgroup_cpu);
+        // Bind elapsed forecast time to collection, before notification hooks
+        // can introduce variable delays between the sample and its timestamp.
+        let memory_forecast =
+            memory_forecast_watch.observe(&responsible_units, std::time::Instant::now());
         // These are system events, independent of process age and posterior
         // filters. An incomplete process census cannot establish recovery from
         // a zombie leak or D-state storm.
@@ -49597,6 +49603,15 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
                 notify_args,
             );
         }
+        if let Some(event) = watch_memory_forecast_event(&memory_forecast, &timestamp) {
+            emit_watch_event(
+                &event,
+                &notification_runner,
+                notify_exec,
+                notify_cmd,
+                notify_args,
+            );
+        }
         if let Some(event) = workload_watch.update(&system_state, &timestamp) {
             emit_watch_event(
                 &event,
@@ -49620,6 +49635,7 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
                 "limitations": responsible_units.limitations,
             });
             event["memory_limits"] = memory_limits.clone();
+            event["memory_limit_forecast"] = serde_json::json!(memory_forecast);
             event["agent_activity"] = agent_activity_output(&agent_activity, Some(10));
             emit_watch_event(
                 &event,
@@ -50126,6 +50142,22 @@ mod agent_activity_output_tests {
     }
 }
 
+/// Publish forecast transitions through the same stream and bounded hooks as
+/// other watch evidence. Numeric changes alone do not flood notifications.
+fn watch_memory_forecast_event(
+    report: &pt_core::decision::mem_pressure::CgroupMemoryRiskReport,
+    timestamp: &str,
+) -> Option<serde_json::Value> {
+    (!report.transitions.is_empty()).then(|| {
+        serde_json::json!({
+            "event": "memory_limit_forecast",
+            "timestamp": timestamp,
+            "memory_limit_forecast": report,
+            "automatic_action_authorized": false,
+        })
+    })
+}
+
 /// A missing hierarchy cannot establish recovery from an observed limit.
 /// Numeric movement within the same warning band does not flood the stream.
 #[derive(Default)]
@@ -50275,6 +50307,62 @@ mod memory_limit_diagnostic_tests {
 
     fn table() -> ResponsibleUnitTable {
         attribute_responsible_units(&[], &[], &[], Some(4), AttributionResource::Cpu)
+    }
+
+    #[test]
+    fn memory_forecasts_reach_watch_hooks_and_withdraw_stale_estimates() {
+        use pt_core::decision::mem_pressure::CgroupMemoryRiskTracker;
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let mut table = table();
+        table.units.push(unit(99, 50));
+        let mut tracker = CgroupMemoryRiskTracker::default();
+        let mut event = None;
+        for minute in 0..=5 {
+            let usage = table.units[0].cgroup_usage.as_mut().unwrap();
+            usage.observed_at_ms = Some(1000 + minute * 60_000);
+            usage.memory_headroom.as_mut().unwrap().scopes[0].memory_current_bytes =
+                Some(50 + minute * 5);
+            let report = tracker.observe(&table, start + Duration::from_secs(minute * 60));
+            event = watch_memory_forecast_event(&report, "forecast-sample").or(event);
+        }
+        let event = event.expect("growth crosses the forecast threshold before 90 percent");
+        assert_eq!(event["event"], "memory_limit_forecast");
+        assert_eq!(event["automatic_action_authorized"], false);
+        assert_eq!(event["memory_limit_forecast"]["calibrated"], false);
+        assert_eq!(
+            event["memory_limit_forecast"]["transitions"][0]["change"],
+            "raised"
+        );
+        assert!(
+            event["memory_limit_forecast"]["active_risks"][0]["current_bytes"]
+                .as_u64()
+                .unwrap()
+                < 90
+        );
+        let spec = watch_notification_command(&event, None, Some("receiver"), &[]).unwrap();
+        assert_eq!(spec.env["PT_WATCH_EVENT"], "memory_limit_forecast");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&spec.env["PT_WATCH_EVENT_JSON"]).unwrap(),
+            event,
+        );
+        assert!(!spec.env.contains_key("PT_WATCH_PID"));
+
+        table.units.clear();
+        let report = tracker.observe(&table, start + Duration::from_secs(360));
+        let unavailable = watch_memory_forecast_event(&report, "missing-sample").unwrap();
+        assert_eq!(
+            unavailable["memory_limit_forecast"]["transitions"][0]["change"],
+            "evidence_unavailable"
+        );
+        assert_eq!(
+            unavailable["memory_limit_forecast"]["active_risks"][0]["evidence_current"],
+            false
+        );
+        assert!(unavailable["memory_limit_forecast"]["active_risks"][0]["forecast"].is_null());
+        let repeated = tracker.observe(&table, start + Duration::from_secs(420));
+        assert!(watch_memory_forecast_event(&repeated, "still-missing").is_none());
     }
 
     #[test]

@@ -1129,6 +1129,24 @@ previous warning cleared. Fleet health preserves these warnings and marks a
 host at its observed hard memory limit critical even when its global PSI is
 quiet. These diagnostics do not authorize automatic actions.
 
+Continuous `agent watch` also emits `memory_limit_forecast` when sustained growth
+projects a visible leaf or ancestor control crossing within ten minutes. The
+local-linear model needs at least five fresh observations spanning two minutes,
+with credible positive growth and a lower nominal forecast bound crossing the
+limit; it can therefore warn before usage reaches the 90% diagnostic band.
+Events include the growth rate, estimated time to the limit, nominal interval,
+sample history and control identity. `memory.high`, `memory.max` and
+`memory.swap.max` are tracked independently, and shared ancestors are counted
+once. Forecast intervals are uncalibrated and do not predict an oomd decision.
+
+Missing or stale evidence withdraws the ETA while retaining the episode. Changed
+limits and identities restart trend history; recovery requires three fresh quiet
+observations after trend warmup. Notification hooks receive risk, recovery and
+evidence transitions, with repeated unchanged episodes kept quiet. Forecasts
+reuse the collected cgroup census and never authorize automatic action or alter
+process eligibility. A single `--once` scan can report a measured boundary but
+cannot infer a growth trend.
+
 #### Duplicate and competing builds
 
 On Linux, full `agent plan` and `agent snapshot` output includes
