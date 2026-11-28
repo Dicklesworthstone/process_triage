@@ -28669,7 +28669,16 @@ mod process_tree_safety_tests {
             })
         };
         let mut routes = vec![route_candidate(300), route_candidate(400)];
-        super::describe_saved_zombie_routes(&mut routes, &plan);
+        let census = std::collections::HashMap::from([(parent.pid.0, &parent)]);
+        super::describe_saved_zombie_routes(&mut routes, &plan, &census);
+        assert_eq!(routes[0]["zombie_routing"]["command"], parent.cmd.as_str());
+        assert!(routes[1]["zombie_routing"].get("command").is_none());
+        let mut reused_parent = parent.clone();
+        reused_parent.start_id = StartId::from_linux("b", 2, parent.pid.0);
+        let mut stale_routes = vec![route_candidate(300)];
+        let stale_census = std::collections::HashMap::from([(parent.pid.0, &reused_parent)]);
+        super::describe_saved_zombie_routes(&mut stale_routes, &plan, &stale_census);
+        assert!(stale_routes[0]["zombie_routing"]["command"].is_null());
         assert_eq!(
             routes[0]["zombie_routing"]["action_id"],
             candidates[2]["plan_action_ids"][0]
@@ -28724,7 +28733,7 @@ mod process_tree_safety_tests {
         );
         assert_eq!(filtered_plan.actions.len(), 2);
         let mut unselected = vec![route_candidate(300)];
-        super::describe_saved_zombie_routes(&mut unselected, &filtered_plan);
+        super::describe_saved_zombie_routes(&mut unselected, &filtered_plan, &census);
         assert_eq!(
             unselected[0]["zombie_routing"]["steps"],
             serde_json::json!([])
@@ -38102,7 +38111,11 @@ fn reconcile_agent_action_candidates(
 
 /// Only the final plan can authorize asking a parent to reap a zombie. Goals
 /// may remove a route after the initial recommendation has been reconciled.
-fn describe_saved_zombie_routes(candidates: &mut [serde_json::Value], plan: &Plan) {
+fn describe_saved_zombie_routes(
+    candidates: &mut [serde_json::Value],
+    plan: &Plan,
+    processes_by_pid: &HashMap<u32, &ProcessRecord>,
+) {
     let routes: HashMap<_, _> = plan
         .actions
         .iter()
@@ -38134,6 +38147,13 @@ fn describe_saved_zombie_routes(candidates: &mut [serde_json::Value], plan: &Pla
         route["planned_action"] = serde_json::json!(action.action);
         route["target"] = serde_json::json!(action.target);
         route["action_id"] = serde_json::json!(action.action_id);
+        // The parent can be absent from the candidate table. Save only the
+        // command observed for the planned parent incarnation, under the
+        // usual command field so export profiles apply their normal redaction.
+        route["command"] = serde_json::json!(processes_by_pid
+            .get(&action.target.pid.0)
+            .filter(|record| record.matches_saved_identity(&action.target))
+            .map(|record| record.cmd.as_str()));
         route["steps"] = serde_json::json!([format!(
             "The saved action asks parent PID {} to reap the zombie via SIGCHLD after identity and safety checks.",
             action.target.pid.0
@@ -38536,10 +38556,10 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
     }
     // Zombies are routed to their parent, so the plan names it and says whether
     // it is protected.
-    let comm_by_pid: HashMap<u32, &str> = scan_result
+    let processes_by_pid: HashMap<u32, &ProcessRecord> = scan_result
         .processes
         .iter()
-        .map(|p| (p.pid.0, p.comm.as_str()))
+        .map(|p| (p.pid.0, p))
         .collect();
     let protected_rule_by_pid: HashMap<u32, &str> = filter_result
         .filtered
@@ -38961,10 +38981,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             None
         };
 
-        let parent = scan_result
-            .processes
-            .iter()
-            .find(|parent| parent.pid == proc.ppid);
+        let parent = processes_by_pid.get(&proc.ppid.0).copied();
         let source_supervisor = supervisor_info_for_plan_identity(
             &process_identity_from_record(proc),
             &mut supervision,
@@ -38997,12 +39014,11 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         // Record the observed parent now. Action guidance is bound after all
         // policy gates and goal selection, using the final saved plan.
         let zombie_routing = proc.state.is_zombie().then(|| {
-            let parent = proc.ppid.0;
             serde_json::json!({
                 "route_to": "parent",
-                "parent_pid": parent,
-                "parent_comm": comm_by_pid.get(&parent).copied(),
-                "parent_protected_by": protected_rule_by_pid.get(&parent).copied(),
+                "parent_pid": proc.ppid.0,
+                "parent_comm": parent.map(|record| record.comm.as_str()),
+                "parent_protected_by": protected_rule_by_pid.get(&proc.ppid.0).copied(),
                 "steps": [],
             })
         });
@@ -39607,7 +39623,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         eprintln!("agent plan: final action selection violates the FDR policy");
         return ExitCode::PolicyBlocked;
     }
-    describe_saved_zombie_routes(&mut candidates, &action_plan);
+    describe_saved_zombie_routes(&mut candidates, &action_plan, &processes_by_pid);
     let returned_pids: HashSet<u32> = candidates
         .iter()
         .filter_map(|candidate| {
@@ -39723,11 +39739,6 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
     }
     let expected_memory_freed_gb = expected_private_memory_for_kills(&action_plan, &goal_resources)
         .map(|bytes| bytes as f64 / (1024.0 * 1024.0 * 1024.0));
-    let processes_by_pid: HashMap<u32, &ProcessRecord> = scan_result
-        .processes
-        .iter()
-        .map(|process| (process.pid.0, process))
-        .collect();
     let resource_predictions = match build_resource_predictions(
         &action_plan,
         &goal_resources,

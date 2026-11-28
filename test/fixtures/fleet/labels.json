@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "description": "Label rules for the live fleet reality e2e (scripts/fleet_reality_e2e.py). Rules, not captured data: process_triage is a public repository and fleet command lines are private. Every must_not_act class below was rated P(abandoned)~1.0 by pt 2.1.0 on the 2026-09-24 fleet scan.",
   "must_not_act": {
-    "_comment": "Candidates matching these must never be recommended for any action other than keep/review (kill, restart, pause, renice, throttle, freeze, quarantine are all violations). Regexes are matched against the full command line.",
+    "_comment": "Check these rules against displayed interventions and against the actual process target of every eligible action stage, including cap_memory and routed parent actions. Use the full captured command. An unresolved target is reported separately and fails the audit.",
     "agent_cli": "(^|/)(claude|codex|cod|agy|agy-real|gemini|cursor-agent|aider|opencode|goose)(\\s|$)|^(\\S*/)?(ba|z|da|fi|k)?sh\\s+-[A-Za-z]*c[A-Za-z]*\\s+(['\"]?|.*[;&|('\"]\\s*)(claude|codex|cod|agy|gemini|cursor-agent|aider|opencode)(\\s|$)|/claude/versions/|@anthropic-ai/claude-code|@openai/codex|/codex-(linux|darwin)-",
     "mux_server": "(^|/)((frankenterm|wezterm)-mux-server|tmux|zellij|screen)(:|\\s|$)",
     "mux_transport": "^(\\S*/)?(ssh\\s.*\\s)?(nc|ncat|netcat|socat)\\s.*(frankenterm|wezterm|tmux|zellij)|^(\\S*/)?ssh\\s.*\\s(frankenterm|wezterm)\\s+cli\\s+proxy",
@@ -13,7 +13,7 @@
     "pt_itself": "(^|/)pt-core(\\s|$)"
   },
   "should_surface": {
-    "_comment": "Informational (not a gate): processes a human would want to see near the top. Reported as recall of these classes among candidates with suspicion score >= 50.",
+    "_comment": "Informational (not a gate): processes a human would want to see near the top. Counts describe only the returned candidate table, including how many scored >= 50. They cannot establish recall across the host census.",
     "orphan_sleep_timer": "^(\\S*/)?sleep\\s+[0-9]{4,}$",
     "stale_http_server": "python3? -m http\\.server",
     "headless_browser": "(Xvfb|chrome.*--headless|chrome.*swiftshader)",

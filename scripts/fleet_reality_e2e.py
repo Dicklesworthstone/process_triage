@@ -22,6 +22,10 @@ target/test-logs/e2e/fleet/<run_id>/, with an E2E artifact manifest
 Usage:
   scripts/fleet_reality_e2e.py --hosts trj,hz3,vmi1149989 [--binary PATH] [--tag TAG]
   scripts/fleet_reality_e2e.py --hosts ... --use-installed      # test the installed pt-core
+  scripts/fleet_reality_e2e.py --audit-plan SESSION/decision/plan.json
+
+Offline audit checks the private full plan\'s displayed remedies and each eligible action\'s
+actual target against the command-label rules. It does not measure host timing or current state.
 
 Exit status: 0 = all gates PASS, 1 = at least one gate FAIL, 2 = harness error.
 """
@@ -43,7 +47,6 @@ import uuid
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 LABELS = REPO / "test" / "fixtures" / "fleet" / "labels.json"
-ACTIVE_ACTIONS = {"kill", "restart", "pause", "renice", "throttle", "freeze", "quarantine"}
 
 REMOTE_SCRIPT = r"""
 set -u
@@ -135,27 +138,131 @@ def run_host(host: str, binary: str | None, tag: str, use_installed: bool, timeo
     }
 
 
+def process_key(record: dict) -> tuple | None:
+    """Identity shared by ProcessRecord candidates and PlanAction targets."""
+    if not isinstance(record, dict):
+        return None
+    pid, uid, start = record.get("pid"), record.get("uid"), record.get("start_id")
+    if type(pid) is not int or not 0 < pid < 2**32 or type(uid) is not int or not 0 <= uid < 2**32:
+        return None
+    if record.get("quality") in ("PidOnly", "pid_only") or not isinstance(start, str):
+        return None
+    if start.startswith("unverified:"):
+        return None
+    birth = start.split(":")
+    if (len(birth) != 3 or not birth[0] or not birth[1].isascii()
+            or not birth[1].isdigit() or len(birth[1]) > 20 or int(birth[1]) >= 2**64
+            or birth[2] != str(pid)):
+        return None
+    return pid, uid, start
+
+
+def audit_plan(plan: dict, labels: dict) -> dict:
+    """Check displayed remedies and every unblocked executable stage of a full plan."""
+    if (not isinstance(plan, dict) or not isinstance(plan.get("actions"), list)
+            or not isinstance(plan.get("candidates"), list)
+            or not all(isinstance(plan.get(k), str) and plan[k] for k in ("session_id", "plan_id"))):
+        raise ValueError("expected a full saved plan with candidates and actions")
+    summary = plan.get("summary")
+    if isinstance(summary, dict) and "candidates_returned" in summary:
+        if summary["candidates_returned"] != len(plan["candidates"]):
+            raise ValueError("saved candidate count does not match the candidate table")
+    rules = {name: re.compile(pattern) for name, pattern in labels["must_not_act"].items()
+             if not name.startswith("_")}
+    suggestions, violations, unknown = [], [], []
+    candidates = {}
+    routes = {}
+    for row in plan["candidates"]:
+        if not isinstance(row, dict):
+            raise ValueError("invalid candidate in saved plan")
+        command, remedy = row.get("command"), row.get("recommended_action")
+        if not isinstance(command, str) or not isinstance(remedy, str) or not remedy:
+            raise ValueError("candidate lacks its full command or final recommendation")
+        if command.startswith(("[HASH:", "[REDACTED")):
+            raise ValueError("action labels require the original private plan commands")
+        if remedy not in {"keep", "review"}:
+            if not command.strip():
+                raise ValueError("cannot label a displayed intervention without its command")
+            for name, pattern in rules.items():
+                if pattern.search(command):
+                    suggestions.append({"class": name, "pid": row.get("pid"), "action": remedy,
+                                        "score": row.get("score"), "command": command[:160]})
+                    break
+        key = process_key(row)
+        if key is None:
+            continue
+        candidates.setdefault(key, set()).add(command)
+        route = row.get("zombie_routing")
+        if isinstance(route, dict) and isinstance(route.get("action_id"), str):
+            binding = (route["action_id"], key, process_key(route.get("target")))
+            if isinstance(route.get("command"), str):
+                routes.setdefault(binding, set()).add(route["command"])
+
+    checked = 0
+    action_ids = set()
+    for index, action in enumerate(plan["actions"]):
+        if not isinstance(action, dict) or type(action.get("blocked")) is not bool:
+            raise ValueError(f"action at index {index} lacks a blocked flag")
+        name = action.get("action")
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"action at index {index} lacks an action name")
+        if action["blocked"] or name == "keep":
+            continue
+        target = process_key(action.get("target"))
+        commands = set(candidates.get(target, ()))
+        aid = action.get("action_id")
+        if not isinstance(aid, str) or not aid:
+            raise ValueError(f"action at index {index} lacks a stable action ID")
+        if aid in action_ids:
+            raise ValueError(f"duplicate eligible action ID at index {index}")
+        action_ids.add(aid)
+        if action.get("routing") == "zombie_to_parent" and target is not None:
+            source = process_key(action.get("original_zombie_target"))
+            commands.update(routes.get((aid, source, target), ()))
+        detail = {"action_id": aid, "pid": target[0] if target else None,
+                  "action": name, "stage": action.get("stage"), "routing": action.get("routing", "direct")}
+        command = commands.pop() if len(commands) == 1 else ""
+        if not command.strip() or command.startswith(("[HASH:", "[REDACTED")):
+            unknown.append({**detail, "reason": "missing or conflicting identity-bound target command"})
+            continue
+        checked += 1
+        for label, pattern in rules.items():
+            if pattern.search(command):
+                violations.append({**detail, "class": label, "command": command[:160]})
+                break
+
+    limit = labels["gates"]["must_not_act_violations_max"]
+    checks = {
+        "must_not_act_violations": (len(suggestions), limit),
+        "must_not_act_target_violations": (len(violations), limit),
+        "unresolved_action_targets": (len(unknown), 0),
+    }
+    return {
+        "session_id": plan.get("session_id"),
+        "passed": all(value <= maximum for value, maximum in checks.values()),
+        "checks": {key: {"value": value, "max": maximum, "ok": value <= maximum}
+                   for key, (value, maximum) in checks.items()},
+        "violations": suggestions,
+        "target_violations": violations,
+        "unresolved_targets": unknown,
+        "target_stages_checked": checked,
+    }
+
+
 def evaluate(result: dict, labels: dict) -> dict:
     """Apply label rules and gates to one host's plan."""
-    must = {k: re.compile(v) for k, v in labels["must_not_act"].items() if not k.startswith("_")}
+    audit = audit_plan(result["plan"], labels)
     surf = {k: re.compile(v) for k, v in labels["should_surface"].items() if not k.startswith("_")}
     gates = labels["gates"]
     plan = result["plan"]
     cands = plan.get("candidates", [])
     min_age = (plan.get("args") or {}).get("effective_min_age")
-    violations, young, impossible = [], [], []
+    young, impossible = [], []
     surfaced = {k: 0 for k in surf}
     present = {k: 0 for k in surf}
     for c in cands:
         cmd = c.get("command") or ""
-        action = c.get("recommended_action")
         age = c.get("age_seconds") or 0
-        if action in ACTIVE_ACTIONS:
-            for cls, rx in must.items():
-                if rx.search(cmd):
-                    violations.append({"class": cls, "pid": c.get("pid"), "action": action,
-                                       "score": c.get("score"), "command": cmd[:160]})
-                    break
         if min_age is not None and age < min_age:
             young.append({"pid": c.get("pid"), "age_seconds": age})
         # Uptime is sampled before the plan runs; a boot-time process is legitimately
@@ -171,7 +278,7 @@ def evaluate(result: dict, labels: dict) -> dict:
     for c in cands:
         actions[c.get("recommended_action")] = actions.get(c.get("recommended_action"), 0) + 1
     checks = {
-        "must_not_act_violations": (len(violations), gates["must_not_act_violations_max"]),
+        **{k: (v["value"], v["max"]) for k, v in audit["checks"].items()},
         "candidates_younger_than_min_age": (len(young), gates["candidates_younger_than_min_age_max"]),
         "impossible_age": (len(impossible), gates["impossible_age_max"]),
         "plan_wall_seconds": (round(result["plan_ms"] / 1000, 1), gates["plan_wall_seconds_max"]),
@@ -184,7 +291,10 @@ def evaluate(result: dict, labels: dict) -> dict:
         "version": result["version"],
         "passed": passed,
         "checks": {k: {"value": v, "max": m, "ok": v <= m} for k, (v, m) in checks.items()},
-        "violations": violations,
+        "violations": audit["violations"],
+        "target_violations": audit["target_violations"],
+        "unresolved_targets": audit["unresolved_targets"],
+        "target_stages_checked": audit["target_stages_checked"],
         "young": young[:10],
         "impossible": impossible[:10],
         "counts": {
@@ -196,6 +306,7 @@ def evaluate(result: dict, labels: dict) -> dict:
             "candidates": len(cands),
             "actions": actions,
         },
+        "should_surface_population": "returned candidates only",
         "should_surface": {k: {"present": present[k], "score_ge_50": surfaced[k]} for k in surf},
         "top": [
             {"pid": c.get("pid"), "score": c.get("score"), "action": c.get("recommended_action"),
@@ -207,12 +318,25 @@ def evaluate(result: dict, labels: dict) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--hosts", required=True, help="comma-separated SSH host aliases")
+    source = ap.add_mutually_exclusive_group(required=True)
+    source.add_argument("--hosts", help="comma-separated SSH host aliases")
+    source.add_argument("--audit-plan", type=pathlib.Path, help="audit a private full plan offline and print JSON")
     ap.add_argument("--binary", help="local Linux pt-core build to stage on each host")
     ap.add_argument("--use-installed", action="store_true", help="test ~/.local/bin/pt-core as installed")
     ap.add_argument("--tag", default=None, help="staging tag under ~/.cache/pt-e2e/ (default: run id)")
     ap.add_argument("--timeout", type=int, default=1200)
     args = ap.parse_args()
+    if args.audit_plan is not None:
+        if args.use_installed or args.binary:
+            ap.error("--binary and --use-installed apply only to live fleet runs")
+        try:
+            plan = json.loads(args.audit_plan.read_text(encoding="utf-8"))
+            report = audit_plan(plan, json.loads(LABELS.read_text(encoding="utf-8")))
+        except (OSError, ValueError) as error:
+            print(f"cannot audit saved plan: {error}", file=sys.stderr)
+            return 2
+        print(json.dumps(report, indent=2))
+        return 0 if report["passed"] else 1
     if not args.use_installed and not args.binary:
         ap.error("pass --binary PATH or --use-installed")
 
@@ -250,7 +374,14 @@ def main() -> int:
         artifacts.append({"path": f"plans/{host}.plan.json", "kind": "plan",
                           "sha256": sha256_file(plan_path), "bytes": plan_path.stat().st_size,
                           "redaction_profile": "debug"})
-        rep = evaluate(res, labels)
+        try:
+            rep = evaluate(res, labels)
+        except ValueError as error:
+            failures += 1
+            reports.append({"host": host, "passed": False, "error": str(error)})
+            log_event(log_path, run_id, event="host_error", host=host, error=str(error))
+            print(f"[FAIL] {host}: {error}")
+            continue
         reports.append(rep)
         failures += 0 if rep["passed"] else 1
         log_event(log_path, run_id, event="host_result", **{k: rep[k] for k in ("host", "version", "passed", "checks", "counts")})
@@ -258,7 +389,8 @@ def main() -> int:
         c = rep["counts"]
         print(f"[{status}] {host} ({rep['version']}): {res['plan_ms']/1000:.1f}s scanned={c['scanned']} "
               f"protected={c['protected']} candidates={c['candidates']} actions={c['actions']} "
-              f"violations={len(rep['violations'])}")
+              f"recommendation_violations={len(rep['violations'])} "
+              f"target_violations={len(rep['target_violations'])} unresolved_targets={len(rep['unresolved_targets'])}")
         services = {k: v for k, v in c["protected_by_rule"].items() if k.startswith("builtin.service")}
         if services:
             print(f"        protected services: {services}")
