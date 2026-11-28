@@ -172,33 +172,67 @@ impl FusePeerLookup {
         read: impl FnOnce() -> Option<PeerTable>,
         server_mounts: impl Fn(u32) -> Option<Vec<String>>,
     ) -> Option<String> {
-        let mut stdio: Vec<_> = (0..=2).filter_map(|fd| socket_inode(pid, fd)).collect();
-        stdio.sort_unstable();
-        stdio.dedup();
-        if !stdio.is_empty() {
-            let birth = read_required_proc_stat(pid).ok().map(|s| s.starttime);
-            if let (Some(birth), Some(table)) = (birth, self.table.get_or_init(read).as_ref()) {
-                let start = std::time::Instant::now();
-                for peer in stdio.iter().filter_map(|inode| table.get(inode)).flatten() {
-                    if start.elapsed() >= std::time::Duration::from_millis(300) {
-                        break;
+        self.peer_refusal(pid, read, server_mounts)
+            .or_else(|| unresolved_ssh_refusal(pid, comm))
+    }
+
+    fn peer_refusal(
+        &self,
+        pid: u32,
+        read: impl FnOnce() -> Option<PeerTable>,
+        server_mounts: impl Fn(u32) -> Option<Vec<String>>,
+    ) -> Option<String> {
+        if self
+            .table
+            .get()
+            .is_some_and(|table| table.as_ref().is_none_or(PeerTable::is_empty))
+        {
+            return None;
+        }
+        // Probe stdio first even if the FD directory cannot be listed. Helpers
+        // can also keep their transport on an inherited or duplicated FD.
+        let birth = read_required_proc_stat(pid).ok()?.starttime;
+        let extra = std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .into_iter()
+            .flatten()
+            .take(4096)
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|&fd| fd > 2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        let sockets: Vec<_> = (0..=2)
+            .chain(extra)
+            .take_while(|_| std::time::Instant::now() < deadline)
+            .filter_map(|fd| Some((fd, socket_inode(pid, fd)?)))
+            .collect();
+        if sockets.is_empty() {
+            return None;
+        }
+        let table = self.table.get_or_init(read).as_ref()?;
+        // The table collection has its own timeout. Allow peer checks their
+        // usual budget even when the initial ss invocation was slow.
+        let peer_deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        for (fd, inode) in sockets {
+            for peer in table.get(&inode).into_iter().flatten() {
+                if std::time::Instant::now() >= peer_deadline {
+                    return None;
+                }
+                if let Some(description) = confirm_peer(pid, fd, peer, &server_mounts) {
+                    if read_required_proc_stat(pid).is_ok_and(|s| s.starttime == birth) {
+                        return Some(format!("builtin.fuse_transport: {description}; inspect the mount and transport before taking action"));
                     }
-                    if let Some(description) = confirm_peer(pid, peer, &server_mounts) {
-                        if read_required_proc_stat(pid).is_ok_and(|s| s.starttime == birth) {
-                            return Some(format!("builtin.fuse_transport: {description}; inspect the mount and transport before taking action"));
-                        }
-                    }
+                    return None;
                 }
             }
         }
-        unresolved_ssh_refusal(pid, comm)
+        None
     }
 }
 
 /// Verify that the reported owner still holds the exact peer endpoint, the
-/// server is protected, and the target still has the observed stdio endpoint.
+/// server is protected, and the target still has its observed endpoint.
 fn confirm_peer(
     pid: u32,
+    target_fd: u32,
     peer: &Peer,
     server_mounts: impl FnOnce(u32) -> Option<Vec<String>>,
 ) -> Option<String> {
@@ -209,7 +243,7 @@ fn confirm_peer(
     let mounts = server_mounts(peer.pid)?;
     if read_required_proc_stat(peer.pid).ok()?.starttime != before.starttime
         || socket_inode(peer.pid, peer.fd) != Some(peer.server_inode)
-        || !(0..=2).any(|fd| socket_inode(pid, fd) == Some(peer.target_inode))
+        || socket_inode(pid, target_fd) != Some(peer.target_inode)
     {
         return None;
     }
@@ -369,6 +403,52 @@ mod tests {
     }
 
     #[test]
+    fn inherited_helper_socket_is_protected_and_relocated_fds_are_rechecked() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::fd::{AsRawFd, OwnedFd};
+        use std::os::unix::net::UnixStream;
+        use std::process::{Command, Stdio};
+
+        let (server, transport) = UnixStream::pair().unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exec 9<&2 2>/dev/null; echo ready; read -r move; exec 8<&9 9</dev/null; echo moved; read -r finish"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(OwnedFd::from(transport)))
+            .spawn()
+            .unwrap();
+        let mut control = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "ready");
+        let pid = child.id();
+        let owner = std::process::id();
+        let server_fd = server.as_raw_fd() as u32;
+        let local = socket_inode(owner, server_fd).unwrap();
+        let remote = socket_inode(pid, 9).unwrap();
+        assert!((0..=2).all(|fd| socket_inode(pid, fd) != Some(remote)));
+        let rows = format!(
+            "u_str ESTAB 0 0 * {local} * {remote} users:((\"server\",pid={owner},fd={server_fd}))"
+        );
+        let lookup = FusePeerLookup::default();
+        let mount = |server_pid| (server_pid == owner).then(|| vec!["/owned".to_owned()]);
+        let refusal = lookup.refusal_with(pid, "custom-helper", || Some(index_peers(&rows)), mount);
+        assert!(refusal.unwrap().contains("/owned"));
+
+        let peer = &lookup.table.get().unwrap().as_ref().unwrap()[&remote][0];
+        let stale = confirm_peer(pid, 9, peer, |server_pid| {
+            writeln!(control, "move").unwrap();
+            assert_eq!(lines.next().unwrap().unwrap(), "moved");
+            mount(server_pid)
+        });
+        assert!(stale.is_none(), "FD 9 changed during ownership validation");
+        assert!(lookup
+            .refusal_with(pid, "custom-helper", || unreachable!(), mount)
+            .is_some());
+        writeln!(control, "finish").unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
     fn live_subsystem_with_socketpair_is_refused_without_mount_or_owner_visibility() {
         use crate::action::prechecks::{fuse_target_precheck, PreCheckResult};
         use crate::decision::Action;
@@ -404,11 +484,11 @@ mod tests {
             target_inode: socket_inode(pid, 0).unwrap(),
         };
         let mount = |server| (server == std::process::id()).then(|| vec!["/stand-in".to_string()]);
-        let description = confirm_peer(pid, &owner, mount).unwrap();
+        let description = confirm_peer(pid, 0, &owner, mount).unwrap();
         assert!(description.contains("/stand-in"));
         assert!(description.contains(&format!("PID {}", owner.pid)));
         owner.server_inode = owner.target_inode;
-        assert!(confirm_peer(pid, &owner, mount).is_none());
+        assert!(confirm_peer(pid, 0, &owner, mount).is_none());
         let evidence = super::super::protected::holds_fuse_device(pid);
         assert_eq!(evidence, Some(false));
         for action in [
