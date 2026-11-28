@@ -670,6 +670,32 @@ pub fn collect_cgroup_usage(table: &mut ResponsibleUnitTable, processes: &[Proce
     }
 }
 
+/// Observe one PID's cgroup subtree and visible memory ancestors without a
+/// process census. The daemon uses its own PID to monitor its enclosing slice.
+///
+/// The live birth, owner, membership, namespaces and physical directories are
+/// checked around collection. Identity failures return an error; unreadable
+/// counters and hidden ancestors remain explicit partial evidence in the result.
+/// Reads have size limits, at most 32 hierarchy directories are admitted, and a
+/// two-second soft budget stops new hierarchy observations. Already-issued kernel
+/// reads and final identity checks can finish after that budget. This observation
+/// does not authorize actions on the PID, its cgroup or its ancestors.
+pub fn collect_pid_cgroup_usage(pid: u32) -> Result<CgroupResourceUsage, String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_cgroup_usage::collect_pid_from(
+            pid,
+            Path::new("/proc"),
+            linux_cgroup_usage::verify_filesystem,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        Err("cgroup-v2 accounting requires Linux".to_string())
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux_cgroup_usage {
     use super::*;
@@ -1210,6 +1236,16 @@ mod linux_cgroup_usage {
         Ok(path)
     }
 
+    fn live_binding(root: &Path, pid: u32) -> Result<Binding, String> {
+        if pid == 0 {
+            return Err("invalid process ID".to_string());
+        }
+        let directory = root.join(pid.to_string());
+        let stat = read_text(&directory.join("stat"), MAX_CONTROL_BYTES)?;
+        let status = read_text(&directory.join("status"), MAX_CONTROL_BYTES)?;
+        parse_binding(pid, &stat, &status)
+    }
+
     fn witness(
         root: &Path,
         process: &ProcessRecord,
@@ -1221,7 +1257,7 @@ mod linux_cgroup_usage {
         if boot != context.boot {
             return Err("census process belongs to a different boot".to_string());
         }
-        let binding = read_binding(root, process.pid.0)?;
+        let binding = live_binding(root, process.pid.0)?;
         if binding.birth != ticks || binding.uid != process.uid || binding.ppid != process.ppid.0 {
             return Err("census process identity, owner or parent changed".to_string());
         }
@@ -1244,7 +1280,7 @@ mod linux_cgroup_usage {
         if namespace(&root.join(pid.to_string()).join("ns/cgroup"))? != context.cgroup_namespace {
             return Err("process and reader have different cgroup namespaces".to_string());
         }
-        if read_binding(root, pid)? != witness.binding
+        if live_binding(root, pid)? != witness.binding
             || live_membership(root, pid)? != witness.membership
         {
             return Err(
@@ -1637,6 +1673,90 @@ mod linux_cgroup_usage {
         Ok(result)
     }
 
+    fn validate_context(before: &Context, after: &Context, path: &str) -> Result<(), String> {
+        if before.boot != after.boot
+            || before.cgroup_namespace != after.cgroup_namespace
+            || before.mount_namespace != after.mount_namespace
+        {
+            return Err("reader boot or namespace changed during cgroup collection".to_string());
+        }
+        let old = resolve_cgroup_mount(path, &before.mountinfo, "cgroup2", None)?;
+        let new = resolve_cgroup_mount(path, &after.mountinfo, "cgroup2", None)?;
+        if old.directory != new.directory
+            || old.mount_root != new.mount_root
+            || old.mount_point != new.mount_point
+        {
+            return Err("cgroup mount mapping changed during collection".to_string());
+        }
+        Ok(())
+    }
+
+    fn validate_memory_headroom(
+        observed: &mut CgroupResourceUsage,
+        memory_validation: &BTreeMap<PathBuf, Result<(), String>>,
+    ) {
+        if let Some(headroom) = &mut observed.memory_headroom {
+            let error = headroom.observation_paths.iter().find_map(|directory| {
+                match memory_validation.get(directory) {
+                    Some(Ok(())) => None,
+                    Some(Err(reason)) => Some(reason.clone()),
+                    None => Some("memory hierarchy binding was not retained".into()),
+                }
+            });
+            if let Some(reason) = error {
+                *headroom = CgroupMemoryHeadroom {
+                    unavailable: vec![format!(
+                        "memory hierarchy changed during collection: {reason}"
+                    )],
+                    ..CgroupMemoryHeadroom::default()
+                };
+            }
+        }
+    }
+
+    pub(super) fn collect_pid_from(
+        pid: u32,
+        proc_root: &Path,
+        verify: impl Fn(&File) -> Result<(), String>,
+    ) -> Result<CgroupResourceUsage, String> {
+        if pid == 0 {
+            return Err("invalid process ID".to_string());
+        }
+        let mut memory_observations = MemoryObservations::new(MAX_MEMORY_HIERARCHY_DEPTH);
+        let before = context(proc_root)?;
+        let binding = live_binding(proc_root, pid)?;
+        let witness = Witness {
+            identity: AttributionIdentity {
+                pid,
+                start_id: StartId::from_linux(&before.boot, binding.birth, pid),
+                uid: binding.uid,
+            },
+            binding,
+            membership: live_membership(proc_root, pid)?,
+        };
+        validate_witness(proc_root, &witness, &before)?;
+        let path = &witness.membership;
+        let mount = resolve_cgroup_mount(path, &before.mountinfo, "cgroup2", None)?;
+        if memory_observations.started.elapsed() >= MEMORY_OBSERVATION_BUDGET {
+            return Err("cgroup PID observation time budget reached".to_string());
+        }
+        let mut observed = read_usage(
+            path,
+            &mount,
+            &witness,
+            &before,
+            proc_root,
+            &verify,
+            &mut memory_observations,
+        )?;
+        let memory_validation = memory_observations.validate();
+        let after = context(proc_root)?;
+        validate_context(&before, &after, path)?;
+        validate_witness(proc_root, &witness, &after)?;
+        validate_memory_headroom(&mut observed, &memory_validation);
+        Ok(observed)
+    }
+
     pub(super) fn collect_from(
         table: &mut ResponsibleUnitTable,
         processes: &[ProcessRecord],
@@ -1730,47 +1850,13 @@ mod linux_cgroup_usage {
             let valid = (|| {
                 let before = before.as_ref().map_err(Clone::clone)?;
                 let after = after.as_ref().map_err(Clone::clone)?;
-                if before.boot != after.boot
-                    || before.cgroup_namespace != after.cgroup_namespace
-                    || before.mount_namespace != after.mount_namespace
-                {
-                    return Err(
-                        "reader boot or namespace changed during cgroup collection".to_string()
-                    );
-                }
-                let old = resolve_cgroup_mount(path, &before.mountinfo, "cgroup2", None)?;
-                let new = resolve_cgroup_mount(path, &after.mountinfo, "cgroup2", None)?;
-                if old.directory != new.directory
-                    || old.mount_root != new.mount_root
-                    || old.mount_point != new.mount_point
-                {
-                    return Err("cgroup mount mapping changed during collection".to_string());
-                }
-                Ok(())
+                validate_context(before, after, path)
             })();
             if let Err(reason) = valid {
                 *observed = CgroupResourceUsage::unavailable(path, reason);
                 continue;
             }
-            if let Some(headroom) = &mut observed.memory_headroom {
-                let error =
-                    headroom
-                        .observation_paths
-                        .iter()
-                        .find_map(|directory| match memory_validation.get(directory) {
-                            Some(Ok(())) => None,
-                            Some(Err(reason)) => Some(reason.clone()),
-                            None => Some("memory hierarchy binding was not retained".into()),
-                        });
-                if let Some(reason) = error {
-                    *headroom = CgroupMemoryHeadroom {
-                        unavailable: vec![format!(
-                            "memory hierarchy changed during collection: {reason}"
-                        )],
-                        ..CgroupMemoryHeadroom::default()
-                    };
-                }
-            }
+            validate_memory_headroom(observed, &memory_validation);
         }
         let unavailable = observations
             .values()
@@ -1889,6 +1975,10 @@ fn read_binding(root: &Path, pid: u32) -> Result<Binding, String> {
         .map_err(|error| format!("process stat unreadable: {error}"))?;
     let status = std::fs::read_to_string(directory.join("status"))
         .map_err(|error| format!("process owner unreadable: {error}"))?;
+    parse_binding(pid, &stat, &status)
+}
+
+fn parse_binding(pid: u32, stat: &str, status: &str) -> Result<Binding, String> {
     let invalid = || "process birth/owner evidence is missing or invalid".to_string();
     let open = stat.find('(').ok_or_else(invalid)?;
     let close = stat
@@ -3288,6 +3378,254 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn single_pid_cgroup_observation_uses_live_identity_and_ancestor_usage() {
+        let process = process(100, 1, "worker", 100);
+        let fixture = telemetry_fixture(std::slice::from_ref(&process));
+        let proc_root = fixture.path().join("proc");
+        // The caller supplies only the PID, not this earlier fixture identity.
+        write_proc_fixture(&proc_root, &process, 777, 2000);
+        let mount = fixture.path().join("cgroup");
+        let leaf = mount.join(AGENT_SCOPE.trim_start_matches('/'));
+        write_memory_scope(&leaf, "100", "max", "10000", "0", "max");
+        let parent_path = "/user.slice/user-1000.slice";
+        write_memory_scope(
+            &mount.join(parent_path.trim_start_matches('/')),
+            "950",
+            "900",
+            "1000",
+            "0",
+            "max",
+        );
+        let observed =
+            linux_cgroup_usage::collect_pid_from(100, &proc_root, |_| Ok(())).unwrap();
+        assert!(observed.available);
+        assert_eq!(observed.path, AGENT_SCOPE);
+        assert_eq!(observed.memory_current_bytes, Some(100));
+        assert_eq!(observed.memory_swap_current_bytes, Some(0));
+        let binding = observed.binding.as_ref().unwrap();
+        assert_eq!(binding.witness.pid, 100);
+        assert_eq!(binding.witness.uid, 2000);
+        assert_eq!(binding.witness.start_id, StartId::from_linux("boot", 777, 100));
+        let headroom = observed.memory_headroom.as_ref().unwrap();
+        assert!(headroom.hierarchy_complete && headroom.max_complete);
+        let constraint = headroom.tightest_max.as_ref().unwrap();
+        assert_eq!(constraint.path, parent_path);
+        assert_eq!(constraint.current_bytes, 950);
+        assert_eq!(constraint.headroom_bytes, 50);
+        assert!(observed.observed_at_ms.is_some());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn single_pid_cgroup_observation_preserves_partial_memory_evidence() {
+        let processes = vec![process(100, 1, "worker", 100)];
+        let fixture = telemetry_fixture(&processes);
+        let proc_root = fixture.path().join("proc");
+        let mount = fixture.path().join("cgroup");
+        let leaf = mount.join(AGENT_SCOPE.trim_start_matches('/'));
+        std::fs::write(leaf.join("memory.current"), "not a counter\n").unwrap();
+        let parent = mount.join("user.slice/user-1000.slice");
+        write_memory_scope(&parent, "950", "max", "1000", "0", "max");
+        let observed =
+            linux_cgroup_usage::collect_pid_from(100, &proc_root, |_| Ok(())).unwrap();
+        assert!(observed.available);
+        assert_eq!(observed.memory_current_bytes, None);
+        assert_eq!(observed.memory_swap_current_bytes, Some(0));
+        let headroom = observed.memory_headroom.as_ref().unwrap();
+        assert_eq!(headroom.scopes[0].memory_current_bytes, None);
+        assert!(headroom.scopes[0]
+            .unavailable
+            .iter()
+            .any(|reason| reason.starts_with("memory.current:")));
+        let warnings = headroom.observed_limit_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].path, "/user.slice/user-1000.slice");
+        assert_eq!(warnings[0].headroom_bytes, 50);
+
+        std::fs::write(parent.join("memory.max"), "unreadable limit\n").unwrap();
+        let observed =
+            linux_cgroup_usage::collect_pid_from(100, &proc_root, |_| Ok(())).unwrap();
+        let headroom = observed.memory_headroom.as_ref().unwrap();
+        assert!(!headroom.max_complete);
+        assert!(headroom.tightest_max.is_none());
+        assert!(headroom.scopes.iter().any(|scope| scope.memory_max.is_none()));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn single_pid_cgroup_observation_rejects_changes_after_identity_binding() {
+        for change in [
+            "birth",
+            "owner",
+            "effective_owner",
+            "parent",
+            "placement",
+            "boot",
+            "process_namespace",
+            "reader_mount_namespace",
+            "reader_cgroup_namespace",
+            "mount_mapping",
+            "directory",
+        ] {
+            let process = process(100, 1, "worker", 100);
+            let fixture = telemetry_fixture(std::slice::from_ref(&process));
+            let proc_root = fixture.path().join("proc");
+            let directory = fixture
+                .path()
+                .join("cgroup")
+                .join(AGENT_SCOPE.trim_start_matches('/'));
+            let changed = std::cell::Cell::new(false);
+            let observed = linux_cgroup_usage::collect_pid_from(100, &proc_root, |_| {
+                if changed.replace(true) {
+                    return Ok(());
+                }
+                match change {
+                    "birth" => write_proc_fixture(&proc_root, &process, 101, 1000),
+                    "owner" => write_proc_fixture(&proc_root, &process, 100, 2000),
+                    "effective_owner" => std::fs::write(
+                        proc_root.join("100/status"),
+                        "Uid:\t1000 2000 1000 1000\n",
+                    )
+                    .unwrap(),
+                    "parent" => {
+                        let mut reparented = process.clone();
+                        reparented.ppid = ProcessId(2);
+                        write_proc_fixture(&proc_root, &reparented, 100, 1000);
+                    }
+                    "placement" => {
+                        std::fs::write(proc_root.join("100/cgroup"), "0::/other.scope\n").unwrap();
+                    }
+                    "boot" => {
+                        std::fs::write(proc_root.join("sys/kernel/random/boot_id"), "new-boot\n")
+                            .unwrap();
+                    }
+                    "process_namespace" | "reader_mount_namespace" | "reader_cgroup_namespace" => {
+                        let path = proc_root.join(match change {
+                            "process_namespace" => "100/ns/cgroup",
+                            "reader_mount_namespace" => "self/ns/mnt",
+                            _ => "self/ns/cgroup",
+                        });
+                        std::fs::rename(&path, path.with_extension("previous")).unwrap();
+                        std::fs::write(path, "replacement namespace").unwrap();
+                    }
+                    "mount_mapping" => {
+                        std::fs::write(
+                            proc_root.join("self/mountinfo"),
+                            format!(
+                                "42 25 0:27 / {} rw - cgroup2 cgroup rw\n",
+                                fixture.path().join("replacement-mount").display()
+                            ),
+                        )
+                        .unwrap();
+                    }
+                    "directory" => {
+                        std::fs::rename(&directory, directory.with_extension("previous")).unwrap();
+                        std::fs::create_dir(&directory).unwrap();
+                        std::fs::write(directory.join("memory.current"), "999\n").unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                Ok(())
+            });
+            assert!(changed.get(), "{change}: initial witness was not accepted");
+            assert!(observed.is_err(), "{change}: changed evidence was accepted");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn single_pid_cgroup_observation_bounds_identity_and_rejects_unbound_paths() {
+        let process = process(100, 1, "worker", 100);
+        let fixture = telemetry_fixture(std::slice::from_ref(&process));
+        let proc_root = fixture.path().join("proc");
+        for pid in [0, 999] {
+            assert!(linux_cgroup_usage::collect_pid_from(pid, &proc_root, |_| Ok(())).is_err());
+        }
+        let error = linux_cgroup_usage::collect_pid_from(
+            100,
+            &proc_root,
+            linux_cgroup_usage::verify_filesystem,
+        )
+        .unwrap_err();
+        assert!(error.contains("not a cgroup-v2 filesystem"));
+
+        for content in [
+            "7:name=systemd:/user.slice\n",
+            "0::/../../unbound\n",
+            "0::/one.scope\n0::/other.scope\n",
+        ] {
+            std::fs::write(proc_root.join("100/cgroup"), content).unwrap();
+            let opened = std::cell::Cell::new(false);
+            let observed = linux_cgroup_usage::collect_pid_from(100, &proc_root, |_| {
+                opened.set(true);
+                Ok(())
+            });
+            assert!(observed.is_err(), "{content}");
+            assert!(!opened.get(), "invalid membership must not open a cgroup");
+        }
+        for filename in ["stat", "status"] {
+            write_proc_fixture(&proc_root, &process, 100, 1000);
+            std::fs::write(proc_root.join("100").join(filename), "x".repeat(65_537)).unwrap();
+            let opened = std::cell::Cell::new(false);
+            let error = linux_cgroup_usage::collect_pid_from(100, &proc_root, |_| {
+                opened.set(true);
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(error.contains("observation size limit"), "{filename}: {error}");
+            assert!(!opened.get(), "oversized identity must not open a cgroup");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn single_pid_cgroup_observation_invalidates_a_replaced_ancestor() {
+        use std::os::unix::fs::MetadataExt;
+
+        let processes = vec![process(100, 1, "worker", 100)];
+        let fixture = telemetry_fixture(&processes);
+        let directory = fixture
+            .path()
+            .join("cgroup")
+            .join(AGENT_SCOPE.trim_start_matches('/'));
+        let parent = directory.parent().unwrap();
+        let grandparent_inode = std::fs::metadata(parent.parent().unwrap()).unwrap().ino();
+        let leaf_inode = std::fs::metadata(&directory).unwrap().ino();
+        write_memory_scope(parent, "950", "900", "1000", "0", "max");
+        let replaced = std::cell::Cell::new(false);
+        let observed = linux_cgroup_usage::collect_pid_from(
+            100,
+            &fixture.path().join("proc"),
+            |handle| {
+                if handle.metadata().unwrap().ino() == grandparent_inode && !replaced.replace(true)
+                {
+                    let previous = parent.with_extension("previous");
+                    std::fs::rename(parent, &previous).unwrap();
+                    std::fs::create_dir(parent).unwrap();
+                    std::fs::rename(previous.join(directory.file_name().unwrap()), &directory)
+                        .unwrap();
+                    write_memory_scope(parent, "0", "max", "max", "0", "max");
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(replaced.get());
+        assert_eq!(std::fs::metadata(&directory).unwrap().ino(), leaf_inode);
+        assert!(observed.available);
+        assert_eq!(observed.memory_current_bytes, Some(1_048_576));
+        let headroom = observed.memory_headroom.as_ref().unwrap();
+        assert!(headroom.scopes.is_empty());
+        assert!(!headroom.hierarchy_complete && !headroom.max_complete);
+        assert!(headroom.tightest_max.is_none());
+        assert!(headroom
+            .unavailable
+            .iter()
+            .any(|reason| reason.contains("hierarchy changed")));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn memory_headroom_uses_each_ancestors_own_usage_and_keeps_root_semantics() {
         let processes = vec![process(100, 1, "worker", 100)];
         let fixture = telemetry_fixture(&processes);
@@ -3684,6 +4022,21 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(headroom.scopes.len(), MAX_MEMORY_HIERARCHY_DEPTH);
+        assert!(!headroom.hierarchy_complete && headroom.tightest_max.is_none());
+        assert!(headroom
+            .unavailable
+            .iter()
+            .any(|reason| reason.contains("depth limit")));
+
+        let verified = std::cell::Cell::new(0);
+        let observed = linux_cgroup_usage::collect_pid_from(100, &proc_root, |_| {
+            verified.set(verified.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        let headroom = observed.memory_headroom.as_ref().unwrap();
+        assert_eq!(headroom.scopes.len(), MAX_MEMORY_HIERARCHY_DEPTH);
+        assert_eq!(verified.get(), MAX_MEMORY_HIERARCHY_DEPTH);
         assert!(!headroom.hierarchy_complete && headroom.tightest_max.is_none());
         assert!(headroom
             .unavailable
