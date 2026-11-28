@@ -17268,7 +17268,7 @@ fn run_agent_fleet_inspection(
     let response = serde_json::json!({
         "schema_version": SCHEMA_VERSION,
         "command": kind.command(),
-        "status": if report.completed == report.total_hosts { "ok" } else if report.completed > 0 { "partial" } else { "error" },
+        "status": if report.completed == report.total_hosts { "ok" } else if report.completed + report.partial > 0 { "partial" } else { "error" },
         "read_only": true,
         "generated_at": chrono::Utc::now().to_rfc3339(),
         "pt_version": env!("CARGO_PKG_VERSION"),
@@ -17284,6 +17284,7 @@ fn run_agent_fleet_inspection(
         "summary": {
             "total_hosts": report.total_hosts,
             "completed": report.completed,
+            "partial": report.partial,
             "failed": report.failed,
             "skipped": report.skipped,
             "circuit_open": report.circuit_open,
@@ -17313,8 +17314,8 @@ fn run_agent_fleet_inspection(
         _ => {
             println!("# pt-core {}", kind.command());
             println!(
-                "{} of {} hosts inspected; {} critical, {} warning, {} unknown; {} failed, {} skipped.",
-                report.completed, report.total_hosts, report.critical_hosts, report.warning_hosts,
+                "{} complete and {} partial inspections across {} hosts; {} critical, {} warning, {} unknown; {} failed, {} skipped.",
+                report.completed, report.partial, report.total_hosts, report.critical_hosts, report.warning_hosts,
                 report.unknown_hosts, report.failed, report.skipped,
             );
             for host in &report.results {
@@ -17417,9 +17418,9 @@ fn run_agent_fleet_inspection(
             }
         }
     }
-    if report.completed == 0 && report.total_hosts > 0 {
+    if report.completed + report.partial == 0 && report.total_hosts > 0 {
         ExitCode::IoError
-    } else if report.failed > 0 || report.skipped > 0 {
+    } else if report.partial > 0 || report.failed > 0 || report.skipped > 0 {
         ExitCode::PartialFail
     } else if report.warning_hosts > 0
         || report.critical_hosts > 0
