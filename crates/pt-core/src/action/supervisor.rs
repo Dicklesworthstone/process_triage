@@ -975,12 +975,14 @@ impl SupervisorActionRunner {
             .as_ref()
             .unwrap_or(&action.unit_identifier);
 
-        // Default to system domain if not specified
         let domain = action
             .parameters
             .launchd_domain
             .as_deref()
-            .unwrap_or("system");
+            .filter(|domain| !domain.trim().is_empty())
+            .ok_or_else(|| {
+                SupervisorActionError::ProtectedUnit("launchd service domain was not supplied".into())
+            })?;
 
         // Build the service-target for kickstart/kill commands
         let service_target = format!("{}/{}", domain, label);
@@ -1450,6 +1452,7 @@ pub fn plan_action_from_supervisor_info(
 ) -> SupervisorPlanAction {
     let supervisor_type = match info.supervisor.as_str() {
         "systemd" => SupervisorType::Systemd,
+        "launchd" => SupervisorType::Launchd,
         "supervisord" => SupervisorType::Supervisord,
         "docker" | "containerd-shim" | "docker-containerd" => SupervisorType::Docker,
         "containerd" => SupervisorType::Containerd,
@@ -1463,13 +1466,14 @@ pub fn plan_action_from_supervisor_info(
 
     let command = match &info.recommended_action {
         SupervisorAction::RestartUnit { .. } => SupervisorCommand::Restart,
-        SupervisorAction::StopUnit { .. } => SupervisorCommand::Stop,
+        SupervisorAction::StopUnit { .. } | SupervisorAction::ReviewUnit => SupervisorCommand::Stop,
         SupervisorAction::KillProcess => SupervisorCommand::Kill,
     };
 
     let display_command = match &info.recommended_action {
         SupervisorAction::RestartUnit { command } => command.clone(),
         SupervisorAction::StopUnit { command } => command.clone(),
+        SupervisorAction::ReviewUnit => info.to_block_reason(),
         SupervisorAction::KillProcess => format!("kill {}", pid),
     };
 
@@ -1487,8 +1491,9 @@ pub fn plan_action_from_supervisor_info(
         display_command,
         parameters,
         timeout: Duration::from_secs(30),
-        blocked: false,
-        block_reason: None,
+        blocked: matches!(info.recommended_action, SupervisorAction::ReviewUnit),
+        block_reason: matches!(info.recommended_action, SupervisorAction::ReviewUnit)
+            .then(|| info.to_block_reason()),
     }
 }
 
@@ -1957,8 +1962,7 @@ mod tests {
     }
 
     #[test]
-    fn test_build_launchd_command_default_domain() {
-        // Test that system domain is used when launchd_domain is not specified
+    fn launchd_command_requires_an_explicit_domain() {
         let runner = SupervisorActionRunner::new();
         let action = SupervisorPlanAction {
             action_id: "test-launchd-default".to_string(),
@@ -1969,7 +1973,6 @@ mod tests {
             display_command: "launchctl bootout system/com.example.service".to_string(),
             parameters: SupervisorParameters {
                 launchd_label: Some("com.example.service".to_string()),
-                // launchd_domain is None - should default to "system"
                 ..Default::default()
             },
             timeout: Duration::from_secs(30),
@@ -1977,9 +1980,10 @@ mod tests {
             block_reason: None,
         };
 
-        let (program, args) = runner.build_command(&action).unwrap();
-        assert_eq!(program, "launchctl");
-        assert_eq!(args, vec!["bootout", "system/com.example.service"]);
+        assert!(matches!(
+            runner.build_command(&action),
+            Err(SupervisorActionError::ProtectedUnit(reason)) if reason.contains("domain")
+        ));
     }
 
     #[test]

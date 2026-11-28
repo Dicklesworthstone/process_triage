@@ -980,14 +980,16 @@ fn parse_lsof_tool_output(
 // launchd Detection
 // ============================================================================
 
-/// Check if a PID is managed by launchd and get service info.
+/// Best-effort advisory lookup. Execution uses the checked caller-domain listing.
 pub fn detect_launchd_service(pid: u32) -> Option<LaunchdService> {
     collect_launchd_services(Duration::from_secs(5))
         .ok()?
         .remove(&pid)
 }
 
-fn collect_launchd_services(timeout: Duration) -> Result<HashMap<u32, LaunchdService>, String> {
+pub(crate) fn collect_launchd_services(
+    timeout: Duration,
+) -> Result<HashMap<u32, LaunchdService>, String> {
     let output = crate::collect::tool_runner::run_tool("launchctl", &["list"], Some(timeout), None)
         .map_err(|error| error.to_string())?;
     if !output.success() || !output.stderr.is_empty() {

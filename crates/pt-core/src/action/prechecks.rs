@@ -346,6 +346,8 @@ pub enum SupervisorAction {
     RestartUnit { command: String },
     /// Stop the unit (for services that should be terminated).
     StopUnit { command: String },
+    /// The service is known, but its manager domain must be verified first.
+    ReviewUnit,
     /// Kill the process directly (not recommended for supervised processes).
     KillProcess,
 }
@@ -355,6 +357,7 @@ impl fmt::Display for SupervisorAction {
         match self {
             SupervisorAction::RestartUnit { command } => write!(f, "restart: `{command}`"),
             SupervisorAction::StopUnit { command } => write!(f, "stop: `{command}`"),
+            SupervisorAction::ReviewUnit => write!(f, "review service ownership"),
             SupervisorAction::KillProcess => write!(f, "kill process directly"),
         }
     }
@@ -440,6 +443,11 @@ impl SupervisorInfo {
                     command
                 )
             }
+            SupervisorAction::ReviewUnit => format!(
+                "managed by {} ({}); verify the owning service domain before choosing a remedy",
+                self.supervisor,
+                self.unit_name.as_deref().unwrap_or("unknown")
+            ),
             SupervisorAction::KillProcess => {
                 format!("managed by {} - may respawn after kill", self.supervisor)
             }
@@ -454,6 +462,42 @@ impl fmt::Display for SupervisorInfo {
             _ => write!(f, "{}", self.supervisor),
         }
     }
+}
+
+/// The caller-domain list identifies running jobs by PID. It supplies no
+/// domain-qualified target for a service stop or restart.
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+fn launchd_supervision(
+    pid: u32,
+    mut observe: impl FnMut(u32) -> Result<crate::collect::proc_parsers::ProcessStat, String>,
+    list: impl FnOnce() -> Result<std::collections::HashMap<u32, crate::collect::macos::LaunchdService>, String>,
+) -> Result<Option<SupervisorInfo>, String> {
+    let before = observe(pid)?;
+    let mut services = list().map_err(|error| format!("launchctl list: {error}"))?;
+    let after = observe(pid)?;
+    if before.pid != pid
+        || after.pid != pid
+        || after.starttime != before.starttime
+        || after.ppid != before.ppid
+        || after.comm != before.comm
+    {
+        return Err(format!("identity changed during launchd observation for PID {pid}"));
+    }
+    // launchd is also the adopter of ordinary orphans. Its parent PID alone
+    // cannot distinguish these from jobs running in another bootstrap domain.
+    if after.ppid == 1 && !services.contains_key(&pid) {
+        return Err(format!(
+            "launchctl list has no job for PID {pid} in the caller domain; ownership of this PID 1 child is unknown"
+        ));
+    }
+    Ok(services.remove(&pid).map(|service| SupervisorInfo {
+        supervisor: "launchd".to_string(),
+        unit_name: Some(service.label),
+        unit_type: None,
+        is_main_process: true,
+        recommended_action: SupervisorAction::ReviewUnit,
+        systemd_unit: None,
+    }))
 }
 
 /// Trait for providing pre-check validations.
@@ -3201,22 +3245,12 @@ impl LivePreCheckProvider {
         // Check for launchd (macOS only)
         #[cfg(target_os = "macos")]
         {
-            if let Some(launchd_service) = crate::collect::macos::detect_launchd_service(pid) {
-                let label = launchd_service.label;
-                let service_target = format!("system/{}", label);
-                return Ok(Some(SupervisorInfo {
-                    supervisor: "launchd".to_string(),
-                    unit_name: Some(label.clone()),
-                    unit_type: None,
-                    is_main_process: true, // If detect_launchd_service returns it, it's the main process
-                    recommended_action: SupervisorAction::StopUnit {
-                        command: format!("launchctl bootout {}", service_target),
-                    },
-                    systemd_unit: None,
-                }));
-            }
+            launchd_supervision(pid, read_precheck_stat, || {
+                crate::collect::macos::collect_launchd_services(Duration::from_secs(5))
+            })
         }
 
+        #[cfg(not(target_os = "macos"))]
         Ok(None)
     }
 
@@ -5958,22 +5992,48 @@ mod tests {
         assert!(reason.contains("session-1.scope"));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn supervisor_info_block_reason_launchd_stop_includes_service_target() {
-        let info = SupervisorInfo {
-            supervisor: "launchd".to_string(),
-            unit_name: Some("com.example.agent".to_string()),
-            unit_type: None,
-            is_main_process: true,
-            recommended_action: SupervisorAction::StopUnit {
-                command: "launchctl bootout system/com.example.agent".to_string(),
-            },
-            systemd_unit: None,
-        };
+    fn launchd_supervision_requires_a_complete_listing_and_stable_target() {
+        use crate::collect::macos::LaunchdService;
+        use crate::collect::proc_parsers::ProcessStat;
+        use std::collections::HashMap;
 
-        let reason = info.to_block_reason();
-        assert!(reason.contains("launchctl bootout system/com.example.agent"));
-        assert!(reason.contains("com.example.agent"));
+        let target = ProcessStat {
+            pid: 42,
+            comm: "worker".to_string(),
+            starttime: 100,
+            ppid: 7,
+            ..ProcessStat::default()
+        };
+        let stable = |_| Ok(target.clone());
+        let listing = || Ok(HashMap::from([(42, LaunchdService {
+            pid: Some(42),
+            label: "com.example.agent".to_string(),
+            last_exit_status: Some(0),
+        })]));
+        let info = launchd_supervision(42, stable, listing).unwrap().unwrap();
+        assert!(matches!(info.recommended_action, SupervisorAction::ReviewUnit));
+        assert_eq!(info.unit_name.as_deref(), Some("com.example.agent"));
+        let plan = crate::action::supervisor::plan_action_from_supervisor_info("review", 42, &info);
+        assert!(plan.blocked);
+        assert_eq!(plan.block_reason.as_deref(), Some(plan.display_command.as_str()));
+        assert!(!plan.display_command.contains("bootout"));
+        assert!(launchd_supervision(42, stable, || Ok(HashMap::new())).unwrap().is_none());
+        let adopted = |_| Ok(ProcessStat { ppid: 1, ..target.clone() });
+        assert!(launchd_supervision(42, adopted, || Ok(HashMap::new()))
+            .unwrap_err().contains("ownership"));
+        assert!(launchd_supervision(42, adopted, listing).unwrap().is_some());
+        assert!(launchd_supervision(42, stable, || Err("incomplete listing".into()))
+            .unwrap_err().contains("incomplete listing"));
+        for second in [
+            Err("process exited".to_string()),
+            Ok(ProcessStat { starttime: 200, ..target.clone() }),
+            Ok(ProcessStat { ppid: 9, ..target.clone() }),
+        ] {
+            let mut observations = [Ok(target.clone()), second].into_iter();
+            assert!(launchd_supervision(42, |_| observations.next().unwrap(), listing).is_err());
+        }
     }
 
     #[test]
