@@ -260,8 +260,7 @@ fn detect_supervisor(
 
     // Check ancestors for known supervisors
     for ancestor in ancestors {
-        let comm_lower = ancestor.comm.to_lowercase();
-        if comm_lower == "supervisord" || comm_lower.contains("supervisor") {
+        if ancestor.comm.eq_ignore_ascii_case("supervisord") {
             return Some(SupervisorEvidence {
                 kind: SupervisorKind::Supervisord,
                 unit_name: Some(ancestor.comm.clone()),
@@ -271,8 +270,7 @@ fn detect_supervisor(
         }
     }
 
-    // No supervisor detected — let normalize_lineage() handle PPID=1
-    // classification (Orphaned vs InitChild) based on the ancestor chain.
+    // Parentage and session ownership are classified by normalize_lineage().
     None
 }
 
@@ -443,6 +441,30 @@ mod tests {
         // This may or may not find a unit depending on execution context.
         // Just verify it doesn't panic.
         let _unit = detect_systemd_unit(std::process::id());
+    }
+
+    #[test]
+    fn supervisord_client_is_not_a_process_supervisor() {
+        // No live procfs evidence for this PID, so only the supplied ancestry can match.
+        let detect = |name: &str| {
+            detect_supervisor(
+                u32::MAX,
+                200,
+                "worker",
+                &[AncestorEntry {
+                    pid: 200,
+                    comm: name.into(),
+                    uid: 1000,
+                }],
+            )
+        };
+        for comm in ["supervisorctl", "supervisor-probe", "unsupervised"] {
+            assert!(detect(comm).is_none(), "{comm}");
+        }
+        assert_eq!(
+            detect("supervisord").unwrap().kind,
+            SupervisorKind::Supervisord
+        );
     }
 
     #[test]

@@ -214,11 +214,23 @@ const KNOWN_SHELLS: &[&str] = &["bash", "zsh", "fish", "sh", "dash", "ksh", "csh
 
 /// Known agent command names.
 const KNOWN_AGENTS: &[&str] = &[
-    "claude", "codex", "copilot", "gemini", "cursor", "aider", "continue",
+    "claude",
+    "claude-code",
+    "claude-cli",
+    "codex",
+    "codex-cli",
+    "copilot",
+    "gemini",
+    "gemini-cli",
+    "cursor",
+    "cursor-agent",
+    "aider",
+    "aider-chat",
+    "continue",
 ];
 
 /// Known terminal multiplexers.
-const KNOWN_MULTIPLEXERS: &[&str] = &["tmux", "screen", "zellij"];
+const KNOWN_MULTIPLEXERS: &[&str] = &["tmux", "tmux: server", "tmux: client", "screen", "zellij"];
 
 /// Normalize raw lineage evidence into classified ownership.
 pub fn normalize_lineage(evidence: &RawLineageEvidence) -> NormalizedLineage {
@@ -280,29 +292,16 @@ fn classify_ownership(
         if evidence.sid != 0 && evidence.sid != evidence.pid {
             return OwnershipState::Orphaned;
         }
-        // Its own session leader (or session unknown) with no readable chain (e.g.
-        // /proc/1 hidden by hidepid): an init-started daemon and a self-daemonized
-        // process look alike, so neither orphan nor init child can be claimed.
-        if evidence.ancestors.is_empty() {
-            *confidence = downgrade(*confidence);
-            downgrade_reasons.push(
-                "PPID=1 session leader with no ancestor chain; cannot distinguish an init-started daemon from a self-daemonized process"
-                    .to_string(),
-            );
-            return OwnershipState::Unknown;
-        }
-        // Its own session leader. A systemd PID 1 starts services in a `.service` cgroup,
-        // which the collector reports as a supervisor (handled above), so here the process
-        // daemonized itself out of a login session: nothing vouches for it either way.
-        // Under a non-systemd init it is a classic init-started daemon.
-        let init_is_systemd = evidence
-            .ancestors
-            .iter()
-            .any(|a| a.pid == 1 && a.comm == "systemd");
-        if init_is_systemd {
-            return OwnershipState::Unknown;
-        }
-        return OwnershipState::InitChild;
+        // Init can both launch daemons and adopt descendants. Its command name
+        // does not distinguish the two, even when the target is a session leader.
+        *confidence = downgrade(*confidence);
+        downgrade_reasons.push(if evidence.ancestors.is_empty() {
+            "PPID=1 with no ancestor chain or supervisor evidence".to_string()
+        } else {
+            "PID 1 parentage alone cannot distinguish a launched daemon from an adopted process"
+                .to_string()
+        });
+        return OwnershipState::Unknown;
     }
 
     // Reparented to a user manager (`systemd --user` is a child subreaper, so orphans
@@ -322,7 +321,7 @@ fn classify_ownership(
         let comm_lower = ancestor.comm.to_lowercase();
 
         // Check for agent ownership
-        if KNOWN_AGENTS.iter().any(|a| comm_lower.contains(a)) {
+        if KNOWN_AGENTS.contains(&comm_lower.as_str()) {
             return OwnershipState::AgentOwned {
                 agent_pid: ancestor.pid,
                 agent_comm: ancestor.comm.clone(),
@@ -330,7 +329,7 @@ fn classify_ownership(
         }
 
         // Check for terminal multiplexer
-        if KNOWN_MULTIPLEXERS.iter().any(|m| comm_lower.contains(m)) {
+        if KNOWN_MULTIPLEXERS.contains(&comm_lower.as_str()) {
             return OwnershipState::Supervised {
                 supervisor: SupervisorEvidence {
                     kind: SupervisorKind::TerminalMultiplexer,
@@ -686,10 +685,50 @@ mod tests {
     }
 
     #[test]
-    fn session_leader_under_non_systemd_init_is_init_child() {
-        let result = normalize_lineage(&init_child_evidence(5000, "init"));
-        assert_eq!(result.ownership, OwnershipState::InitChild);
-        assert!(!result.is_orphaned);
+    fn pid_one_parentage_alone_cannot_establish_supervision() {
+        for name in ["systemd", "init", "tini", "dumb-init", "codex"] {
+            for sid in [5000, 0] {
+                let result = normalize_lineage(&init_child_evidence(sid, name));
+                assert_eq!(
+                    result.ownership,
+                    OwnershipState::Unknown,
+                    "{name}, sid={sid}"
+                );
+                assert!(!result.is_orphaned);
+                assert_eq!(result.confidence, ProvenanceConfidence::Medium);
+            }
+        }
+    }
+
+    #[test]
+    fn owner_names_match_complete_process_titles() {
+        let mut raw = shell_owned_evidence();
+        raw.ancestors[1].comm = "bash".into();
+        for comm in [
+            "cursor-metrics",
+            "discontinued",
+            "screenshot",
+            "tmux-exporter",
+        ] {
+            raw.ancestors[0].comm = comm.into();
+            assert!(
+                matches!(
+                    normalize_lineage(&raw).ownership,
+                    OwnershipState::ShellOwned { shell_pid: 400, .. }
+                ),
+                "{comm}"
+            );
+        }
+        for comm in ["claude-code", "codex-cli", "cursor-agent", "aider-chat"] {
+            raw.ancestors[0].comm = comm.into();
+            assert!(
+                matches!(
+                    normalize_lineage(&raw).ownership,
+                    OwnershipState::AgentOwned { agent_pid: 500, .. }
+                ),
+                "{comm}"
+            );
+        }
     }
 
     #[test]
