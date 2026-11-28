@@ -735,16 +735,6 @@ fn verified_respawn_event(
     full_identity_parts(&action.target)?;
     full_identity_parts(execution.target.as_ref()?)?;
     let parent = unique_process(parent_identity.pid.0, current)?;
-    if parent.state.is_zombie()
-        || current.iter().any(|process| {
-            process.pid == action.target.pid
-                && process.uid == action.target.uid
-                && process.start_id == action.target.start_id
-                && !process.state.is_zombie()
-        })
-    {
-        return None;
-    }
     let detected = detect_respawn(action, execution, current)?;
     let replacement = unique_process(detected.pid, current)?;
     if replacement.start_time_unix > observed_at.timestamp() {

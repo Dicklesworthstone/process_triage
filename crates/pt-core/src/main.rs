@@ -27594,11 +27594,16 @@ mod process_tree_safety_tests {
         let successful =
             super::successful_goal_action_outcomes(&plan, std::slice::from_ref(&payload)).unwrap();
         assert_eq!(successful.len(), 1);
-        assert!(super::detect_respawn_for_goal_progress(
+        assert_eq!(super::detect_respawn_for_goal_progress(
             action,
             &successful[0],
             &[replacement.clone(), parent.clone()]
-        ));
+        ), Some(true));
+        assert_eq!(super::detect_respawn_for_goal_progress(
+            action,
+            &successful[0],
+            std::slice::from_ref(&replacement)
+        ), None);
         for variant in ["parent", "uid", "substring", "preexisting"] {
             let mut unrelated = replacement.clone();
             match variant {
@@ -27608,12 +27613,13 @@ mod process_tree_safety_tests {
                 "preexisting" => unrelated.start_id = StartId::from_linux("b", 999, 200),
                 _ => unreachable!(),
             }
-            assert!(
-                !super::detect_respawn_for_goal_progress(
+            assert_eq!(
+                super::detect_respawn_for_goal_progress(
                     action,
                     &successful[0],
                     &[unrelated, parent.clone()]
                 ),
+                Some(false),
                 "{variant}"
             );
         }
@@ -41978,8 +41984,8 @@ fn detect_respawn_for_goal_progress(
     action: &PlanAction,
     execution: &pt_core::verify::SavedActionOutcome,
     after_processes: &[ProcessRecord],
-) -> bool {
-    pt_core::verify::detect_respawn(action, execution, after_processes).is_some()
+) -> Option<bool> {
+    pt_core::verify::observe_respawn(action, execution, after_processes).detected()
 }
 
 #[derive(Default, serde::Serialize)]
@@ -44726,6 +44732,7 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
     }
 
     let mut respawn_by_action: HashMap<String, Option<bool>> = HashMap::new();
+    let mut unresolved_kills = 0usize;
     let mut memory_action_outcomes = Vec::new();
     let mut cpu_action_outcomes = Vec::new();
     let mut port_action_outcomes = Vec::new();
@@ -44758,9 +44765,12 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
         let respawn_observation =
             execution
                 .zip(after_scan_processes)
-                .map(|(execution, processes)| {
+                .and_then(|(execution, processes)| {
                     detect_respawn_for_goal_progress(action, execution, processes)
                 });
+        if execution.is_some() && action.action == Action::Kill && respawn_observation.is_none() {
+            unresolved_kills += 1;
+        }
         respawn_by_action.insert(action.action_id.clone(), respawn_observation);
         // Only a positive observed match can support a respawn diagnosis.
         let respawn_detected = respawn_observation == Some(true);
@@ -44981,7 +44991,12 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
         "file_descriptors": goal_report_brief_json(&fd_report, planning_only),
         "processes": goal_report_brief_json(&process_report, planning_only),
         "disk": goal_report_brief_json(&disk_report, planning_only),
-        "respawn_loop_suspected": respawn_by_action.values().any(|detected| *detected == Some(true)),
+        "respawn_loop_suspected": if respawn_by_action.values().any(|detected| *detected == Some(true)) {
+            Some(true)
+        } else {
+            (unresolved_kills == 0).then_some(false)
+        },
+        "respawn_unresolved_kills": unresolved_kills,
         "respawn_observation_available": after_scan_processes.is_some(),
     });
 
@@ -45998,6 +46013,26 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
     verification_output["resource_observation_source"] = serde_json::json!("saved_apply_windows");
     verification_output["resource_observation_checked_at_ms"] =
         serde_json::json!(current_resource_observation.pressure.sampled_at_ms);
+    let mut respawned_count = 0usize;
+    let mut unknown_respawn_count = 0usize;
+    if args.check_respawn {
+        for outcome in &report.action_outcomes {
+            if outcome.outcome == VerifyOutcome::Respawned {
+                respawned_count += 1;
+            } else if matches!(outcome.actual.as_deref(), Some("ambiguous_respawn" | "respawn_lineage_unverified" | "respawn_target_state_unverified")) {
+                unknown_respawn_count += 1;
+            }
+        }
+        verification_output["respawn_check"] = serde_json::json!({
+            "enabled": true,
+            "observation_source": "final_process_snapshot",
+            "respawned_count": respawned_count,
+            "unknown_count": unknown_respawn_count,
+            "warning": if respawned_count > 0 || unknown_respawn_count > 0 {
+                Some(format!("{respawned_count} confirmed replacements; timing or spawner attribution is unresolved for {unknown_respawn_count} targets"))
+            } else { None },
+        });
+    }
     if deadline_expired() {
         eprintln!("agent verify: operation timed out before saving the verification report");
         return ExitCode::TimeoutError;
@@ -46025,25 +46060,6 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
         }
     }
 
-    // Use the same identity/parent/time matcher as per-action verification.
-    let respawned_count = if args.check_respawn {
-        report
-            .action_outcomes
-            .iter()
-            .filter(|outcome| outcome.outcome == VerifyOutcome::Respawned)
-            .count()
-    } else {
-        0
-    };
-    let unknown_respawn_count = if args.check_respawn {
-        report
-            .action_outcomes
-            .iter()
-            .filter(|outcome| outcome.actual.as_deref() == Some("ambiguous_respawn"))
-            .count()
-    } else {
-        0
-    };
 
     let exit_code = match report.verification.overall_status.as_str() {
         "success" => ExitCode::Clean,
@@ -46077,29 +46093,7 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
     }
     match global.format {
         OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon => {
-            // Extend report with respawn info if checked
-            let mut output = verification_output;
-            if args.check_respawn {
-                if let Some(obj) = output.as_object_mut() {
-                    obj.insert(
-                        "respawn_check".to_string(),
-                        serde_json::json!({
-                            "enabled": true,
-                            "observation_source": "final_process_snapshot",
-                            "respawned_count": respawned_count,
-                            "unknown_count": unknown_respawn_count,
-                            "warning": if respawned_count > 0 {
-                                Some(format!("{} processes may have respawned", respawned_count))
-                            } else if unknown_respawn_count > 0 {
-                                Some(format!("{} targets have ambiguous respawn timing", unknown_respawn_count))
-                            } else {
-                                None
-                            }
-                        }),
-                    );
-                }
-            }
-            println!("{}", format_structured_output(global, output));
+            println!("{}", format_structured_output(global, verification_output));
         }
         OutputFormat::Summary => {
             let forecast = report
@@ -46107,10 +46101,8 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
                 .as_ref()
                 .map(|summary| format!("{} MiB", summary.expected_freed_mb))
                 .unwrap_or_else(|| "unavailable".to_string());
-            let respawn_info = if args.check_respawn && respawned_count > 0 {
-                format!(", {} respawned!", respawned_count)
-            } else if unknown_respawn_count > 0 {
-                format!(", {} ambiguous respawns", unknown_respawn_count)
+            let respawn_info = if respawned_count > 0 || unknown_respawn_count > 0 {
+                format!(", {respawned_count} respawned, {unknown_respawn_count} unresolved")
             } else {
                 String::new()
             };
@@ -46171,7 +46163,7 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
                 println!("- Respawn check: {} processes detected", respawned_count);
                 if unknown_respawn_count > 0 {
                     println!(
-                        "- Respawn timing ambiguous for {} targets",
+                        "- Respawn timing or spawner attribution unresolved for {} targets",
                         unknown_respawn_count
                     );
                 }

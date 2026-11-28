@@ -1238,64 +1238,107 @@ fn routed_process_birth(
         .then_some((boot, start))
 }
 
-/// Find a replacement for one executed kill, using the same matcher in both
-/// verification and --check-respawn. Missing or ambiguous evidence never matches.
+/// Attribution from one complete post-action census, shared by apply, verify and
+/// durable history. Ambiguous evidence must never increase the loop count.
+pub enum RespawnObservation<'a> {
+    NotObserved,
+    Confirmed(RespawnDetected),
+    SameTick(&'a ProcessRecord),
+    UnverifiedLineage(&'a ProcessRecord, &'static str),
+    UnknownTargetState,
+}
+
+impl RespawnObservation<'_> {
+    pub fn detected(&self) -> Option<bool> {
+        match self {
+            Self::NotObserved => Some(false),
+            Self::Confirmed(_) => Some(true),
+            Self::SameTick(_) | Self::UnverifiedLineage(_, _) | Self::UnknownTargetState => None,
+        }
+    }
+}
+
 pub fn detect_respawn(
     action: &PlanAction,
     executed: &SavedActionOutcome,
     current: &[ProcessRecord],
 ) -> Option<RespawnDetected> {
-    find_respawn_with_birth_order(action, executed, current, std::cmp::Ordering::Greater)
+    match observe_respawn(action, executed, current) {
+        RespawnObservation::Confirmed(replacement) => Some(replacement),
+        _ => None,
+    }
 }
 
-fn find_respawn_with_birth_order(
-    action: &PlanAction,
-    executed: &SavedActionOutcome,
-    current: &[ProcessRecord],
-    required_order: std::cmp::Ordering,
-) -> Option<RespawnDetected> {
-    let replacement =
-        find_respawn_candidate_with_birth_order(action, executed, current, required_order)?;
-    let parent = observed_respawn_parent(executed, current).ok()?;
-    Some(attributed_respawn(replacement, parent))
-}
-
-/// A command, owner and numeric PPID identify only a possible replacement.
-/// Keep that observation separate from attribution so missing parent evidence
-/// cannot turn either a false positive or an unknown lineage into success.
-fn find_respawn_candidate_with_birth_order<'a>(
+pub fn observe_respawn<'a>(
     action: &PlanAction,
     executed: &SavedActionOutcome,
     current: &'a [ProcessRecord],
-    required_order: std::cmp::Ordering,
-) -> Option<&'a ProcessRecord> {
+) -> RespawnObservation<'a> {
+    use std::cmp::Ordering;
     if action.action != Action::Kill
         || action.blocked
         || executed.status != "success"
         || executed.action != Some(action.action)
         || executed.action_id != action.action_id
         || executed.pid != action.target.pid.0
-        || !executed.target.as_ref()?.matches(&action.target)
+        || !executed.target.as_ref().is_some_and(|target| target.matches(&action.target))
     {
-        return None;
+        return RespawnObservation::NotObserved;
     }
-    let command = normalize_cmd(executed.command.as_deref()?);
+    let (Some(command), Some(parent_pid), Some(executed_at)) =
+        (executed.command.as_deref(), executed.parent_pid, executed.executed_at)
+    else {
+        return RespawnObservation::NotObserved;
+    };
+    let command = normalize_cmd(command);
     if command.is_empty() {
-        return None;
+        return RespawnObservation::NotObserved;
     }
-    let parent_pid = executed.parent_pid?;
-    let executed_at = executed.executed_at?;
-    current
-        .iter()
-        .filter(|process| {
-            process.uid == action.target.uid
-                && process.ppid.0 == parent_pid
-                && !process.state.is_zombie()
-                && !process.matches_saved_identity(&action.target)
-                && normalize_cmd(&process.cmd) == command
-                && execution_birth_order(process, executed, executed_at) == Some(required_order)
-        })
-        .max_by_key(|process| (process.start_time_unix, process.pid.0))
+
+    let mut candidate = None;
+    let mut several = false;
+    for process in current {
+        if process.pid == action.target.pid && process.matches_saved_identity(&action.target) {
+            // Signal delivery can succeed while the original worker stays alive.
+            // A newly started sibling is not its replacement.
+            match process.state {
+                ProcessState::Zombie | ProcessState::Dead => continue,
+                ProcessState::Unknown => return RespawnObservation::UnknownTargetState,
+                _ => return RespawnObservation::NotObserved,
+            }
+        }
+        if process.uid != action.target.uid
+            || process.ppid.0 != parent_pid
+            || matches!(process.state, ProcessState::Zombie | ProcessState::Dead)
+            || normalize_cmd(&process.cmd) != command
+        {
+            continue;
+        }
+        if let Some(order @ (Ordering::Greater | Ordering::Equal)) =
+            execution_birth_order(process, executed, executed_at)
+        {
+            several |= candidate.is_some();
+            // A deterministic example for reporting when multiple births match.
+            let rank = (order, process.start_time_unix, process.pid.0);
+            if candidate.as_ref().is_none_or(|(best, _)| rank > *best) {
+                candidate = Some((rank, process));
+            }
+        }
+    }
+    let Some(((order, _, _), child)) = candidate else {
+        return RespawnObservation::NotObserved;
+    };
+    if several {
+        return RespawnObservation::UnverifiedLineage(child, "multiple matching births prevent attribution to a single replacement");
+    }
+    if child.state == ProcessState::Unknown {
+        return RespawnObservation::UnverifiedLineage(child, "the possible replacement has no established live state");
+    }
+    match observed_respawn_parent(executed, current) {
+        Err(reason) => RespawnObservation::UnverifiedLineage(child, reason),
+        Ok(_) if order == Ordering::Equal => RespawnObservation::SameTick(child),
+        Ok(parent) => RespawnObservation::Confirmed(attributed_respawn(child, parent)),
+    }
 }
 
 fn observed_respawn_parent<'a>(
@@ -1306,6 +1349,9 @@ fn observed_respawn_parent<'a>(
         .parent_identity
         .as_ref()
         .ok_or("the execution record has no parent birth identity")?;
+    if identity.pid.0 == 1 {
+        return Err("PID 1 also adopts orphans; shared init lineage cannot identify their spawner");
+    }
     let executed_at = executed
         .executed_at
         .ok_or("the execution timestamp is unavailable")?;
@@ -1520,33 +1566,19 @@ pub fn verify_plan_with_postconditions(
             None
         };
         let current_target = by_pid.get(&action.target.pid.0).copied();
-        let replacement = find_respawn_candidate_with_birth_order(
-            action,
-            execution,
-            current,
-            std::cmp::Ordering::Greater,
-        );
-        let same_tick_replacement = if replacement.is_none() {
-            find_respawn_candidate_with_birth_order(
-                action,
-                execution,
-                current,
-                std::cmp::Ordering::Equal,
-            )
-        } else {
-            None
-        };
-        let parent = observed_respawn_parent(execution, current);
-        let respawn = replacement
-            .zip(parent.as_ref().ok())
-            .map(|(replacement, parent)| attributed_respawn(replacement, parent));
-        let ambiguous_respawn = same_tick_replacement
-            .zip(parent.as_ref().ok())
-            .map(|(replacement, parent)| attributed_respawn(replacement, parent));
-        let unverified_lineage = replacement
-            .or(same_tick_replacement)
-            .zip(parent.as_ref().err());
-        let (outcome, actual, mut note) = if respawn.is_some() {
+        let observation = observe_respawn(action, execution, current);
+        let target_state_unknown = matches!(observation, RespawnObservation::UnknownTargetState);
+        let (respawn, ambiguous_respawn, unverified_lineage) =
+            match observation {
+                RespawnObservation::NotObserved | RespawnObservation::UnknownTargetState => (None, None, None),
+                RespawnObservation::Confirmed(child) => (Some(child), None, None),
+                RespawnObservation::SameTick(child) => (None, Some(child), None),
+                RespawnObservation::UnverifiedLineage(child, reason) => (None, None, Some((child, reason))),
+            };
+        let (outcome, actual, mut note) = if target_state_unknown {
+            (VerifyOutcome::Unsupported, "respawn_target_state_unverified",
+                Some("The executed target remains present, but its state cannot establish termination or replacement".into()))
+        } else if respawn.is_some() {
             (VerifyOutcome::Respawned, "respawned", None)
         } else if let Some(possible) = &ambiguous_respawn {
             (
@@ -1554,7 +1586,7 @@ pub fn verify_plan_with_postconditions(
                 "ambiguous_respawn",
                 Some(format!(
                     "Matching PID {} from parent {} was born in the execution clock's same tick or second; its birth cannot be ordered against the kill",
-                    possible.pid, possible.parent_pid
+                    possible.pid.0, possible.ppid.0
                 )),
             )
         } else if let Some((possible, reason)) = unverified_lineage {
@@ -3408,22 +3440,18 @@ mod tests {
         let candidate = make_proc(456, 1000, "node app --port 3000", 10, ProcessState::Running);
         let current = vec![candidate.clone(), parent.clone()];
         assert!(detect_respawn(&action, &saved, &current).is_none());
-        assert!(find_respawn_with_birth_order(
+        assert!(matches!(observe_respawn(
             &action,
             &saved,
             &current,
-            std::cmp::Ordering::Equal
-        )
-        .is_some());
+        ), RespawnObservation::SameTick(_)));
         let mut reused_parent = parent;
         reused_parent.start_id = StartId("boot:200:10".to_string());
-        assert!(find_respawn_with_birth_order(
+        assert!(matches!(observe_respawn(
             &action,
             &saved,
             &[candidate.clone(), reused_parent],
-            std::cmp::Ordering::Equal
-        )
-        .is_none());
+        ), RespawnObservation::UnverifiedLineage(_, _)));
         if cfg!(target_os = "linux") {
             assert!(verify_plan(
                 &make_plan(vec![action]),
@@ -3558,11 +3586,6 @@ mod tests {
             ),
             (
                 ProcessState::Running,
-                "boot:500:123",
-                "executed target is still present in state",
-            ),
-            (
-                ProcessState::Running,
                 "boot:900:123",
                 "target's PID now belongs to a different incarnation",
             ),
@@ -3580,6 +3603,49 @@ mod tests {
             assert!(outcome.note.as_ref().unwrap().contains(expected_note));
             assert!(outcome.respawn_detected.is_none());
             assert_eq!(verification.follow_up_needed, Some(true));
+        }
+    }
+
+    #[test]
+    fn live_original_multiple_siblings_and_init_adoption_do_not_establish_respawn() {
+        let action = make_action(123, Action::Kill);
+        let (saved, parent) = execution_with_parent(&action);
+        let plan = make_plan(vec![action.clone()]);
+        let child = make_proc(456, 1000, "node app --port 3000", 20, ProcessState::Running);
+        let original = make_proc(123, 1000, "node app --port 3000", 5, ProcessState::Sleeping);
+        let sibling = make_proc(457, 1000, "node app --port 3000", 21, ProcessState::Running);
+        for current in [
+            vec![child.clone(), parent.clone(), original.clone()],
+            vec![original, parent.clone(), child.clone()],
+        ] {
+            assert_eq!(observe_respawn(&action, &saved, &current).detected(), Some(false));
+            let result = report(&plan, std::slice::from_ref(&saved), &current);
+            assert_eq!(result.action_outcomes[0].outcome, VerifyOutcome::StillRunning);
+        }
+        let mut unknown_original = make_proc(123, 1000, "node app --port 3000", 5, ProcessState::Unknown);
+        let current = vec![child.clone(), parent.clone(), unknown_original.clone()];
+        assert_eq!(observe_respawn(&action, &saved, &current).detected(), None);
+        assert_eq!(report(&plan, std::slice::from_ref(&saved), &current).action_outcomes[0].actual.as_deref(), Some("respawn_target_state_unverified"));
+        unknown_original.state = ProcessState::Zombie;
+        assert_eq!(observe_respawn(&action, &saved, &[child.clone(), parent.clone(), unknown_original]).detected(), Some(true));
+        for case in ["siblings", "init", "unknown_state"] {
+            let mut saved = saved.clone();
+            let mut current = vec![child.clone(), parent.clone()];
+            match case {
+                "siblings" => current.push(sibling.clone()),
+                "init" => {
+                    current[0].ppid = ProcessId(1);
+                    current[1].pid = ProcessId(1);
+                    current[1].start_id = StartId("boot:100:1".into());
+                    saved.parent_pid = Some(1);
+                    saved.parent_identity = Some(ProcessIdentity::new(1, current[1].start_id.clone(), current[1].uid));
+                }
+                _ => current[0].state = ProcessState::Unknown,
+            }
+            assert_eq!(observe_respawn(&action, &saved, &current).detected(), None, "{case}");
+            let result = report(&plan, &[saved], &current);
+            assert_eq!(result.action_outcomes[0].actual.as_deref(), Some("respawn_lineage_unverified"), "{case}");
+            assert!(result.action_outcomes[0].respawn_detected.is_none(), "{case}");
         }
     }
 
