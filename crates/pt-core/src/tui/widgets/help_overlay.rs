@@ -207,6 +207,7 @@ impl<'a> HelpOverlay<'a> {
     /// Build compact help text lines for small terminals.
     pub fn build_compact_lines() -> Vec<FtuiLine> {
         vec![
+            FtuiLine::raw("Process Triage TUI Help"),
             FtuiLine::raw("Navigation: j/k/Home/End"),
             FtuiLine::raw("Search: /"),
             FtuiLine::raw("Select: Space/a/A/u/x"),
@@ -267,12 +268,27 @@ impl<'a> HelpOverlay<'a> {
 
     // ── ftui rendering ────────────────────────────────────────────────
 
+    /// Lines that fit `area`: the full sectioned help when every line fits
+    /// (plus borders and a one-row margin), otherwise the compact listing,
+    /// which still names every key. The old fixed 60%-height box cut the full
+    /// help off mid-section at 100x30 and 120x40, hiding most actions and Quit.
+    fn lines_for(&self, area: ftui::layout::Rect) -> Vec<FtuiLine> {
+        if matches!(self.breakpoint, Breakpoint::Minimal) {
+            return Self::build_compact_lines();
+        }
+        let full = Self::build_full_lines(self.theme);
+        let needed = full.len().saturating_add(2);
+        if needed <= usize::from(area.height.saturating_sub(2)) {
+            full
+        } else {
+            Self::build_compact_lines()
+        }
+    }
+
     /// Render the help overlay using ftui Modal + Paragraph.
     pub fn render_ftui(&self, area: ftui::layout::Rect, frame: &mut ftui::render::frame::Frame) {
-        let lines = match self.breakpoint {
-            Breakpoint::Minimal => Self::build_compact_lines(),
-            _ => Self::build_full_lines(self.theme),
-        };
+        let lines = self.lines_for(area);
+        let height = u16::try_from(lines.len().saturating_add(2)).unwrap_or(u16::MAX);
 
         let border_style = self
             .theme
@@ -294,17 +310,23 @@ impl<'a> HelpOverlay<'a> {
         let text: FtuiText = lines.into_iter().collect();
         let paragraph = FtuiParagraph::new(text).style(text_style).block(block);
 
-        // Size constraints: 50% width, 60% height (matching current app.rs usage)
+        // Half the width; tall enough for every chosen line, within the area.
         let size = ModalSizeConstraints::new()
             .min_width(30)
             .max_width((area.width as f32 * 0.5) as u16)
-            .min_height(10)
-            .max_height((area.height as f32 * 0.6) as u16);
+            .min_height(height.min(area.height))
+            .max_height(height.min(area.height));
 
         let modal = Modal::new(paragraph)
             .position(ModalPosition::Center)
             .size(size);
 
+        // The modal keeps the glyphs beneath it and the paragraph writes only
+        // where it has text, so the panes behind showed through to the right
+        // of every short help line. Blank the box first.
+        frame
+            .buffer
+            .fill(modal.content_rect(area), ftui::Cell::default());
         FtuiWidget::render(&modal, area, frame);
     }
 }

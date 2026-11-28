@@ -158,6 +158,60 @@ fn view_degrades_for_tiny_terminal() {
     );
 }
 
+/// The help row showing `item`, which must not show the panes behind the box:
+/// the process and detail pane borders meet as "││" inside it.
+fn assert_clean_help_row(text: &str, item: &str, size: &str) {
+    let row = text
+        .lines()
+        .find(|row| row.contains(item))
+        .unwrap_or_else(|| panic!("{item:?} missing at {size}:\n{text}"));
+    assert!(
+        !row.contains("││"),
+        "panes show through the help box at {size}: {row:?}"
+    );
+}
+
+/// Every binding must be visible when help is open, on a blank box. The old
+/// fixed 60%-height box cut the full help off after "Actions:" at 100x30 and
+/// before the General section (Toggle help, Quit) at 120x40, and the panes
+/// behind it showed through to the right of each line.
+#[test]
+fn help_overlay_shows_every_binding_at_common_sizes() {
+    let mut app = App::new();
+    app.process_table.set_rows(vec![sample_row()]);
+    <App as FtuiModel>::update(&mut app, Msg::ToggleHelp);
+    assert_eq!(app.state, AppState::Help);
+
+    let text = buffer_to_text(&render_app_view(&app, 120, 40));
+    for item in [
+        "Move down",
+        "Toggle selection",
+        "Undo recorded controls",
+        "Toggle detail pane",
+        "Pressure and workloads",
+        "Clear workload filter",
+        "Toggle help",
+        "q / Esc",
+    ] {
+        assert_clean_help_row(&text, item, "120x40");
+    }
+
+    // Too short for the sectioned help: the compact listing still names every key.
+    for (width, height) in [(100, 30), (80, 24)] {
+        let text = buffer_to_text(&render_app_view(&app, width, height));
+        for item in [
+            "Process Triage TUI Help",
+            "Navigation: j/k/Home/End",
+            "Execute: e  Undo controls: U",
+            "Pressure: P  Clear workload filter: c",
+            "Detail: Enter",
+            "Help: ?  Quit: q",
+        ] {
+            assert_clean_help_row(&text, item, &format!("{width}x{height}"));
+        }
+    }
+}
+
 #[test]
 fn view_shows_help_overlay_via_model() {
     let mut app = App::new();
