@@ -53175,8 +53175,8 @@ fn prepare_report_from_session(
                 "source": source,
                 "candidates": candidates,
             });
-            if let Some(state) = read_session_system_state(handle)
-                .map_err(pt_report::ReportError::MissingData)?
+            if let Some(state) =
+                read_session_system_state(handle).map_err(pt_report::ReportError::MissingData)?
             {
                 snapshot["system_state"] = state;
             }
