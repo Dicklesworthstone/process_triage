@@ -4395,13 +4395,38 @@ fn quick_scan_with_deadline(
     quick_scan(&options)
 }
 
+/// Why live policy evidence could not admit an action. A replaced target is
+/// an identity outcome, not a protection refusal: outcome journals, verify
+/// and undo classify it by that status.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug)]
+enum ExecutionPolicyError {
+    /// The process now at the target PID is not the planned target.
+    IdentityMismatch,
+    /// Current evidence could not be collected or evaluated.
+    Unavailable(String),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl std::fmt::Display for ExecutionPolicyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::IdentityMismatch => {
+                f.write_str("current policy evidence belongs to a different process identity")
+            }
+            Self::Unavailable(reason) => f.write_str(reason),
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_execution_policy(
     enforcer: &pt_core::decision::PolicyEnforcer,
     action: &pt_core::plan::PlanAction,
     robot: bool,
     deadline: Option<std::time::Instant>,
-) -> Result<(pt_core::decision::PolicyCheckResult, ProcessRecord), String> {
+) -> Result<(pt_core::decision::PolicyCheckResult, ProcessRecord), ExecutionPolicyError> {
+    let unavailable = ExecutionPolicyError::Unavailable;
     let scan = quick_scan_with_deadline(
         &QuickScanOptions {
             pids: vec![action.target.pid.0],
@@ -4411,16 +4436,17 @@ fn check_execution_policy(
         },
         deadline,
     )
-    .map_err(|error| format!("cannot collect current policy evidence: {error}"))?;
+    .map_err(|error| unavailable(format!("cannot collect current policy evidence: {error}")))?;
     let proc = scan
         .processes
         .iter()
         .find(|proc| proc.pid == action.target.pid)
-        .ok_or("target is absent from current policy evidence")?;
+        .ok_or_else(|| unavailable("target is absent from current policy evidence".to_string()))?;
     if !proc.matches_saved_identity(&action.target) {
-        return Err("current policy evidence belongs to a different process identity".to_string());
+        return Err(ExecutionPolicyError::IdentityMismatch);
     }
-    let mut candidate = process_policy_candidate(enforcer, proc, action.action)?;
+    let mut candidate =
+        process_policy_candidate(enforcer, proc, action.action).map_err(unavailable)?;
     candidate.category = action.rationale.category.clone();
     candidate.posterior =
         action.rationale.posterior.as_ref().map(|scores| {
@@ -7074,12 +7100,20 @@ fn execute_plan_actions(
                     Ok(check) => check,
                     Err(error) => {
                         finish_pending!(usize::MAX);
+                        let status = match error {
+                            ExecutionPolicyError::IdentityMismatch => {
+                                pt_core::action::ActionStatus::IdentityMismatch
+                            }
+                            ExecutionPolicyError::Unavailable(reason) => {
+                                pt_core::action::ActionStatus::PreCheckBlocked {
+                                    check: pt_core::plan::PreCheck::CheckNotProtected,
+                                    reason,
+                                }
+                            }
+                        };
                         outcomes.push(pt_core::action::ActionResult {
                             action_id: action.action_id.clone(),
-                            status: pt_core::action::ActionStatus::PreCheckBlocked {
-                                check: pt_core::plan::PreCheck::CheckNotProtected,
-                                reason: error,
-                            },
+                            status,
                             time_ms: 0,
                             details: None,
                         });
@@ -43787,35 +43821,30 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                     Ok(check) => check,
                     Err(error) => {
                         blocked_by_prechecks += 1;
-                        checkpoint_outcome!(serde_json::json!({
-                            "action_id": action.action_id,
-                            "pid": action.target.pid.0,
-                            "status": "blocked_by_policy",
-                            "reason": "policy_evidence_unavailable",
-                            "error": error,
-                        }));
+                        checkpoint_outcome!(match error {
+                            // Ok already guarantees the scanned process is the target.
+                            ExecutionPolicyError::IdentityMismatch => serde_json::json!({
+                                "action_id": action.action_id,
+                                "pid": action.target.pid.0,
+                                "status": "precheck_blocked",
+                                "check": "revalidate_identity",
+                                "reason": "identity_mismatch",
+                                "error": "target identity changed while collecting policy evidence",
+                            }),
+                            ExecutionPolicyError::Unavailable(error) => serde_json::json!({
+                                "action_id": action.action_id,
+                                "pid": action.target.pid.0,
+                                "status": "blocked_by_policy",
+                                "reason": "policy_evidence_unavailable",
+                                "error": error,
+                            }),
+                        });
                         if args.abort_on_unknown {
                             break;
                         }
                         continue;
                     }
                 };
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if !current_process.matches_saved_identity(&action.target) {
-                blocked_by_prechecks += 1;
-                checkpoint_outcome!(serde_json::json!({
-                    "action_id": action.action_id,
-                    "pid": action.target.pid.0,
-                    "status": "precheck_blocked",
-                    "check": "revalidate_identity",
-                    "reason": "identity_mismatch",
-                    "error": "target identity changed while collecting policy evidence",
-                }));
-                if args.abort_on_unknown {
-                    break;
-                }
-                continue;
-            }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let current_rss_bytes = Some(current_process.rss_bytes);
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -44546,24 +44575,39 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                     }
                     continue;
                 }
-                let (policy_check, current_process) =
-                    match check_execution_policy(&enforcer, action, true, apply_deadline) {
-                        Ok(check) => check,
-                        Err(error) => {
-                            blocked_by_prechecks += 1;
-                            checkpoint_outcome!(serde_json::json!({
+                let (policy_check, current_process) = match check_execution_policy(
+                    &enforcer,
+                    action,
+                    true,
+                    apply_deadline,
+                ) {
+                    Ok(check) => check,
+                    Err(error) => {
+                        blocked_by_prechecks += 1;
+                        checkpoint_outcome!(match error {
+                            // Identity was revalidated just above; it changed since.
+                            ExecutionPolicyError::IdentityMismatch => serde_json::json!({
+                                "action_id": action.action_id,
+                                "pid": action.target.pid.0,
+                                "status": "precheck_blocked",
+                                "check": "revalidate_identity",
+                                "reason": "identity_mismatch",
+                                "error": "target identity changed while collecting policy evidence",
+                            }),
+                            ExecutionPolicyError::Unavailable(error) => serde_json::json!({
                                 "action_id": action.action_id,
                                 "pid": action.target.pid.0,
                                 "status": "blocked_by_policy",
                                 "reason": "policy_evidence_unavailable",
                                 "error": error,
-                            }));
-                            if args.abort_on_unknown {
-                                break;
-                            }
-                            continue;
+                            }),
+                        });
+                        if args.abort_on_unknown {
+                            break;
                         }
-                    };
+                        continue;
+                    }
+                };
                 if !policy_check.allowed {
                     blocked_by_prechecks += 1;
                     let rate_limit = policy_check.violation.as_ref().is_some_and(|violation| {
