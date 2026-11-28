@@ -54079,20 +54079,32 @@ mod report_generation_tests {
         assert!(html.contains("linux"));
         assert!(html.contains("x86_64"));
 
-        // Change only the real saved context. The unchanged plan sentinel must
-        // now differ from the overview, ruling out an overview copied from the
-        // plan or a fabricated constant while retaining Safe host redaction.
+        // Change only the real saved context. A plan recorded for another host
+        // is refused rather than rendered under this context (2996219).
         let mut context = handle.read_context().unwrap();
         context.host_id = "different-context-host".to_string();
         handle.write_context(&context).unwrap();
+        assert!(matches!(
+            prepare_report_from_session(&generator, &handle),
+            Err(pt_report::ReportError::MissingData(message))
+                if message.contains("inconsistent host_id")
+        ));
+        // A plan with no host identity leaves the context as the only source:
+        // the overview host must come from it (never copied from the plan or a
+        // fabricated constant), still under Safe host redaction.
+        fs::write(
+            handle.dir.join("decision/plan.json"),
+            r#"{"candidates":[]}"#,
+        )
+        .unwrap();
         let changed_html = prepare_report_from_session(&generator, &handle)
             .unwrap()
             .render_html()
             .unwrap();
         let changed = recorded_data(&changed_html);
         let changed_overview_host = changed["overview"]["host_id"].as_str().unwrap();
-        let unchanged_plan_host = changed["plan"]["host_id"].as_str().unwrap();
-        assert_ne!(changed_overview_host, unchanged_plan_host);
+        assert_ne!(changed_overview_host, "unknown");
+        assert!(changed["plan"].get("host_id").is_none());
         let changed_host_row = format!(
             "Host ID</dt>\n                <dd class=\"font-mono\">{}</dd>",
             changed_overview_host,
