@@ -3129,6 +3129,8 @@ finally:
                     parent_identity.pid.0
                 );
                 assert_eq!(candidate["zombie_routing"]["refusal"], refusal);
+                assert_eq!(candidate["zombie_routing"]["steps"], serde_json::json!([]));
+                assert!(candidate["zombie_routing"]["action_id"].is_null());
                 assert_eq!(candidate["execution_plan"]["reason"], refusal);
             } else {
                 assert_eq!(candidate["policy_blocked"], false);
@@ -3146,6 +3148,11 @@ finally:
                 assert_eq!(
                     candidate["plan_action_ids"],
                     serde_json::json!([action.action_id])
+                );
+                assert_eq!(candidate["zombie_routing"]["action_id"], action.action_id);
+                assert_eq!(
+                    candidate["zombie_routing"]["target"],
+                    candidate["action_target"]
                 );
             }
             assert_eq!(state_of(identity.pid.0), Some('Z'));
