@@ -24436,6 +24436,45 @@ mod daemon_pressure_tests {
         }
     }
 
+    /// No daemon code performs automatic mitigation, so asking for it is a
+    /// load error in both schemas rather than an accepted, ignored setting.
+    #[test]
+    fn daemon_config_refuses_unimplemented_auto_mitigation() {
+        let directory = tempfile::tempdir().unwrap().keep();
+        let config_path = directory.join("daemon.json");
+        let cli = Cli::try_parse_from([
+            "pt-core",
+            "--config",
+            directory.to_str().unwrap(),
+            "daemon",
+            "start",
+            "--foreground",
+        ])
+        .unwrap();
+        let mut native = DaemonConfig::default();
+        native.escalation.allow_auto_mitigation = true;
+        for content in [
+            serde_json::to_string(&native).unwrap(),
+            r#"{"auto_mitigate":{"enabled":true}}"#.to_string(),
+        ] {
+            std::fs::write(&config_path, &content).unwrap();
+            match load_daemon_config(&cli.global) {
+                Err(ConfigError::SchemaError { message, .. }) => {
+                    assert!(message.contains("not implemented"), "{message}");
+                }
+                other => panic!("{content}: {other:?}"),
+            }
+        }
+        // The documented default stays valid.
+        std::fs::write(
+            &config_path,
+            r#"{"auto_mitigate":{"enabled":false,"allowed_actions":[]}}"#,
+        )
+        .unwrap();
+        let (config, _) = load_daemon_config(&cli.global).unwrap().unwrap();
+        assert!(!config.escalation.allow_auto_mitigation);
+    }
+
     #[test]
     fn daemon_config_honors_disable_and_preserves_documented_legacy_fields() {
         let directory = tempfile::tempdir().unwrap().keep();
@@ -26223,13 +26262,13 @@ fn load_daemon_config(
     if native {
         let mut config: pt_core::daemon::DaemonConfig =
             serde_json::from_str(&content).map_err(|error| ConfigError::SchemaError {
-                path,
+                path: path.clone(),
                 message: error.to_string(),
             })?;
         if global.dry_run {
             config.escalation.allow_auto_mitigation = false;
         }
-        return Ok(Some((config, enabled)));
+        return refuse_unimplemented_auto_mitigation(path, config, enabled);
     }
 
     #[derive(Deserialize)]
@@ -26287,7 +26326,7 @@ fn load_daemon_config(
 
     let file_cfg: DaemonFileConfig =
         serde_json::from_str(&content).map_err(|error| ConfigError::SchemaError {
-            path,
+            path: path.clone(),
             message: error.to_string(),
         })?;
     let mut config = pt_core::daemon::DaemonConfig::default();
@@ -26353,6 +26392,27 @@ fn load_daemon_config(
 
     if global.dry_run {
         config.escalation.allow_auto_mitigation = false;
+    }
+    refuse_unimplemented_auto_mitigation(path, config, enabled)
+}
+
+/// No daemon code acts on processes: escalation only alerts and records a plan
+/// for a human or agent to apply. A configuration that still asks for automatic
+/// mitigation is refused, so the operator learns it is unavailable instead of
+/// believing it is armed. `--dry-run` has already cleared the request.
+fn refuse_unimplemented_auto_mitigation(
+    path: PathBuf,
+    config: pt_core::daemon::DaemonConfig,
+    enabled: bool,
+) -> Result<Option<(pt_core::daemon::DaemonConfig, bool)>, ConfigError> {
+    if config.escalation.allow_auto_mitigation {
+        return Err(ConfigError::SchemaError {
+            path,
+            message: "automatic mitigation is not implemented: the daemon only alerts and \
+                      records escalation plans; set auto_mitigate.enabled (legacy) or \
+                      escalation.allow_auto_mitigation (native) to false"
+                .to_string(),
+        });
     }
     Ok(Some((config, enabled)))
 }

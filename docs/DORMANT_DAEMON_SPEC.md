@@ -449,6 +449,12 @@ The daemon MAY (if explicitly configured):
 }
 ```
 
+**Status: not implemented.** The shipped daemon never acts on processes. A
+`daemon.json` that sets `auto_mitigate.enabled` (or native
+`escalation.allow_auto_mitigation`) to `true` is refused at load with
+"automatic mitigation is not implemented", so it cannot look armed while doing
+nothing; `false` remains valid.
+
 ### Watchdog and Self-Termination
 
 ```rust
