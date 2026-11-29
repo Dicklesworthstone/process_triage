@@ -29409,19 +29409,41 @@ mod process_tree_safety_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn supervision_subject_is_bound_to_the_observed_birth_and_owner() {
-        let pid = std::process::id();
+        use std::process::{Command, Stdio};
+
+        /// A quiet process owned by this test, killed and reaped on drop. The
+        /// test binary itself is a poor subject: harness threads start and exit
+        /// throughout the run and the IPC detector rightly refuses a task census
+        /// that changes while it reads, so supervision reads "unknown".
+        struct OwnedSleep(std::process::Child);
+        impl Drop for OwnedSleep {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let child = OwnedSleep(
+            Command::new("sleep")
+                .arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn an owned subject"),
+        );
+        let pid = child.0.id();
         let scan = super::quick_scan(&super::QuickScanOptions {
             pids: vec![pid],
             include_kernel_threads: false,
             timeout: Some(std::time::Duration::from_secs(5)),
             progress: None,
         })
-        .expect("observe this test process without signalling it");
+        .expect("observe the owned subject without signalling it");
         let process = scan
             .processes
             .iter()
             .find(|process| process.pid.0 == pid)
-            .expect("current process remains observable");
+            .expect("owned subject remains observable");
         let identity = process_identity_from_record(process);
         let mut supervision = pt_core::supervision::SupervisionDetector::new();
         let observed = super::supervisor_info_for_plan_identity(&identity, &mut supervision);
