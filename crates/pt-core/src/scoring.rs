@@ -6589,6 +6589,55 @@ int main(int argc, char **argv) {
         assert!(after.posterior.posterior.abandoned < abandoned_before);
     }
 
+    #[test]
+    fn learned_standard_fallback_does_not_bias_a_new_job_without_consensus() {
+        let unseen = record(5301, "cargo", "cargo test -p active_job", FOUR_DAYS);
+        let mut scorer = scorer(SignatureDatabase::with_defaults());
+        let before = scorer
+            .score_with_desktop(&unseen, Evidence::from_snapshot(&unseen), None)
+            .expect("baseline score");
+        let baseline = before.posterior.posterior;
+        let baseline_source = before.prior_source.clone();
+        drop(before);
+
+        for _ in 0..8 {
+            scorer
+                .decisions
+                .record("cargo", "cargo test -p old_job", Verdict::Kill);
+        }
+        let after_one_job = scorer
+            .score_with_desktop(&unseen, Evidence::from_snapshot(&unseen), None)
+            .expect("score after unrelated verdicts");
+        assert!(after_one_job.learned_prior.is_none());
+        assert_eq!(after_one_job.prior_source, baseline_source);
+        assert_eq!(after_one_job.posterior.posterior, baseline);
+        drop(after_one_job);
+
+        scorer
+            .decisions
+            .record("cargo", "cargo test -p other_job", Verdict::Kill);
+        let generalized = scorer
+            .score_with_desktop(&unseen, Evidence::from_snapshot(&unseen), None)
+            .expect("score after independent agreement");
+        assert_eq!(generalized.prior_source, "user");
+        assert_eq!(
+            generalized.learned_prior.as_ref().unwrap().specificity,
+            "standard"
+        );
+        assert!(generalized.posterior.posterior.abandoned > baseline.abandoned);
+        drop(generalized);
+
+        scorer
+            .decisions
+            .record(&unseen.comm, &unseen.cmd, Verdict::Spare);
+        let explicit = scorer
+            .score_with_desktop(&unseen, Evidence::from_snapshot(&unseen), None)
+            .expect("score after an explicit spare");
+        let learned = explicit.learned_prior.as_ref().unwrap();
+        assert_eq!(learned.specificity, "exact");
+        assert_eq!((learned.kill, learned.spare), (0, 1));
+    }
+
     /// The Electron `.webpack` directory no longer drags in webpack's "likely
     /// abandoned" priors (GH #15).
     #[test]

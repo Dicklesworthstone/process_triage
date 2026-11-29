@@ -261,6 +261,58 @@ fn command_labels_require_agreement_before_generalizing_to_an_unseen_script() {
 }
 
 #[test]
+fn command_labels_require_agreement_before_standard_transfer_reaches_live_explain() {
+    let config = TempDir::new().expect("config directory");
+    let data = TempDir::new().expect("data directory");
+    let mut live = ChildGuard(
+        ProcessCommand::new("sleep")
+            .arg("847")
+            .spawn()
+            .expect("spawn an unlabeled sleep invocation"),
+    );
+    let label = |command: &str, verdict: &str| {
+        pt_core(config.path(), data.path())
+            .args(["agent", "label", "--cmd", command, verdict])
+            .assert()
+            .success();
+    };
+    // A native command's standard key omits these operands. Repeating one
+    // verdict does not establish that a different invocation should inherit it.
+    for _ in 0..3 {
+        label("sleep 843", "--kill");
+    }
+    let unrelated = explain(config.path(), data.path(), live.0.id());
+    assert!(unrelated["posterior"].is_object(), "{unrelated}");
+    assert!(unrelated["learned_prior"].is_null(), "{unrelated}");
+
+    label("sleep 845", "--spare");
+    let conflicting = explain(config.path(), data.path(), live.0.id());
+    assert!(conflicting["learned_prior"].is_null(), "{conflicting}");
+
+    label("sleep 845", "--kill");
+    label("sleep 845", "--kill");
+    let generalized = explain(config.path(), data.path(), live.0.id());
+    assert_eq!(
+        generalized["learned_prior"]["specificity"], "standard",
+        "{generalized}"
+    );
+    assert_eq!(generalized["learned_prior"]["kill"], 5);
+    assert_eq!(generalized["learned_prior"]["spare"], 1);
+
+    pt_core(config.path(), data.path())
+        .args(["agent", "label", "--pid"])
+        .arg(live.0.id().to_string())
+        .arg("--spare")
+        .assert()
+        .success();
+    let explicit = explain(config.path(), data.path(), live.0.id());
+    assert_eq!(explicit["learned_prior"]["specificity"], "exact");
+    assert_eq!(explicit["learned_prior"]["kill"], 0);
+    assert_eq!(explicit["learned_prior"]["spare"], 1);
+    assert!(live.0.try_wait().unwrap().is_none(), "labels never act");
+}
+
+#[test]
 fn explicit_live_labels_calibrate_prior_shadow_predictions_once() {
     let config_dir = TempDir::new().expect("config dir");
     let data_dir = TempDir::new().expect("data dir");

@@ -620,10 +620,11 @@ pub const LEARNED_PRIOR_MAX: f64 = 0.95;
 /// habits that changed long ago fade back toward the global prior.
 pub const DECAY_HALF_LIFE_DAYS: f64 = 180.0;
 
-/// A broad pattern (the program name plus a few primary flags, so it also covers
-/// unrelated runs of the same interpreter) only sets the prior once at least this
-/// many distinct specific patterns support the same verdict direction. A kill of
-/// `node x.js` and a spare of `node y.js` do not establish an interpreter-wide habit.
+/// A generalized pattern only sets the prior once at least this many distinct
+/// specific patterns support the same verdict direction. Standard keys can drop
+/// option operands or normalize paths, just as broad keys can cover unrelated
+/// interpreter jobs. One `cargo test -p old_job` verdict must not teach the prior
+/// for `cargo test -p active_job`; conflicting jobs do not establish a habit.
 pub const MIN_SOURCES_FOR_GENERALIZATION: usize = 2;
 
 /// A source needs at least half an effective verdict of net support. A lone fresh
@@ -1186,9 +1187,12 @@ impl DecisionStore {
 
     /// Learned prior for a process: decayed counts of the most specific pattern with
     /// decisions that may speak for it, combined with the global prior (Beta-Binomial
-    /// posterior mean). Exact and standard patterns always may; a broad one needs
-    /// material, concordant evidence from `MIN_SOURCES_FOR_GENERALIZATION` distinct
-    /// specific patterns, agreeing with the aggregate prior's direction.
+    /// posterior mean). The most specific key applies immediately. Any fallback
+    /// to a standard or broad key needs material, concordant evidence from
+    /// `MIN_SOURCES_FOR_GENERALIZATION` distinct specific patterns, agreeing with
+    /// the aggregate prior's direction. Standard normalization can discard the
+    /// operand that distinguishes two unrelated jobs, so its name alone does not
+    /// make that transfer safe.
     pub fn learned_prior(
         &self,
         comm: &str,
@@ -1209,12 +1213,14 @@ impl DecisionStore {
         let global_ab = (g.abandoned.prior_prob + g.zombie.prior_prob).clamp(1e-6, 1.0 - 1e-6);
         Self::pattern_keys(comm, cmdline)
             .into_iter()
-            .find_map(|key| {
+            .enumerate()
+            .find_map(|(index, key)| {
                 self.entries
                     .get(&key)
                     .filter(|c| c.total() > 0)
                     .filter(|c| {
-                        !key.starts_with("broad|") || c.supports_generalization(now, global_ab)
+                        (index == 0 && !key.starts_with("broad|"))
+                            || c.supports_generalization(now, global_ab)
                     })
                     .map(|c| (key, c))
             })
@@ -2190,6 +2196,145 @@ mod tests {
     }
 
     #[test]
+    fn learned_standard_fallback_requires_independent_agreeing_jobs() {
+        for (comm, first, second, unseen) in [
+            (
+                "cargo",
+                "cargo test -p old_job",
+                "cargo test -p other_job",
+                "cargo test -p active_job",
+            ),
+            ("sleep", "sleep 300", "sleep 600", "sleep 900"),
+            (
+                "node",
+                "node worker.js --port 3000",
+                "node worker.js --port 4000",
+                "node worker.js --port 5000",
+            ),
+            (
+                "python3",
+                "python3 -m http.server 3000",
+                "python3 -m http.server 4000",
+                "python3 -m http.server 5000",
+            ),
+        ] {
+            for verdict in [Verdict::Kill, Verdict::Spare] {
+                let directory = tempfile::tempdir().unwrap();
+                let mut store = DecisionStore::load(directory.path()).unwrap();
+                for _ in 0..8 {
+                    store.record_at(comm, first, verdict, test_time());
+                }
+                let exact = store
+                    .learned_prior_at(comm, first, &global(), test_time())
+                    .expect("the explicitly labeled invocation learns immediately");
+                assert_eq!(exact.specificity, "exact");
+                assert_eq!(
+                    (exact.kill, exact.spare),
+                    match verdict {
+                        Verdict::Kill => (8, 0),
+                        Verdict::Spare => (0, 8),
+                    }
+                );
+                assert!(
+                    store
+                        .learned_prior_at(comm, unseen, &global(), test_time())
+                        .is_none(),
+                    "repeated {verdict:?} labels for {first} must not label {unseen}"
+                );
+
+                store.record_at(comm, second, verdict, test_time());
+                store.save().unwrap();
+                let loaded = DecisionStore::load(directory.path()).unwrap();
+                let transferred = loaded
+                    .learned_prior_at(comm, unseen, &global(), test_time())
+                    .expect("two independent, agreeing jobs establish a standard habit");
+                assert_eq!(transferred.specificity, "standard", "{comm}");
+                assert_eq!(transferred.effective_sample_count, 9.0);
+                assert_eq!(
+                    (transferred.kill, transferred.spare),
+                    match verdict {
+                        Verdict::Kill => (9, 0),
+                        Verdict::Spare => (0, 9),
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn learned_standard_fallback_does_not_hide_conflicting_or_decayed_sources() {
+        let first = "cargo test -p old_job";
+        let second = "cargo test -p active_job";
+        let unseen = "cargo test -p unseen_job";
+        let mut store = DecisionStore::default();
+        for _ in 0..50 {
+            store.record_at("cargo", first, Verdict::Kill, test_time());
+        }
+        store.record_at("cargo", second, Verdict::Spare, test_time());
+        assert!(store
+            .learned_prior_at("cargo", unseen, &global(), test_time())
+            .is_none());
+        let explicit_spare = store
+            .learned_prior_at("cargo", second, &global(), test_time())
+            .unwrap();
+        assert_eq!((explicit_spare.kill, explicit_spare.spare), (0, 1));
+        assert_eq!(explicit_spare.specificity, "exact");
+
+        // The second source has to acquire material net support; one revised
+        // verdict only ties it and cannot be mistaken for an agreeing source.
+        store.record_at("cargo", second, Verdict::Kill, test_time());
+        assert!(store
+            .learned_prior_at("cargo", unseen, &global(), test_time())
+            .is_none());
+        store.record_at("cargo", second, Verdict::Kill, test_time());
+        assert_eq!(
+            store
+                .learned_prior_at("cargo", unseen, &global(), test_time())
+                .unwrap()
+                .specificity,
+            "standard"
+        );
+
+        let old = test_time() - chrono::Duration::days(360);
+        let mut stale = DecisionStore::default();
+        stale.record_at("cargo", first, Verdict::Kill, old);
+        stale.record_at("cargo", second, Verdict::Kill, old);
+        stale.record_at("cargo", first, Verdict::Kill, test_time());
+        assert!(
+            stale
+                .learned_prior_at("cargo", unseen, &global(), test_time())
+                .is_none(),
+            "touching one source cannot revive a decayed consensus"
+        );
+        stale.record_at("cargo", second, Verdict::Kill, test_time());
+        assert_eq!(
+            stale
+                .learned_prior_at("cargo", unseen, &global(), test_time())
+                .unwrap()
+                .specificity,
+            "standard"
+        );
+    }
+
+    #[test]
+    fn most_specific_standard_key_still_learns_without_generalization() {
+        let mut store = DecisionStore::default();
+        assert_eq!(
+            DecisionStore::pattern_keys("cat", "cat")[0],
+            "standard|cat|"
+        );
+        store.record_at("cat", "cat", Verdict::Spare, test_time());
+        let prior = store
+            .learned_prior_at("cat", "cat", &global(), test_time())
+            .unwrap();
+        assert_eq!(prior.specificity, "standard");
+        assert_eq!((prior.kill, prior.spare), (0, 1));
+        assert!(store
+            .learned_prior_at("cat", "cat input.txt", &global(), test_time())
+            .is_none());
+    }
+
+    #[test]
     fn one_extensionless_or_option_bound_job_cannot_label_another() {
         for (comm, first, second) in [
             ("bash", "bash /srv/backup", "bash /srv/build"),
@@ -2327,7 +2472,7 @@ mod tests {
     }
 
     #[test]
-    fn existing_script_and_module_spares_remain_effective() {
+    fn legacy_standard_counts_cannot_prove_a_more_specific_jobs_identity() {
         for (comm, command, legacy_key) in [
             ("node", "node /srv/worker.js", "standard|node|.*worker.js"),
             (
@@ -2350,14 +2495,22 @@ mod tests {
                     ..Default::default()
                 },
             );
-            let learned = store
+            // A historical standard-only count has no source identity. It
+            // cannot establish that this exact script/module invocation was
+            // labeled rather than one of its normalized neighbors.
+            assert!(store
                 .learned_prior_at(comm, command, &global(), test_time())
-                .unwrap();
-            assert_eq!(learned.pattern_key, legacy_key);
-            assert_eq!((learned.kill, learned.spare), (0, 1));
+                .is_none());
             assert!(!DecisionStore::pattern_keys(comm, command)
                 .iter()
                 .any(|key| key.contains("program-v2:")));
+
+            store.record_at(comm, command, Verdict::Spare, test_time());
+            let learned = store
+                .learned_prior_at(comm, command, &global(), test_time())
+                .expect("a direct verdict remains authoritative");
+            assert_eq!(learned.specificity, "exact");
+            assert_eq!((learned.kill, learned.spare), (0, 1));
         }
     }
 
