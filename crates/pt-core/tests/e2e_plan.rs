@@ -342,6 +342,227 @@ mod plan_differential {
         assert!(clean.get("artifact_errors").is_none(), "{clean}");
     }
 
+    /// bd-37xh.11: a plan applied at once meets no refusal its planner could
+    /// have predicted. Disposable orphans in several states (a plain session
+    /// member, a session leader, an inherited agent environment, a writable
+    /// file holder) go through the real planner; a preview apply then evaluates
+    /// every live precheck, and no refusal may report `evidence_changed` (a
+    /// check the planner evaluated and cleared, refusing an unchanged process).
+    #[test]
+    fn immediate_apply_meets_no_refusal_the_plan_did_not_predict() {
+        use pt_core::supervision::signature::{
+            BetaParams, SignaturePriors, SignatureSchema, SupervisorSignature,
+        };
+        use pt_core::supervision::SupervisorCategory;
+        use std::collections::HashMap;
+
+        /// Orphans have no parent here to reap them; init does after the kill.
+        struct Orphans(Vec<u32>);
+        impl Drop for Orphans {
+            fn drop(&mut self) {
+                for pid in &self.0 {
+                    // SAFETY: kill(2) only signals; each PID is an orphan this test started.
+                    unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
+                }
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("pt-zero-surprise-{}", uuid::Uuid::new_v4()));
+        let config = root.join("config");
+        let data = root.join("data");
+        std::fs::create_dir_all(&config).unwrap();
+        eprintln!("retained zero-surprise evidence: {}", root.display());
+        let token = (700_000 + std::process::id() % 100_000).to_string();
+        let writable = root.join("held-for-writing.log");
+
+        // `setsid sh -c '... & echo $!'` prints the sleep's PID and exits, so
+        // each target is reparented away from this test, in another session.
+        let spawn = |script: String| -> u32 {
+            let output = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{script}: {output:?}");
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap_or_else(|error| panic!("{script}: {error}"))
+        };
+        let quiet = "</dev/null >/dev/null 2>&1";
+        let mut orphans = Orphans(Vec::new());
+        let member = spawn(format!("setsid sh -c 'sleep {token} {quiet} & echo $!'"));
+        orphans.0.push(member);
+        let leader = spawn(format!("setsid sleep {token} {quiet} & echo $!"));
+        orphans.0.push(leader);
+        let agent_env = spawn(format!(
+            "setsid sh -c 'CLAUDECODE=1 CLAUDE_CODE_SESSION_ID=zero-surprise \
+             sleep {token} {quiet} & echo $!'"
+        ));
+        orphans.0.push(agent_env);
+        let writer = spawn(format!(
+            "setsid sh -c 'sleep {token} {quiet} 3>>{} & echo $!'",
+            writable.display()
+        ));
+        orphans.0.push(writer);
+
+        // A strong typed prior for exactly these sleeps: input to the real
+        // Bayesian path so the planner offers actions, not a calibration claim.
+        let argument_pattern = format!(r"(^|\s){token}$");
+        let mut signatures = SignatureSchema::new();
+        signatures.add(
+            SupervisorSignature::new("zero-surprise-sleep", SupervisorCategory::Other)
+                .with_process_patterns(vec!["^sleep$"])
+                .with_arg_patterns(vec![argument_pattern.as_str()])
+                .with_priors(SignaturePriors {
+                    useful: Some(BetaParams::new(1.0, 999.0)),
+                    useful_bad: Some(BetaParams::new(1.0, 999.0)),
+                    abandoned: Some(BetaParams::new(999.0, 1.0)),
+                    zombie: Some(BetaParams::new(1.0, 999.0)),
+                }),
+        );
+        signatures.validate_for_activation().unwrap();
+        std::fs::write(
+            config.join("signatures.json"),
+            signatures.to_json().unwrap(),
+        )
+        .unwrap();
+        // Every protection, session, supervision and data-loss check stays on.
+        let mut policy = pt_core::config::Policy::default();
+        policy.robot_mode.enabled = true;
+        policy.robot_mode.min_posterior = 0.0;
+        policy.guardrails.min_process_age_seconds = 0;
+        policy.guardrails.protected_users.clear();
+        policy.load_aware.enabled = false;
+        policy.data_loss_gates.block_if_recent_io_seconds = Some(1);
+        std::fs::write(
+            config.join("policy.json"),
+            serde_json::to_vec_pretty(&policy).unwrap(),
+        )
+        .unwrap();
+
+        let run = |label: &str, args: &[&str]| {
+            let output = pt_core()
+                .timeout(Duration::from_secs(240))
+                .env_remove("PT_SKIP_GLOBAL_LOCK")
+                .env_remove("PT_CONFIG_DIR")
+                .env("PROCESS_TRIAGE_CONFIG", &config)
+                .env("PROCESS_TRIAGE_DATA", &data)
+                .env("PROCESS_TRIAGE_RETENTION", "off")
+                .arg("--config")
+                .arg(&config)
+                .args(args)
+                .output()
+                .unwrap();
+            std::fs::write(root.join(format!("{label}.stdout.json")), &output.stdout).unwrap();
+            std::fs::write(root.join(format!("{label}.stderr.log")), &output.stderr).unwrap();
+            output
+        };
+
+        let pids = [member, leader, agent_env, writer].map(|pid| pid.to_string());
+        let planned = run(
+            "plan",
+            &[
+                "--format",
+                "json",
+                "agent",
+                "plan",
+                "--min-age",
+                "0",
+                "--min-posterior",
+                "0",
+                "--max-candidates",
+                "20",
+                "--window-ms",
+                "0",
+                "--pids",
+                &pids.join(","),
+            ],
+        );
+        assert_eq!(
+            planned.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&planned.stderr)
+        );
+        let plan: Value = serde_json::from_slice(&planned.stdout).unwrap();
+        let predicted: HashMap<u64, Value> = plan["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .inspect(|candidate| {
+                eprintln!(
+                    "planned pid {} -> {} predicted {}",
+                    candidate["pid"],
+                    candidate["recommended_action"],
+                    candidate["predicted_refusal"]
+                )
+            })
+            .filter(|candidate| candidate["predicted_refusal"].is_object())
+            .map(|candidate| {
+                let refusal = &candidate["predicted_refusal"];
+                (refusal["target_pid"].as_u64().unwrap(), refusal.clone())
+            })
+            .collect();
+        // Not vacuous: one state is refused at plan time, one is executable.
+        assert_eq!(
+            predicted[&u64::from(leader)]["check"],
+            "check_session_safety",
+            "{plan}"
+        );
+        let executable: Vec<u64> = plan["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|action| action["blocked"] != true)
+            .map(|action| action["target"]["pid"].as_u64().unwrap())
+            .collect();
+        assert!(!executable.is_empty(), "no executable action: {plan}");
+        for pid in &executable {
+            assert!(!predicted.contains_key(pid), "{pid} is executable: {plan}");
+        }
+
+        let session = plan["session_id"].as_str().unwrap();
+        let applied = run(
+            "apply",
+            &[
+                "--format",
+                "json",
+                "--dry-run",
+                "agent",
+                "apply",
+                "--session",
+                session,
+                "--recommended",
+                "--yes",
+            ],
+        );
+        let response: Value = serde_json::from_slice(&applied.stdout).unwrap_or_else(|error| {
+            panic!(
+                "apply JSON {error}: {}",
+                String::from_utf8_lossy(&applied.stderr)
+            )
+        });
+        let outcomes = response["outcomes"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no outcomes: {response}"));
+        assert_eq!(outcomes.len(), executable.len(), "{response}");
+        for outcome in outcomes {
+            eprintln!("apply outcome {outcome}");
+        }
+        let surprises: Vec<&Value> = outcomes
+            .iter()
+            .filter(|outcome| outcome["evidence_changed"] == true)
+            .collect();
+        assert!(
+            surprises.is_empty(),
+            "apply refused for checks the plan evaluated and cleared: {surprises:?}"
+        );
+    }
+
     #[test]
     fn predictions_load_recorded_observations_from_previous_real_plans() {
         let fixture = Fixture::new();

@@ -28436,6 +28436,70 @@ mod process_tree_safety_tests {
     }
 
     #[test]
+    fn apply_refusals_state_what_the_plan_predicted_for_their_target() {
+        let plan = serde_json::json!({"candidates": [
+            {"pid": 10, "predicted_refusal": {
+                "check": "check_session_safety",
+                "reason": "process is session leader",
+                "target_pid": 10,
+            }},
+            // A routed parent: the prediction names the target, not the row.
+            {"pid": 21, "predicted_refusal": {
+                "check": "check_agent_supervision",
+                "reason": "independent human supervision evidence requires human confirmation",
+                "target_pid": 20,
+            }},
+            {"pid": 30, "predicted_refusal": null},
+        ]});
+        let refused = |pid: u32, check: &str| {
+            let mut outcome = serde_json::json!({
+                "action_id": "a1",
+                "pid": pid,
+                "status": "precheck_blocked",
+                "check": check,
+                "reason": "observed at apply",
+            });
+            super::attach_plan_prediction(&plan, &mut outcome);
+            outcome
+        };
+
+        // A refusal the plan predicted (an explicitly forced review row).
+        let predicted = refused(10, "check_session_safety");
+        assert_eq!(predicted["evidence_changed"], false);
+        assert_eq!(predicted["plan_evaluated_check"], true);
+        assert_eq!(
+            predicted["plan_predicted_refusal"]["reason"],
+            "process is session leader"
+        );
+        // The planner evaluated this check and cleared the action: a change.
+        let surprise = refused(30, "check_session_safety");
+        assert_eq!(surprise["evidence_changed"], true);
+        assert!(surprise["plan_predicted_refusal"].is_null());
+        // A different plan-evaluated check than the one predicted is a change.
+        let routed = refused(20, "check_data_loss_gate");
+        assert_eq!(routed["evidence_changed"], true);
+        assert_eq!(
+            routed["plan_predicted_refusal"]["check"],
+            "check_agent_supervision"
+        );
+        // Apply-only checks never claim that plan evidence changed.
+        for check in [
+            "fdr_control",
+            "revalidate_identity",
+            "sigterm_grace_policy_cap",
+        ] {
+            let apply_only = refused(30, check);
+            assert_eq!(apply_only["evidence_changed"], false, "{check}");
+            assert_eq!(apply_only["plan_evaluated_check"], false, "{check}");
+        }
+        // Other outcomes are left exactly as recorded.
+        let mut success = serde_json::json!({"action_id": "a1", "pid": 30, "status": "success"});
+        let before = success.clone();
+        super::attach_plan_prediction(&plan, &mut success);
+        assert_eq!(success, before);
+    }
+
+    #[test]
     fn action_outcome_log_appends_complete_original_payloads() {
         let directory = retained_outcome_fixture("append");
         let success = serde_json::json!({"action_id":"a1", "pid":100, "status":"success", "target":{"start_id":"b:1:100"}});
@@ -43788,6 +43852,7 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                     serde_json::json!(if global.dry_run { "dry_run" } else { "shadow" });
             }
             attach_apply_failure_recovery(&sid, &recovery_actions, &mut outcome);
+            attach_plan_prediction(&saved_document, &mut outcome);
             let persisted = append_prepared_action_outcomes(
                 &mut outcome_journal,
                 std::slice::from_ref(&outcome),
@@ -44552,6 +44617,7 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                 ($outcome:expr) => {{
                     let mut outcome = $outcome;
                     attach_apply_failure_recovery(&sid, &recovery_actions, &mut outcome);
+                    attach_plan_prediction(&saved_document, &mut outcome);
                     if finish_pending!(usize::MAX) {
                         // The current refusal is already observed. Preserve it
                         // in the response even if an earlier worker's durable
@@ -45873,6 +45939,46 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
     } else {
         ExitCode::ActionsOk
     }
+}
+
+/// Checks the planner evaluates on its own observation and records as a
+/// candidate's `predicted_refusal` (infrastructure protection, session safety,
+/// the data-loss gate and human supervision). Other apply refusals (FDR, rate
+/// limits, grace caps, identity revalidation) exist only at apply time.
+const PLAN_EVALUATED_CHECKS: [&str; 4] = [
+    "check_not_protected",
+    "check_session_safety",
+    "check_data_loss_gate",
+    "check_agent_supervision",
+];
+
+/// State, beside a precheck refusal, what the plan predicted for its target.
+/// An action reaches apply as executable only when none of the plan-evaluated
+/// checks refused it at plan time, so one of them refusing now means its
+/// evidence changed after planning (`evidence_changed`); for an unchanged
+/// target that would be a plan/apply parity defect.
+fn attach_plan_prediction(saved_plan: &serde_json::Value, outcome: &mut serde_json::Value) {
+    if outcome["status"] != "precheck_blocked" {
+        return;
+    }
+    let Some(check) = outcome["check"].as_str().map(str::to_owned) else {
+        return;
+    };
+    let plan_evaluated = PLAN_EVALUATED_CHECKS.contains(&check.as_str());
+    let predicted = saved_plan["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|candidate| &candidate["predicted_refusal"])
+        .find(|refusal| refusal.is_object() && refusal["target_pid"] == outcome["pid"])
+        .cloned();
+    let evidence_changed = plan_evaluated
+        && predicted
+            .as_ref()
+            .is_none_or(|refusal| refusal["check"] != check.as_str());
+    outcome["plan_evaluated_check"] = serde_json::json!(plan_evaluated);
+    outcome["plan_predicted_refusal"] = predicted.unwrap_or(serde_json::Value::Null);
+    outcome["evidence_changed"] = serde_json::json!(evidence_changed);
 }
 
 /// Attach recovery before checkpointing so durable outcomes and CLI output carry
