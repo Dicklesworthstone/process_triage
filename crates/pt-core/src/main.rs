@@ -33604,84 +33604,6 @@ fn read_session_system_state(handle: &SessionHandle) -> Result<Option<serde_json
         .transpose()
 }
 
-/// Read /proc/loadavg and return [1min, 5min, 15min].
-fn collect_load_averages() -> Vec<f64> {
-    std::fs::read("/proc/loadavg")
-        .ok()
-        .and_then(|bytes| {
-            let content = String::from_utf8_lossy(&bytes);
-            let parts: Vec<&str> = content.split_whitespace().collect();
-            if parts.len() >= 3 {
-                let load1 = parts[0].parse::<f64>().ok()?;
-                let load5 = parts[1].parse::<f64>().ok()?;
-                let load15 = parts[2].parse::<f64>().ok()?;
-                Some(vec![load1, load5, load15])
-            } else {
-                None
-            }
-        })
-        .unwrap_or_default()
-}
-
-/// Get CPU count from /proc/cpuinfo or nproc.
-fn collect_cpu_count() -> u32 {
-    // Try reading from /proc/cpuinfo
-    if let Ok(bytes) = std::fs::read("/proc/cpuinfo") {
-        let content = String::from_utf8_lossy(&bytes);
-        let count = content
-            .lines()
-            .filter(|line| line.starts_with("processor"))
-            .count();
-        if count > 0 {
-            return count as u32;
-        }
-    }
-    // Fallback to nproc command
-    std::process::Command::new("nproc")
-        .output()
-        .ok()
-        .and_then(|output| String::from_utf8(output.stdout).ok()?.trim().parse().ok())
-        .unwrap_or(1)
-}
-
-/// Read /proc/meminfo and return memory stats in GB.
-fn collect_memory_info() -> serde_json::Value {
-    let (total_kb, available_kb) = std::fs::read("/proc/meminfo")
-        .ok()
-        .map(|bytes| {
-            let content = String::from_utf8_lossy(&bytes);
-            let mut total: u64 = 0;
-            let mut available: u64 = 0;
-            for line in content.lines() {
-                if let Some(rest) = line.strip_prefix("MemTotal:") {
-                    total = rest
-                        .split_whitespace()
-                        .next()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0);
-                } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                    available = rest
-                        .split_whitespace()
-                        .next()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0);
-                }
-            }
-            (total, available)
-        })
-        .unwrap_or((0, 0));
-
-    let total_gb = (total_kb as f64) / 1024.0 / 1024.0;
-    let available_gb = (available_kb as f64) / 1024.0 / 1024.0;
-    let used_gb = total_gb - available_gb;
-
-    serde_json::json!({
-        "total_gb": (total_gb * 10.0).round() / 10.0,
-        "used_gb": (used_gb * 10.0).round() / 10.0,
-        "available_gb": (available_gb * 10.0).round() / 10.0,
-    })
-}
-
 /// Count process directories in /proc.
 fn collect_process_count() -> u32 {
     std::fs::read_dir("/proc")
@@ -33722,29 +33644,75 @@ fn collect_hostname() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// Collect host information in the structured format for JSON output.
-fn collect_host_info() -> serde_json::Value {
-    let hostname = collect_hostname();
-    let cores = collect_cpu_count();
-    let memory = collect_memory_info();
-    let load = collect_load_averages();
-
-    let total_gb = memory
-        .get("total_gb")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
-    let used_gb = memory
-        .get("used_gb")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
-
+/// Present the host observation that actually informed this plan. Re-reading
+/// procfs after inference mixes sampling times and loses the macOS collector's
+/// data; missing measurements must remain unknown rather than become zero RAM.
+fn host_info_from_system_state(hostname: &str, system: &serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "hostname": hostname,
-        "cores": cores,
-        "memory_total_gb": total_gb,
-        "memory_used_gb": used_gb,
-        "load_avg": load,
+        "cores": system["cores"],
+        "memory_total_gb": system["memory"]["total_gb"],
+        "memory_used_gb": system["memory"]["used_gb"],
+        "load_avg": system["load"],
     })
+}
+
+#[cfg(test)]
+mod host_info_tests {
+    use super::host_info_from_system_state;
+
+    #[test]
+    fn plan_host_summary_preserves_the_observed_capacity_and_precision() {
+        // These captured values deliberately differ from the machine running
+        // the test. No Linux-only reader or caller-affinity fallback belongs in
+        // a summary of an already completed Linux or macOS observation.
+        let observed = serde_json::json!({
+            "cores": 73,
+            "memory": {
+                "total_gb": 64.125,
+                "used_gb": 32.0625,
+                "available_gb": 32.0625,
+            },
+            "load": [1.125, 2.25, 3.5],
+        });
+        assert_eq!(
+            host_info_from_system_state("captured-host", &observed),
+            serde_json::json!({
+                "hostname": "captured-host",
+                "cores": 73,
+                "memory_total_gb": 64.125,
+                "memory_used_gb": 32.0625,
+                "load_avg": [1.125, 2.25, 3.5],
+            })
+        );
+    }
+
+    #[test]
+    fn plan_host_summary_keeps_missing_measurements_unknown() {
+        for observed in [
+            serde_json::json!({}),
+            serde_json::json!({
+                "cores": null,
+                "memory": {"total_gb": null, "used_gb": null},
+                "load": null,
+            }),
+        ] {
+            let host = host_info_from_system_state("unavailable-host", &observed);
+            assert_eq!(host["hostname"], "unavailable-host");
+            for field in ["cores", "memory_total_gb", "memory_used_gb", "load_avg"] {
+                assert!(host[field].is_null(), "{field}: {host}");
+            }
+        }
+        let partial = serde_json::json!({
+            "cores": 8,
+            "memory": {"total_gb": 64.125},
+            "load": [0.0, 0.0, 0.0],
+        });
+        let host = host_info_from_system_state("partial-host", &partial);
+        assert_eq!(host["memory_total_gb"], 64.125);
+        assert!(host["memory_used_gb"].is_null());
+        assert_eq!(host["load_avg"], serde_json::json!([0.0, 0.0, 0.0]));
+    }
 }
 
 /// Format duration in human-readable form (e.g., "11d 2h 30m").
@@ -40174,8 +40142,8 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         }
     }
 
-    // Collect host information
-    let host_info = collect_host_info();
+    // Keep the display, saved evidence and decision inputs on one observation.
+    let host_info = host_info_from_system_state(&collect_hostname(), &system_state);
 
     // Build scan info
     let scan_info = serde_json::json!({

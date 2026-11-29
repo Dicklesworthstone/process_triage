@@ -2158,6 +2158,23 @@ fn plan_deep_adds_network_evidence() {
         "deep plan should carry a net term: {:?}",
         factors(&deep)
     );
+    // Both summaries must describe the same observation, including the
+    // single-sample path. A fresh host read after inference can disagree under
+    // load, and rounding memory here would discard measured precision.
+    for output in [&quick, &deep, &legacy] {
+        for (host_field, state_path) in [
+            ("cores", "/cores"),
+            ("memory_total_gb", "/memory/total_gb"),
+            ("memory_used_gb", "/memory/used_gb"),
+            ("load_avg", "/load"),
+        ] {
+            assert_eq!(
+                output["host"][host_field],
+                *output["system_state"].pointer(state_path).unwrap(),
+                "{host_field} must use the decision's saved host observation"
+            );
+        }
+    }
     for output in [&quick, &deep] {
         assert_eq!(output["args"]["window_ms"], 25);
         let host_window = &output["system_state"]["pressure_window"];
