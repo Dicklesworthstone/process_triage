@@ -345,9 +345,10 @@ mod plan_differential {
     /// bd-37xh.11: a plan applied at once meets no refusal its planner could
     /// have predicted. Disposable orphans in several states (a plain session
     /// member, a session leader, an inherited agent environment, a writable
-    /// file holder) go through the real planner; a preview apply then evaluates
-    /// every live precheck, and no refusal may report `evidence_changed` (a
-    /// check the planner evaluated and cleared, refusing an unchanged process).
+    /// file holder) go through the real planner; a preview apply then runs the
+    /// live checks on every executable action, and no refusal may report
+    /// `evidence_changed` (a check the planner evaluated and cleared, refusing
+    /// an unchanged process).
     #[test]
     fn immediate_apply_meets_no_refusal_the_plan_did_not_predict() {
         use pt_core::supervision::signature::{

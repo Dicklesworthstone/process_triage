@@ -7392,11 +7392,15 @@ finally:
             let config = LivePreCheckConfig::default();
             let predicted = config.planned_session_refusal(record(pid), false);
             let live = LivePreCheckProvider::new(None, config.clone()).unwrap();
-            assert!(matches!(
-                live.check_session_safety(pid, record(pid).sid),
-                PreCheckResult::Blocked { check: PreCheck::CheckSessionSafety, reason }
-                    if Some(&reason) == predicted.as_ref() && reason == "process is session leader"
-            ));
+            let observed = match live.check_session_safety(pid, record(pid).sid) {
+                PreCheckResult::Blocked { check, reason } => {
+                    assert_eq!(check, PreCheck::CheckSessionSafety);
+                    Some(reason)
+                }
+                PreCheckResult::Passed => None,
+            };
+            assert_eq!(observed.as_deref(), Some("process is session leader"));
+            assert_eq!(predicted, observed);
 
             leader
                 .child

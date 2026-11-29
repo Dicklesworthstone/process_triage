@@ -28443,10 +28443,16 @@ mod process_tree_safety_tests {
                 "reason": "process is session leader",
                 "target_pid": 10,
             }},
-            // A routed parent: the prediction names the target, not the row.
+            // Routed parents: a prediction names the target, not the row, and
+            // two rows can route to one target.
             {"pid": 21, "predicted_refusal": {
                 "check": "check_agent_supervision",
                 "reason": "independent human supervision evidence requires human confirmation",
+                "target_pid": 20,
+            }},
+            {"pid": 22, "predicted_refusal": {
+                "check": "check_data_loss_gate",
+                "reason": "open write handle",
                 "target_pid": 20,
             }},
             {"pid": 30, "predicted_refusal": null},
@@ -28475,12 +28481,22 @@ mod process_tree_safety_tests {
         let surprise = refused(30, "check_session_safety");
         assert_eq!(surprise["evidence_changed"], true);
         assert!(surprise["plan_predicted_refusal"].is_null());
-        // A different plan-evaluated check than the one predicted is a change.
+        // Of several predictions for one target, the one naming the observed
+        // check is shown.
         let routed = refused(20, "check_data_loss_gate");
-        assert_eq!(routed["evidence_changed"], true);
+        assert_eq!(routed["evidence_changed"], false);
         assert_eq!(
-            routed["plan_predicted_refusal"]["check"],
-            "check_agent_supervision"
+            routed["plan_predicted_refusal"]["reason"],
+            "open write handle"
+        );
+        // A target the plan already refused is not reported as changed under
+        // another check: the planner records only its first refusing check,
+        // and the preview path runs supervision first.
+        let reordered = refused(10, "check_agent_supervision");
+        assert_eq!(reordered["evidence_changed"], false);
+        assert_eq!(
+            reordered["plan_predicted_refusal"]["check"],
+            "check_session_safety"
         );
         // Apply-only checks never claim that plan evidence changed.
         for check in [
@@ -40675,7 +40691,9 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
                 serde_json::json!({
                     "artifact": artifact,
                     "message": message,
-                    "impact": "this session cannot serve as a diff or --since baseline",
+                    // A failed atomic write leaves an earlier plan's copy in a
+                    // reused session, so absence is not guaranteed.
+                    "impact": "this session is not a reliable diff or --since baseline: the artifact is missing or from an earlier plan",
                 })
             })
             .collect();
@@ -45944,7 +45962,8 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
 /// Checks the planner evaluates on its own observation and records as a
 /// candidate's `predicted_refusal` (infrastructure protection, session safety,
 /// the data-loss gate and human supervision). Other apply refusals (FDR, rate
-/// limits, grace caps, identity revalidation) exist only at apply time.
+/// limits, grace caps, identity revalidation) exist only at apply time, or,
+/// like the process-tree guard, leave no recorded prediction to compare with.
 const PLAN_EVALUATED_CHECKS: [&str; 4] = [
     "check_not_protected",
     "check_session_safety",
@@ -45953,10 +45972,12 @@ const PLAN_EVALUATED_CHECKS: [&str; 4] = [
 ];
 
 /// State, beside a precheck refusal, what the plan predicted for its target.
-/// An action reaches apply as executable only when none of the plan-evaluated
-/// checks refused it at plan time, so one of them refusing now means its
-/// evidence changed after planning (`evidence_changed`); for an unchanged
-/// target that would be a plan/apply parity defect.
+/// A target with no prediction was cleared of every plan-evaluated check, so
+/// one of them refusing now means its evidence changed after planning
+/// (`evidence_changed`); for an unchanged target that would be a plan/apply
+/// parity defect. A target the plan already refused is never reported as
+/// changed, even under another check: the planner records only its first
+/// refusing check, and the preview path runs supervision before the others.
 fn attach_plan_prediction(saved_plan: &serde_json::Value, outcome: &mut serde_json::Value) {
     if outcome["status"] != "precheck_blocked" {
         return;
@@ -45965,20 +45986,24 @@ fn attach_plan_prediction(saved_plan: &serde_json::Value, outcome: &mut serde_js
         return;
     };
     let plan_evaluated = PLAN_EVALUATED_CHECKS.contains(&check.as_str());
-    let predicted = saved_plan["candidates"]
+    // Several candidates can route to one target; show the prediction that
+    // names the observed check when there is one.
+    let predictions: Vec<&serde_json::Value> = saved_plan["candidates"]
         .as_array()
         .into_iter()
         .flatten()
         .map(|candidate| &candidate["predicted_refusal"])
-        .find(|refusal| refusal.is_object() && refusal["target_pid"] == outcome["pid"])
+        .filter(|refusal| refusal.is_object() && refusal["target_pid"] == outcome["pid"])
+        .collect();
+    let predicted = predictions
+        .iter()
+        .find(|refusal| refusal["check"] == check.as_str())
+        .or(predictions.first())
+        .copied()
         .cloned();
-    let evidence_changed = plan_evaluated
-        && predicted
-            .as_ref()
-            .is_none_or(|refusal| refusal["check"] != check.as_str());
     outcome["plan_evaluated_check"] = serde_json::json!(plan_evaluated);
+    outcome["evidence_changed"] = serde_json::json!(plan_evaluated && predicted.is_none());
     outcome["plan_predicted_refusal"] = predicted.unwrap_or(serde_json::Value::Null);
-    outcome["evidence_changed"] = serde_json::json!(evidence_changed);
 }
 
 /// Attach recovery before checkpointing so durable outcomes and CLI output carry

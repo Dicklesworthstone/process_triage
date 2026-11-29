@@ -135,8 +135,10 @@ main() {
         usage
     fi
 
-    check_binary "$BINARY_PATH" "$MAX_SIZE_MB"
-    local result=$?
+    # Under `set -e` a bare failing call would exit here and skip the analysis
+    # that explains an oversized binary.
+    local result=0
+    check_binary "$BINARY_PATH" "$MAX_SIZE_MB" || result=$?
 
     # Additional analysis if verbose
     if [[ "${VERBOSE:-}" == "1" ]]; then
