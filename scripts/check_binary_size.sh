@@ -49,8 +49,14 @@ check_binary() {
 
     # Get size in bytes
     local size_bytes
-    # -L: measure the file a symlink points to, not the link itself.
-    size_bytes=$(stat -L -c%s "$binary" 2>/dev/null || stat -L -f%z "$binary" 2>/dev/null)
+    # -L: measure the file a symlink points to, not the link itself. main()
+    # calls this function in a `||` list, which disables `set -e` here, so an
+    # unreadable size must fail explicitly instead of measuring as 0 bytes.
+    if ! size_bytes=$(stat -L -c%s "$binary" 2>/dev/null || stat -L -f%z "$binary" 2>/dev/null) \
+        || [[ ! "$size_bytes" =~ ^[0-9]+$ ]]; then
+        log_error "Cannot read the size of $binary"
+        exit 2
+    fi
 
     # Convert to MB
     local size_mb
@@ -133,6 +139,10 @@ check_linking() {
 main() {
     if [[ -z "$BINARY_PATH" ]]; then
         usage
+    fi
+    if [[ ! "$MAX_SIZE_MB" =~ ^[0-9]+$ ]]; then
+        log_error "max_size_mb must be a whole number of MB, got: $MAX_SIZE_MB"
+        exit 2
     fi
 
     # Under `set -e` a bare failing call would exit here and skip the analysis
