@@ -27507,6 +27507,14 @@ mod process_tree_safety_tests {
                     assert_eq!(row.pid, population[0].pid.0);
                     assert_eq!(row.classification, "REVIEW");
                     assert!(!row.selected);
+                    // The row states, before any confirmation, the same reason
+                    // its execution plan withholds the action with.
+                    let withheld = &output.plan_candidates[&row.pid].blocked_reasons;
+                    assert_eq!(row.top_evidence.first(), withheld.first(), "{withheld:?}");
+                    assert!(row
+                        .why_summary
+                        .as_deref()
+                        .is_some_and(|summary| summary.contains(&withheld[0])));
                     assert!(build_plan_from_selection(
                         &session,
                         &policy,

@@ -7361,6 +7361,52 @@ finally:
             );
         }
 
+        /// A detached session leader that still has a live member (killing it
+        /// would orphan the member): planned and live refusals must agree.
+        #[test]
+        fn plan_and_apply_agree_on_a_session_leader_with_live_members() {
+            use std::io::Write;
+
+            let (mut leader, member) = session_child(
+                "sleep 30 & printf '%s\\n' \"$!\"; read -r finish; kill \"$!\"",
+                std::fs::File::open("/dev/null").unwrap(),
+                false,
+            );
+            let pid = leader.child.id();
+            let member: u32 = member.trim().parse().expect("member pid");
+            let scan = crate::collect::quick_scan(&crate::collect::QuickScanOptions {
+                pids: vec![pid, member],
+                ..Default::default()
+            })
+            .unwrap();
+            let record = |target| {
+                scan.processes
+                    .iter()
+                    .find(|record| record.pid.0 == target)
+                    .unwrap()
+            };
+            assert_eq!(record(pid).sid, Some(pid), "the shell leads its session");
+            assert_eq!(record(member).sid, Some(pid), "the member shares it");
+            assert!(!record(pid).has_tty(), "a detached session");
+
+            let config = LivePreCheckConfig::default();
+            let predicted = config.planned_session_refusal(record(pid), false);
+            let live = LivePreCheckProvider::new(None, config.clone()).unwrap();
+            assert!(matches!(
+                live.check_session_safety(pid, record(pid).sid),
+                PreCheckResult::Blocked { check: PreCheck::CheckSessionSafety, reason }
+                    if Some(&reason) == predicted.as_ref() && reason == "process is session leader"
+            ));
+
+            leader
+                .child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"done\n")
+                .unwrap();
+        }
+
         /// A member of a terminal session that does not lead it. The planner
         /// judges the TTY from the scan's terminal column, apply from tty_nr in
         /// /proc/<pid>/stat; they must refuse alike, so the plan never offers an
