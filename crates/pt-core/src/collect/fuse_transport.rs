@@ -3,6 +3,9 @@
 //! need not hold /dev/fuse or remain a descendant of the mount server. Other
 //! helpers may keep their transport on any descriptor, including a private
 //! worker-thread table rather than the leader's standard input/output.
+//! Anonymous socketpairs also keep helpers attached to protected infrastructure
+//! after reparenting. A verified peer is a dependency even without FUSE; ordinary
+//! clients of named Unix sockets or network services do not establish this link.
 
 use super::{
     proc_parsers::{parse_required_proc_stat_content, read_required_proc_stat},
@@ -248,8 +251,68 @@ struct Peer {
     fd: u32,
 }
 
+enum PeerProtection {
+    Fuse(Vec<String>),
+    Infrastructure {
+        comm: String,
+        rule: &'static str,
+        notes: &'static str,
+    },
+}
+
+impl PeerProtection {
+    fn refusal(self, pid: u32) -> String {
+        match self {
+            Self::Fuse(mounts) => {
+                let mount = if mounts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" for mount(s) {mounts:?}")
+                };
+                format!(
+                    "builtin.fuse_transport: Unix socket peer held by FUSE server PID {pid}{mount}; inspect the mount and transport before taking action"
+                )
+            }
+            Self::Infrastructure { comm, rule, notes } => format!(
+                "builtin.peer_transport: anonymous Unix socket peer held by protected process {comm:?} (PID {pid}): {rule}: {notes}; inspect its service and transport before taking action"
+            ),
+        }
+    }
+}
+
+/// Classify the live endpoint holder itself, never the command name reported
+/// by ss. The caller binds these observations to the holder's kernel birth and
+/// rechecks both endpoints afterwards. FUSE keeps its mount-specific guidance.
+fn protected_peer(pid: u32) -> Option<PeerProtection> {
+    if super::protected::holds_fuse_device(pid) == Some(true) {
+        return Some(PeerProtection::Fuse(super::protected::fuse_mountpoints(
+            pid,
+        )));
+    }
+    let comm = read_bounded(Path::new(&format!("/proc/{pid}/comm")), 4096).ok()?;
+    let comm = std::str::from_utf8(&comm).ok()?.trim_end();
+    let (rule, notes) = super::protected::builtin_protection_match(comm, "").or_else(|| {
+        // A positively identified infrastructure name remains protective even
+        // when its argv is private. Argument-dependent rules need the real argv.
+        let raw = read_bounded(Path::new(&format!("/proc/{pid}/cmdline")), 128 * 1024).ok()?;
+        let cmd = String::from_utf8_lossy(&raw)
+            .split('\0')
+            .filter(|arg| !arg.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        super::protected::builtin_protection_match(comm, &cmd)
+    })?;
+    Some(PeerProtection::Infrastructure {
+        comm: comm.to_owned(),
+        rule,
+        notes,
+    })
+}
+
 /// Read the reverse socket row: the local endpoint belongs to a server FD,
 /// and the opposite endpoint must match a descriptor of this very transport.
+/// Only anonymous stream pairs qualify: a normal client connected to a named
+/// database, bus or agent socket does not inherit the server's protection.
 type PeerTable = HashMap<u64, Vec<Peer>>;
 
 fn index_peers(table: &str) -> PeerTable {
@@ -334,10 +397,7 @@ pub(crate) struct FusePeerLookup {
 
 impl FusePeerLookup {
     pub(crate) fn refusal(&self, pid: u32, comm: &str) -> Option<String> {
-        self.refusal_with(pid, comm, read_peer_table, |server| {
-            (super::protected::holds_fuse_device(server) == Some(true))
-                .then(|| super::protected::fuse_mountpoints(server))
-        })
+        self.refusal_with(pid, comm, read_peer_table, protected_peer)
     }
 
     fn refusal_with(
@@ -345,7 +405,7 @@ impl FusePeerLookup {
         pid: u32,
         comm: &str,
         read: impl FnOnce() -> Option<PeerTable>,
-        server_mounts: impl Fn(u32) -> Option<Vec<String>>,
+        server_protection: impl Fn(u32) -> Option<PeerProtection>,
     ) -> Option<String> {
         let deadline = Instant::now() + DESCRIPTOR_BUDGET;
         let Some(target) =
@@ -369,11 +429,9 @@ impl FusePeerLookup {
                     if Instant::now() >= deadline {
                         break;
                     }
-                    if let Some(description) = confirm_peer(&target, peer, &server_mounts, deadline)
+                    if let Some(refusal) = confirm_peer(&target, peer, &server_protection, deadline)
                     {
-                        return Some(format!(
-                            "builtin.fuse_transport: {description}; inspect the mount and transport before taking action"
-                        ));
+                        return Some(refusal);
                     }
                 }
             }
@@ -388,7 +446,7 @@ impl FusePeerLookup {
 fn confirm_peer(
     target: &TargetSockets,
     peer: &Peer,
-    server_mounts: impl FnOnce(u32) -> Option<Vec<String>>,
+    server_protection: impl FnOnce(u32) -> Option<PeerProtection>,
     deadline: Instant,
 ) -> Option<String> {
     let before = read_required_proc_stat(peer.pid).ok()?;
@@ -398,22 +456,14 @@ fn confirm_peer(
     {
         return None;
     }
-    let mounts = server_mounts(peer.pid)?;
+    let protection = server_protection(peer.pid)?;
     if read_required_proc_stat(peer.pid).ok()?.starttime != before.starttime
         || socket_inode(peer.pid, peer.fd) != Some(peer.server_inode)
         || !target.contains(peer.target_inode, deadline)
     {
         return None;
     }
-    let mount = if mounts.is_empty() {
-        String::new()
-    } else {
-        format!(" for mount(s) {mounts:?}")
-    };
-    Some(format!(
-        "Unix socket peer held by FUSE server PID {}{mount}",
-        peer.pid
-    ))
+    Some(protection.refusal(peer.pid))
 }
 
 /// Absence of owner attribution cannot release a recognizable SFTP transport.
@@ -632,7 +682,9 @@ mod tests {
             calls.set(calls.get() + 1);
             Some(index_peers(&rows))
         };
-        let mount = |server| (server == owner_pid).then(|| vec!["/owned".to_string()]);
+        let mount = |server| {
+            (server == owner_pid).then(|| PeerProtection::Fuse(vec!["/owned".to_string()]))
+        };
         let lookup = FusePeerLookup::default();
         assert!(lookup
             .refusal_with(pid, "custom-helper", read, mount)
@@ -712,6 +764,223 @@ mod tests {
             .is_none());
         drop(child.0.stdin.take());
         child.0.wait().unwrap();
+    }
+
+    fn live_peer_tools_available() -> bool {
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        if !["/usr/bin/ss", "/usr/sbin/ss", "/bin/ss", "/sbin/ss"]
+            .iter()
+            .any(|path| Path::new(path).is_file())
+        {
+            eprintln!("skipping live peer attribution: ss is not installed");
+            return false;
+        }
+        // Some test containers allow socketpair but prohibit sock_diag. Probe
+        // that capability independently of the parser under test: a parser or
+        // attribution regression must still fail on a supported kernel.
+        // SAFETY: socket takes only value arguments and returns an owned FD.
+        let raw = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                libc::NETLINK_SOCK_DIAG,
+            )
+        };
+        if raw < 0 {
+            let error = std::io::Error::last_os_error();
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EPERM | libc::EACCES | libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
+            ) {
+                eprintln!("skipping live peer attribution: sock_diag unavailable: {error}");
+                return false;
+            }
+            panic!("cannot probe sock_diag availability: {error}");
+        }
+        // SAFETY: this test is the sole owner of the successful socket call.
+        drop(unsafe { OwnedFd::from_raw_fd(raw) });
+        true
+    }
+
+    /// A real endpoint holder with a separate control channel. Renaming and
+    /// closing the descriptor happen in the child, not in an injected observer.
+    fn spawn_endpoint_holder(
+        endpoint: std::os::unix::net::UnixStream,
+        comm: &str,
+    ) -> (
+        TestChild,
+        std::process::ChildStdin,
+        std::io::BufReader<std::process::ChildStdout>,
+    ) {
+        use std::io::{BufRead, BufReader};
+        use std::os::fd::OwnedFd;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let mut child = TestChild(
+            Command::new("/bin/sh")
+                .arg0("peer-holder")
+                .args([
+                    "-c",
+                    "exec 9<&2; exec 2>/dev/null; \
+                     printf '%s' \"$1\" >/proc/self/comm; printf 'ready\\n'; \
+                     while IFS= read -r command; do \
+                       case \"$command\" in \
+                         ordinary) printf peer-holder >/proc/self/comm;; \
+                         protected) printf '%s' \"$1\" >/proc/self/comm;; \
+                         detached) exec 9</dev/null;; \
+                       esac; \
+                       printf '%s\\n' \"$command\"; \
+                     done",
+                    "peer-holder",
+                    comm,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::from(OwnedFd::from(endpoint)))
+                .spawn()
+                .unwrap(),
+        );
+        let input = child.0.stdin.take().unwrap();
+        let mut output = BufReader::new(child.0.stdout.take().unwrap());
+        let mut ready = String::new();
+        output.read_line(&mut ready).unwrap();
+        assert_eq!(ready.trim(), "ready");
+        (child, input, output)
+    }
+
+    #[test]
+    fn live_protected_peer_blocks_disruption_and_rechecks_service_and_endpoint() {
+        use crate::action::prechecks::{fuse_target_precheck, fuse_target_precheck_with};
+        use crate::decision::Action;
+        use std::io::{BufRead, Write};
+        use std::os::unix::net::UnixStream;
+
+        let (peer, transport) = UnixStream::pair().unwrap();
+        let (mut server, mut control, mut output) = spawn_endpoint_holder(peer, "ssh-agent");
+        let (mut helper, input, _output) = spawn_endpoint_holder(transport, "pt-helper");
+        let pid = helper.0.id();
+        let evidence = super::super::protected::holds_fuse_device(pid);
+        assert_eq!(evidence, Some(false));
+        assert_eq!(
+            super::super::protected::holds_fuse_device(server.0.id()),
+            Some(false),
+            "this dependency must be recognized without a FUSE device"
+        );
+
+        // These endpoints come from one real socketpair. Supplying its known
+        // topology also tests live classification/identity/descriptor checks in
+        // containers that prohibit sock_diag. The command reported by ss is
+        // deliberately wrong: only current process metadata can protect it.
+        let local = socket_inode(server.0.id(), 9).unwrap();
+        let remote = socket_inode(pid, 9).unwrap();
+        let rows = format!(
+            "u_str ESTAB 0 0 * {local} * {remote} users:((\"untrusted-label\",pid={},fd=9))",
+            server.0.id()
+        );
+        let expected = format!("(PID {})", server.0.id());
+        let lookup = FusePeerLookup::default();
+        let refusal = lookup
+            .refusal_with(
+                pid,
+                "pt-helper",
+                || Some(index_peers(&rows)),
+                protected_peer,
+            )
+            .unwrap();
+        assert!(refusal.contains("builtin.peer_transport"), "{refusal}");
+        assert!(refusal.contains("builtin.session_infrastructure"));
+        assert!(refusal.contains("ssh-agent"));
+        assert!(refusal.contains(&expected));
+        if live_peer_tools_available() {
+            // Apply obtains a fresh external peer table, independent of the
+            // planning fixture/cache, before admitting a disruptive action.
+            assert!(matches!(
+                fuse_target_precheck(pid, "pt-helper", evidence, Action::Kill),
+                crate::action::prechecks::PreCheckResult::Blocked { ref reason, .. }
+                    if reason.contains("builtin.peer_transport") && reason.contains(&expected)
+            ));
+        }
+        for action in [
+            Action::Pause,
+            Action::Freeze,
+            Action::Kill,
+            Action::Restart,
+            Action::Renice,
+            Action::Throttle,
+            Action::CapMemory,
+            Action::Quarantine,
+        ] {
+            let checked = fuse_target_precheck_with(pid, "pt-helper", evidence, action, &lookup);
+            assert!(
+                matches!(checked, crate::action::prechecks::PreCheckResult::Blocked { ref reason, .. }
+                    if reason.contains("builtin.peer_transport") && reason.contains(&expected)),
+                "{action:?}: {checked:?}"
+            );
+        }
+        for action in [
+            Action::Keep,
+            Action::Resume,
+            Action::Unfreeze,
+            Action::Unquarantine,
+        ] {
+            assert!(
+                fuse_target_precheck_with(pid, "pt-helper", evidence, action, &lookup).is_passed(),
+                "a dependency must not block recovery: {action:?}"
+            );
+        }
+
+        // A stale ss process title cannot lend protection to an ordinary peer.
+        // Nor may the plan's table survive the owner closing/replacing its FD.
+        for (command, protected) in [
+            ("ordinary", false),
+            ("protected", true),
+            ("detached", false),
+        ] {
+            writeln!(control, "{command}").unwrap();
+            let mut acknowledged = String::new();
+            output.read_line(&mut acknowledged).unwrap();
+            assert_eq!(acknowledged.trim(), command);
+            assert_eq!(lookup.refusal(pid, "pt-helper").is_some(), protected);
+        }
+        assert!(FusePeerLookup::default()
+            .refusal(pid, "pt-helper")
+            .is_none());
+
+        drop(control);
+        drop(input);
+        assert!(server.0.wait().unwrap().success());
+        assert!(helper.0.wait().unwrap().success());
+    }
+
+    #[test]
+    fn live_named_socket_client_does_not_inherit_server_protection() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        if !live_peer_tools_available() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap().keep();
+        let listener = UnixListener::bind(directory.join("service.sock")).unwrap();
+        let client = UnixStream::connect(directory.join("service.sock")).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        let (mut server, control, _output) = spawn_endpoint_holder(accepted, "ssh-agent");
+        let (mut helper, input, _helper_output) = spawn_endpoint_holder(client, "pt-helper");
+        let pid = helper.0.id();
+        assert!(matches!(
+            protected_peer(server.0.id()),
+            Some(PeerProtection::Infrastructure { .. })
+        ));
+        assert!(socket_inode(pid, 9).is_some());
+        assert!(FusePeerLookup::default()
+            .refusal(pid, "pt-helper")
+            .is_none());
+
+        drop(control);
+        drop(input);
+        assert!(server.0.wait().unwrap().success());
+        assert!(helper.0.wait().unwrap().success());
     }
 
     /// ss pads every row to the widest owner list, so one process holding many
@@ -878,7 +1147,8 @@ mod tests {
             calls.set(calls.get() + 1);
             Some(index_peers(&rows))
         };
-        let mount = |server| (server == owner_pid).then(|| vec!["/owned".to_owned()]);
+        let mount =
+            |server| (server == owner_pid).then(|| PeerProtection::Fuse(vec!["/owned".to_owned()]));
         let lookup = FusePeerLookup::default();
         for name in ["custom-helper", "ssh"] {
             assert!(lookup
@@ -958,7 +1228,10 @@ mod tests {
             server_inode: socket_inode(std::process::id(), peer.as_raw_fd() as u32).unwrap(),
             target_inode: socket_inode(pid, 0).unwrap(),
         };
-        let mount = |server| (server == std::process::id()).then(|| vec!["/stand-in".to_string()]);
+        let mount = |server| {
+            (server == std::process::id())
+                .then(|| PeerProtection::Fuse(vec!["/stand-in".to_string()]))
+        };
         let target = TargetSockets::collect(
             Path::new(&format!("/proc/{pid}")),
             pid,

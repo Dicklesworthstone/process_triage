@@ -900,8 +900,9 @@ pub fn observed_session_refusal(
     }
 }
 
-/// Shared planning and execution guard for the FUSE server and the SSH
-/// transport that can outlive its original parent after daemonization.
+/// Shared planning and execution guard for FUSE servers and transports that
+/// retain an anonymous socket dependency on protected infrastructure after
+/// daemonization. Ordinary clients of named service sockets are not included.
 #[cfg(target_os = "linux")]
 pub fn fuse_target_precheck(
     pid: u32,
