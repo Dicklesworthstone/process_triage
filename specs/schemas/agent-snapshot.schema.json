@@ -41,28 +41,30 @@
     "system_state": {
       "type": "object",
       "properties": {
-        "cores": { "type": "integer", "minimum": 1 },
-        "process_count": { "type": "integer", "minimum": 0 },
+        "cores": { "type": ["integer", "null"], "minimum": 1, "description": "Online logical CPUs; null when unavailable" },
+        "process_count": { "type": ["integer", "null"], "minimum": 0, "description": "Process directories in /proc; null when /proc cannot be listed" },
         "load": {
-          "type": "array",
+          "type": ["array", "null"],
           "items": { "type": "number" },
           "minItems": 3,
           "maxItems": 3
         },
         "memory": {
           "type": "object",
+          "description": "Each reading is null when /proc/meminfo does not provide it",
           "properties": {
-            "total_gb": { "type": "number" },
-            "used_gb": { "type": "number" },
-            "available_gb": { "type": "number" }
+            "total_gb": { "type": ["number", "null"] },
+            "used_gb": { "type": ["number", "null"] },
+            "available_gb": { "type": ["number", "null"] }
           }
         },
         "psi": {
           "type": "object",
+          "description": "PSI some avg10 percentages; each is null when the kernel does not expose it",
           "properties": {
-            "cpu": { "type": "number" },
-            "memory": { "type": "number" },
-            "io": { "type": "number" }
+            "cpu": { "type": ["number", "null"] },
+            "memory": { "type": ["number", "null"] },
+            "io": { "type": ["number", "null"] }
           }
         }
       }

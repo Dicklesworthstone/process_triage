@@ -33587,6 +33587,9 @@ fn system_state_from_pressure(
         "available_gb": available.map(gib),
         "used_gb": total.zip(available).map(|(total, available)| gib(total.saturating_sub(available))),
     });
+    // Zero CPUs is the snapshot's unavailable marker, and an unreadable /proc
+    // counts nothing: both stay null rather than claiming an empty host.
+    let cores = (snapshot.cpus > 0).then_some(snapshot.cpus);
     let process_count = collect_process_count();
     let psi = serde_json::json!({
         "cpu": snapshot.cpu.and_then(|resource| resource.some).map(|line| line.avg10),
@@ -33596,7 +33599,7 @@ fn system_state_from_pressure(
 
     serde_json::json!({
         "load": load,
-        "cores": snapshot.cpus,
+        "cores": cores,
         "memory": memory,
         "process_count": process_count,
         "psi": psi,
@@ -33634,22 +33637,19 @@ fn read_session_system_state(handle: &SessionHandle) -> Result<Option<serde_json
         .transpose()
 }
 
-/// Count process directories in /proc.
-fn collect_process_count() -> u32 {
-    std::fs::read_dir("/proc")
-        .ok()
-        .map(|entries| {
-            entries
-                .filter_map(|e| e.ok())
-                .filter(|e| {
-                    e.file_name()
-                        .to_str()
-                        .map(|s| s.chars().all(|c| c.is_ascii_digit()))
-                        .unwrap_or(false)
-                })
-                .count() as u32
-        })
-        .unwrap_or(0)
+/// Count process directories in /proc; None when /proc cannot be listed.
+fn collect_process_count() -> Option<u32> {
+    std::fs::read_dir("/proc").ok().map(|entries| {
+        entries
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .map(|s| s.chars().all(|c| c.is_ascii_digit()))
+                    .unwrap_or(false)
+            })
+            .count() as u32
+    })
 }
 
 /// Get the system hostname.
@@ -35282,27 +35282,11 @@ fn run_agent_snapshot(global: &GlobalOpts, args: &AgentSnapshotArgs) -> ExitCode
             println!("{}", format_structured_output(global, output));
         }
         OutputFormat::Summary => {
-            let mem = system_state
-                .get("memory")
-                .and_then(|m| m.get("used_gb"))
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            let total = system_state
-                .get("memory")
-                .and_then(|m| m.get("total_gb"))
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            let procs = system_state
-                .get("process_count")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
             println!(
-                "[{}] agent snapshot: {} ({} procs, {:.0}/{:.0}GB mem)",
+                "[{}] agent snapshot: {} ({})",
                 session_id,
                 completion.status(),
-                procs,
-                mem,
-                total
+                snapshot_summary_counts(&system_state)
             );
             for line in workload_summary_lines(&system_state["workloads"]) {
                 println!("{line}");
@@ -35324,36 +35308,8 @@ fn run_agent_snapshot(global: &GlobalOpts, args: &AgentSnapshotArgs) -> ExitCode
             }
             println!();
             println!("## System State");
-            if let Some(load) = system_state.get("load").and_then(|v| v.as_array()) {
-                let load_strs: Vec<String> = load
-                    .iter()
-                    .filter_map(|v| v.as_f64().map(|f| format!("{:.2}", f)))
-                    .collect();
-                println!("  Load: {}", load_strs.join(", "));
-            }
-            if let Some(cores) = system_state.get("cores").and_then(|v| v.as_u64()) {
-                println!("  Cores: {}", cores);
-            }
-            if let Some(mem) = system_state.get("memory") {
-                let total = mem.get("total_gb").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let used = mem.get("used_gb").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let avail = mem
-                    .get("available_gb")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0);
-                println!(
-                    "  Memory: {:.1}GB total, {:.1}GB used, {:.1}GB available",
-                    total, used, avail
-                );
-            }
-            if let Some(procs) = system_state.get("process_count").and_then(|v| v.as_u64()) {
-                println!("  Processes: {}", procs);
-            }
-            if let Some(psi) = system_state.get("psi") {
-                let cpu = psi.get("cpu").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let mem = psi.get("memory").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let io = psi.get("io").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                println!("  PSI: cpu={:.2}%, mem={:.2}%, io={:.2}%", cpu, mem, io);
+            for line in snapshot_system_state_lines(&system_state) {
+                println!("  {line}");
             }
 
             if let Some(table) = &responsible_units {
@@ -36245,6 +36201,70 @@ mod planning_pressure_tests {
         assert_eq!(
             PlanningPressure::from_system_state(&system).cpu_goal_baseline(),
             None
+        );
+    }
+
+    #[test]
+    fn snapshot_text_prints_unmeasured_host_readings_as_unknown() {
+        // A host that exposes no PSI, load, meminfo or CPU count (cpus 0 is the
+        // snapshot's unavailable marker) yields null JSON and unknown text.
+        let mut blind = host().snapshot.unwrap();
+        blind.cpus = 0;
+        blind.meminfo = None;
+        let state = system_state_from_pressure(blind, None, None);
+        for reading in [
+            &state["cores"],
+            &state["load"],
+            &state["memory"]["total_gb"],
+            &state["memory"]["used_gb"],
+            &state["memory"]["available_gb"],
+            &state["psi"]["cpu"],
+            &state["psi"]["memory"],
+            &state["psi"]["io"],
+        ] {
+            assert!(reading.is_null(), "{state}");
+        }
+        let lines = snapshot_system_state_lines(&state);
+        assert_eq!(lines[0], "Load: unknown");
+        assert_eq!(lines[1], "Cores: unknown");
+        assert_eq!(
+            lines[2],
+            "Memory: unknown total, unknown used, unknown available"
+        );
+        assert_eq!(lines[4], "PSI: cpu=unknown, mem=unknown, io=unknown");
+
+        let mut unlisted = state.clone();
+        unlisted["process_count"] = serde_json::Value::Null;
+        assert_eq!(
+            snapshot_system_state_lines(&unlisted)[3],
+            "Processes: unknown"
+        );
+        assert_eq!(
+            snapshot_summary_counts(&unlisted),
+            "unknown procs, unknown of unknown mem used"
+        );
+
+        // A measured zero is a measurement and still prints as a number.
+        let measured = serde_json::json!({
+            "load": [0.0, 1.5, 2.25],
+            "cores": 16,
+            "memory": {"total_gb": 64.0, "used_gb": 16.0, "available_gb": 48.0},
+            "process_count": 435,
+            "psi": {"cpu": 0.0, "memory": 1.25, "io": 3.5},
+        });
+        assert_eq!(
+            snapshot_system_state_lines(&measured),
+            [
+                "Load: 0.00, 1.50, 2.25",
+                "Cores: 16",
+                "Memory: 64.0GB total, 16.0GB used, 48.0GB available",
+                "Processes: 435",
+                "PSI: cpu=0.00%, mem=1.25%, io=3.50%",
+            ]
+        );
+        assert_eq!(
+            snapshot_summary_counts(&measured),
+            "435 procs, 16GB of 64GB mem used"
         );
     }
 
@@ -37208,6 +37228,63 @@ fn workload_summary_lines(workloads: &serde_json::Value) -> Vec<String> {
         lines.push("Workload observation is incomplete; missing evidence does not establish that other builds or lock holders are absent.".to_string());
     }
     lines
+}
+
+/// One host reading for snapshot text. A reading the host did not provide
+/// prints as unknown: zero would claim an idle, empty or memoryless host.
+fn snapshot_reading(value: &serde_json::Value, render: impl Fn(f64) -> String) -> String {
+    value.as_f64().map_or_else(|| "unknown".to_string(), render)
+}
+
+/// The text snapshot's System State lines, one per measured host reading.
+fn snapshot_system_state_lines(system: &serde_json::Value) -> Vec<String> {
+    let two = |value: f64| format!("{value:.2}");
+    let whole = |value: f64| format!("{value:.0}");
+    let gb = |value: f64| format!("{value:.1}GB");
+    let percent = |value: f64| format!("{value:.2}%");
+    let load = system["load"].as_array().map_or_else(
+        || "unknown".to_string(),
+        |load| {
+            load.iter()
+                .map(|value| snapshot_reading(value, two))
+                .collect::<Vec<_>>()
+                .join(", ")
+        },
+    );
+    let memory = &system["memory"];
+    let psi = &system["psi"];
+    vec![
+        format!("Load: {load}"),
+        format!("Cores: {}", snapshot_reading(&system["cores"], whole)),
+        format!(
+            "Memory: {} total, {} used, {} available",
+            snapshot_reading(&memory["total_gb"], gb),
+            snapshot_reading(&memory["used_gb"], gb),
+            snapshot_reading(&memory["available_gb"], gb),
+        ),
+        format!(
+            "Processes: {}",
+            snapshot_reading(&system["process_count"], whole)
+        ),
+        format!(
+            "PSI: cpu={}, mem={}, io={}",
+            snapshot_reading(&psi["cpu"], percent),
+            snapshot_reading(&psi["memory"], percent),
+            snapshot_reading(&psi["io"], percent),
+        ),
+    ]
+}
+
+/// The one-line summary's process and memory counts, unknown when unmeasured.
+fn snapshot_summary_counts(system: &serde_json::Value) -> String {
+    let whole = |value: f64| format!("{value:.0}");
+    let gb = |value: f64| format!("{value:.0}GB");
+    format!(
+        "{} procs, {} of {} mem used",
+        snapshot_reading(&system["process_count"], whole),
+        snapshot_reading(&system["memory"]["used_gb"], gb),
+        snapshot_reading(&system["memory"]["total_gb"], gb),
+    )
 }
 
 fn print_workload_summary(system: &serde_json::Value) {
