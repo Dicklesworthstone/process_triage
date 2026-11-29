@@ -680,6 +680,29 @@ impl ReversalJournal {
         &self.directory
     }
 
+    /// Refuse a repeated control before its execution admission is journaled.
+    /// A completed action can still own an undo receipt: retrying it would
+    /// overwrite the original state, and a failed retry must not erase its
+    /// earlier successful execution. The writer repeats this check immediately
+    /// before preparing a new receipt; this read grants no actuation authority.
+    #[cfg(target_os = "linux")]
+    pub fn check_retry(&self, action: &PlanAction) -> Result<(), ActionError> {
+        let records = self.inspect(action)?;
+        if records.iter().any(ReversalRecord::has_unresolved_control) {
+            return Err(failed(format!(
+                "action {} already has an unresolved undo receipt; inspect or undo that attempt before retrying",
+                action.action_id
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn check_retry(&self, _action: &PlanAction) -> Result<(), ActionError> {
+        // These platforms never create the Linux-only durable control receipts.
+        Ok(())
+    }
+
     /// Inspect saved facts only. This neither creates files nor promises that a
     /// target is currently eligible for restoration.
     #[cfg(target_os = "linux")]
@@ -3378,6 +3401,47 @@ mod tests {
             ReversalValue::Freeze { requested: false },
             ReversalValue::Freeze { requested: true },
         )
+    }
+
+    #[test]
+    fn retry_preflight_preserves_unresolved_controls_without_creating_receipts() {
+        let temp = tempfile::tempdir().unwrap();
+        let journal = journal(temp.path());
+        let target = action(Action::Freeze);
+        journal.check_retry(&target).unwrap();
+        assert!(!journal.directory().exists());
+
+        for status in [
+            ReversalStatus::Prepared,
+            ReversalStatus::Applied,
+            ReversalStatus::Verified,
+            ReversalStatus::Failed,
+        ] {
+            let mut target = target.clone();
+            target.action_id = format!("retry-{status:?}");
+            let record = journal.insert(&target, freeze_operation(), status).unwrap();
+            let before = journal.inspect(&target).unwrap();
+            let refusal = journal.check_retry(&target).unwrap_err().to_string();
+            assert!(refusal.contains("unresolved undo receipt"), "{refusal}");
+            let after = journal.inspect(&target).unwrap();
+            assert_eq!(
+                serde_json::to_value(&before).unwrap(),
+                serde_json::to_value(&after).unwrap()
+            );
+            assert_eq!(after[0].attempt_id, record.attempt_id);
+        }
+
+        let mut untouched = target.clone();
+        untouched.action_id = "not-applied".into();
+        journal
+            .insert(&untouched, freeze_operation(), ReversalStatus::NotApplied)
+            .unwrap();
+        journal.check_retry(&untouched).unwrap();
+
+        let mut changed = target;
+        changed.action_id = "retry-Verified".into();
+        changed.target.uid += 1;
+        assert!(journal.check_retry(&changed).is_err());
     }
 
     fn freeze_clock(boottime_ms: u64) -> FreezeRecoveryClock {

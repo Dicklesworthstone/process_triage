@@ -1295,6 +1295,19 @@ create a fresh plan before taking further action. This does not promise exactly-
 execution: an interruption can occur before the operating-system control or after
 it, and current process state cannot establish which happened.
 
+A saved approval binds resume to the exact plan, session, host and selected action
+identities. If a prior apply only refused targets before admission, a corrected
+plan can receive a fresh explicit approval with `--yes` outside `--resume`.
+This is allowed only when the saved history contains no control evidence and the
+session has no undo receipts. Successful, interrupted or otherwise uncertain
+attempts retain their original plan binding and require a new session for a
+changed plan; a preview cannot replace the saved approval.
+
+Reapplying a reversible action that still owns an undo receipt is refused before
+execution admission. Its original controller state and successful history remain
+available to undo, verification and resume. Inspect or undo that action before
+trying it again.
+
 #### Measuring relief after apply
 
 `pt agent apply --session <id> --recommended --yes` now records a short baseline
@@ -2201,7 +2214,7 @@ Each verdict is stored at three specificity levels:
 
 When a process matches a learned pattern (the most specific eligible level wins), its class prior is replaced by a Beta-Binomial estimate, `P(abandoned) = (kills + 2·g) / (kills + spares + 2)`, where `g` is the global abandoned+zombie prior, clamped to [0.02, 0.95] so live evidence can still overturn it. The formula uses effective counts: each verdict fades with a 180-day half-life from when it was given. One fresh kill moves a default 0.25 prior to about 0.5; one spare moves it to about 0.17. This applies in `pt agent plan` (candidates show `inference.learned_prior`), the TUI and `pt agent explain`, and it takes precedence over the signature fast path. `pt history` lists the patterns and raw counts; `pt clear` resets them, and `pt clear TEXT` forgets only patterns containing TEXT.
 
-Broad patterns need at least two distinct specific sources with agreeing verdicts and at least half an effective verdict of net support each. Repeated kills of one script plus a spare of another cannot teach an interpreter-wide kill preference. Tied, contradictory, or stale source evidence cannot supply a corroborating vote, and agreement must move the aggregate prior in that same direction. Up to 16 source summaries are retained per pattern; old source-ID-only records wait for new corroborating labels before broad transfer resumes. Explanations include `specificity` and `effective_sample_count` so you can see the scope and current strength of the learned evidence.
+Direct labels at the most specific level apply immediately. Transferring those labels through a standard fallback or broad pattern requires at least two distinct specific sources with agreeing verdicts and at least half an effective verdict of net support each. A label for `cargo test -p old_job` cannot automatically label `cargo test -p active_job`, even when both share a normalized standard key. Repeated kills of one script plus a spare of another cannot teach an interpreter-wide kill preference. Tied, contradictory, or stale source evidence cannot supply a corroborating vote, and agreement must move the aggregate prior in that same direction. Up to 16 source summaries are retained per pattern; legacy generalized counts without source evidence wait for corroborating labels before transfer resumes. Explanations include `specificity` and `effective_sample_count` so you can see the scope and current strength of the learned evidence.
 
 ---
 

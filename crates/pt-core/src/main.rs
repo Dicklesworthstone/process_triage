@@ -42727,6 +42727,53 @@ fn read_apply_scope(
     Ok(Some(scope))
 }
 
+/// A fresh confirmation may replace an approval that never admitted a control.
+/// Historical failures without execution evidence are accepted only when their
+/// status explicitly proves a preflight refusal. An old success, admission,
+/// timeout or generic failure keeps the original plan binding immutable.
+fn unapplied_scope_can_be_replaced(
+    bytes: Option<&[u8]>,
+    session_id: &str,
+    host_id: &str,
+    outcomes: &[pt_core::verify::SavedActionOutcome],
+) -> bool {
+    let Some(scope) = bytes.and_then(|bytes| serde_json::from_slice::<ApplyScope>(bytes).ok())
+    else {
+        return false;
+    };
+    scope.version == 1
+        && scope.session_id == session_id
+        && scope.host_id == host_id
+        && scope.plan_sha256.len() == 64
+        && scope
+            .plan_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+        && !scope.action_ids.is_empty()
+        && outcomes.iter().all(|outcome| {
+            matches!(
+                outcome.status.as_str(),
+                "dry_run"
+                    | "shadow"
+                    | "skipped"
+                    | "precheck_blocked"
+                    | "blocked_by_plan"
+                    | "blocked_by_constraints"
+                    | "blocked_by_policy"
+                    | "identity_mismatch"
+                    | "identity_check_failed"
+            ) && outcome.action.is_none()
+                && outcome.target.is_none()
+                && outcome.supervisor_restart.is_none()
+                && outcome.original_zombie_target.is_none()
+                && outcome.command.is_none()
+                && outcome.parent_pid.is_none()
+                && outcome.parent_identity.is_none()
+                && outcome.executed_at.is_none()
+                && outcome.execution_clock.is_none()
+        })
+}
+
 fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
     let apply_started = std::time::Instant::now();
     let apply_deadline = match global.timeout {
@@ -43048,11 +43095,35 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
         }
     };
     let host_id = pt_core::logging::get_host_id();
-    let prior_scope =
-        match read_apply_scope(scope_snapshot.as_deref(), &plan, &plan_content, &host_id) {
-            Ok(scope) => scope,
-            Err(error) => return refuse_scope(error),
-        };
+    let (prior_scope, replacing_unapplied_scope) = match read_apply_scope(
+        scope_snapshot.as_deref(),
+        &plan,
+        &plan_content,
+        &host_id,
+    ) {
+        Ok(scope) => (scope, false),
+        Err(_)
+            if !args.resume
+                && args.yes
+                && !global.dry_run
+                && !global.shadow
+                && unapplied_scope_can_be_replaced(
+                    scope_snapshot.as_deref(),
+                    &sid.0,
+                    &host_id,
+                    &saved_outcomes,
+                ) =>
+        {
+            match session_has_control_receipts(&handle) {
+                Ok(false) => (None, true),
+                Ok(true) => {
+                    return refuse_scope("saved control receipts retain the original plan binding; create a fresh session".into());
+                }
+                Err(error) => return refuse_scope(error),
+            }
+        }
+        Err(error) => return refuse_scope(error),
+    };
     if !args.pids.is_empty() {
         let mut identities = HashMap::new();
         for action in plan
@@ -43105,6 +43176,9 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
             .map_err(|error| format!("cannot revalidate the saved apply scope: {error}"))?;
         if current != scope_snapshot {
             return Err("the saved apply scope changed before acquiring the execution lock; review the current session".into());
+        }
+        if replacing_unapplied_scope && session_has_control_receipts(&handle)? {
+            return Err("control receipts appeared before the fresh approval; retain the original plan binding and create a new session".into());
         }
         Ok(())
     };
@@ -43599,6 +43673,22 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
         return output_apply_timeout(global, &sid, execution_binding.as_ref());
     }
 
+    // Construction is read-only; receipt inspection happens under the same
+    // policy lock in previews and execution, before any new control admission.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let reversal_journal = match pt_core::action::ReversalJournal::new(
+        handle.dir.join("action"),
+        sid.0.as_str(),
+        hex::encode(Sha256::digest(plan_content.as_bytes())),
+        store.sessions_root(),
+    ) {
+        Ok(journal) => Arc::new(journal),
+        Err(error) => {
+            eprintln!("agent apply: cannot bind durable action undo journal: {error}");
+            return ExitCode::PolicyBlocked;
+        }
+    };
+
     // Handle dry-run/shadow mode or execute
     if global.dry_run || global.shadow {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -43962,6 +44052,22 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                 continue;
             }
 
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Err(error) = reversal_journal.check_retry(action) {
+                blocked_by_prechecks += 1;
+                checkpoint_outcome!(serde_json::json!({
+                    "action_id": action.action_id,
+                    "pid": action.target.pid.0,
+                    "status": "precheck_blocked",
+                    "check": "check_reversal_ownership",
+                    "reason": error.to_string(),
+                }));
+                if args.abort_on_unknown {
+                    break;
+                }
+                continue;
+            }
+
             if let Some(reason) = tree_refusals.get(&action.target.pid.0) {
                 blocked_by_prechecks += 1;
                 checkpoint_outcome!(serde_json::json!({
@@ -44180,22 +44286,10 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
             // Observe before the action loop, then let every action perform its
             // normal fresh safety checks. Dry runs never enter this branch.
             let plan_sha256 = hex::encode(Sha256::digest(plan_content.as_bytes()));
-            let reversal_journal = match pt_core::action::ReversalJournal::new(
-                handle.dir.join("action"),
-                sid.0.as_str(),
-                plan_sha256.as_str(),
-                store.sessions_root(),
-            ) {
-                Ok(journal) => Arc::new(journal),
-                Err(error) => {
-                    eprintln!("agent apply: cannot bind durable action undo journal: {error}");
-                    return ExitCode::PolicyBlocked;
-                }
-            };
             // The specialized writers persist the original controller state
             // immediately before mutation and retain partial/crash receipts.
             let action_runner = pt_core::action::CompositeActionRunner::with_defaults()
-                .with_reversal_journal(reversal_journal);
+                .with_reversal_journal(Arc::clone(&reversal_journal));
             let requested_settle_ms = args.settle * 1_000;
             let initial_settle_ms = remaining_observation_budget()
                 .map_or(requested_settle_ms, |remaining| {
@@ -44594,6 +44688,24 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                         "precheck_blocked",
                         &[("check", serde_json::json!(precheck_label_for_apply(&check)))],
                     );
+                    if args.abort_on_unknown {
+                        break;
+                    }
+                    continue;
+                }
+                // A previous reversible control can still own its original
+                // state. Refuse the retry before admission, so this non-action
+                // cannot replace its earlier successful completion on resume.
+                if let Err(error) = reversal_journal.check_retry(action) {
+                    blocked_by_prechecks += 1;
+                    checkpoint_outcome!(serde_json::json!({
+                        "action_id": action.action_id,
+                        "pid": action.target.pid.0,
+                        "status": "precheck_blocked",
+                        "check": "check_reversal_ownership",
+                        "reason": error.to_string(),
+                        "time_ms": start.elapsed().as_millis(),
+                    }));
                     if args.abort_on_unknown {
                         break;
                     }
@@ -45944,6 +46056,90 @@ mod apply_resume_receipt_tests {
             "executed_at": "2026-11-05T12:01:00Z",
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn fresh_approval_requires_proof_that_the_previous_scope_admitted_no_control() {
+        let plan = plan(&[action("approved", 101, 40)]);
+        let scope = serde_json::json!({
+            "version": 1,
+            "session_id": plan.session_id,
+            "host_id": "this-host",
+            "plan_sha256": "a".repeat(64),
+            "action_ids": ["approved"],
+            "limits": {
+                "min_age": null, "min_posterior": null,
+                "max_blast_radius": null, "max_total_blast_radius": null,
+                "max_kills": null, "require_known_signature": false,
+                "only_categories": [], "exclude_categories": [],
+                "abort_on_unknown": false,
+            },
+        });
+        let bytes = serde_json::to_vec(&scope).unwrap();
+        let can_replace = |bytes: &[u8], outcomes: &[SavedActionOutcome]| {
+            unapplied_scope_can_be_replaced(Some(bytes), &plan.session_id, "this-host", outcomes)
+        };
+        for status in [
+            "identity_mismatch",
+            "identity_check_failed",
+            "precheck_blocked",
+            "blocked_by_plan",
+            "blocked_by_constraints",
+            "blocked_by_policy",
+            "dry_run",
+            "shadow",
+            "skipped",
+        ] {
+            let refused: SavedActionOutcome = serde_json::from_value(serde_json::json!({
+                "action_id": "approved", "pid": 101, "status": status,
+            }))
+            .unwrap();
+            assert!(
+                can_replace(&bytes, std::slice::from_ref(&refused)),
+                "{status}"
+            );
+            let mut admitted = refused;
+            admitted.executed_at = Some(chrono::Utc::now());
+            assert!(
+                !can_replace(&bytes, &[admitted]),
+                "{status} carries control evidence"
+            );
+        }
+        for status in [
+            "success",
+            "execution_started",
+            "failed",
+            "timeout",
+            "permission_denied",
+            "process_not_found",
+            "unsupported_platform",
+            "already_completed",
+            "unknown",
+        ] {
+            let historical: SavedActionOutcome = serde_json::from_value(serde_json::json!({
+                "action_id": "approved", "pid": 101, "status": status,
+            }))
+            .unwrap();
+            assert!(!can_replace(&bytes, &[historical]), "{status}");
+        }
+        assert!(!can_replace(&bytes, &[completed(&plan.actions[0])]));
+        for (field, value) in [
+            ("version", serde_json::json!(2)),
+            ("session_id", serde_json::json!("another-session")),
+            ("host_id", serde_json::json!("another-host")),
+            ("plan_sha256", serde_json::json!("unknown")),
+            ("action_ids", serde_json::json!([])),
+        ] {
+            let mut changed = scope.clone();
+            changed[field] = value;
+            assert!(
+                !can_replace(&serde_json::to_vec(&changed).unwrap(), &[]),
+                "{field}"
+            );
+        }
+        assert!(!can_replace(b"not JSON", &[]));
+        // The normal reader, used for resume, never grants this exception.
+        assert!(read_apply_scope(Some(&bytes), &plan, "corrected plan", "this-host").is_err());
     }
 
     #[test]

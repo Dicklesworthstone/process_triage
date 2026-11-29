@@ -3966,6 +3966,20 @@ fn agent_apply_resume_preserves_the_confirmed_selection_across_pid_reuse() {
     assert_eq!(fs::read(&scope).unwrap(), bytes);
     assert_eq!(nice_of(other.pid).unwrap(), other_nice);
 
+    #[cfg(target_os = "linux")]
+    {
+        let preview = run("repeat-preview", true, &["--recommended"]);
+        let repeated = preview["outcomes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["action_id"] == "approved-completed")
+            .unwrap();
+        assert_eq!(repeated["status"], "precheck_blocked", "{preview}");
+        assert_eq!(repeated["check"], "check_reversal_ownership", "{preview}");
+        assert_eq!(fs::read(&scope).unwrap(), bytes);
+    }
+
     // A changed canonical identity cannot inherit even an existing action ID.
     let path = handle.dir.join("decision/plan.json");
     let original = fs::read(&path).unwrap();
@@ -3995,6 +4009,32 @@ fn agent_apply_resume_preserves_the_confirmed_selection_across_pid_reuse() {
     // A deliberate fresh approval can select a full plan. Its following bare
     // resume skips successful rows and keeps the unfinished identity in scope.
     let full = run("fresh-full", false, &["--recommended", "--yes"]);
+    #[cfg(target_os = "linux")]
+    {
+        let completed_retry = full["outcomes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["action_id"] == "approved-completed")
+            .expect("the repeated completed action has an explicit refusal");
+        assert_eq!(completed_retry["status"], "precheck_blocked", "{full}");
+        assert_eq!(
+            completed_retry["check"], "check_reversal_ownership",
+            "{full}"
+        );
+        let journal = fs::read_to_string(handle.dir.join("action/outcomes.jsonl")).unwrap();
+        let admissions = journal
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| {
+                row["action_id"] == "approved-completed" && row["status"] == "execution_started"
+            })
+            .count();
+        assert_eq!(
+            admissions, 1,
+            "a refused retry must not be admitted: {journal}"
+        );
+    }
     assert!(
         full["outcomes"]
             .as_array()
