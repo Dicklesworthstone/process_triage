@@ -391,7 +391,7 @@ mod plan_differential {
             let argument_pattern = format!(r"(^|\s){token}$");
             let mut signatures = SignatureSchema::new();
             signatures.add(
-                SupervisorSignature::new(&format!("{label}-orphan"), SupervisorCategory::Other)
+                SupervisorSignature::new(format!("{label}-orphan"), SupervisorCategory::Other)
                     .with_process_patterns(vec![r"^(sleep|python3(\.[0-9]+)?)$"])
                     .with_arg_patterns(vec![argument_pattern.as_str()])
                     .with_priors(SignaturePriors {
