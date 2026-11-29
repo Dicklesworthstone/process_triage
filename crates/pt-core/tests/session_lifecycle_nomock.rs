@@ -265,6 +265,7 @@ fn test_verify_plan_with_real_process_nomock() {
         execution_clock: capture_execution_clock(),
         time_ms: None,
         supervisor_restart: None,
+        preview: None,
     };
     let report_running = verify_plan(
         &plan,

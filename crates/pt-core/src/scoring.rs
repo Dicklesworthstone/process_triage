@@ -5035,6 +5035,7 @@ int main(int argc, char **argv) {
                 execution_clock: None,
                 time_ms: Some(1),
                 supervisor_restart: None,
+                preview: None,
             };
             let replacement_pid = 6000 + index;
             let mut replacement = record(replacement_pid, "sleep", "sleep 600", FOUR_DAYS);

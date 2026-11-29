@@ -592,7 +592,10 @@ impl PreviewFixture {
             &args,
             expected,
         );
-        serde_json::from_slice(&output.stdout).expect("preview response")
+        let response: Value = serde_json::from_slice(&output.stdout).expect("preview response");
+        // Captured by the harness and shown only when an assertion fails.
+        println!("preview response ({label}): {response}");
+        response
     }
 }
 

@@ -49,6 +49,11 @@ pub struct SavedActionOutcome {
     pub execution_clock: Option<ExecutionClock>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_ms: Option<u64>,
+    /// "dry_run" or "shadow" when a preview recorded this outcome. A preview
+    /// never acts, whatever its status: it also journals the refusals a real
+    /// apply would hit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 /// Linux boot-relative execution cutoff, in the same units as /proc starttime.
@@ -2331,6 +2336,7 @@ mod tests {
                 ticks: 1000,
             }),
             time_ms: Some(50),
+            preview: None,
         }
     }
 

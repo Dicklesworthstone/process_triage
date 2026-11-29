@@ -27905,6 +27905,7 @@ mod process_tree_safety_tests {
                 ticks: 1000,
             }),
             time_ms: Some(1),
+            preview: None,
         };
         let mut replacement = rec(200, 10, "sleep 600", ProcessState::Sleeping);
         replacement.start_id = StartId::from_linux("b", 1001, 200);
@@ -28022,6 +28023,7 @@ mod process_tree_safety_tests {
             }),
             time_ms: Some(1),
             supervisor_restart: None,
+            preview: None,
         };
         let plan = pt_core::plan::Plan {
             plan_id: "tui-respawn-fixture".to_string(),
@@ -43085,9 +43087,10 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                     && selected_ids.contains(&action.action_id)
                     && !completed_action_ids.contains(&action.action_id)
             });
-            let previous_execution = saved_outcomes
-                .iter()
-                .any(|outcome| !matches!(outcome.status.as_str(), "dry_run" | "shadow"));
+            let previous_execution = saved_outcomes.iter().any(|outcome| {
+                outcome.preview.is_none()
+                    && !matches!(outcome.status.as_str(), "dry_run" | "shadow")
+            });
             if pending
                 && args.targets.is_empty()
                 && (previous_execution || (!args.recommended && args.pids.is_empty()))
@@ -43551,6 +43554,13 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
     macro_rules! checkpoint_outcome {
         ($outcome:expr) => {{
             let mut outcome = $outcome;
+            if global.dry_run || global.shadow {
+                // Previews journal refusals with the same statuses a real
+                // apply records; mark them so --resume never reads them as
+                // an earlier execution that needed an approval scope.
+                outcome["preview"] =
+                    serde_json::json!(if global.dry_run { "dry_run" } else { "shadow" });
+            }
             attach_apply_failure_recovery(&sid, &recovery_actions, &mut outcome);
             let persisted = append_prepared_action_outcomes(
                 &mut outcome_journal,
