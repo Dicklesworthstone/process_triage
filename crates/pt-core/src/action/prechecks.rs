@@ -7407,12 +7407,13 @@ finally:
                 .unwrap();
         }
 
-        /// A member of a terminal session that does not lead it. The planner
-        /// judges the TTY from the scan's terminal column, apply from tty_nr in
-        /// /proc/<pid>/stat; they must refuse alike, so the plan never offers an
-        /// action that apply refuses.
+        /// A terminal session: its leader holds a real controlling pty
+        /// (setsid + TIOCSCTTY) and a member shares it without leading it. The
+        /// planner judges the TTY from the scan's terminal column, apply from
+        /// tty_nr in /proc/<pid>/stat; for both processes they must refuse alike,
+        /// so the plan never offers an action that apply refuses.
         #[test]
-        fn plan_and_apply_agree_on_a_terminal_session_member() {
+        fn plan_and_apply_agree_on_a_terminal_session_leader_and_member() {
             use std::io::Write;
             use std::os::fd::FromRawFd;
 
@@ -7437,19 +7438,31 @@ finally:
                 slave,
                 true,
             );
-            let pid: u32 = member.trim().parse().expect("member pid");
+            let leader_pid = leader.child.id();
+            let member_pid: u32 = member.trim().parse().expect("member pid");
             let scan = crate::collect::quick_scan(&crate::collect::QuickScanOptions {
-                pids: vec![pid],
+                pids: vec![leader_pid, member_pid],
                 ..Default::default()
             })
             .unwrap();
-            let record = scan
-                .processes
-                .iter()
-                .find(|record| record.pid.0 == pid)
-                .unwrap();
-            assert_eq!(record.sid, Some(leader.child.id()), "member, not leader");
-            assert!(record.has_tty(), "the scan sees the controlling terminal");
+            let record = |target| {
+                scan.processes
+                    .iter()
+                    .find(|record| record.pid.0 == target)
+                    .unwrap()
+            };
+            assert_eq!(record(leader_pid).sid, Some(leader_pid), "the shell leads");
+            assert_eq!(
+                record(member_pid).sid,
+                Some(leader_pid),
+                "member, not leader"
+            );
+            for pid in [leader_pid, member_pid] {
+                assert!(
+                    record(pid).has_tty(),
+                    "the scan sees the controlling terminal"
+                );
+            }
 
             let config = LivePreCheckConfig {
                 block_if_active_tty: true,
@@ -7457,17 +7470,22 @@ finally:
                 protect_ssh_chains: false,
                 ..Default::default()
             };
-            let predicted = config.planned_session_refusal(record, false);
             let live = LivePreCheckProvider::new(None, config.clone()).unwrap();
-            let observed = match live.check_session_safety(pid, record.sid) {
-                PreCheckResult::Blocked { check, reason } => {
-                    assert_eq!(check, PreCheck::CheckSessionSafety);
-                    Some(reason)
-                }
-                PreCheckResult::Passed => None,
-            };
-            assert!(observed.is_some(), "a terminal session member is refused");
-            assert_eq!(predicted, observed);
+            for pid in [leader_pid, member_pid] {
+                let predicted = config.planned_session_refusal(record(pid), false);
+                let observed = match live.check_session_safety(pid, record(pid).sid) {
+                    PreCheckResult::Blocked { check, reason } => {
+                        assert_eq!(check, PreCheck::CheckSessionSafety);
+                        Some(reason)
+                    }
+                    PreCheckResult::Passed => None,
+                };
+                assert!(
+                    observed.is_some(),
+                    "PID {pid} of a terminal session is refused"
+                );
+                assert_eq!(predicted, observed, "PID {pid}");
+            }
 
             leader
                 .child
