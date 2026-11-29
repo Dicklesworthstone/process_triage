@@ -342,6 +342,200 @@ mod plan_differential {
         assert!(clean.get("artifact_errors").is_none(), "{clean}");
     }
 
+    /// Disposable orphans planned by the real planner. The isolated config holds
+    /// a strong typed prior for `sleep`/`python3` processes whose last argument
+    /// is this planner's token (input to the real Bayesian path so the planner
+    /// offers actions, not a calibration claim), and leaves every protection,
+    /// session, supervision and data-loss check on. Targets are `setsid`
+    /// orphans, reparented away from the test; all are killed on drop. Command
+    /// output is retained under `root` as evidence.
+    struct OrphanPlanner {
+        root: PathBuf,
+        config: PathBuf,
+        data: PathBuf,
+        token: String,
+        orphans: Vec<u32>,
+    }
+
+    impl Drop for OrphanPlanner {
+        fn drop(&mut self) {
+            for pid in &self.orphans {
+                // SAFETY: kill(2) only signals; each PID is an orphan this test started.
+                unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
+            }
+        }
+    }
+
+    impl OrphanPlanner {
+        const QUIET: &'static str = "</dev/null >/dev/null 2>&1";
+
+        fn new(label: &str, edit_policy: impl FnOnce(&mut pt_core::config::Policy)) -> Self {
+            use pt_core::supervision::signature::{
+                BetaParams, SignaturePriors, SignatureSchema, SupervisorSignature,
+            };
+            use pt_core::supervision::SupervisorCategory;
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static SEQ: AtomicU32 = AtomicU32::new(0);
+
+            let root = std::env::temp_dir().join(format!("pt-{label}-{}", uuid::Uuid::new_v4()));
+            let config = root.join("config");
+            let data = root.join("data");
+            std::fs::create_dir_all(&config).unwrap();
+            eprintln!("retained {label} evidence: {}", root.display());
+            // Distinct per planner, so concurrent tests never share a prior.
+            let token = (700_000
+                + (std::process::id() % 10_000) * 10
+                + SEQ.fetch_add(1, Ordering::Relaxed) % 10)
+                .to_string();
+
+            let argument_pattern = format!(r"(^|\s){token}$");
+            let mut signatures = SignatureSchema::new();
+            signatures.add(
+                SupervisorSignature::new(&format!("{label}-orphan"), SupervisorCategory::Other)
+                    .with_process_patterns(vec![r"^(sleep|python3(\.[0-9]+)?)$"])
+                    .with_arg_patterns(vec![argument_pattern.as_str()])
+                    .with_priors(SignaturePriors {
+                        useful: Some(BetaParams::new(1.0, 999.0)),
+                        useful_bad: Some(BetaParams::new(1.0, 999.0)),
+                        abandoned: Some(BetaParams::new(999.0, 1.0)),
+                        zombie: Some(BetaParams::new(1.0, 999.0)),
+                    }),
+            );
+            signatures.validate_for_activation().unwrap();
+            std::fs::write(
+                config.join("signatures.json"),
+                signatures.to_json().unwrap(),
+            )
+            .unwrap();
+            let mut policy = pt_core::config::Policy::default();
+            policy.robot_mode.enabled = true;
+            policy.robot_mode.min_posterior = 0.0;
+            policy.guardrails.min_process_age_seconds = 0;
+            policy.guardrails.protected_users.clear();
+            policy.load_aware.enabled = false;
+            edit_policy(&mut policy);
+            std::fs::write(
+                config.join("policy.json"),
+                serde_json::to_vec_pretty(&policy).unwrap(),
+            )
+            .unwrap();
+            Self {
+                root,
+                config,
+                data,
+                token,
+                orphans: Vec::new(),
+            }
+        }
+
+        /// Run `script`, which prints one PID and exits (`setsid sh -c '... &
+        /// echo $!'`), and own that PID.
+        fn spawn(&mut self, script: &str) -> u32 {
+            let output = std::process::Command::new("sh")
+                .args(["-c", script])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{script}: {output:?}");
+            let pid = String::from_utf8(output.stdout)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap_or_else(|error| panic!("{script}: {error}"));
+            self.orphans.push(pid);
+            pid
+        }
+
+        fn run(&self, label: &str, args: &[&str]) -> std::process::Output {
+            let output = pt_core()
+                .timeout(Duration::from_secs(240))
+                .env_remove("PT_SKIP_GLOBAL_LOCK")
+                .env_remove("PT_CONFIG_DIR")
+                .env("PROCESS_TRIAGE_CONFIG", &self.config)
+                .env("PROCESS_TRIAGE_DATA", &self.data)
+                .env("PROCESS_TRIAGE_RETENTION", "off")
+                .arg("--config")
+                .arg(&self.config)
+                .args(args)
+                .output()
+                .unwrap();
+            std::fs::write(
+                self.root.join(format!("{label}.stdout.json")),
+                &output.stdout,
+            )
+            .unwrap();
+            std::fs::write(
+                self.root.join(format!("{label}.stderr.log")),
+                &output.stderr,
+            )
+            .unwrap();
+            output
+        }
+
+        /// A real `agent plan` restricted to `pids` (exit 1: candidates found).
+        fn plan(&self, pids: &[u32]) -> Value {
+            let pids = pids
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let planned = self.run(
+                "plan",
+                &[
+                    "--format",
+                    "json",
+                    "agent",
+                    "plan",
+                    "--min-age",
+                    "0",
+                    "--min-posterior",
+                    "0",
+                    "--max-candidates",
+                    "20",
+                    "--window-ms",
+                    "0",
+                    "--pids",
+                    &pids,
+                ],
+            );
+            assert_eq!(
+                planned.status.code(),
+                Some(1),
+                "{}",
+                String::from_utf8_lossy(&planned.stderr)
+            );
+            serde_json::from_slice(&planned.stdout).unwrap()
+        }
+
+        /// A preview (`--dry-run`) apply of the plan's recommended actions: the
+        /// live checks run and nothing is signalled.
+        fn preview_apply(&self, plan: &Value) -> Value {
+            let session = plan["session_id"].as_str().unwrap();
+            let applied = self.run(
+                "apply",
+                &[
+                    "--format",
+                    "json",
+                    "--dry-run",
+                    "agent",
+                    "apply",
+                    "--session",
+                    session,
+                    "--recommended",
+                    "--yes",
+                ],
+            );
+            serde_json::from_slice(&applied.stdout).unwrap_or_else(|error| {
+                panic!(
+                    "apply JSON {error}: {}",
+                    String::from_utf8_lossy(&applied.stderr)
+                )
+            })
+        }
+    }
+
     /// bd-37xh.11: a plan applied at once meets no refusal its planner could
     /// have predicted. Disposable orphans in several states (a plain session
     /// member, a session leader, an inherited agent environment, a writable
@@ -351,145 +545,25 @@ mod plan_differential {
     /// an unchanged process).
     #[test]
     fn immediate_apply_meets_no_refusal_the_plan_did_not_predict() {
-        use pt_core::supervision::signature::{
-            BetaParams, SignaturePriors, SignatureSchema, SupervisorSignature,
-        };
-        use pt_core::supervision::SupervisorCategory;
         use std::collections::HashMap;
 
-        /// Orphans have no parent here to reap them; init does after the kill.
-        struct Orphans(Vec<u32>);
-        impl Drop for Orphans {
-            fn drop(&mut self) {
-                for pid in &self.0 {
-                    // SAFETY: kill(2) only signals; each PID is an orphan this test started.
-                    unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
-                }
-            }
-        }
-
-        let root = std::env::temp_dir().join(format!("pt-zero-surprise-{}", uuid::Uuid::new_v4()));
-        let config = root.join("config");
-        let data = root.join("data");
-        std::fs::create_dir_all(&config).unwrap();
-        eprintln!("retained zero-surprise evidence: {}", root.display());
-        let token = (700_000 + std::process::id() % 100_000).to_string();
-        let writable = root.join("held-for-writing.log");
-
-        // `setsid sh -c '... & echo $!'` prints the sleep's PID and exits, so
-        // each target is reparented away from this test, in another session.
-        let spawn = |script: String| -> u32 {
-            let output = std::process::Command::new("sh")
-                .args(["-c", &script])
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .stdin(Stdio::null())
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{script}: {output:?}");
-            String::from_utf8(output.stdout)
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap_or_else(|error| panic!("{script}: {error}"))
-        };
-        let quiet = "</dev/null >/dev/null 2>&1";
-        let mut orphans = Orphans(Vec::new());
-        let member = spawn(format!("setsid sh -c 'sleep {token} {quiet} & echo $!'"));
-        orphans.0.push(member);
-        let leader = spawn(format!("setsid sleep {token} {quiet} & echo $!"));
-        orphans.0.push(leader);
-        let agent_env = spawn(format!(
+        let mut planner = OrphanPlanner::new("zero-surprise", |policy| {
+            policy.data_loss_gates.block_if_recent_io_seconds = Some(1);
+        });
+        let (token, quiet) = (planner.token.clone(), OrphanPlanner::QUIET);
+        let writable = planner.root.join("held-for-writing.log");
+        let member = planner.spawn(&format!("setsid sh -c 'sleep {token} {quiet} & echo $!'"));
+        let leader = planner.spawn(&format!("setsid sleep {token} {quiet} & echo $!"));
+        let agent_env = planner.spawn(&format!(
             "setsid sh -c 'CLAUDECODE=1 CLAUDE_CODE_SESSION_ID=zero-surprise \
              sleep {token} {quiet} & echo $!'"
         ));
-        orphans.0.push(agent_env);
-        let writer = spawn(format!(
+        let writer = planner.spawn(&format!(
             "setsid sh -c 'sleep {token} {quiet} 3>>{} & echo $!'",
             writable.display()
         ));
-        orphans.0.push(writer);
 
-        // A strong typed prior for exactly these sleeps: input to the real
-        // Bayesian path so the planner offers actions, not a calibration claim.
-        let argument_pattern = format!(r"(^|\s){token}$");
-        let mut signatures = SignatureSchema::new();
-        signatures.add(
-            SupervisorSignature::new("zero-surprise-sleep", SupervisorCategory::Other)
-                .with_process_patterns(vec!["^sleep$"])
-                .with_arg_patterns(vec![argument_pattern.as_str()])
-                .with_priors(SignaturePriors {
-                    useful: Some(BetaParams::new(1.0, 999.0)),
-                    useful_bad: Some(BetaParams::new(1.0, 999.0)),
-                    abandoned: Some(BetaParams::new(999.0, 1.0)),
-                    zombie: Some(BetaParams::new(1.0, 999.0)),
-                }),
-        );
-        signatures.validate_for_activation().unwrap();
-        std::fs::write(
-            config.join("signatures.json"),
-            signatures.to_json().unwrap(),
-        )
-        .unwrap();
-        // Every protection, session, supervision and data-loss check stays on.
-        let mut policy = pt_core::config::Policy::default();
-        policy.robot_mode.enabled = true;
-        policy.robot_mode.min_posterior = 0.0;
-        policy.guardrails.min_process_age_seconds = 0;
-        policy.guardrails.protected_users.clear();
-        policy.load_aware.enabled = false;
-        policy.data_loss_gates.block_if_recent_io_seconds = Some(1);
-        std::fs::write(
-            config.join("policy.json"),
-            serde_json::to_vec_pretty(&policy).unwrap(),
-        )
-        .unwrap();
-
-        let run = |label: &str, args: &[&str]| {
-            let output = pt_core()
-                .timeout(Duration::from_secs(240))
-                .env_remove("PT_SKIP_GLOBAL_LOCK")
-                .env_remove("PT_CONFIG_DIR")
-                .env("PROCESS_TRIAGE_CONFIG", &config)
-                .env("PROCESS_TRIAGE_DATA", &data)
-                .env("PROCESS_TRIAGE_RETENTION", "off")
-                .arg("--config")
-                .arg(&config)
-                .args(args)
-                .output()
-                .unwrap();
-            std::fs::write(root.join(format!("{label}.stdout.json")), &output.stdout).unwrap();
-            std::fs::write(root.join(format!("{label}.stderr.log")), &output.stderr).unwrap();
-            output
-        };
-
-        let pids = [member, leader, agent_env, writer].map(|pid| pid.to_string());
-        let planned = run(
-            "plan",
-            &[
-                "--format",
-                "json",
-                "agent",
-                "plan",
-                "--min-age",
-                "0",
-                "--min-posterior",
-                "0",
-                "--max-candidates",
-                "20",
-                "--window-ms",
-                "0",
-                "--pids",
-                &pids.join(","),
-            ],
-        );
-        assert_eq!(
-            planned.status.code(),
-            Some(1),
-            "{}",
-            String::from_utf8_lossy(&planned.stderr)
-        );
-        let plan: Value = serde_json::from_slice(&planned.stdout).unwrap();
+        let plan = planner.plan(&[member, leader, agent_env, writer]);
         let predicted: HashMap<u64, Value> = plan["candidates"]
             .as_array()
             .unwrap()
@@ -526,27 +600,7 @@ mod plan_differential {
             assert!(!predicted.contains_key(pid), "{pid} is executable: {plan}");
         }
 
-        let session = plan["session_id"].as_str().unwrap();
-        let applied = run(
-            "apply",
-            &[
-                "--format",
-                "json",
-                "--dry-run",
-                "agent",
-                "apply",
-                "--session",
-                session,
-                "--recommended",
-                "--yes",
-            ],
-        );
-        let response: Value = serde_json::from_slice(&applied.stdout).unwrap_or_else(|error| {
-            panic!(
-                "apply JSON {error}: {}",
-                String::from_utf8_lossy(&applied.stderr)
-            )
-        });
+        let response = planner.preview_apply(&plan);
         let outcomes = response["outcomes"]
             .as_array()
             .unwrap_or_else(|| panic!("no outcomes: {response}"));
@@ -561,6 +615,119 @@ mod plan_differential {
         assert!(
             surprises.is_empty(),
             "apply refused for checks the plan evaluated and cleared: {surprises:?}"
+        );
+    }
+
+    /// bd-aq9x: the data-loss gate measures recent I/O from the identity-bound
+    /// counters the plan saved, for all targets at once. Applied after the
+    /// window has elapsed, five gated targets need no new observation (a fresh
+    /// probe sleeps the whole window, per-target probes five times that), and a
+    /// writer that opened, appended to and closed a file every second since
+    /// planning (no descriptor held, so only recent I/O can catch it) is still
+    /// refused.
+    #[test]
+    fn apply_after_the_io_window_reuses_plan_baselines_and_still_blocks_a_writer() {
+        const WINDOW_SECS: u64 = 60;
+        let mut planner = OrphanPlanner::new("io-window", |policy| {
+            policy.data_loss_gates.block_if_recent_io_seconds = Some(WINDOW_SECS);
+            // Five kills in one preview: lift the per-run and rate caps, which
+            // this test does not exercise.
+            policy.robot_mode.max_kills = 20;
+            policy.guardrails.max_kills_per_run = 20;
+            policy.guardrails.max_kills_per_minute = None;
+            policy.guardrails.max_kills_per_hour = None;
+            policy.guardrails.max_kills_per_day = None;
+        });
+        let (token, quiet) = (planner.token.clone(), OrphanPlanner::QUIET);
+        let idle: Vec<u32> = (0..4)
+            .map(|_| planner.spawn(&format!("setsid sh -c 'sleep {token} {quiet} & echo $!'")))
+            .collect();
+        // The Python source sits inside both sh quote levels, so it uses no
+        // quotes: chr(97) is the append mode "a", chr(120) the byte "x".
+        let beat = planner.root.join("beat.log");
+        let writer = planner.spawn(&format!(
+            "setsid sh -c 'python3 -c \"import sys,time\nwhile True:\n \
+             f=open(sys.argv[1],chr(97)); f.write(chr(120)); f.close(); time.sleep(1)\" \
+             {} {token} {quiet} & echo $!'",
+            beat.display()
+        ));
+        let mut targets = idle.clone();
+        targets.push(writer);
+
+        let plan = planner.plan(&targets);
+        let planned_at = std::time::Instant::now();
+        assert!(
+            std::fs::metadata(&beat).is_ok_and(|beat| beat.len() > 0),
+            "the python3 writer has not written to {}",
+            beat.display()
+        );
+        for candidate in plan["candidates"].as_array().unwrap() {
+            eprintln!(
+                "planned pid {} -> {} predicted {}",
+                candidate["pid"], candidate["recommended_action"], candidate["predicted_refusal"]
+            );
+        }
+        // Every target is an executable, data-loss-gated action with a saved
+        // identity-bound I/O baseline; the plan refuses none of them.
+        let executable: Vec<u64> = plan["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|action| action["blocked"] != true)
+            .map(|action| action["target"]["pid"].as_u64().unwrap())
+            .collect();
+        let baselines: Vec<u64> = plan["recent_io_baselines"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no recent_io_baselines: {plan}"))
+            .iter()
+            .map(|baseline| baseline["target"]["pid"].as_u64().unwrap())
+            .collect();
+        for pid in targets.iter().copied().map(u64::from) {
+            assert!(executable.contains(&pid), "{pid} is not executable: {plan}");
+            assert!(
+                baselines.contains(&pid),
+                "{pid} has no I/O baseline: {plan}"
+            );
+        }
+
+        // Apply once the whole window has passed since the saved baselines.
+        std::thread::sleep(
+            Duration::from_secs(WINDOW_SECS + 1).saturating_sub(planned_at.elapsed()),
+        );
+        let started = std::time::Instant::now();
+        let response = planner.preview_apply(&plan);
+        let elapsed = started.elapsed();
+        eprintln!(
+            "preview apply of {} gated targets took {elapsed:?} (window {WINDOW_SECS}s): {response}",
+            targets.len()
+        );
+        let outcome = |pid: u32| {
+            response["outcomes"]
+                .as_array()
+                .unwrap_or_else(|| panic!("no outcomes: {response}"))
+                .iter()
+                .find(|outcome| outcome["pid"] == pid)
+                .cloned()
+                .unwrap_or_else(|| panic!("no outcome for {pid}: {response}"))
+        };
+        for pid in &idle {
+            assert_eq!(outcome(*pid)["status"], "dry_run", "{response}");
+        }
+        let refused = outcome(writer);
+        assert_eq!(refused["status"], "precheck_blocked", "{refused}");
+        assert_eq!(refused["check"], "check_data_loss_gate", "{refused}");
+        assert!(
+            refused["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("recent I/O")),
+            "{refused}"
+        );
+        // The writes happened after planning: evidence the plan could not hold.
+        assert_eq!(refused["evidence_changed"], true, "{refused}");
+        assert!(
+            elapsed < Duration::from_secs(WINDOW_SECS),
+            "apply took {elapsed:?}: it waited for a fresh {WINDOW_SECS}s window \
+             instead of reusing the plan's I/O baselines"
         );
     }
 
