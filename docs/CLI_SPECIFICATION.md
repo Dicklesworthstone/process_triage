@@ -165,48 +165,14 @@ pt-core deep-scan [OPTIONS]
 
 ---
 
-### `pt-core infer`
+### Inference, decision and approval
 
-Run inference on existing scan data.
-
-```
-pt-core infer --session <id> [OPTIONS]
-```
-
-| Option | Description |
-|--------|-------------|
-| `--session <id>` | Session containing scan data |
-| `--galaxy-brain` | Include full mathematical derivation |
-
----
-
-### `pt-core decide`
-
-Compute action plan from inference results.
-
-```
-pt-core decide --session <id> [OPTIONS]
-```
-
-| Option | Description |
-|--------|-------------|
-| `--session <id>` | Session with inference results |
-| `--goal <spec>` | Resource recovery goal (see Goals section) |
-
----
-
-### `pt-core ui`
-
-Launch TUI for plan approval.
-
-```
-pt-core ui --session <id> [OPTIONS]
-```
-
-| Option | Description |
-|--------|-------------|
-| `--session <id>` | Session with plan to approve |
-| `--galaxy-brain` | Enable math mode in TUI |
+There are no standalone `infer`, `decide` or `ui` commands. `pt-core run`
+performs scan, inference, planning and TUI approval interactively;
+`pt-core agent plan` (with `--goal <spec>` for a resource recovery goal)
+produces the same plan non-interactively, `pt-core agent explain` shows the
+derivation (`--galaxy-brain`), and `pt-core agent apply` executes an approved
+plan.
 
 ---
 
@@ -746,17 +712,18 @@ pt-core agent fleet status --fleet-session <fleet-session-id> [OPTIONS]   # alia
 
 ## Other Commands
 
-### `pt-core duck`
+### `pt-core query`
 
-DuckDB query interface for telemetry.
+Query recorded sessions, action history and Parquet telemetry.
 
 ```
-pt-core duck [OPTIONS] <query>
+pt-core query sessions [--limit <n>]
+pt-core query actions [--session <id>] [--limit <n>]
+pt-core query telemetry [--table <name>] [--range <range>] [--session <id>] [--limit <n>] [--telemetry-dir <path>]
 ```
 
-| Option | Description |
-|--------|-------------|
-| `--format json\|csv\|table` | Output format |
+A free-form query expression (`pt-core query "<expr>"`) is not implemented: it
+reports `"status": "stub"` and exits with the capability error code (11).
 
 ---
 

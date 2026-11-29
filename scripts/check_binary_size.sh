@@ -10,17 +10,19 @@
 set -euo pipefail
 
 BINARY_PATH="${1:-}"
-MAX_SIZE_MB="${2:-15}"
+# The budget for the shipped features (ui+report+daemon), shared with
+# .github/workflows/musl-test.yml and test/musl_e2e.bats.
+MAX_SIZE_MB="${2:-32}"
 
 usage() {
     echo "Usage: $0 <binary_path> [max_size_mb]"
     echo ""
     echo "Arguments:"
     echo "  binary_path  Path to the binary to check"
-    echo "  max_size_mb  Maximum size in MB (default: 15)"
+    echo "  max_size_mb  Maximum size in MB (default: 32)"
     echo ""
     echo "Example:"
-    echo "  $0 target/release/pt-core 15"
+    echo "  $0 target/release/pt-core 32"
     exit 2
 }
 

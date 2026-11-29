@@ -60,7 +60,9 @@ Fleet mode aggregates per-host sessions into a fleet session:
 - Cross-host patterns are computed to detect recurring offenders.
 
 Shared safety budgets (avoid correlated errors):
-- Pooled FDR/e-value: total false discovery budget across the fleet.
+- Pooled FDR: total false discovery budget across the fleet, selected by
+  Bayesian expected FDR over the hosts' posteriors. e-BY applies only when every
+  kill candidate carries a genuine e-value, which fleet scans do not produce.
 - Alpha-investing: a shared risk budget that shrinks when false positives occur.
 - Max kills: per-host cap and fleet-wide cap.
 
