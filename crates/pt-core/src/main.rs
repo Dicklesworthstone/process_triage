@@ -40578,6 +40578,45 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             return ExitCode::IoError;
         }
     }
+    // Persist the compact diff artifacts (`pt diff`, `agent plan --since*`)
+    // before publishing the plan. A failure does not withhold the plan, but the
+    // plan records it: baseline discovery skips a session without both files,
+    // so a silent failure would make a later comparison use an older baseline.
+    let host_id = pt_core::logging::get_host_id();
+    let mut artifact_errors = Vec::new();
+    let inv_artifact = InventoryArtifact {
+        total_system_processes: total_scanned as u64,
+        protected_filtered: protected_filtered_count as u64,
+        record_count: persisted_inventory_records.len(),
+        records: persisted_inventory_records,
+    };
+    if let Err(error) = persist_inventory(&handle, &session_id.0, &host_id, inv_artifact) {
+        artifact_errors.push(("scan/inventory.json", error.to_string()));
+    }
+    let inf_artifact = InferenceArtifact {
+        decision_skipped: decision_skipped.clone(),
+        candidate_count: persisted_inference_records.len(),
+        candidates: persisted_inference_records,
+    };
+    if let Err(error) = persist_inference(&handle, &session_id.0, &host_id, inf_artifact) {
+        artifact_errors.push(("inference/results.json", error.to_string()));
+    }
+    if !artifact_errors.is_empty() {
+        for (artifact, message) in &artifact_errors {
+            eprintln!("agent plan: warning: failed to persist {artifact}: {message}");
+        }
+        plan_output["artifact_errors"] = artifact_errors
+            .iter()
+            .map(|(artifact, message)| {
+                serde_json::json!({
+                    "artifact": artifact,
+                    "message": message,
+                    "impact": "this session cannot serve as a diff or --since baseline",
+                })
+            })
+            .collect();
+    }
+
     if let Err(error) = write_system_state_to_session(&handle, &system_state) {
         eprintln!("agent plan: {error}");
         return ExitCode::IoError;
@@ -40591,34 +40630,6 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             return ExitCode::PolicyBlocked;
         }
     };
-
-    // Persist compact diff artifacts so `pt diff` can compare sessions reliably.
-    // Best-effort: don't fail the plan output if persistence fails, but emit a warning.
-    let host_id = pt_core::logging::get_host_id();
-    let inv_artifact = InventoryArtifact {
-        total_system_processes: total_scanned as u64,
-        protected_filtered: protected_filtered_count as u64,
-        record_count: persisted_inventory_records.len(),
-        records: persisted_inventory_records,
-    };
-    if let Err(e) = persist_inventory(&handle, &session_id.0, &host_id, inv_artifact) {
-        eprintln!(
-            "agent plan: warning: failed to persist inventory artifact: {}",
-            e
-        );
-    }
-
-    let inf_artifact = InferenceArtifact {
-        decision_skipped: decision_skipped.clone(),
-        candidate_count: persisted_inference_records.len(),
-        candidates: persisted_inference_records,
-    };
-    if let Err(e) = persist_inference(&handle, &session_id.0, &host_id, inf_artifact) {
-        eprintln!(
-            "agent plan: warning: failed to persist inference artifact: {}",
-            e
-        );
-    }
 
     if let Err(error) = handle.update_state(SessionState::Planned) {
         eprintln!("agent plan: failed to persist planned state: {error}");
@@ -40724,6 +40735,9 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
                 output_json["memory_limits"] = memory_limit_report(&responsible_units);
                 output_json["oomd_policy"] = serde_json::json!(oomd_policy);
                 output_json["deep_collection"] = serde_json::json!(deep_collection);
+                if let Some(errors) = plan_output.get("artifact_errors") {
+                    output_json["artifact_errors"] = errors.clone();
+                }
             }
 
             // Apply pretty-printing or compact based on --pretty flag
@@ -40796,6 +40810,9 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
                 output_json["memory_limits"] = memory_limit_report(&responsible_units);
                 output_json["oomd_policy"] = serde_json::json!(oomd_policy);
                 output_json["deep_collection"] = serde_json::json!(deep_collection);
+                if let Some(errors) = plan_output.get("artifact_errors") {
+                    output_json["artifact_errors"] = errors.clone();
+                }
             }
 
             let output_value = if args.pretty {

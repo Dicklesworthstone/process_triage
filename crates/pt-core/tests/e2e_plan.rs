@@ -299,6 +299,49 @@ mod plan_differential {
         std::fs::write(path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
     }
 
+    /// A diff artifact that cannot be written does not withhold the plan, but
+    /// the plan says so: baseline discovery skips a session without both files.
+    #[test]
+    fn plan_records_diff_artifacts_it_could_not_persist() {
+        let fixture = Fixture::new();
+        let id = SessionId::new();
+        let handle = fixture
+            .store()
+            .create(&SessionManifest::new(
+                &id,
+                None,
+                SessionMode::RobotPlan,
+                None,
+            ))
+            .unwrap();
+        // A directory where the inventory file belongs makes its write fail.
+        std::fs::create_dir_all(handle.dir.join("scan/inventory.json")).unwrap();
+
+        let plan = fixture.plan(&["--session", &id.0]);
+        assert_eq!(plan["session_id"], id.0);
+        assert_eq!(plan["candidates"][0]["pid"], fixture.child.0.id(), "{plan}");
+        let errors = plan["artifact_errors"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no artifact_errors: {plan}"));
+        assert_eq!(errors.len(), 1, "{plan}");
+        assert_eq!(errors[0]["artifact"], "scan/inventory.json");
+        assert!(errors[0]["message"].as_str().is_some_and(|m| !m.is_empty()));
+        assert!(handle.dir.join("inference/results.json").is_file());
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(handle.dir.join("decision/plan.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["artifact_errors"], plan["artifact_errors"]);
+
+        // Brief output keeps the record; a plan that persists both has none.
+        let brief = fixture.plan(&["--session", &id.0, "--brief"]);
+        assert_eq!(
+            brief["artifact_errors"][0]["artifact"],
+            "scan/inventory.json"
+        );
+        let clean = fixture.plan(&[]);
+        assert!(clean.get("artifact_errors").is_none(), "{clean}");
+    }
+
     #[test]
     fn predictions_load_recorded_observations_from_previous_real_plans() {
         let fixture = Fixture::new();
