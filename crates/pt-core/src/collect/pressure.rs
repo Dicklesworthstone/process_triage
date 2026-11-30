@@ -286,7 +286,7 @@ fn process_io_boot_id(pid: u32, start_id: &StartId) -> Result<&str, String> {
     Ok(boot_id)
 }
 
-fn same_io_rate(observed: f64, expected: f64) -> bool {
+pub(super) fn same_io_rate(observed: f64, expected: f64) -> bool {
     observed.is_finite()
         && observed >= 0.0
         && expected.is_finite()

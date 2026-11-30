@@ -447,23 +447,11 @@ fn pipe_consumer_activity_observed(activity: &ProcessActivity) -> bool {
         && activity
             .cpu_percent
             .is_some_and(|percent| percent.is_finite() && percent > 0.0);
-    let io = activity.io_error.is_none()
-        && completed(activity.io_window_seconds)
-        && activity.io_active == Some(true)
+    // A positive pipe-preservation decision requires measured counter deltas.
+    let io = activity.io_read_bytes.is_some()
         && activity
-            .io_read_bytes
-            .zip(activity.io_write_bytes)
-            .is_some_and(|(read, write)| read > 0 || write > 0)
-        && activity
-            .read_bytes_per_second
-            .zip(activity.write_bytes_per_second)
-            .is_some_and(|(read, write)| {
-                read.is_finite()
-                    && read >= 0.0
-                    && write.is_finite()
-                    && write >= 0.0
-                    && (read > 0.0 || write > 0.0)
-            });
+            .observed_io_rates()
+            .is_some_and(|(read, write)| read > 0.0 || write > 0.0);
     cpu || io
 }
 
@@ -1544,7 +1532,9 @@ impl Scorer {
     pub fn activity_for(&self, process: &ProcessRecord) -> Option<ProcessActivity> {
         let window = self.activity_window?;
         Some(match self.activity.get(&process.pid.0) {
-            Some(activity) if activity.matches_record(process) => activity.clone(),
+            Some(activity) if activity.matches_record(process) => {
+                activity.clone().with_validated_io()
+            }
             Some(_) => ProcessActivity::unavailable(
                 process,
                 window,
@@ -1720,26 +1710,9 @@ impl Scorer {
                     None
                 }
             });
-            let io = sample.and_then(|sample| {
-                if sample.io_error.is_none()
-                    && sample.io_active.is_some()
-                    && sample
-                        .io_window_seconds
-                        .is_some_and(|seconds| seconds.is_finite() && seconds > 0.0)
-                {
-                    sample
-                        .read_bytes_per_second
-                        .zip(sample.write_bytes_per_second)
-                        .filter(|(read, write)| {
-                            read.is_finite() && *read >= 0.0 && write.is_finite() && *write >= 0.0
-                        })
-                } else {
-                    None
-                }
-            });
+            let io = sample.and_then(ProcessActivity::observed_io_rates);
             let active = cpu.is_some_and(|percent| percent > 0.0)
-                || io.is_some_and(|(read, write)| read > 0.0 || write > 0.0)
-                || (io.is_some() && sample.is_some_and(|sample| sample.io_active == Some(true)));
+                || io.is_some_and(|(read, write)| read > 0.0 || write > 0.0);
             unit.coverage.cpu_observed_members += usize::from(cpu.is_some());
             unit.coverage.storage_io_observed_members += usize::from(io.is_some());
             unit.coverage.fully_observed_members += usize::from(cpu.is_some() && io.is_some());
@@ -1943,7 +1916,9 @@ impl Scorer {
         }
         let pid = proc.pid.0;
         let desktop_app = observations.desktop_app;
-        let activity = observations.activity;
+        let activity = observations
+            .activity
+            .map(ProcessActivity::with_validated_io);
         let mut agent_activity = observations.agent_activity;
         if let Some(unit) = &mut agent_activity {
             unit.session_window_seconds = Some(self.agent_session_window_seconds);
@@ -2080,19 +2055,7 @@ impl Scorer {
         let idle_cpu_normal = expectations.is_some_and(|expected| expected.idle_cpu_normal)
             && window.is_some_and(|sample| sample.cpu_ticks.is_some() && evidence.cpu.is_some());
         let idle_disk_io_normal = expectations.is_some_and(|expected| expected.idle_disk_io_normal)
-            && window.is_some_and(|sample| {
-                sample.io_active == Some(false)
-                    && sample.io_error.is_none()
-                    // Older recordings store the measured rates alone.
-                    && sample.read_bytes_per_second == Some(0.0)
-                    && sample.write_bytes_per_second == Some(0.0)
-                    && sample.io_read_bytes.is_none_or(|bytes| bytes == 0)
-                    && sample.io_write_bytes.is_none_or(|bytes| bytes == 0)
-                    && sample.requested_window_ms > 0
-                    && sample
-                        .io_window_seconds
-                        .is_some_and(|secs| secs.is_finite() && secs >= sample.requested_window_ms as f64 / 1000.0)
-            });
+            && window.is_some_and(|sample| sample.io_active == Some(false));
         let mut posterior = compute_posterior_with_activity_expectations(
             &resolved.priors,
             &evidence,
@@ -2219,9 +2182,11 @@ impl Scorer {
                 activity.write_bytes_per_second,
                 activity.io_window_seconds,
             ) {
-                (Some(read), Some(written), Some(seconds)) => format!(
-                    "storage I/O {read:.0} read B/s, {written:.0} write B/s over {seconds:.3}s"
-                ),
+                (Some(read), Some(written), Some(seconds)) if activity.io_active.is_some() => {
+                    format!(
+                        "storage I/O {read:.0} read B/s, {written:.0} write B/s over {seconds:.3}s"
+                    )
+                }
                 _ => format!(
                     "storage I/O unavailable: {}",
                     activity.io_error.as_deref().unwrap_or("no usable sample")
@@ -5901,11 +5866,18 @@ int main(int argc, char **argv) {
         for case in [
             "idle",
             "legacy",
+            "legacy_active",
             "active",
             "missing",
             "snapshot",
             "partial",
+            "partial_delta",
             "conflicting",
+            "wrong_rate",
+            "wrong_flag",
+            "failed",
+            "fallback",
+            "zero_window",
             "short",
         ] {
             let mut observations = baseline.recorded_observations(&process, None);
@@ -5924,8 +5896,24 @@ int main(int argc, char **argv) {
                     sample.io_read_bytes = None;
                     sample.io_write_bytes = None;
                 }
+                "legacy_active" => {
+                    sample.io_read_bytes = None;
+                    sample.io_write_bytes = None;
+                    sample.write_bytes_per_second = Some(2048.0);
+                    sample.io_active = Some(true);
+                }
                 "partial" => sample.read_bytes_per_second = None,
+                "partial_delta" => sample.io_write_bytes = None,
                 "conflicting" => sample.io_write_bytes = Some(4096),
+                "wrong_rate" => {
+                    sample.io_active = Some(true);
+                    sample.io_write_bytes = Some(4096);
+                    sample.write_bytes_per_second = Some(1.0);
+                }
+                "wrong_flag" => sample.io_active = Some(true),
+                "failed" => sample.io_error = Some("second sample unavailable".into()),
+                "fallback" => sample.source = "ps_lifetime_fallback".into(),
+                "zero_window" => sample.requested_window_ms = 0,
                 "short" => sample.io_window_seconds = Some(0.05),
                 _ => {}
             }
@@ -5984,7 +5972,8 @@ int main(int argc, char **argv) {
                         .evidence_terms
                         .iter()
                         .any(|term| term.feature == "io_active"),
-                    case != "missing"
+                    matches!(case, "active" | "legacy_active" | "snapshot"),
+                    "{case}"
                 );
             }
         }

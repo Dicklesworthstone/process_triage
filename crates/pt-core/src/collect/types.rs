@@ -455,6 +455,50 @@ pub struct ProcessActivity {
 }
 
 impl ProcessActivity {
+    /// Paired storage rates from a complete measurement. Older recordings
+    /// contain both rates but neither byte delta. When deltas are present,
+    /// each direction must agree with its measured rate and the activity flag.
+    pub(crate) fn observed_io_rates(&self) -> Option<(f64, f64)> {
+        let seconds = self.io_window_seconds?;
+        let read = self.read_bytes_per_second?;
+        let write = self.write_bytes_per_second?;
+        if self.source != "procfs_window"
+            || self.io_error.is_some()
+            || self.requested_window_ms == 0
+            || !seconds.is_finite()
+            || seconds < Duration::from_millis(self.requested_window_ms).as_secs_f64()
+            || !read.is_finite()
+            || read < 0.0
+            || !write.is_finite()
+            || write < 0.0
+            || self.io_active != Some(read > 0.0 || write > 0.0)
+        {
+            return None;
+        }
+        match (self.io_read_bytes, self.io_write_bytes) {
+            (None, None) => Some((read, write)),
+            (Some(read_bytes), Some(write_bytes))
+                if super::pressure::same_io_rate(read, read_bytes as f64 / seconds)
+                    && super::pressure::same_io_rate(write, write_bytes as f64 / seconds) =>
+            {
+                Some((read, write))
+            }
+            _ => None,
+        }
+    }
+
+    /// Keep raw observations for diagnostics while withholding an unsupported
+    /// activity flag from decisions and explanations.
+    pub(crate) fn with_validated_io(mut self) -> Self {
+        if self.io_active.is_some() && self.observed_io_rates().is_none() {
+            self.io_active = None;
+            self.io_error.get_or_insert_with(|| {
+                "storage I/O observation is incomplete or inconsistent".to_string()
+            });
+        }
+        self
+    }
+
     /// Read wait evidence only for its measured incarnation and sampling source.
     pub fn leader_wait_for(&self, process: &ProcessRecord) -> Option<&LeaderWait> {
         if self.source != "procfs_window"
