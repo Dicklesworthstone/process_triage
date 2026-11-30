@@ -530,6 +530,12 @@ pub trait PreCheckProvider {
     /// Check for data loss risk (open write handles, etc.).
     fn check_data_loss(&self, pid: u32) -> PreCheckResult;
 
+    /// Check locks before suspending their owner. Providers without a
+    /// lock-only probe retain their full data-loss check.
+    fn check_suspension_locks(&self, pid: u32) -> PreCheckResult {
+        self.check_data_loss(pid)
+    }
+
     /// Check if process is under supervisor management.
     fn check_supervisor(&self, pid: u32) -> PreCheckResult;
 
@@ -566,6 +572,7 @@ pub trait PreCheckProvider {
                 PreCheck::VerifyIdentity => None, // Handled separately by IdentityProvider
                 PreCheck::CheckNotProtected => Some(self.check_not_protected(pid)),
                 PreCheck::CheckDataLossGate => Some(self.check_data_loss(pid)),
+                PreCheck::CheckSuspensionLocks => Some(self.check_suspension_locks(pid)),
                 PreCheck::CheckSupervisor => Some(self.check_supervisor(pid)),
                 PreCheck::CheckAgentSupervision => Some(self.check_agent_supervision(pid)),
                 PreCheck::CheckSessionSafety => Some(self.check_session_safety(pid, sid)),
@@ -611,6 +618,7 @@ pub trait PreCheckProvider {
             let result =
                 precheck_with_deadline(self.operation_deadline(), check.clone(), || match check {
                     PreCheck::CheckDataLossGate => self.check_data_loss(pid),
+                    PreCheck::CheckSuspensionLocks => self.check_suspension_locks(pid),
                     PreCheck::CheckSupervisor => self.check_supervisor(pid),
                     PreCheck::CheckAgentSupervision => self.check_agent_supervision(pid),
                     PreCheck::CheckSessionSafety => self.check_session_safety(pid, sid),
@@ -2057,6 +2065,53 @@ pub fn descriptor_policy_evidence(
     file_policy_evidence(target, inspect_locks, false)
 }
 
+/// Check locks without treating unavailable evidence as an unlocked process.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn observe_locked_files(pid: u32) -> Result<bool, String> {
+    #[cfg(target_os = "linux")]
+    {
+        read_locked_files_from_proc(pid, std::path::Path::new("/proc"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        lsof_lock_evidence(
+            pid,
+            crate::collect::tool_runner::run_tool(
+                crate::collect::macos::lsof_path(),
+                &["+w", "-n", "-P", "-p", &pid.to_string(), "-F", "pflt"],
+                Some(std::time::Duration::from_secs(5)),
+                None,
+            ),
+        )
+    }
+}
+
+pub(crate) const SUSPENSION_LOCK_REASON: &str =
+    "suspending this process can stall other users of its locked files";
+
+/// Collect the kernel locks independently of writer counts. A reader can own
+/// a lock, and suspension keeps that lock held. Bind the lock observation to
+/// the same incarnation on both sides, just like the writable-file gate.
+pub fn suspension_lock_evidence(target: &pt_common::ProcessIdentity) -> Result<bool, String> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use super::executor::IdentityProvider;
+        let provider = super::signal::LiveIdentityProvider::new();
+        descriptor_safety_for_identity(
+            target,
+            || provider.revalidate(target).map_err(|error| error.to_string()),
+            || observe_locked_files(target.pid.0),
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Err(format!(
+            "lock inspection is unsupported for pid {} on this platform",
+            target.pid.0
+        ))
+    }
+}
+
 /// Observe the configured file gates within the same pair of identity checks.
 /// CWD inspection uses the procfs link and never follows a potentially stalled mount.
 pub fn file_policy_evidence(
@@ -2113,11 +2168,11 @@ fn deleted_cwd(pid: u32) -> Result<bool, String> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
-fn descriptor_safety_for_identity(
+fn descriptor_safety_for_identity<T>(
     target: &pt_common::ProcessIdentity,
     mut revalidate: impl FnMut() -> Result<bool, String>,
-    collect: impl FnOnce() -> Result<DescriptorSafetyEvidence, String>,
-) -> Result<DescriptorSafetyEvidence, String> {
+    collect: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     if target.quality != pt_common::IdentityQuality::Full || !target.can_safely_revalidate() {
         return Err("descriptor safety requires a complete process identity".to_string());
     }
@@ -3119,26 +3174,6 @@ impl LivePreCheckProvider {
         evidence
     }
 
-    /// Check locks without treating unavailable evidence as an unlocked process.
-    fn has_locked_files(&self, pid: u32) -> Result<bool, String> {
-        #[cfg(target_os = "linux")]
-        {
-            read_locked_files_from_proc(pid, std::path::Path::new("/proc"))
-        }
-        #[cfg(target_os = "macos")]
-        {
-            lsof_lock_evidence(
-                pid,
-                crate::collect::tool_runner::run_tool(
-                    "lsof",
-                    &["+w", "-n", "-P", "-p", &pid.to_string(), "-F", "pflt"],
-                    Some(std::time::Duration::from_secs(5)),
-                    None,
-                ),
-            )
-        }
-    }
-
     /// Check terminal attachment while preserving missing or malformed evidence.
     fn has_active_tty(&self, pid: u32) -> Result<bool, String> {
         #[cfg(target_os = "linux")]
@@ -3492,6 +3527,7 @@ impl LivePreCheckProvider {
                 PreCheck::CheckSessionSafety => {
                     self.check_bound_restart_session(action.target.pid.0)
                 }
+                PreCheck::CheckSuspensionLocks => self.check_suspension_locks(action.target.pid.0),
                 PreCheck::CheckDataLossGate => {
                     let window = Duration::from_secs(self.config.block_if_recent_io_seconds);
                     let cached = self
@@ -3566,6 +3602,10 @@ impl PreCheckProvider for ConfirmedAgentChildPreChecks<'_> {
 
     fn check_data_loss(&self, pid: u32) -> PreCheckResult {
         self.provider.check_data_loss(pid)
+    }
+
+    fn check_suspension_locks(&self, pid: u32) -> PreCheckResult {
+        self.provider.check_suspension_locks(pid)
     }
 
     fn check_supervisor(&self, pid: u32) -> PreCheckResult {
@@ -3671,6 +3711,23 @@ impl PreCheckProvider for LivePreCheckProvider {
         )
     }
 
+    fn check_suspension_locks(&self, pid: u32) -> PreCheckResult {
+        if !self.config.block_if_locked_files {
+            return PreCheckResult::Passed;
+        }
+        match observe_locked_files(pid) {
+            Ok(false) => PreCheckResult::Passed,
+            Ok(true) => PreCheckResult::Blocked {
+                check: PreCheck::CheckSuspensionLocks,
+                reason: SUSPENSION_LOCK_REASON.to_string(),
+            },
+            Err(error) => PreCheckResult::Blocked {
+                check: PreCheck::CheckSuspensionLocks,
+                reason: format!("locked-file evidence unavailable: {error}"),
+            },
+        }
+    }
+
     fn check_data_loss(&self, pid: u32) -> PreCheckResult {
         trace!(pid, "checking data loss risk");
 
@@ -3722,7 +3779,7 @@ impl PreCheckProvider for LivePreCheckProvider {
 
         // Check locked files
         if self.config.block_if_locked_files {
-            match self.has_locked_files(pid) {
+            match observe_locked_files(pid) {
                 Ok(false) => {}
                 Ok(true) => {
                     debug!(pid, "process has locked files");
@@ -4906,7 +4963,7 @@ mod tests {
         for quality in [IdentityQuality::NoBootId, IdentityQuality::PidOnly] {
             let mut weak = target.clone();
             weak.quality = quality;
-            assert!(descriptor_safety_for_identity(
+            assert!(descriptor_safety_for_identity::<()>(
                 &weak,
                 || panic!("weak identities cannot begin inspection"),
                 || panic!("weak identities cannot collect descriptor evidence"),
@@ -4914,7 +4971,7 @@ mod tests {
             .unwrap_err()
             .contains("complete process identity"));
         }
-        assert!(descriptor_safety_for_identity(
+        assert!(descriptor_safety_for_identity::<()>(
             &target,
             || Ok(false),
             || panic!("stale identities cannot collect descriptor evidence"),
@@ -4933,7 +4990,7 @@ mod tests {
         );
         assert_eq!(validations, 2);
         assert!(changed.unwrap_err().contains("during descriptor"));
-        let unavailable = descriptor_safety_for_identity(
+        let unavailable = descriptor_safety_for_identity::<()>(
             &target,
             || Ok(true),
             || Err("partial descriptor census".to_string()),
@@ -7170,8 +7227,9 @@ finally:
                 // This child opens the same inode through a different open
                 // description. Another process's OFD/flock lock is not its own.
                 let unrelated = descriptor_child(std::fs::File::open(&path).unwrap(), false);
-                assert_eq!(provider.has_locked_files(unrelated.child.id()), Ok(false));
+                assert_eq!(observe_locked_files(unrelated.child.id()), Ok(false));
                 assert!(provider.check_data_loss(unrelated.child.id()).is_passed());
+                assert!(provider.check_suspension_locks(unrelated.child.id()).is_passed());
 
                 let holder = descriptor_child(file, false);
                 let pid = holder.child.id();
@@ -7182,12 +7240,47 @@ finally:
                 );
                 let descriptor = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/2")).unwrap();
                 assert!(descriptor.contains(if ofd { "OFDLCK" } else { "FLOCK" }));
-                assert_eq!(provider.has_locked_files(pid), Ok(true));
+                assert_eq!(observe_locked_files(pid), Ok(true));
+                let target = crate::collect::quick_scan(&crate::collect::QuickScanOptions {
+                    pids: vec![pid],
+                    ..Default::default()
+                })
+                .unwrap()
+                .processes
+                .into_iter()
+                .find(|proc| proc.pid.0 == pid)
+                .unwrap()
+                .identity();
+                assert_eq!(suspension_lock_evidence(&target), Ok(true));
+                assert!(matches!(
+                    provider.check_suspension_locks(pid),
+                    PreCheckResult::Blocked { check: PreCheck::CheckSuspensionLocks, reason }
+                        if reason == SUSPENSION_LOCK_REASON
+                ));
                 assert!(
                     matches!(provider.check_data_loss(pid), PreCheckResult::Blocked { check, reason }
                     if check == PreCheck::CheckDataLossGate && reason == "process has locked files")
                 );
             }
+        }
+
+        #[test]
+        fn suspension_refuses_unknown_locks_only_when_the_gate_is_enabled() {
+            let enabled = lock_only_provider();
+            assert!(matches!(
+                enabled.check_suspension_locks(u32::MAX),
+                PreCheckResult::Blocked { check: PreCheck::CheckSuspensionLocks, reason }
+                    if reason.contains("locked-file evidence unavailable")
+            ));
+            let disabled = LivePreCheckProvider::new(
+                None,
+                LivePreCheckConfig {
+                    block_if_locked_files: false,
+                    ..enabled.config
+                },
+            )
+            .unwrap();
+            assert!(disabled.check_suspension_locks(u32::MAX).is_passed());
         }
 
         #[test]
@@ -8138,7 +8231,7 @@ finally:
                     // The same real non-dumpable child denies fdinfo access.
                     // An enabled lock gate must retain that refusal as well.
                     let lock_provider = lock_only_provider();
-                    let error = lock_provider.has_locked_files(pid).unwrap_err();
+                    let error = observe_locked_files(pid).unwrap_err();
                     assert!(error.contains("fdinfo"), "{error}");
                     let result = lock_provider.check_data_loss(pid);
                     assert!(matches!(result, PreCheckResult::Blocked { check, reason }
@@ -9153,10 +9246,9 @@ while True:
 
         #[test]
         fn live_provider_has_locked_files_self() {
-            let provider = LivePreCheckProvider::with_defaults();
             let pid = std::process::id();
             // Just verify the function doesn't panic
-            let _ = provider.has_locked_files(pid);
+            let _ = observe_locked_files(pid);
         }
 
         #[test]

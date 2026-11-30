@@ -262,6 +262,8 @@ pub enum PreCheck {
     CheckNotProtected,
     CheckSessionSafety,
     CheckDataLossGate,
+    /// Suspending a lock holder can stall its waiters until it is resumed.
+    CheckSuspensionLocks,
     CheckSupervisor,
     CheckAgentSupervision,
     /// Verify process is still in expected state (not zombie/D-state if expecting killable).
@@ -661,11 +663,14 @@ fn pre_checks_for(action: Action) -> Vec<PreCheck> {
             checks.push(PreCheck::CheckSupervisor);
             checks.push(PreCheck::CheckAgentSupervision);
         }
-        Action::Pause
-        | Action::Throttle
+        Action::Pause | Action::Freeze => {
+            checks.push(PreCheck::CheckSuspensionLocks);
+            checks.push(PreCheck::CheckSupervisor);
+            checks.push(PreCheck::CheckAgentSupervision);
+        }
+        Action::Throttle
         | Action::CapMemory
         | Action::Renice
-        | Action::Freeze
         | Action::Unfreeze
         | Action::Quarantine => {
             checks.push(PreCheck::CheckSupervisor);
@@ -1798,6 +1803,33 @@ mod tests {
 
         let action = &plan.actions[0];
         assert!(!action.pre_checks.contains(&PreCheck::VerifyProcessState));
+    }
+
+    #[test]
+    fn suspension_rechecks_locks_even_for_preexisting_plans() {
+        let bundle = DecisionBundle {
+            session_id: SessionId("pt-20260115-120000-abcd".to_string()),
+            policy: Policy::default(),
+            generated_at: None,
+            candidates: vec![candidate(42, Action::Pause, 10.0, 1.0)],
+        };
+        let mut action = generate_plan(&bundle).actions.remove(0);
+        assert!(action.pre_checks.contains(&PreCheck::CheckSuspensionLocks));
+        action.pre_checks.clear();
+        for intervention in [
+            Action::Pause,
+            Action::Freeze,
+            Action::Resume,
+            Action::Unfreeze,
+        ] {
+            action.action = intervention;
+            let checks = effective_pre_checks(&action);
+            assert_eq!(
+                checks.contains(&PreCheck::CheckSuspensionLocks),
+                matches!(intervention, Action::Pause | Action::Freeze)
+            );
+            assert!(!checks.contains(&PreCheck::CheckDataLossGate));
+        }
     }
 
     #[test]

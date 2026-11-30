@@ -877,6 +877,23 @@ impl PolicyEnforcer {
             }
         }
 
+        if matches!(action, Action::Pause | Action::Freeze)
+            && self.data_loss_gates.block_if_locked_files
+            && candidate.has_locked_files != Some(false)
+        {
+            let reason = if candidate.has_locked_files == Some(true) {
+                crate::action::prechecks::SUSPENSION_LOCK_REASON
+            } else {
+                "locked-file evidence unavailable for suspension"
+            };
+            return PolicyCheckResult::blocked(PolicyViolation {
+                kind: ViolationKind::DataLossGate,
+                message: reason.to_string(),
+                rule: "data_loss_gates.block_if_locked_files".to_string(),
+                context: None,
+            });
+        }
+
         // Check data loss gates (only for destructive actions)
         if is_destructive {
             if let Some(violation) = self.check_data_loss_gates(candidate) {
@@ -2335,6 +2352,31 @@ mod tests {
                 assert!(violation.message.contains("unavailable"));
             }
         }
+    }
+
+    #[test]
+    fn suspension_lock_gate_requires_clear_evidence_and_permits_recovery() {
+        let mut policy = test_policy();
+        policy.data_loss_gates.block_if_locked_files = true;
+        let mut candidate = test_candidate();
+        let enforcer = PolicyEnforcer::new(&policy, None).unwrap();
+        for locks in [None, Some(true), Some(false)] {
+            candidate.has_locked_files = locks;
+            for action in [Action::Pause, Action::Freeze] {
+                let result = enforcer.check_action(&candidate, action, false);
+                assert_eq!(result.allowed, locks == Some(false));
+                if let Some(violation) = result.violation {
+                    assert_eq!(violation.rule, "data_loss_gates.block_if_locked_files");
+                }
+            }
+            for action in [Action::Resume, Action::Unfreeze] {
+                assert!(enforcer.check_action(&candidate, action, false).allowed);
+            }
+        }
+        policy.data_loss_gates.block_if_locked_files = false;
+        let disabled = PolicyEnforcer::new(&policy, None).unwrap();
+        candidate.has_locked_files = Some(true);
+        assert!(disabled.check_action(&candidate, Action::Pause, false).allowed);
     }
 
     #[test]

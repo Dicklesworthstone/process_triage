@@ -317,6 +317,7 @@
             "check_not_protected",
             "check_session_safety",
             "check_data_loss_gate",
+            "check_suspension_locks",
             "check_supervisor",
             "check_agent_supervision"
           ]

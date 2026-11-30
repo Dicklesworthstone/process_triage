@@ -96,6 +96,7 @@ impl FailureCategory {
                 // A supervisor precheck is not evidence that a replacement
                 // spawned. The persisted check/reason retains its exact cause.
                 PreCheck::CheckDataLossGate
+                | PreCheck::CheckSuspensionLocks
                 | PreCheck::CheckSupervisor
                 | PreCheck::CheckAgentSupervision
                 | PreCheck::VerifyProcessState => Self::PreCheckBlocked,
@@ -1542,6 +1543,7 @@ mod tests {
                 PreCheck::CheckNotProtected,
                 PreCheck::CheckSessionSafety,
                 PreCheck::CheckDataLossGate,
+                PreCheck::CheckSuspensionLocks,
                 PreCheck::CheckSupervisor,
                 PreCheck::CheckAgentSupervision,
                 PreCheck::VerifyProcessState,

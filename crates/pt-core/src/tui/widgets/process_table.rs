@@ -989,6 +989,7 @@ fn precheck_label(check: &PreCheck) -> &'static str {
         PreCheck::CheckNotProtected => "check_not_protected",
         PreCheck::CheckSessionSafety => "check_session_safety",
         PreCheck::CheckDataLossGate => "check_data_loss_gate",
+        PreCheck::CheckSuspensionLocks => "check_suspension_locks",
         PreCheck::CheckSupervisor => "check_supervisor",
         PreCheck::CheckAgentSupervision => "check_agent_supervision",
         PreCheck::VerifyProcessState => "verify_process_state",

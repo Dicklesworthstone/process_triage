@@ -4504,18 +4504,7 @@ fn collect_policy_target_facts(
     // Critical lock rules are mandatory even when the configurable generic
     // writable-file gate is relaxed. Capture both from one complete observation
     // of this incarnation, never from the earlier plan or a partial FD parser.
-    let descriptors = if matches!(action, Action::Kill | Action::Restart) {
-        Some(
-            pt_core::action::prechecks::file_policy_evidence(
-                &process_identity_from_record(proc),
-                enforcer.requires_lock_evidence(),
-                enforcer.requires_cwd_evidence(),
-            )
-            .map_err(|error| format!("descriptor safety evidence unavailable: {error}"))?,
-        )
-    } else {
-        None
-    };
+    let files = action_file_policy_facts(enforcer, proc, action)?;
     Ok(pt_core::decision::ProcessCandidate {
         pid: proc.pid.0 as i32,
         ppid: proc.ppid.0 as i32,
@@ -4527,20 +4516,14 @@ fn collect_policy_target_facts(
         posterior: None,
         memory_mb: Some(proc.rss_bytes as f64 / (1024.0 * 1024.0)),
         has_known_signature: false,
-        open_write_fds: descriptors.as_ref().map(|evidence| evidence.open_write_fds),
-        has_locked_files: descriptors
-            .as_ref()
-            .and_then(|evidence| evidence.has_locked_files),
+        open_write_fds: files.open_write_fds,
+        has_locked_files: files.has_locked_files,
         has_active_tty: Some(proc.has_tty()),
         seconds_since_io: None,
-        cwd_deleted: descriptors
-            .as_ref()
-            .and_then(|evidence| evidence.cwd_deleted),
+        cwd_deleted: files.cwd_deleted,
         process_state: Some(proc.state),
         wchan: None,
-        critical_files: descriptors
-            .map(|evidence| evidence.critical_writes)
-            .unwrap_or_default(),
+        critical_files: files.critical_writes,
         cgroup_role: enforcer
             .requires_builtin_placement()
             .then(|| pt_core::collect::read_cgroup_role(proc.pid.0)),
@@ -4549,6 +4532,50 @@ fn collect_policy_target_facts(
         provenance_evidence_completeness: None,
         provenance_confidence_penalty: None,
     })
+}
+
+/// File evidence required by this intervention. An uninspected count stays
+/// unknown for actions that only need to observe locks.
+#[derive(Default)]
+struct ActionFilePolicyFacts {
+    open_write_fds: Option<u32>,
+    has_locked_files: Option<bool>,
+    cwd_deleted: Option<bool>,
+    critical_writes: Vec<pt_core::collect::CriticalFile>,
+}
+
+fn action_file_policy_facts(
+    enforcer: &pt_core::decision::PolicyEnforcer,
+    proc: &ProcessRecord,
+    action: Action,
+) -> Result<ActionFilePolicyFacts, String> {
+    match action {
+        Action::Kill | Action::Restart => {
+            let observed = pt_core::action::prechecks::file_policy_evidence(
+                &process_identity_from_record(proc),
+                enforcer.requires_lock_evidence(),
+                enforcer.requires_cwd_evidence(),
+            )
+            .map_err(|error| format!("descriptor safety evidence unavailable: {error}"))?;
+            Ok(ActionFilePolicyFacts {
+                open_write_fds: Some(observed.open_write_fds),
+                has_locked_files: observed.has_locked_files,
+                cwd_deleted: observed.cwd_deleted,
+                critical_writes: observed.critical_writes,
+            })
+        }
+        Action::Pause | Action::Freeze if enforcer.requires_lock_evidence() => {
+            let locked = pt_core::action::prechecks::suspension_lock_evidence(
+                &process_identity_from_record(proc),
+            )
+            .map_err(|error| format!("locked-file evidence unavailable: {error}"))?;
+            Ok(ActionFilePolicyFacts {
+                has_locked_files: Some(locked),
+                ..Default::default()
+            })
+        }
+        _ => Ok(ActionFilePolicyFacts::default()),
+    }
 }
 
 struct PlanningProtection<'a> {
@@ -7702,6 +7729,7 @@ fn precheck_label(check: &pt_core::plan::PreCheck) -> &'static str {
         PreCheck::CheckNotProtected => "check_not_protected",
         PreCheck::CheckSessionSafety => "check_session_safety",
         PreCheck::CheckDataLossGate => "check_data_loss_gate",
+        PreCheck::CheckSuspensionLocks => "check_suspension_locks",
         PreCheck::CheckSupervisor => "check_supervisor",
         PreCheck::CheckAgentSupervision => "check_agent_supervision",
         PreCheck::VerifyProcessState => "verify_process_state",
@@ -28456,6 +28484,23 @@ mod process_tree_safety_tests {
     }
 
     #[test]
+    fn suspension_refusals_distinguish_new_and_legacy_plans() {
+        let mut plan = serde_json::json!({"actions": [
+            {"action_id": "pause-42", "pre_checks": ["check_not_protected"]}
+        ]});
+        for expected in [false, true] {
+            let mut outcome = serde_json::json!({
+                "action_id": "pause-42", "pid": 42,
+                "status": "precheck_blocked", "check": "check_suspension_locks"
+            });
+            super::attach_plan_prediction(&plan, &mut outcome);
+            assert_eq!(outcome["plan_evaluated_check"], expected);
+            assert_eq!(outcome["evidence_changed"], expected);
+            plan["actions"][0]["pre_checks"] = serde_json::json!(["check_suspension_locks"]);
+        }
+    }
+
+    #[test]
     fn apply_refusals_state_what_the_plan_predicted_for_their_target() {
         let plan = serde_json::json!({"candidates": [
             {"pid": 10, "predicted_refusal": {
@@ -38193,38 +38238,16 @@ fn candidate_recommendation(
                 }
             }
         });
-    let destructive =
-        fuse_refusal.is_none() && matches!(decision.optimal_action, Action::Kill | Action::Restart);
-    let descriptor_evidence =
-        if destructive && evidence_refusal.is_none() && session_refusal.is_none() {
-            subject.and_then(|subject| {
-                let evidence = pt_core::action::prechecks::file_policy_evidence(
-                    &process_identity_from_record(subject),
-                    enforcer.requires_lock_evidence(),
-                    enforcer.requires_cwd_evidence(),
-                )
-                .map(|evidence| {
-                    (
-                        Some(evidence.open_write_fds),
-                        evidence.has_locked_files,
-                        evidence.cwd_deleted,
-                        evidence.critical_writes,
-                    )
-                });
-                match evidence {
-                    Ok(evidence) => Some(evidence),
-                    Err(error) => {
-                        evidence_refusal =
-                            Some(format!("descriptor safety evidence unavailable: {error}"));
-                        None
-                    }
-                }
-            })
-        } else {
-            None
-        };
-    let (open_write_fds, has_locked_files, cwd_deleted, critical_files) =
-        descriptor_evidence.unwrap_or_default();
+    let files = subject
+        .filter(|_| fuse_refusal.is_none() && evidence_refusal.is_none() && session_refusal.is_none())
+        .and_then(|target| match action_file_policy_facts(enforcer, target, evidence_action) {
+            Ok(facts) => Some(facts),
+            Err(error) => {
+                evidence_refusal = Some(error);
+                None
+            }
+        })
+        .unwrap_or_default();
     #[cfg(target_os = "linux")]
     let provenance = score.provenance.as_ref();
 
@@ -38246,14 +38269,14 @@ fn candidate_recommendation(
         )),
         memory_mb: Some(proc.rss_bytes as f64 / (1024.0 * 1024.0)),
         has_known_signature: score.signature.is_some(),
-        open_write_fds,
-        has_locked_files,
+        open_write_fds: files.open_write_fds,
+        has_locked_files: files.has_locked_files,
         has_active_tty: Some(proc.has_tty()),
         seconds_since_io: None,
-        cwd_deleted,
+        cwd_deleted: files.cwd_deleted,
         process_state: Some(wait.state),
         wchan: wait.wchan,
-        critical_files,
+        critical_files: files.critical_writes,
         cgroup_role: policy
             .guardrails
             .builtin_protection
@@ -39834,7 +39857,17 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
                     .violation
                     .as_ref()
                     .filter(|v| v.kind == pt_core::decision::ViolationKind::DataLossGate)
-                    .map(|v| ("check_data_loss_gate", &v.message))
+                    .map(|v| {
+                        let check = if matches!(
+                            decision_outcome.optimal_action,
+                            Action::Pause | Action::Freeze
+                        ) {
+                            "check_suspension_locks"
+                        } else {
+                            "check_data_loss_gate"
+                        };
+                        (check, &v.message)
+                    })
             });
         if let Some((check, reason)) = first_refusal {
             candidate["predicted_refusal"] = serde_json::json!({
@@ -42009,6 +42042,7 @@ fn precheck_label_for_apply(check: &pt_core::plan::PreCheck) -> &'static str {
         PreCheck::CheckNotProtected => "check_not_protected",
         PreCheck::CheckSessionSafety => "check_session_safety",
         PreCheck::CheckDataLossGate => "check_data_loss_gate",
+        PreCheck::CheckSuspensionLocks => "check_suspension_locks",
         PreCheck::CheckSupervisor => "check_supervisor",
         PreCheck::CheckAgentSupervision => "check_agent_supervision",
         PreCheck::VerifyProcessState => "verify_process_state",
@@ -46143,7 +46177,18 @@ fn attach_plan_prediction(saved_plan: &serde_json::Value, outcome: &mut serde_js
     let Some(check) = outcome["check"].as_str().map(str::to_owned) else {
         return;
     };
-    let plan_evaluated = PLAN_EVALUATED_CHECKS.contains(&check.as_str());
+    // Old plans predate the suspension lock probe. Apply checks their live
+    // locks too, but cannot attribute a refusal to a change since planning.
+    let plan_evaluated = PLAN_EVALUATED_CHECKS.contains(&check.as_str())
+        || (check == "check_suspension_locks"
+            && saved_plan["actions"].as_array().is_some_and(|actions| {
+                actions.iter().any(|action| {
+                    action["action_id"] == outcome["action_id"]
+                        && action["pre_checks"].as_array().is_some_and(|checks| {
+                            checks.iter().any(|item| item == "check_suspension_locks")
+                        })
+                })
+            }));
     // Several candidates can route to one target; show the prediction that
     // names the observed check when there is one.
     let predictions: Vec<&serde_json::Value> = saved_plan["candidates"]
