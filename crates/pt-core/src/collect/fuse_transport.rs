@@ -1281,7 +1281,8 @@ mod tests {
             },
             Instant::now() + Duration::from_secs(5),
         );
-        assert!(description.unwrap().is_none());
+        let error = description.unwrap_err();
+        assert!(error.contains("changed during protection inspection"), "{error}");
         input.write_all(b"finish\n").unwrap();
         assert!(child.0.wait().unwrap().success());
     }
@@ -2368,14 +2369,16 @@ mod tests {
         assert!(description.contains("/stand-in"));
         assert!(description.contains(&format!("PID {}", owner.pid)));
         owner.server_inode = owner.target_inode;
-        assert!(confirm_peer(
+        // A previously indexed peer pointing to a different endpoint is
+        // stale evidence, not a verified ordinary connection.
+        let error = confirm_peer(
             &target,
             &owner,
             mount,
             Instant::now() + Duration::from_secs(5),
         )
-        .unwrap()
-        .is_none());
+        .unwrap_err();
+        assert!(error.contains("changed after the ownership census"), "{error}");
         let fallback = FusePeerLookup::default()
             .refusal_with(pid, &comm, || None, mount)
             .unwrap();
