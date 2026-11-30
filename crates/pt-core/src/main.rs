@@ -9553,11 +9553,22 @@ fn build_tui_rows(
             ledger.top_evidence.insert(0, reason.clone());
             ledger.why_summary = format!("{} {reason}", ledger.why_summary);
         }
-        if pressure_decision.changed {
+        if pressure_decision.idle_cpu_utility.is_some() {
+            let summary = format!(
+                "No CPU use was observed during the sampling window, so reversible actions receive no assumed CPU-relief benefit for abandonment; activity-only recommendation {:?} instead of {:?} before safety checks",
+                pressure_decision.activity_only_action,
+                pressure_decision.evidence_only_action,
+            );
+            ledger.top_evidence.insert(0, summary.clone());
+            ledger.why_summary = format!("{} {}", ledger.why_summary, summary);
+        }
+        if pressure_decision.applied
+            && pressure_decision.chosen_action != pressure_decision.activity_only_action
+        {
             let summary = format!(
                 "Pressure model prefers {:?} instead of {:?} before safety checks; modeled relief {:.3} loss units (heuristic)",
                 pressure_decision.chosen_action,
-                pressure_decision.evidence_only_action,
+                pressure_decision.activity_only_action,
                 pressure_decision.modeled_pressure_relief,
             );
             ledger.top_evidence.insert(0, summary.clone());
@@ -35072,7 +35083,7 @@ fn run_agent_snapshot(global: &GlobalOpts, args: &AgentSnapshotArgs) -> ExitCode
                     continue;
                 }
             };
-            if inputs.report.enabled {
+            if inputs.report.enabled || inputs.report.idle_cpu_utility.is_some() {
                 pressure_decisions.push(serde_json::json!({
                     "pid": proc.pid.0,
                     "start_id": proc.start_id,
@@ -35697,24 +35708,31 @@ impl PlanningPressure {
                 && sample.uid == process.uid
                 && sample.start_id == process.start_id
         });
+        // Observing zero CPU requires a complete window for this incarnation,
+        // but does not require host pressure or a CPU-capacity denominator.
+        // An absent/failed window never falls back to lifetime CPU or to zero.
+        let observed_cpu_percent = activity
+            .filter(|sample| {
+                sample.source == "procfs_window"
+                    && sample.requested_window_ms > 0
+                    && sample.cpu_error.is_none()
+                    && sample.cpu_window_seconds.is_some_and(|seconds| {
+                        seconds.is_finite()
+                            && seconds > 0.0
+                            && seconds >= sample.requested_window_ms as f64 / 1000.0
+                    })
+            })
+            .and_then(|sample| {
+                sample
+                    .cpu_percent
+                    .filter(|percent| percent.is_finite() && *percent >= 0.0)
+            });
         let cpu = self
             .snapshot
             .as_ref()
             .filter(|host| host.cpus > 0)
-            .zip(activity)
-            .filter(|(_, sample)| {
-                sample.source == "procfs_window"
-                    && sample.cpu_error.is_none()
-                    && sample
-                        .cpu_window_seconds
-                        .is_some_and(|seconds| seconds.is_finite() && seconds > 0.0)
-            })
-            .and_then(|(host, sample)| {
-                sample
-                    .cpu_percent
-                    .filter(|percent| percent.is_finite() && *percent >= 0.0)
-                    .map(|percent| (percent / 100.0 / f64::from(host.cpus)).clamp(0.0, 1.0))
-            });
+            .zip(observed_cpu_percent)
+            .map(|(host, percent)| (percent / 100.0 / f64::from(host.cpus)).clamp(0.0, 1.0));
         if cpu.is_none() {
             unavailable.push("CPU share requires a matching measured activity window and observed online CPU capacity".to_string());
         }
@@ -35748,6 +35766,7 @@ impl PlanningPressure {
         PressureContext {
             severity: self.severity,
             shares: ResourceShares { cpu, memory, io },
+            observed_cpu_percent,
             unavailable,
         }
     }
@@ -36591,6 +36610,7 @@ mod planning_pressure_tests {
         let mut sample = activity(&proc);
         let pressure = host();
         let context = pressure.for_process(&proc, Some(&sample));
+        assert_eq!(context.observed_cpu_percent, Some(400.0));
         assert_eq!(context.shares.cpu, Some(0.5));
         assert_eq!(context.shares.memory, Some(0.25));
         assert_eq!(
@@ -36612,6 +36632,76 @@ mod planning_pressure_tests {
             pressure.for_process(&proc, Some(&sample)).shares.memory,
             Some(0.1)
         );
+    }
+
+    #[test]
+    fn observed_zero_cpu_avoids_ineffective_remedies_without_host_pressure_or_capacity() {
+        let proc = process();
+        let mut sample = activity(&proc);
+        sample.cpu_percent = Some(0.0);
+        sample.cpu_ticks = Some(0);
+        let mut no_capacity = host();
+        no_capacity.snapshot.as_mut().unwrap().cpus = 0;
+        no_capacity.severity = ResourceSeverity::default();
+
+        for pressure in [PlanningPressure::default(), no_capacity] {
+            let context = pressure.for_process(&proc, Some(&sample));
+            assert_eq!(context.observed_cpu_percent, Some(0.0));
+            assert_eq!(context.shares.cpu, None);
+            assert_eq!(context.shares.io, None);
+            for enabled in [false, true] {
+                let mut policy = pt_core::config::policy::Policy::default();
+                policy.load_aware.enabled = enabled;
+                for useful in [0.01, 0.009] {
+                    let posterior = pt_core::inference::ClassScores {
+                        useful,
+                        useful_bad: 0.0,
+                        abandoned: 1.0 - useful,
+                        zombie: 0.0,
+                    };
+                    let feasibility = ActionFeasibility::allow_all();
+                    let baseline =
+                        pt_core::decision::decide_action(&posterior, &policy, &feasibility)
+                            .unwrap();
+                    assert_eq!(baseline.optimal_action, Action::Pause);
+                    let prepared =
+                        prepare_pressure_decision(&posterior, &policy, &feasibility, &context)
+                            .unwrap();
+                    assert_eq!(prepared.decision.optimal_action, Action::Keep);
+                    assert!(prepared.report.idle_cpu_utility.is_some());
+                    assert_eq!(prepared.report.observed_cpu_percent, Some(0.0));
+                    assert_eq!(prepared.report.activity_only_action, Action::Keep);
+                    assert!(!prepared.report.applied);
+                    assert!(!prepared.feasibility.is_allowed(Action::Kill));
+                    assert!(!prepared.feasibility.is_allowed(Action::Restart));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn positive_cpu_observation_retains_the_existing_abandonment_decision() {
+        let proc = process();
+        let sample = activity(&proc);
+        let context = PlanningPressure::default().for_process(&proc, Some(&sample));
+        assert_eq!(context.observed_cpu_percent, Some(400.0));
+        assert_eq!(context.shares.cpu, None);
+        let posterior = pt_core::inference::ClassScores {
+            useful: 0.01,
+            useful_bad: 0.0,
+            abandoned: 0.99,
+            zombie: 0.0,
+        };
+        let policy = pt_core::config::policy::Policy::default();
+        let prepared = prepare_pressure_decision(
+            &posterior,
+            &policy,
+            &ActionFeasibility::allow_all(),
+            &context,
+        )
+        .unwrap();
+        assert_eq!(prepared.decision.optimal_action, Action::Pause);
+        assert!(prepared.report.idle_cpu_utility.is_none());
     }
 
     #[test]
@@ -36660,8 +36750,11 @@ mod planning_pressure_tests {
         let proc = process();
         let pressure = host();
         assert_eq!(pressure.for_process(&proc, None).shares.cpu, None);
-        for case in 0..8 {
+        assert_eq!(pressure.for_process(&proc, None).observed_cpu_percent, None);
+        for case in 0..13 {
             let mut sample = activity(&proc);
+            sample.cpu_percent = Some(0.0);
+            sample.cpu_ticks = Some(0);
             match case {
                 0 => sample.source = "ps_lifetime_fallback".into(),
                 1 => sample.cpu_error = Some("counter reset".into()),
@@ -36671,15 +36764,55 @@ mod planning_pressure_tests {
                 5 => sample.cpu_percent = Some(f64::INFINITY),
                 6 => sample.cpu_percent = Some(-1.0),
                 7 => sample.cpu_percent = None,
+                8 => sample.requested_window_ms = 0,
+                9 => sample.cpu_window_seconds = Some(0.499),
+                10 => sample.cpu_window_seconds = Some(f64::INFINITY),
+                11 => sample.cpu_percent = Some(f64::NAN),
+                12 => sample.cpu_window_seconds = Some(-1.0),
                 _ => unreachable!(),
             }
             let context = pressure.for_process(&proc, Some(&sample));
             assert_eq!(context.shares.cpu, None, "case {case}");
+            assert_eq!(context.observed_cpu_percent, None, "case {case}");
             assert_eq!(
                 context.shares.memory,
                 Some(0.25),
                 "independent observed RSS"
             );
+        }
+    }
+
+    #[test]
+    fn zero_cpu_from_another_incarnation_never_conditions_the_decision() {
+        let proc = process();
+        let pressure = host();
+        let posterior = pt_core::inference::ClassScores {
+            useful: 0.01,
+            useful_bad: 0.0,
+            abandoned: 0.99,
+            zombie: 0.0,
+        };
+        for mismatch in 0..3 {
+            let mut sample = activity(&proc);
+            sample.cpu_percent = Some(0.0);
+            sample.cpu_ticks = Some(0);
+            match mismatch {
+                0 => sample.pid += 1,
+                1 => sample.uid += 1,
+                _ => sample.start_id = StartId::from_linux("pressure-test", 101, 123),
+            }
+            let context = pressure.for_process(&proc, Some(&sample));
+            assert_eq!(context.observed_cpu_percent, None, "mismatch {mismatch}");
+            assert_eq!(context.shares.cpu, None, "mismatch {mismatch}");
+            let prepared = prepare_pressure_decision(
+                &posterior,
+                &pt_core::config::policy::Policy::default(),
+                &ActionFeasibility::allow_all(),
+                &context,
+            )
+            .unwrap();
+            assert_eq!(prepared.decision.optimal_action, Action::Pause);
+            assert!(prepared.report.idle_cpu_utility.is_none());
         }
     }
 

@@ -28,6 +28,9 @@ pub struct ResourceShares {
 pub struct PressureContext {
     pub severity: ResourceSeverity,
     pub shares: ResourceShares,
+    /// CPU percentage from a complete, identity-matched sampling window.
+    /// Independent of host capacity and pressure; missing never means idle.
+    pub observed_cpu_percent: Option<f64>,
     pub unavailable: Vec<String>,
 }
 
@@ -86,8 +89,11 @@ pub struct PressureDecisionReport {
     pub scope: &'static str,
     pub severity: ResourceSeverity,
     pub shares: ResourceShares,
+    pub observed_cpu_percent: Option<f64>,
     pub model: PressureLossConfig,
     pub evidence_only_action: Action,
+    /// Winner after activity conditioning, before any host-pressure costs.
+    pub activity_only_action: Action,
     pub chosen_action: Action,
     /// Present when observed idleness removed unearned CPU-remedy utility.
     pub idle_cpu_utility: Option<IdleCpuUtilityAdjustment>,
@@ -184,6 +190,12 @@ pub fn prepare_pressure_decision(
             }
         }
     }
+    let activity_decision = if idle_cpu_utility.is_some() {
+        decide_action(posterior, &adjusted_policy, &adjusted_feasibility)?
+    } else {
+        baseline
+    };
+    let activity_only_action = activity_decision.optimal_action;
     if applied {
         for row in [
             &mut adjusted_policy.loss_matrix.useful,
@@ -201,10 +213,10 @@ pub fn prepare_pressure_decision(
             row.restart = row.restart.map(|v| v + cost(Action::Restart));
         }
     }
-    let decision = if applied || idle_cpu_utility.is_some() {
+    let decision = if applied {
         decide_action(posterior, &adjusted_policy, &adjusted_feasibility)?
     } else {
-        baseline
+        activity_decision
     };
 
     let actions = Action::ALL
@@ -251,8 +263,10 @@ pub fn prepare_pressure_decision(
         scope: "process",
         severity: context.severity,
         shares: context.shares,
+        observed_cpu_percent: context.observed_cpu_percent,
         model: model.clone(),
         evidence_only_action,
+        activity_only_action,
         chosen_action: decision.optimal_action,
         idle_cpu_utility,
         pressure_burden: if applied {
@@ -286,15 +300,16 @@ pub fn prepare_pressure_decision(
     })
 }
 
-/// Apply only a validated observed-zero share, never a missing measurement or
-/// lifetime CPU estimate. Freeze shares Pause's row; Quarantine shares Throttle's.
+/// Apply only a validated observed-zero CPU window, never a missing measurement,
+/// rounded host share or lifetime estimate. Host capacity is not needed to
+/// observe inactivity. Freeze shares Pause's row; Quarantine shares Throttle's.
 /// A memory cap retains its distinct memory utility. Higher configured losses
 /// and absent action entries remain untouched.
 fn apply_idle_cpu_utility(
     policy: &mut Policy,
     context: &PressureContext,
 ) -> Option<IdleCpuUtilityAdjustment> {
-    if context.shares.cpu != Some(0.0) {
+    if context.observed_cpu_percent != Some(0.0) {
         return None;
     }
     let row = &mut policy.loss_matrix.abandoned;
@@ -368,6 +383,16 @@ fn pressure_cost(
 /// A broken pressure collector must not prevent evidence-only triage.
 fn checked_context(context: &PressureContext) -> PressureContext {
     let mut checked = context.clone();
+    if checked
+        .observed_cpu_percent
+        .is_some_and(|percent| !percent.is_finite() || percent < 0.0)
+    {
+        checked.observed_cpu_percent = None;
+        checked.unavailable.push(
+            "CPU activity unavailable: expected a finite nonnegative measured percentage"
+                .to_string(),
+        );
+    }
     for (name, severity, share) in [
         ("cpu", &mut checked.severity.cpu, &mut checked.shares.cpu),
         (
@@ -585,6 +610,7 @@ mod tests {
                 cpu: share,
                 ..ResourceShares::default()
             },
+            observed_cpu_percent: share.map(|share| share * 100.0),
             unavailable: Vec::new(),
         }
     }
@@ -613,7 +639,12 @@ mod tests {
             (false, 1.0, 1.0, PressureDecisionStatus::Disabled),
             (true, 1.0, 0.0, PressureDecisionStatus::ZeroPressure),
             (true, 0.0, 1.0, PressureDecisionStatus::ZeroWeight),
-            (true, 1.0, 1.0, PressureDecisionStatus::NoAttributablePressure),
+            (
+                true,
+                1.0,
+                1.0,
+                PressureDecisionStatus::NoAttributablePressure,
+            ),
         ] {
             let mut policy = pressure_policy();
             policy.load_aware.enabled = enabled;
@@ -690,6 +721,112 @@ mod tests {
     }
 
     #[test]
+    fn zero_host_share_never_substitutes_for_an_observed_idle_window() {
+        let policy = Policy::default();
+        let posterior = abandoned_suspect();
+        let feasibility = ActionFeasibility::allow_all();
+        let baseline = decide_action(&posterior, &policy, &feasibility).unwrap();
+        for observed_cpu_percent in [
+            None,
+            Some(f64::MIN_POSITIVE),
+            Some(800.0),
+            Some(-1.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+        ] {
+            let prepared = prepare_pressure_decision(
+                &posterior,
+                &policy,
+                &feasibility,
+                &PressureContext {
+                    observed_cpu_percent,
+                    shares: ResourceShares {
+                        cpu: Some(0.0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(prepared.report.idle_cpu_utility.is_none());
+            same_json(&prepared.decision, &baseline);
+            same_json(&prepared.policy, &policy);
+            same_json(&prepared.feasibility, &feasibility);
+            if observed_cpu_percent.is_some_and(|value| !value.is_finite() || value < 0.0) {
+                assert_eq!(prepared.report.observed_cpu_percent, None);
+                assert!(prepared
+                    .report
+                    .unavailable
+                    .iter()
+                    .any(|reason| { reason.contains("CPU activity unavailable") }));
+            }
+        }
+    }
+
+    #[test]
+    fn observed_inactivity_survives_missing_or_invalid_host_cpu_attribution() {
+        for share in [None, Some(f64::NAN), Some(-1.0), Some(1.1)] {
+            let prepared = prepare_pressure_decision(
+                &abandoned_suspect(),
+                &Policy::default(),
+                &ActionFeasibility::allow_all(),
+                &PressureContext {
+                    observed_cpu_percent: Some(0.0),
+                    shares: ResourceShares {
+                        cpu: share,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(prepared.report.shares.cpu, None);
+            assert_eq!(prepared.report.observed_cpu_percent, Some(0.0));
+            assert_eq!(prepared.report.evidence_only_action, Action::Pause);
+            assert_eq!(prepared.report.activity_only_action, Action::Keep);
+            assert_eq!(prepared.decision.optimal_action, Action::Keep);
+            assert!(prepared.report.idle_cpu_utility.is_some());
+            assert!(!prepared.report.applied);
+            assert!(!prepared.feasibility.is_allowed(Action::Kill));
+            assert!(!prepared.feasibility.is_allowed(Action::Restart));
+        }
+    }
+
+    #[test]
+    fn measured_io_pressure_can_justify_pausing_a_cpu_idle_process() {
+        let mut policy = pressure_policy();
+        policy.load_aware.pressure.pause_io_relief = 1.0;
+        let posterior = abandoned_suspect();
+        let feasibility = ActionFeasibility::allow_all();
+        let mut context = PressureContext {
+            observed_cpu_percent: Some(0.0),
+            severity: ResourceSeverity {
+                io: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let unknown =
+            prepare_pressure_decision(&posterior, &policy, &feasibility, &context).unwrap();
+        assert_eq!(unknown.decision.optimal_action, Action::Keep);
+        assert!(!unknown.report.applied);
+
+        context.shares.io = Some(0.8);
+        let observed =
+            prepare_pressure_decision(&posterior, &policy, &feasibility, &context).unwrap();
+        assert_eq!(observed.report.activity_only_action, Action::Keep);
+        assert_eq!(observed.decision.optimal_action, Action::Pause);
+        assert!((observed.report.modeled_pressure_relief - 0.8).abs() < 1e-12);
+        assert!(!observed.feasibility.is_allowed(Action::Kill));
+        assert!(!observed.feasibility.is_allowed(Action::Restart));
+        for row in &observed.report.actions {
+            if let (Some(base), Some(total)) = (row.base_loss, row.adjusted_loss) {
+                assert!((base + row.idle_cpu_cost + row.pressure_cost - total).abs() < 1e-10);
+            }
+        }
+    }
+
+    #[test]
     fn idle_utility_preserves_higher_losses_and_unavailable_actions() {
         let mut policy = pressure_policy();
         policy.load_aware.enabled = false;
@@ -716,12 +853,18 @@ mod tests {
         assert_eq!(row.kill, policy.loss_matrix.abandoned.kill);
         assert_eq!(row.restart, policy.loss_matrix.abandoned.restart);
         assert_eq!(row.cap_memory, policy.loss_matrix.abandoned.cap_memory);
-        same_json(&prepared.policy.loss_matrix.useful, &policy.loss_matrix.useful);
+        same_json(
+            &prepared.policy.loss_matrix.useful,
+            &policy.loss_matrix.useful,
+        );
         same_json(
             &prepared.policy.loss_matrix.useful_bad,
             &policy.loss_matrix.useful_bad,
         );
-        same_json(&prepared.policy.loss_matrix.zombie, &policy.loss_matrix.zombie);
+        same_json(
+            &prepared.policy.loss_matrix.zombie,
+            &policy.loss_matrix.zombie,
+        );
         assert_eq!(prepared.feasibility.disabled[0].reason, "protected target");
         for action in [Action::Kill, Action::Renice] {
             let cost = prepared
@@ -837,6 +980,7 @@ mod tests {
                 memory: Some(0.9),
                 ..Default::default()
             },
+            observed_cpu_percent: Some(0.0),
             unavailable: Vec::new(),
         };
         for allow_memory_cap in [false, true] {
@@ -1086,6 +1230,7 @@ mod tests {
                 io: Some(0.8),
                 ..Default::default()
             },
+            observed_cpu_percent: None,
             unavailable: Vec::new(),
         };
         let mut policy = pressure_policy();
@@ -1159,6 +1304,7 @@ mod tests {
                 io: None,
                 cpu: None,
             },
+            observed_cpu_percent: None,
             unavailable: vec!["No comparable same-window I/O denominator".to_string()],
         };
         let prepared = prepare_pressure_decision(
@@ -1249,6 +1395,7 @@ mod tests {
                 memory: Some(0.9),
                 ..Default::default()
             },
+            observed_cpu_percent: None,
             unavailable: Vec::new(),
         };
         let result = prepare_pressure_decision(
@@ -1320,6 +1467,7 @@ mod tests {
                 memory: Some(0.9),
                 io: None,
             },
+            observed_cpu_percent: None,
             unavailable: Vec::new(),
         };
         let prepared = prepare_pressure_decision(

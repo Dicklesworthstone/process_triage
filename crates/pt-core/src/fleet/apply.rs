@@ -2145,6 +2145,7 @@ mod tests {
                     io: Some(0.8),
                     ..Default::default()
                 },
+                observed_cpu_percent: None,
                 unavailable: Vec::new(),
             },
         )

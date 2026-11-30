@@ -699,6 +699,7 @@ mod tests {
                     io: io_share,
                     ..Default::default()
                 },
+                observed_cpu_percent: None,
                 unavailable: Vec::new(),
             },
         )

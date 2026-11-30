@@ -1086,6 +1086,7 @@ mod tests {
                     cpu: Some(1.0),
                     ..ResourceShares::default()
                 },
+                observed_cpu_percent: None,
                 unavailable: Vec::new(),
             };
             let prepared =
