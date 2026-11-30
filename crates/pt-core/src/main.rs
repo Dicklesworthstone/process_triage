@@ -23852,19 +23852,23 @@ fn run_daemon_escalation(
         esc_config.max_deep_scan_targets,
         relief_goal,
     )?;
+    check_daemon_planning_cancellation()?;
     if quick.candidates_found == 0 {
         return Ok(quick);
     }
 
-    match run_daemon_plan(
+    let completed = match run_daemon_plan(
         global,
         Some(&quick.session_id),
         true,
         esc_config.max_deep_scan_targets,
         relief_goal,
     ) {
-        Ok(deep) => Ok(deep),
+        Ok(deep) => deep,
         Err(err) => {
+            // Stopping is not a failed deep scan eligible for quick fallback:
+            // keep the pressure episode pending and return to daemon shutdown.
+            check_daemon_planning_cancellation()?;
             // A deep replan shares this session and may replace its canonical
             // plan before a later error. Revalidate the quick publication so
             // failure cannot acknowledge a stale or unfinished review plan.
@@ -23873,13 +23877,16 @@ fn run_daemon_escalation(
                     "daemon deep plan failed ({err}); quick fallback is unavailable: {fallback_error}"
                 )
             })?;
+            check_daemon_planning_cancellation()?;
             eprintln!(
                 "daemon escalation: deep plan failed, using quick plan: {}",
                 err
             );
-            Ok(quick)
+            quick
         }
-    }
+    };
+    check_daemon_planning_cancellation()?;
+    Ok(completed)
 }
 
 #[cfg(feature = "daemon")]
@@ -23959,9 +23966,20 @@ fn run_daemon_plan(
 ) -> Result<DaemonEscalationResult, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let spec = daemon_planner_spec(global, &exe, session_id, deep, max_candidates, relief_goal)?;
-    let result = pt_core::daemon::escalation::run_planner(&spec, session_id)?;
+    let result = pt_core::daemon::escalation::run_planner(&spec, session_id, || {
+        DAEMON_SIGNALS.should_stop()
+    })?;
     validate_daemon_plan_publication(&result)?;
+    check_daemon_planning_cancellation()?;
     Ok(result)
+}
+
+#[cfg(feature = "daemon")]
+fn check_daemon_planning_cancellation() -> Result<(), String> {
+    if DAEMON_SIGNALS.should_stop() {
+        return Err("daemon planning cancelled; the pressure episode remains pending".into());
+    }
+    Ok(())
 }
 
 #[cfg(feature = "daemon")]

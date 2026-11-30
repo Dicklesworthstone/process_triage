@@ -583,6 +583,17 @@ impl ToolRunner {
         self.run_with_stdout_handler(spec, None)
     }
 
+    /// Capture bounded output while allowing the owner to stop the work.
+    /// Cancellation retains the original deadline and budget accounting and
+    /// runs the same owned-child cleanup as every other collection failure.
+    pub fn run_with_cancellation(
+        &self,
+        spec: &ToolSpec,
+        should_cancel: impl Fn() -> bool,
+    ) -> Result<ToolOutput, ToolError> {
+        self.run_with_callbacks(spec, None, Some(&should_cancel))
+    }
+
     /// Consume stdout while the original deadline and output cap are active.
     /// A handler error cancels the owned tool just like a pipe error.
     pub(super) fn run_with_stdout_handler(
@@ -590,7 +601,17 @@ impl ToolRunner {
         spec: &ToolSpec,
         stdout_handler: Option<StdoutHandler<'_>>,
     ) -> Result<ToolOutput, ToolError> {
+        self.run_with_callbacks(spec, stdout_handler, None)
+    }
+
+    fn run_with_callbacks(
+        &self,
+        spec: &ToolSpec,
+        stdout_handler: Option<StdoutHandler<'_>>,
+        should_cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<ToolOutput, ToolError> {
         let start = Instant::now();
+        check_tool_cancellation(should_cancel)?;
         // Validate command
         self.validate_command(&spec.command)?;
 
@@ -657,6 +678,19 @@ impl ToolRunner {
             }
         };
 
+        if let Err(error) = check_tool_cancellation(should_cancel) {
+            // Preparation consumed time even though no child started. Refund
+            // only the unused reservation, just as after collection.
+            let charged_ms = charged_budget_ms(start.elapsed());
+            if charged_ms < allocated_ms {
+                self.used_ms
+                    .fetch_sub(allocated_ms - charged_ms, Ordering::SeqCst);
+            } else {
+                self.used_ms
+                    .fetch_add(charged_ms - allocated_ms, Ordering::SeqCst);
+            }
+            return Err(error);
+        }
         if start.elapsed() >= timeout {
             // Preparation consumed the reservation even though no tool started.
             // Refunding here makes repeated pre-spawn timeouts free forever.
@@ -692,6 +726,7 @@ impl ToolRunner {
             spec.stdin.as_deref(),
             spec.isolate_process_group,
             stdout_handler,
+            should_cancel,
         );
         // Cancel/reap before charging elapsed time, without waiting for a child
         // stuck in kernel I/O. This also runs after setup or pipe-read failures.
@@ -934,6 +969,7 @@ impl ToolRunner {
         input: Option<&[u8]>,
         isolate_process_group: bool,
         mut stdout_handler: Option<StdoutHandler<'_>>,
+        should_cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<(Vec<u8>, Vec<u8>, Option<i32>, bool, bool), ToolError> {
         use std::os::fd::AsRawFd;
 
@@ -958,6 +994,7 @@ impl ToolRunner {
         let mut chunk = [0_u8; 8192];
 
         loop {
+            check_tool_cancellation(should_cancel)?;
             if started.elapsed() >= timeout {
                 return Ok((
                     stdout_buf,
@@ -1043,6 +1080,7 @@ impl ToolRunner {
         _input: Option<&[u8]>,
         _isolate_process_group: bool,
         _stdout_handler: Option<StdoutHandler<'_>>,
+        _should_cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<(Vec<u8>, Vec<u8>, Option<i32>, bool, bool), ToolError> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
@@ -1050,6 +1088,17 @@ impl ToolRunner {
         )
         .into())
     }
+}
+
+fn check_tool_cancellation(should_cancel: Option<&dyn Fn() -> bool>) -> Result<(), ToolError> {
+    if should_cancel.is_some_and(|cancel| cancel()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "tool execution cancelled",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Budget charged for a run that took `duration`: whole milliseconds, rounded up,
@@ -1532,6 +1581,7 @@ mod tests {
                 None,
                 false,
                 None,
+                None,
             )
             .expect("bounded outer worker");
         assert!(timed_out);
@@ -1619,6 +1669,7 @@ mod tests {
                 1024,
                 None,
                 false,
+                None,
                 None,
             )
             .expect("bounded inherited output");
@@ -1750,6 +1801,65 @@ mod tests {
                 );
                 thread::sleep(Duration::from_millis(10));
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_captured_tool_never_spawns_and_refunds_unused_budget() {
+        for cancel_before_preparation in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("started");
+            let checks = std::cell::Cell::new(0_u32);
+            let runner = test_runner();
+            let spec = ToolSpec::new(
+                "sh",
+                vec![
+                    "-c".into(),
+                    "printf started > \"$1\"".into(),
+                    "cancelled-tool".into(),
+                    marker.to_str().unwrap().into(),
+                ],
+            )
+            .with_timeout(Duration::from_secs(30));
+            let error = runner
+                .run_with_cancellation(&spec, || {
+                    let previous = checks.get();
+                    checks.set(previous + 1);
+                    cancel_before_preparation || previous > 0
+                })
+                .unwrap_err();
+            assert!(
+                matches!(error, ToolError::Io(ref error) if error.kind() == std::io::ErrorKind::Interrupted)
+            );
+            assert!(!marker.exists(), "a cancelled operation must not start");
+            if cancel_before_preparation {
+                assert_eq!(runner.used_budget_ms(), 0);
+            } else {
+                assert!(
+                    (1..30_000).contains(&runner.used_budget_ms()),
+                    "preparation is charged, but the unused deadline is refunded"
+                );
+            }
+            // Cancellation must not consume the next command's reservation
+            // or corrupt the captured stdout/stderr and exit status.
+            let output = runner
+                .run_with_cancellation(
+                    &ToolSpec::new(
+                        "sh",
+                        vec![
+                            "-c".into(),
+                            "printf out; printf err >&2; exit 7".into(),
+                        ],
+                    ),
+                    || false,
+                )
+                .unwrap();
+            assert_eq!(output.stdout, b"out");
+            assert_eq!(output.stderr, b"err");
+            assert_eq!(output.exit_code, Some(7));
+            assert!(!output.timed_out);
+            assert!(!output.truncated);
         }
     }
 

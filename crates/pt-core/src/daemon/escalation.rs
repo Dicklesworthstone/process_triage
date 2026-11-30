@@ -41,6 +41,7 @@ pub struct DaemonEscalationResult {
 pub fn run_planner(
     spec: &ToolSpec,
     expected_session: Option<&str>,
+    should_cancel: impl Fn() -> bool,
 ) -> Result<DaemonEscalationResult, String> {
     let timeout = spec
         .timeout
@@ -54,10 +55,26 @@ pub fn run_planner(
         use_nice: false,
         ..ToolConfig::default()
     });
+    // Keep the owned leader unreaped until its entire group is cancelled.
+    // A timed-out or stopped planner must not leave probes holding pipes or
+    // consuming resources after the monitoring loop resumes.
+    let owned = spec.clone();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let owned = owned.with_process_group();
     let output = runner
-        .run(spec)
-        .map_err(|error| format!("daemon planner failed: {error}"))?;
-    parse_planner_output(&output, expected_session)
+        .run_with_cancellation(&owned, &should_cancel)
+        .map_err(|error| {
+            if should_cancel() {
+                "daemon planner cancelled; the pressure episode remains pending".to_string()
+            } else {
+                format!("daemon planner failed: {error}")
+            }
+        })?;
+    let result = parse_planner_output(&output, expected_session);
+    if should_cancel() {
+        return Err("daemon planner cancelled; the pressure episode remains pending".into());
+    }
+    result
 }
 
 fn parse_planner_output(
@@ -776,7 +793,7 @@ mod tests {
                 ],
             )
             .with_timeout(std::time::Duration::from_secs(5));
-            assert!(run_planner(&spec, Some(&quick.session_id))
+            assert!(run_planner(&spec, Some(&quick.session_id), || false)
                 .unwrap_err()
                 .contains("Some(23)"));
             assert_eq!(
@@ -804,13 +821,13 @@ mod tests {
                 ],
             )
             .with_timeout(StdDuration::from_secs(5));
-            let result = run_planner(&spec, None);
+            let result = run_planner(&spec, None, || false);
             if exit_code == 20 {
                 assert!(result.unwrap_err().contains("Some(20)"));
             } else {
                 assert_eq!(result.unwrap().candidates_found, count as u32);
                 let truncated = spec.with_max_output(16);
-                assert!(run_planner(&truncated, None)
+                assert!(run_planner(&truncated, None, || false)
                     .unwrap_err()
                     .contains("truncated"));
             }
@@ -820,10 +837,100 @@ mod tests {
         let sleeper = ToolSpec::new("/bin/sh", vec!["-c".into(), "exec sleep 30".into()])
             .with_timeout(StdDuration::from_millis(100));
         let started = Instant::now();
-        assert!(run_planner(&sleeper, None)
+        assert!(run_planner(&sleeper, None, || false)
             .unwrap_err()
             .contains("timed out"));
         assert!(started.elapsed() < StdDuration::from_secs(5));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn assert_planner_descendant_stopped(marker: &std::path::Path) {
+        let pid = std::fs::read_to_string(marker)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let started = std::time::Instant::now();
+        loop {
+            #[cfg(target_os = "linux")]
+            let stat = crate::collect::proc_parsers::read_required_proc_stat(pid).ok();
+            #[cfg(target_os = "macos")]
+            let stat = crate::collect::macos::read_session_stat(pid);
+            if stat.is_none_or(|stat| matches!(stat.state, 'Z' | 'X' | 'x')) {
+                break;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(3),
+                "planner descendant {pid} survived owned-group cleanup"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn planner_deadline_and_cancellation_stop_descendants_with_any_pipe_state() {
+        use std::time::{Duration as StdDuration, Instant};
+
+        for cancel in [false, true] {
+            for script in [
+                "sleep 60 & printf '%s\\n' \"$!\" > \"$1\"; wait",
+                "sleep 60 >/dev/null 2>&1 & printf '%s\\n' \"$!\" > \"$1\"; exec 1>&- 2>&-; wait",
+                "sleep 60 & printf '%s\\n' \"$!\" > \"$1\"; exit 0",
+            ] {
+                let temporary = tempfile::tempdir().unwrap();
+                let marker = temporary.path().join("descendant");
+                let spec = ToolSpec::new(
+                    "/bin/sh",
+                    vec![
+                        "-c".into(),
+                        script.into(),
+                        "daemon-planner-cancellation".into(),
+                        marker.to_str().unwrap().into(),
+                    ],
+                )
+                .with_timeout(StdDuration::from_secs(if cancel { 30 } else { 2 }));
+                let started = Instant::now();
+                let error = run_planner(&spec, None, || {
+                    cancel
+                        && std::fs::read_to_string(&marker)
+                            .is_ok_and(|pid| pid.trim().parse::<u32>().is_ok())
+                })
+                .unwrap_err();
+                if cancel {
+                    assert!(error.contains("cancelled"), "{error}");
+                    assert!(error.contains("remains pending"), "{error}");
+                } else {
+                    assert!(error.contains("timed out"), "{error}");
+                }
+                assert!(
+                    started.elapsed() < StdDuration::from_secs(8),
+                    "stop/deadline must not wait for the 60-second descendant"
+                );
+                assert_planner_descendant_stopped(&marker);
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn successful_planner_also_cleans_up_detached_probe_descendants() {
+        let temporary = tempfile::tempdir().unwrap();
+        let marker = temporary.path().join("descendant");
+        let spec = ToolSpec::new(
+            "/bin/sh",
+            vec![
+                "-c".into(),
+                "sleep 60 >/dev/null 2>&1 & printf '%s\\n' \"$!\" > \"$1\"; printf '%s' \"$2\"; exit 1".into(),
+                "daemon-planner-success".into(),
+                marker.to_str().unwrap().into(),
+                planner_document(1).to_string(),
+            ],
+        )
+        .with_timeout(std::time::Duration::from_secs(5));
+        let result = run_planner(&spec, None, || false).unwrap();
+        assert_eq!(result.candidates_found, 1);
+        assert_planner_descendant_stopped(&marker);
     }
 
     #[cfg(unix)]
