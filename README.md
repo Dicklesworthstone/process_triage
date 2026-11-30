@@ -1129,6 +1129,16 @@ previous warning cleared. Fleet health preserves these warnings and marks a
 host at its observed hard memory limit critical even when its global PSI is
 quiet. These diagnostics do not authorize automatic actions.
 
+On Linux cgroup v2, each observed memory scope also reports its cumulative
+`memory_events_local` counters. Continuous `agent watch` emits
+`cgroup_memory_events` when a counter increases between consecutive observations.
+The event includes the cgroup path and per-counter increases. For example,
+`high` records throttling and direct reclaim, and `oom_kill` counts killed
+processes belonging to that cgroup. This can reveal an OOM kill after memory
+usage has already fallen. Shared ancestors appear once. First observations,
+missing readings, and counter resets establish a new baseline. A scope that
+disappears between scans can leave no readable counter.
+
 Continuous `agent watch` also emits `memory_limit_forecast` when sustained growth
 projects a visible leaf or ancestor control crossing within ten minutes. The
 local-linear model needs at least five fresh observations spanning two minutes,

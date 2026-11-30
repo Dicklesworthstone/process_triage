@@ -50843,6 +50843,8 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
     let mut pressure_watch = WatchPressureState::new();
     let mut workload_watch = WatchWorkloadState::default();
     let mut memory_limit_watch = WatchMemoryLimitState::default();
+    let mut memory_event_history =
+        pt_core::collect::cgroup_memory_events::MemoryEventHistory::default();
     let mut memory_forecast_watch =
         pt_core::decision::mem_pressure::CgroupMemoryRiskTracker::default();
     let mut agent_activity_watch = WatchAgentActivityState::default();
@@ -50995,6 +50997,17 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
             );
         }
         let memory_limits = memory_limit_report(&responsible_units);
+        if let Some(event) =
+            watch_local_memory_events(&responsible_units, &mut memory_event_history, &timestamp)
+        {
+            emit_watch_event(
+                &event,
+                &notification_runner,
+                notify_exec,
+                notify_cmd,
+                notify_args,
+            );
+        }
         if let Some(mut event) = memory_limit_watch.update(&memory_limits, &timestamp) {
             attach_watch_oomd_policy(&mut event, &responsible_units, &mut oomd_policy);
             emit_watch_event(
@@ -51573,6 +51586,54 @@ fn watch_memory_forecast_event(
     })
 }
 
+/// Publish kernel event increments even when the next memory-usage sample is below its limit.
+fn watch_local_memory_events(
+    table: &ResponsibleUnitTable,
+    history: &mut pt_core::collect::cgroup_memory_events::MemoryEventHistory,
+    timestamp: &str,
+) -> Option<serde_json::Value> {
+    use pt_core::collect::cgroup_memory_events::MemoryEventObservation;
+    let mut observations = Vec::new();
+    for unit in &table.units {
+        let Some(usage) = unit.cgroup_usage.as_ref().filter(|usage| usage.available) else {
+            continue;
+        };
+        let (Some(binding), Some(hierarchy)) = (&usage.binding, &usage.memory_headroom) else {
+            continue;
+        };
+        for scope in &hierarchy.scopes {
+            let scope_id = format!(
+                "{}:{}:{}:{}:{}:{}:{}",
+                binding.boot_id,
+                binding.mount_namespace.device,
+                binding.mount_namespace.inode,
+                binding.cgroup_namespace.device,
+                binding.cgroup_namespace.inode,
+                scope.directory_device,
+                scope.directory_inode,
+            );
+            observations.push(MemoryEventObservation {
+                scope_id,
+                path: &scope.path,
+                counts: scope.memory_events_local.as_ref(),
+            });
+        }
+    }
+    let scopes: Vec<_> = history
+        .observe(observations)
+        .into_iter()
+        .map(|change| {
+            serde_json::json!({
+                "scope_id": change.scope_id, "path": change.path, "increases": change.increases,
+            })
+        })
+        .collect();
+    (!scopes.is_empty()).then(|| serde_json::json!({
+        "event": "cgroup_memory_events", "timestamp": timestamp, "source": "memory.events.local",
+        "scopes": scopes, "automatic_action_authorized": false,
+    }))
+}
+
 /// A missing hierarchy cannot establish recovery from an observed limit.
 /// Numeric movement within the same warning band does not flood the stream.
 #[derive(Default)]
@@ -51649,6 +51710,7 @@ mod memory_limit_diagnostic_tests {
             directory_device: 2,
             directory_inode: inode,
             memory_current_bytes: Some(current),
+            memory_events_local: None,
             memory_high: Some(CgroupMemoryLimit::Unlimited),
             memory_max: Some(CgroupMemoryLimit::Finite { bytes: 100 }),
             swap_current_bytes: Some(0),
@@ -51722,6 +51784,44 @@ mod memory_limit_diagnostic_tests {
 
     fn table() -> ResponsibleUnitTable {
         attribute_responsible_units(&[], &[], &[], Some(4), AttributionResource::Cpu)
+    }
+
+    #[test]
+    fn watch_reports_one_local_oom_increase_for_a_shared_ancestor() {
+        use pt_core::collect::cgroup_memory_events::{
+            parse_local_memory_events, MemoryEventHistory,
+        };
+
+        let mut table = table();
+        table.units = vec![unit(10, 20), unit(11, 30)];
+        let mut state = MemoryEventHistory::default();
+        for (step, counters) in ["high 200\noom_kill 4", "high 203\noom_kill 5"]
+            .iter()
+            .enumerate()
+        {
+            for unit in &mut table.units {
+                let usage = unit.cgroup_usage.as_mut().unwrap();
+                let shared = &mut usage.memory_headroom.as_mut().unwrap().scopes[0];
+                shared.path = "/work.slice".into();
+                shared.directory_inode = 500;
+                shared.memory_events_local = Some(parse_local_memory_events(counters).unwrap());
+            }
+            let event = watch_local_memory_events(&table, &mut state, "now");
+            if step == 0 {
+                assert!(event.is_none());
+            } else {
+                let event = event.unwrap();
+                assert_eq!(event["event"], "cgroup_memory_events");
+                assert_eq!(event["automatic_action_authorized"], false);
+                assert_eq!(event["scopes"].as_array().unwrap().len(), 1);
+                assert_eq!(event["scopes"][0]["path"], "/work.slice");
+                assert_eq!(
+                    event["scopes"][0]["increases"],
+                    serde_json::json!({"high": 3, "oom_kill": 1})
+                );
+            }
+        }
+        assert!(watch_local_memory_events(&table, &mut state, "again").is_none());
     }
 
     #[test]

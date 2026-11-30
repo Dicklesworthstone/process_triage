@@ -1508,6 +1508,7 @@ mod cgroup_memory_forecast_tests {
             directory_device: 2,
             directory_inode: inode,
             memory_current_bytes: Some(percent * MIB),
+            memory_events_local: None,
             memory_high: Some(CgroupMemoryLimit::Unlimited),
             memory_max: Some(CgroupMemoryLimit::Finite { bytes: 100 * MIB }),
             swap_current_bytes: Some(0),

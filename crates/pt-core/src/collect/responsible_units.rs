@@ -39,6 +39,8 @@ pub struct CgroupMemoryScope {
     pub directory_device: u64,
     pub directory_inode: u64,
     pub memory_current_bytes: Option<u64>,
+    /// Lifetime events charged locally to this cgroup, before any descendant roll-up.
+    pub memory_events_local: Option<super::cgroup_memory_events::MemoryEventCounts>,
     pub memory_high: Option<CgroupMemoryLimit>,
     pub memory_max: Option<CgroupMemoryLimit>,
     pub swap_current_bytes: Option<u64>,
@@ -1112,7 +1114,7 @@ mod linux_cgroup_usage {
     }
 
     /// Cache ancestors across units without losing the physical directory pin.
-    /// At most 512 directories/3072 scalar reads and 32 levels per unit are
+    /// At most 512 directories and 32 levels per unit are
     /// admitted; a two-second soft work budget stops further new observations.
     /// Already-issued kernel reads and final binding checks can finish afterward.
     struct MemoryObservations {
@@ -1492,6 +1494,12 @@ mod linux_cgroup_usage {
         let current = memory_metric(&directory, "memory.current", scalar, &mut unavailable);
         let high = memory_metric(&directory, "memory.high", memory_limit, &mut unavailable);
         let max = memory_metric(&directory, "memory.max", memory_limit, &mut unavailable);
+        let memory_events_local = metric(
+            &directory,
+            "memory.events.local",
+            crate::collect::cgroup_memory_events::parse_local_memory_events,
+            &mut unavailable,
+        );
         let swap_current =
             memory_metric(&directory, "memory.swap.current", scalar, &mut unavailable);
         let swap_max = memory_metric(
@@ -1516,6 +1524,7 @@ mod linux_cgroup_usage {
                 directory_inode: metadata.ino(),
                 memory_current_bytes: current,
                 memory_high: high,
+                memory_events_local,
                 memory_max: max,
                 swap_current_bytes: swap_current,
                 swap_max,
@@ -3307,6 +3316,10 @@ mod tests {
         std::fs::create_dir_all(directory).unwrap();
         for (name, value) in [
             ("memory.current", current),
+            (
+                "memory.events.local",
+                "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0",
+            ),
             ("memory.high", high),
             ("memory.max", max),
             ("memory.swap.current", swap_current),
@@ -3358,6 +3371,7 @@ mod tests {
         }
         for (name, value) in [
             ("memory.current", "1048576\n"),
+            ("memory.events.local", "high 0\nmax 0\noom 0\noom_kill 0\n"),
             ("memory.peak", "2097152\n"),
             ("memory.swap.current", "0\n"),
             ("cpu.stat", "usage_usec 1500000\nuser_usec 1200000\nsystem_usec 300000\nnr_periods 12\nnr_throttled 2\nthrottled_usec 50\n"),
@@ -3374,6 +3388,45 @@ mod tests {
     fn telemetry_table(root: &Path, processes: &[ProcessRecord]) -> ResponsibleUnitTable {
         let groups = collect_cgroup_memberships_from(processes, &root.join("proc"));
         table(processes, &[], &groups)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn memory_events_come_only_from_the_pinned_local_control() {
+        let process = process(100, 1, "worker", 100);
+        let fixture = telemetry_fixture(std::slice::from_ref(&process));
+        let proc_root = fixture.path().join("proc");
+        let leaf = fixture
+            .path()
+            .join("cgroup")
+            .join(AGENT_SCOPE.trim_start_matches('/'));
+        std::fs::write(leaf.join("memory.events"), "oom_kill 99\n").unwrap();
+        for (contents, expected) in [("high 8\noom_kill 2\n", Some(2)), ("oom_kill n/a\n", None)] {
+            std::fs::write(leaf.join("memory.events.local"), contents).unwrap();
+            let observed =
+                linux_cgroup_usage::collect_pid_from(100, &proc_root, |_| Ok(())).unwrap();
+            let headroom = observed.memory_headroom.unwrap();
+            let scope = headroom
+                .scopes
+                .iter()
+                .find(|scope| scope.path == AGENT_SCOPE)
+                .unwrap();
+            assert_eq!(
+                scope
+                    .memory_events_local
+                    .as_ref()
+                    .and_then(|counts| counts.get("oom_kill"))
+                    .copied(),
+                expected,
+            );
+            assert_eq!(
+                scope
+                    .unavailable
+                    .iter()
+                    .any(|reason| reason.starts_with("memory.events.local:")),
+                expected.is_none()
+            );
+        }
     }
 
     #[test]
@@ -3741,6 +3794,7 @@ mod tests {
                 directory_device: 1,
                 directory_inode: 2,
                 memory_current_bytes: None,
+                memory_events_local: None,
                 memory_high: None,
                 memory_max: None,
                 swap_current_bytes: Some(current),

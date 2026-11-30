@@ -23,6 +23,7 @@
 //! - `macos`: macOS-only, uses BSD tools and SIP detection
 
 pub mod cgroup;
+pub mod cgroup_memory_events;
 pub mod container;
 #[cfg(target_os = "linux")]
 pub mod cpu_capacity;

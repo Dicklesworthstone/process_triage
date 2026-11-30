@@ -2013,6 +2013,7 @@ mod live_oomd_policy {
                         directory_device: metadata.dev(),
                         directory_inode: metadata.ino(),
                         memory_current_bytes: current,
+                        memory_events_local: None,
                         memory_high: Some(CgroupMemoryLimit::Unlimited),
                         memory_max: Some(CgroupMemoryLimit::Finite { bytes: 1024 * 1024 }),
                         swap_current_bytes: Some(0),
