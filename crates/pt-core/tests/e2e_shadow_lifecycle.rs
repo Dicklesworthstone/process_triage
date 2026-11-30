@@ -1334,6 +1334,122 @@ fn test_shadow_start_background_lock_detection() {
         .code(14); // LockError
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn background_launcher_death_before_publication_never_starts_an_untracked_observer() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::Instant;
+
+    let dir = tempdir().unwrap();
+    let shadow = dir.path().join("shadow");
+    fs::create_dir_all(&shadow).unwrap();
+    // Block the launcher's identity write after spawn without changing the
+    // worker or requiring a timing hook in the production CLI.
+    let fifo =
+        std::ffi::CString::new(shadow.join("shadow.pid.birth").as_os_str().as_bytes()).unwrap();
+    // SAFETY: fifo is a live NUL-terminated pathname inside this test's directory.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let mut launcher = std::process::Command::new(env!("CARGO_BIN_EXE_pt-core"))
+        .env("PROCESS_TRIAGE_DATA", dir.path())
+        .args([
+            "--timeout",
+            "4",
+            "shadow",
+            "start",
+            "--background",
+            "--iterations",
+            "2",
+            "--interval",
+            "5",
+            "--sample-size",
+            "1",
+        ])
+        .spawn()
+        .unwrap();
+    let launcher_pid = launcher.id();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let worker = loop {
+        let observer = fs::read_dir("/proc").unwrap().flatten().find_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse().ok()?;
+            let stat = pt_core::collect::proc_parsers::read_required_proc_stat(pid).ok()?;
+            (stat.ppid == launcher_pid).then_some(pid)
+        });
+        if let Some(pid) = observer {
+            break Some(pid);
+        }
+        if launcher.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    if launcher.try_wait().unwrap().is_none() {
+        launcher.kill().unwrap();
+    }
+    launcher.wait().unwrap();
+    let worker = worker.expect("launcher spawned the observer before identity publication");
+    assert!(!shadow.join("shadow.pid").exists());
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while pt_core::collect::proc_parsers::read_required_proc_stat(worker)
+        .is_ok_and(|stat| !matches!(stat.state, 'Z' | 'X' | 'x'))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "unregistered observer {worker} survived its launcher"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!shadow.join("pending.json").exists());
+}
+
+/// A registered observer must survive the successful launcher's exit and stay
+/// stoppable through the published identity, including during its first scan.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn background_observer_survives_successful_publication_and_can_be_stopped() {
+    let dir = tempdir().unwrap();
+    let start = pt_core()
+        .env("PROCESS_TRIAGE_DATA", dir.path())
+        .args([
+            "--format",
+            "json",
+            "--timeout",
+            "4",
+            "shadow",
+            "start",
+            "--background",
+            "--iterations",
+            "2",
+            "--interval",
+            "10",
+            "--sample-size",
+            "1",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let start = parse_last_json_object_with_command(&start, "shadow start");
+    let pid = start["pid"].as_u64().unwrap() as u32;
+    let record = dir.path().join("shadow/shadow.pid");
+    assert_eq!(fs::read_to_string(&record).unwrap(), pid.to_string());
+
+    let stop = pt_core()
+        .env("PROCESS_TRIAGE_DATA", dir.path())
+        .args(["--format", "json", "--timeout", "5", "shadow", "stop"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let stopped = parse_last_json_object_with_command(&stop, "shadow stop");
+    assert_eq!(stopped["pid"], pid);
+    assert_eq!(stopped["signaled"], true);
+    assert_eq!(stopped["stopped"], true);
+    assert!(!record.exists());
+}
+
 #[test]
 fn test_shadow_start_background_clears_stale_pid() {
     let dir = tempdir().expect("tempdir");

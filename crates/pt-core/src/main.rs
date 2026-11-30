@@ -2036,7 +2036,13 @@ enum ShadowCommands {
     Start(ShadowStartArgs),
     /// Run a foreground shadow loop (internal)
     #[command(hide = true)]
-    Run(ShadowStartArgs),
+    Run {
+        #[command(flatten)]
+        args: ShadowStartArgs,
+        /// The launching process must publish our identity before we start planning.
+        #[arg(long, hide = true)]
+        wait_for_registration: bool,
+    },
     /// Stop background shadow observer
     Stop,
     /// Show shadow observer status and stats
@@ -22389,7 +22395,18 @@ fn install_shadow_signal_handlers() {}
 fn run_shadow(global: &GlobalOpts, args: &ShadowArgs) -> ExitCode {
     match &args.command {
         ShadowCommands::Start(start) => run_shadow_start(global, start),
-        ShadowCommands::Run(start) => run_shadow_run(global, start),
+        ShadowCommands::Run {
+            args,
+            wait_for_registration,
+        } => {
+            if *wait_for_registration {
+                if let Err(error) = await_shadow_registration(std::io::stdin().lock()) {
+                    eprintln!("shadow run: background registration failed: {error}");
+                    return ExitCode::IoError;
+                }
+            }
+            run_shadow_run(global, args)
+        }
         ShadowCommands::Stop => run_shadow_stop(global),
         ShadowCommands::Status => run_shadow_status(global),
         ShadowCommands::Export(export) => run_shadow_export(global, export),
@@ -22440,9 +22457,9 @@ fn run_shadow_background(global: &GlobalOpts, args: &ShadowStartArgs) -> ExitCod
 
     let mut cmd = std::process::Command::new(exe);
     apply_shadow_context(&mut cmd, global);
-    cmd.arg("shadow").arg("run");
+    cmd.arg("shadow").arg("run").arg("--wait-for-registration");
     apply_shadow_start_args(&mut cmd, args);
-    cmd.stdin(std::process::Stdio::null())
+    cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
 
@@ -22467,6 +22484,22 @@ fn run_shadow_background(global: &GlobalOpts, args: &ShadowStartArgs) -> ExitCod
         return ExitCode::IoError;
     }
 
+    // Closing the pipe before publication (including a launcher crash) leaves
+    // the worker at EOF, so it cannot start an untracked planning loop.
+    let released = child
+        .stdin
+        .take()
+        .expect("background registration pipe")
+        .write_all(SHADOW_REGISTERED);
+    if let Err(error) = released {
+        eprintln!("shadow start: registered observer did not accept startup: {error}");
+        pt_core::collect::tool_runner::terminate_owned_child(child);
+        if let Err(error) = remove_shadow_pid() {
+            eprintln!("shadow start: cannot clear failed observer identity: {error}");
+        }
+        return ExitCode::IoError;
+    }
+
     let response = serde_json::json!({
         "command": "shadow start",
         "mode": "background",
@@ -22484,6 +22517,20 @@ fn run_shadow_background(global: &GlobalOpts, args: &ShadowStartArgs) -> ExitCod
     }
 
     ExitCode::Clean
+}
+
+const SHADOW_REGISTERED: &[u8; 1] = b"R";
+
+fn await_shadow_registration(mut pipe: impl std::io::Read) -> std::io::Result<()> {
+    let mut token = [0];
+    pipe.read_exact(&mut token)?;
+    if &token != SHADOW_REGISTERED {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unexpected background registration token",
+        ));
+    }
+    Ok(())
 }
 
 fn run_shadow_run(global: &GlobalOpts, args: &ShadowStartArgs) -> ExitCode {
