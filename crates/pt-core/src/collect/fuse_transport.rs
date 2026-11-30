@@ -248,7 +248,16 @@ struct Peer {
     target_inode: u64,
     server_inode: u64,
     pid: u32,
-    fd: u32,
+    fds: Vec<u32>,
+}
+
+impl Peer {
+    fn holds_endpoint(&self, deadline: Instant) -> bool {
+        self.fds
+            .iter()
+            .take_while(|_| Instant::now() < deadline)
+            .any(|&fd| socket_inode(self.pid, fd) == Some(self.server_inode))
+    }
 }
 
 enum PeerProtection {
@@ -311,7 +320,7 @@ fn protected_peer(pid: u32) -> Option<PeerProtection> {
 
 /// Read the reverse socket row: the local endpoint belongs to a server FD,
 /// and the opposite endpoint must match a descriptor of this very transport.
-/// Only anonymous stream pairs qualify: a normal client connected to a named
+/// Only anonymous stream and sequenced-packet pairs qualify: a client of a named
 /// database, bus or agent socket does not inherit the server's protection.
 type PeerTable = HashMap<u64, Vec<Peer>>;
 
@@ -319,7 +328,7 @@ fn index_peers(table: &str) -> PeerTable {
     let mut peers = PeerTable::new();
     for row in table.lines() {
         let mut fields = row.split_ascii_whitespace();
-        if fields.next() != Some("u_str") || fields.next() != Some("ESTAB") {
+        if !matches!(fields.next(), Some("u_str" | "u_seq")) || fields.next() != Some("ESTAB") {
             continue;
         }
         if fields.nth(2) != Some("*") {
@@ -337,6 +346,9 @@ fn index_peers(table: &str) -> PeerTable {
         if local == 0 || remote == 0 || local == remote {
             continue;
         }
+        // The output byte cap bounds this index. Keep every owner: a worker
+        // may inherit the endpoint after a server has duplicated it many times.
+        let mut owner_fds = BTreeMap::<u32, Vec<u32>>::new();
         for owner in row.split(",pid=").skip(1) {
             let Some((pid, rest)) = owner.split_once(",fd=") else {
                 continue;
@@ -346,19 +358,19 @@ fn index_peers(table: &str) -> PeerTable {
             };
             if let (Ok(pid), Ok(fd)) = (pid.parse::<u32>(), fd.parse::<u32>()) {
                 if pid != 0 {
-                    let owners = peers.entry(remote).or_default();
-                    if owners.len() >= 16 {
-                        break;
-                    }
-                    owners.push(Peer {
-                        target_inode: remote,
-                        server_inode: local,
-                        pid,
-                        fd,
-                    });
+                    owner_fds.entry(pid).or_default().push(fd);
                 }
             }
         }
+        peers
+            .entry(remote)
+            .or_default()
+            .extend(owner_fds.into_iter().map(|(pid, fds)| Peer {
+                target_inode: remote,
+                server_inode: local,
+                pid,
+                fds,
+            }));
     }
     peers
 }
@@ -451,14 +463,14 @@ fn confirm_peer(
 ) -> Option<String> {
     let before = read_required_proc_stat(peer.pid).ok()?;
     if target.pid == peer.pid
-        || socket_inode(peer.pid, peer.fd) != Some(peer.server_inode)
+        || !peer.holds_endpoint(deadline)
         || !target.contains(peer.target_inode, deadline)
     {
         return None;
     }
     let protection = server_protection(peer.pid)?;
     if read_required_proc_stat(peer.pid).ok()?.starttime != before.starttime
-        || socket_inode(peer.pid, peer.fd) != Some(peer.server_inode)
+        || !peer.holds_endpoint(deadline)
         || !target.contains(peer.target_inode, deadline)
     {
         return None;
@@ -720,7 +732,7 @@ mod tests {
                 target_inode: remote,
                 server_inode: local,
                 pid: owner_pid,
-                fd,
+                fds: vec![fd],
             },
             |server| {
                 input.write_all(b"close-last\n").unwrap();
@@ -875,8 +887,15 @@ mod tests {
         // deliberately wrong: only current process metadata can protect it.
         let local = socket_inode(server.0.id(), 9).unwrap();
         let remote = socket_inode(pid, 9).unwrap();
+        // A different holder can appear after more than sixteen duplicate
+        // descriptors. Revalidate every distinct owner, and only read its
+        // protection state once even if many descriptors point to its endpoint.
+        let duplicate_owners = (100..140)
+            .map(|fd| format!("(\"dup\",pid={},fd={fd})", helper.0.id()))
+            .collect::<Vec<_>>()
+            .join(",");
         let rows = format!(
-            "u_str ESTAB 0 0 * {local} * {remote} users:((\"untrusted-label\",pid={},fd=9))",
+            "u_str ESTAB 0 0 * {local} * {remote} users:({duplicate_owners},(\"untrusted-label\",pid={},fd=9))",
             server.0.id()
         );
         let expected = format!("(PID {})", server.0.id());
@@ -1100,21 +1119,53 @@ mod tests {
     }
 
     #[test]
+    fn socket_peer_remains_verifiable_after_earlier_duplicate_fds_close() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let (held, transport) = UnixStream::pair().unwrap();
+        let pid = std::process::id();
+        let fd = held.as_raw_fd() as u32;
+        let local = socket_inode(pid, fd).unwrap();
+        let remote = socket_inode(pid, transport.as_raw_fd() as u32).unwrap();
+        let duplicates: Vec<_> = (0..32).map(|_| held.try_clone().unwrap()).collect();
+        let owners = duplicates
+            .iter()
+            .chain(std::iter::once(&held))
+            .map(|socket| format!("(\"worker\",pid={pid},fd={})", socket.as_raw_fd()))
+            .collect::<Vec<_>>()
+            .join(",");
+        let table = index_peers(&format!(
+            "u_str ESTAB 0 0 * {local} * {remote} users:({owners})"
+        ));
+        let peers = &table[&remote];
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].fds.len(), 33);
+        drop(duplicates);
+        assert!(peers[0].holds_endpoint(Instant::now() + Duration::from_secs(1)));
+        drop(held);
+        assert!(!peers[0].holds_endpoint(Instant::now() + Duration::from_secs(1)));
+    }
+
+    #[test]
     fn only_reverse_connected_unix_socket_owner_rows_establish_peer_evidence() {
         let rows = concat!(
             "u_str ESTAB 0 0 * 200 * 100 users:((\"sshfs\",pid=42,fd=4))\n",
             "u_str ESTAB 0 0 * 100 * 200 users:((\"ssh\",pid=43,fd=0))\n",
             "u_str ESTAB 0 0 * 100 * 100 users:((\"wrong\",pid=44,fd=5))\n",
             "u_str ESTAB 0 0 * 401 * 0 users:((\"missing\",pid=45,fd=6))\n",
+            "u_seq ESTAB 0 0 * 300 * 301 users:((\"packet\",pid=42,fd=9))\n",
             "u_str LISTEN 0 0 * 500 * 100 users:((\"wrong\",pid=46,fd=0))\n",
         );
+        let mut table = index_peers(rows);
+        assert_eq!(table[&301][0].server_inode, 300);
         assert_eq!(
-            index_peers(rows).remove(&100).unwrap(),
+            table.remove(&100).unwrap(),
             [Peer {
                 target_inode: 100,
                 server_inode: 200,
                 pid: 42,
-                fd: 4
+                fds: vec![4]
             }]
         );
     }
@@ -1224,7 +1275,7 @@ mod tests {
         // and procfs FD links. A stale/wrong fd must not be attributed.
         let mut owner = Peer {
             pid: std::process::id(),
-            fd: peer.as_raw_fd() as u32,
+            fds: vec![peer.as_raw_fd() as u32],
             server_inode: socket_inode(std::process::id(), peer.as_raw_fd() as u32).unwrap(),
             target_inode: socket_inode(pid, 0).unwrap(),
         };
