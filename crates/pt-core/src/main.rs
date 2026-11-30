@@ -44081,6 +44081,9 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                     "blocked_by_plan",
                     &[],
                 );
+                if args.abort_on_unknown {
+                    break;
+                }
                 continue;
             }
 
@@ -44112,6 +44115,49 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                 failed += 1;
                 checkpoint_outcome!(apply_timeout_outcome(action, apply_started.elapsed()));
                 break;
+            }
+
+            // Preview uses the same admission order as real execution. A
+            // later policy or supervision refusal must not hide the first
+            // safety check that would actually stop this action.
+            if let Some(reason) = tree_refusals.get(&action.target.pid.0) {
+                blocked_by_prechecks += 1;
+                checkpoint_outcome!(serde_json::json!({
+                    "action_id": action.action_id,
+                    "pid": action.target.pid.0,
+                    "status": "precheck_blocked",
+                    "check": "process_tree",
+                    "reason": reason,
+                }));
+                emit_action_event(
+                    pt_core::events::event_names::ACTION_COMPLETE,
+                    action_index,
+                    None,
+                    action,
+                    "precheck_blocked",
+                    &[("check", serde_json::json!("process_tree"))],
+                );
+                if args.abort_on_unknown {
+                    break;
+                }
+                continue;
+            }
+
+            if let Err(reason) =
+                validate_term_grace_policy_cap(action, &config.policy, recorded_policy.as_ref())
+            {
+                blocked_by_prechecks += 1;
+                checkpoint_outcome!(serde_json::json!({
+                    "action_id": action.action_id,
+                    "pid": action.target.pid.0,
+                    "status": "precheck_blocked",
+                    "check": "sigterm_grace_policy_cap",
+                    "reason": reason,
+                }));
+                if args.abort_on_unknown {
+                    break;
+                }
+                continue;
             }
 
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -44148,16 +44194,42 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                     continue;
                 }
             }
-            if let Err(reason) =
-                validate_term_grace_policy_cap(action, &config.policy, recorded_policy.as_ref())
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some((check, reason)) = precheck_providers
+                .iter()
+                .find_map(|provider| first_precheck_block(provider, action))
             {
                 blocked_by_prechecks += 1;
                 checkpoint_outcome!(serde_json::json!({
                     "action_id": action.action_id,
                     "pid": action.target.pid.0,
                     "status": "precheck_blocked",
-                    "check": "sigterm_grace_policy_cap",
+                    "check": precheck_label_for_apply(&check),
                     "reason": reason,
+                }));
+                emit_action_event(
+                    pt_core::events::event_names::ACTION_COMPLETE,
+                    action_index,
+                    None,
+                    action,
+                    "precheck_blocked",
+                    &[("check", serde_json::json!(precheck_label_for_apply(&check)))],
+                );
+                if args.abort_on_unknown {
+                    break;
+                }
+                continue;
+            }
+
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Err(error) = reversal_journal.check_retry(action) {
+                blocked_by_prechecks += 1;
+                checkpoint_outcome!(serde_json::json!({
+                    "action_id": action.action_id,
+                    "pid": action.target.pid.0,
+                    "status": "precheck_blocked",
+                    "check": "check_reversal_ownership",
+                    "reason": error.to_string(),
                 }));
                 if args.abort_on_unknown {
                     break;
@@ -44194,6 +44266,34 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                         continue;
                     }
                 };
+
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if !policy_check.allowed {
+                blocked_by_prechecks += 1;
+                let rate_limit = policy_check.violation.as_ref().is_some_and(|violation| {
+                    violation.kind == pt_core::decision::ViolationKind::RateLimitExceeded
+                });
+                checkpoint_outcome!(serde_json::json!({
+                    "action_id": action.action_id,
+                    "pid": action.target.pid.0,
+                    "status": "blocked_by_policy",
+                    "reason": if rate_limit { "rate_limit" } else { "policy" },
+                    "violation": policy_check.violation,
+                }));
+                emit_action_event(
+                    pt_core::events::event_names::ACTION_COMPLETE,
+                    action_index,
+                    None,
+                    action,
+                    "blocked_by_policy",
+                    &[],
+                );
+                if args.abort_on_unknown {
+                    break;
+                }
+                continue;
+            }
+
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let current_rss_bytes = Some(current_process.rss_bytes);
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -44258,90 +44358,6 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                     None,
                     action,
                     "blocked_by_constraints",
-                    &[],
-                );
-                continue;
-            }
-
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if let Some((check, reason)) = precheck_providers
-                .iter()
-                .find_map(|provider| first_precheck_block(provider, action))
-            {
-                blocked_by_prechecks += 1;
-                checkpoint_outcome!(serde_json::json!({
-                    "action_id": action.action_id,
-                    "pid": action.target.pid.0,
-                    "status": "precheck_blocked",
-                    "check": precheck_label_for_apply(&check),
-                    "reason": reason
-                }));
-                emit_action_event(
-                    pt_core::events::event_names::ACTION_COMPLETE,
-                    action_index,
-                    None,
-                    action,
-                    "precheck_blocked",
-                    &[("check", serde_json::json!(precheck_label_for_apply(&check)))],
-                );
-                continue;
-            }
-
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if let Err(error) = reversal_journal.check_retry(action) {
-                blocked_by_prechecks += 1;
-                checkpoint_outcome!(serde_json::json!({
-                    "action_id": action.action_id,
-                    "pid": action.target.pid.0,
-                    "status": "precheck_blocked",
-                    "check": "check_reversal_ownership",
-                    "reason": error.to_string(),
-                }));
-                if args.abort_on_unknown {
-                    break;
-                }
-                continue;
-            }
-
-            if let Some(reason) = tree_refusals.get(&action.target.pid.0) {
-                blocked_by_prechecks += 1;
-                checkpoint_outcome!(serde_json::json!({
-                    "action_id": action.action_id,
-                    "pid": action.target.pid.0,
-                    "status": "precheck_blocked",
-                    "check": "process_tree",
-                    "reason": reason,
-                }));
-                emit_action_event(
-                    pt_core::events::event_names::ACTION_COMPLETE,
-                    action_index,
-                    None,
-                    action,
-                    "precheck_blocked",
-                    &[("check", serde_json::json!("process_tree"))],
-                );
-                continue;
-            }
-
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if !policy_check.allowed {
-                blocked_by_prechecks += 1;
-                let rate_limit = policy_check.violation.as_ref().is_some_and(|violation| {
-                    violation.kind == pt_core::decision::ViolationKind::RateLimitExceeded
-                });
-                checkpoint_outcome!(serde_json::json!({
-                    "action_id": action.action_id,
-                    "pid": action.target.pid.0,
-                    "status": "blocked_by_policy",
-                    "reason": if rate_limit { "rate_limit" } else { "policy" },
-                    "violation": policy_check.violation,
-                }));
-                emit_action_event(
-                    pt_core::events::event_names::ACTION_COMPLETE,
-                    action_index,
-                    None,
-                    action,
-                    "blocked_by_policy",
                     &[],
                 );
                 if args.abort_on_unknown {
@@ -45977,7 +45993,7 @@ const PLAN_EVALUATED_CHECKS: [&str; 4] = [
 /// (`evidence_changed`); for an unchanged target that would be a plan/apply
 /// parity defect. A target the plan already refused is never reported as
 /// changed, even under another check: the planner records only its first
-/// refusing check, and the preview path runs supervision before the others.
+/// refusing check, so a second refusal may already have applied at plan time.
 fn attach_plan_prediction(saved_plan: &serde_json::Value, outcome: &mut serde_json::Value) {
     if outcome["status"] != "precheck_blocked" {
         return;
