@@ -163,13 +163,14 @@ enum InterpreterFamily {
 }
 
 /// Existing, unambiguous script/module keys keep their historical verdicts.
-/// Newly preserved interpreter jobs use a separate namespace so lossy old
-/// source identities cannot contribute a second generalization vote.
+/// Newly preserved jobs use separate namespaces so lossy old source identities
+/// cannot contribute a second generalization vote.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LearningKeyMode {
     Existing,
     InlineProgram,
     OpaqueInterpreter,
+    OpaqueArguments,
 }
 
 impl CommandNormalizer {
@@ -391,21 +392,34 @@ impl CommandNormalizer {
         Self::inline_program_index(process_name, &args[skip..]).is_some()
     }
 
-    /// Identify only simple invocations whose script/module identity the
-    /// existing exact and standard normalizers already retain. Options taking
-    /// values, unknown syntax and extensionless programs keep the entire argv
-    /// suffix instead: an rcfile/preload operand must never stand in for the job.
+    /// Identify invocations whose exact normalizer retains their operands.
+    /// Dropped paths require a complete recorded command. Interpreter options
+    /// taking values, unknown syntax and extensionless programs keep the entire
+    /// argv suffix: an rcfile/preload operand must never stand in for the job.
     pub(crate) fn learning_key_mode(&self, process_name: &str, cmdline: &str) -> LearningKeyMode {
         if self.has_inline_program(process_name, cmdline) {
             return LearningKeyMode::InlineProgram;
         }
-        let Some(family) = Self::interpreter_family(process_name) else {
-            return LearningKeyMode::Existing;
-        };
         let args: Vec<&str> = cmdline.split_whitespace().collect();
         let args = &args[Self::command_word_count(process_name, &args)..];
+        // An exact learning key must not discard an operand that identifies the
+        // workload. For example, two cargo manifests, nginx configs or tail
+        // inputs can differ only in a path that the signature normalizer omits.
+        // Preserve the complete invocation in that case, without changing the
+        // existing keys for commands whose exact arguments are all retained.
+        let existing = if args
+            .iter()
+            .any(|argument| !self.is_significant_arg(argument))
+        {
+            LearningKeyMode::OpaqueArguments
+        } else {
+            LearningKeyMode::Existing
+        };
+        let Some(family) = Self::interpreter_family(process_name) else {
+            return existing;
+        };
         if args.is_empty() {
-            return LearningKeyMode::Existing;
+            return existing;
         }
         // Bun also dispatches subcommands such as "run"; their first positional
         // word is not necessarily the program. Retain the complete invocation.
@@ -417,7 +431,7 @@ impl CommandNormalizer {
         };
         let argument = args[program];
         if self.is_significant_arg(argument) && (module || Self::is_script_arg(argument)) {
-            LearningKeyMode::Existing
+            existing
         } else {
             LearningKeyMode::OpaqueInterpreter
         }
@@ -510,9 +524,26 @@ impl CommandNormalizer {
         let args_to_process = &args[skip..];
         let inline_index = Self::inline_program_index(process_name, args_to_process);
         let key_mode = self.learning_key_mode(process_name, cmdline);
-        let opaque_program = (key_mode != LearningKeyMode::Existing)
-            .then(|| Self::argument_suffix(cmdline, &args, skip))
-            .flatten();
+        let opaque_program = if key_mode == LearningKeyMode::OpaqueArguments {
+            // Keep argv0 too: two same-named tools in different workspaces can
+            // receive the same operands. The decision store hashes these bytes.
+            Some(cmdline)
+        } else {
+            (key_mode != LearningKeyMode::Existing)
+                .then(|| Self::argument_suffix(cmdline, &args, skip))
+                .flatten()
+        };
+        let opaque_pattern = opaque_program.map(|program| {
+            let escaped = regex::escape(program);
+            if key_mode == LearningKeyMode::OpaqueArguments {
+                // The shared pattern learner applies regexes to whole command
+                // lines. A preserved invocation must not match a longer path,
+                // appended operand or wrapper around the original command.
+                format!(r"\A{escaped}\z")
+            } else {
+                escaped
+            }
+        });
         let ordinary_args = if key_mode == LearningKeyMode::OpaqueInterpreter {
             // A script path, preload value or unknown option operand can look
             // like a flag after argv flattening. Do not turn it into a broad
@@ -525,11 +556,11 @@ impl CommandNormalizer {
         let mut candidates = Vec::new();
 
         // Generate exact pattern
-        let exact_args: Vec<String> = if let Some(program) = opaque_program {
+        let exact_args: Vec<String> = if let Some(pattern) = &opaque_pattern {
             // Preloads, rc files and options before the execution flag also
             // change what the program does. Preserve all argument bytes rather
             // than discarding their paths or normalizing source literals.
-            vec![regex::escape(program)]
+            vec![pattern.clone()]
         } else {
             ordinary_args
                 .iter()
@@ -568,11 +599,11 @@ impl CommandNormalizer {
             })
             .map(|(_, a)| self.normalize_arg_standard(a))
             .collect();
-        if let Some(program) = opaque_program {
+        if let Some(pattern) = opaque_pattern {
             // Inline code and ambiguous interpreter invocations have no safely
             // generalizable argument subset. Only the separately gated broad
             // level can transfer their labels.
-            std_args = vec![regex::escape(program)];
+            std_args = vec![pattern];
         }
 
         candidates.push(PatternCandidate {
@@ -585,6 +616,12 @@ impl CommandNormalizer {
         // Generate broad pattern
         let broad_args: Vec<String> = ordinary_args
             .iter()
+            .copied()
+            // Filenames after the option separator may look like flags. They
+            // identify operands, not a generalizable operation category.
+            .take_while(|argument| {
+                key_mode != LearningKeyMode::OpaqueArguments || *argument != "--"
+            })
             .filter(|a| self.is_primary_flag(a))
             .map(|a| self.normalize_arg_broad(a))
             .filter(|a| !a.is_empty() && a != ".*")
@@ -1223,6 +1260,83 @@ mod tests {
                 standard,
                 "{cmdline}"
             );
+        }
+    }
+
+    #[test]
+    fn omitted_path_operands_preserve_the_complete_invocation() {
+        let normalizer = CommandNormalizer::new();
+        for (comm, first, second) in [
+            (
+                "cargo",
+                "cargo test --manifest-path /srv/old/Cargo.toml",
+                "cargo test --manifest-path /srv/live/Cargo.toml",
+            ),
+            ("nginx", "nginx -c /etc/old.conf", "nginx -c /etc/live.conf"),
+            ("tail", "tail -F /logs/old", "tail -F /logs/live"),
+            ("tail", "tail -F /logs/old", "tail -F /logs/old-live"),
+            ("tail", "tail -F /logs/old", "tail -F /logs/old /logs/live"),
+            ("tail", "tail -F /logs/old", "/usr/bin/tail -F /logs/old"),
+            ("tail", "tail -F /logs/old", "tail -F /logs/old\n"),
+            (
+                "rsync",
+                "rsync -a /srv/source /srv/destination",
+                "rsync -a /srv/destination /srv/source",
+            ),
+            (
+                "runner",
+                "/srv/old/runner --input /data/shared",
+                "/srv/live/runner --input /data/shared",
+            ),
+            (
+                "python3",
+                "python3 worker.py --config /srv/old.conf",
+                "python3 worker.py --config /srv/live.conf",
+            ),
+            (
+                "tail",
+                "tail -F /logs/project  one",
+                "tail -F /logs/project one",
+            ),
+        ] {
+            assert!(normalizer.learning_key_mode(comm, first) == LearningKeyMode::OpaqueArguments);
+            let first_candidates = normalizer.generate_candidates(comm, first);
+            let second_candidates = normalizer.generate_candidates(comm, second);
+            for level in [SpecificityLevel::Exact, SpecificityLevel::Standard] {
+                let pattern = &first_candidates
+                    .iter()
+                    .find(|candidate| candidate.level == level)
+                    .unwrap()
+                    .arg_patterns;
+                let other = &second_candidates
+                    .iter()
+                    .find(|candidate| candidate.level == level)
+                    .unwrap()
+                    .arg_patterns;
+                assert_ne!(pattern, other, "{first}");
+                let expression = Regex::new(&pattern[0]).unwrap();
+                assert!(expression.is_match(first), "{first}");
+                assert!(!expression.is_match(second), "{second}");
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_argument_broad_patterns_stop_at_option_separator() {
+        let normalizer = CommandNormalizer::new();
+        for command in [
+            "tail --retry -F /logs/old -- --PRIVATE_FILE_CANARY --watch",
+            "tail --retry -F /logs/live -- --OTHER_FILE --debug",
+        ] {
+            assert!(
+                normalizer.learning_key_mode("tail", command) == LearningKeyMode::OpaqueArguments
+            );
+            let candidates = normalizer.generate_candidates("tail", command);
+            let broad = candidates
+                .iter()
+                .find(|candidate| candidate.level == SpecificityLevel::Broad)
+                .unwrap();
+            assert_eq!(broad.arg_patterns, vec!["--retry"]);
         }
     }
 

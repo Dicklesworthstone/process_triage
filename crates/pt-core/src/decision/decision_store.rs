@@ -1123,22 +1123,25 @@ impl DecisionStore {
                     SpecificityLevel::Standard => "standard",
                     SpecificityLevel::Broad => "broad",
                 };
-                let arguments = if key_mode != LearningKeyMode::Existing
-                    && c.level != SpecificityLevel::Broad
+                let arguments = if key_mode == LearningKeyMode::OpaqueArguments
+                    || (key_mode != LearningKeyMode::Existing && c.level != SpecificityLevel::Broad)
                 {
                     // Source, script arguments and option operands can contain
                     // private literals. Preserve the complete identity without
-                    // copying it into the durable learning store. Length prefixes
-                    // distinguish pattern boundaries independently of contents.
+                    // copying it into the durable learning store. Even broad
+                    // argv-v3 patterns can contain private flag-shaped operands.
+                    // Length prefixes distinguish pattern boundaries independently
+                    // of contents. The new namespace also excludes lossy legacy
+                    // source IDs from the independent-source generalization gate.
                     let mut digest = Sha256::new();
                     for argument in &c.arg_patterns {
                         digest.update((argument.len() as u64).to_le_bytes());
                         digest.update(argument.as_bytes());
                     }
-                    let namespace = if key_mode == LearningKeyMode::InlineProgram {
-                        "inline"
-                    } else {
-                        "program-v2"
+                    let namespace = match key_mode {
+                        LearningKeyMode::InlineProgram => "inline",
+                        LearningKeyMode::OpaqueArguments => "argv-v3",
+                        _ => "program-v2",
                     };
                     format!("{namespace}:{}", hex::encode(digest.finalize()))
                 } else if key_mode == LearningKeyMode::InlineProgram {
@@ -2438,6 +2441,231 @@ mod tests {
             assert!(restored
                 .learned_prior_at("bash", second, &global(), test_time())
                 .is_none());
+        }
+    }
+
+    #[test]
+    fn path_operand_verdicts_are_isolated_and_survive_private_roundtrip() {
+        for (comm, first, second) in [
+            (
+                "cargo",
+                "cargo test --manifest-path /srv/PRIVATE_PROJECT_CANARY/Cargo.toml --token PRIVATE_TOKEN_CANARY",
+                "cargo test --manifest-path /srv/live/Cargo.toml --token PRIVATE_TOKEN_CANARY",
+            ),
+            (
+                "nginx",
+                "nginx -c /etc/PRIVATE_PROJECT_CANARY.conf",
+                "nginx -c /etc/live.conf",
+            ),
+            (
+                "tail",
+                "tail -F /logs/PRIVATE_PROJECT_CANARY",
+                "tail -F /logs/live",
+            ),
+            (
+                "tail",
+                "tail -F /logs/PRIVATE_PROJECT_CANARY -- --PRIVATE_FILE_CANARY",
+                "tail -F /logs/live -- --OTHER_FILE",
+            ),
+            (
+                "worker",
+                "worker --input /srv/PRIVATE_PROJECT_CANARY --label --PRIVATE_FLAG_CANARY",
+                "worker --input /srv/live --label --PRIVATE_FLAG_CANARY",
+            ),
+            (
+                "rsync",
+                "rsync -a /srv/PRIVATE_PROJECT_CANARY /srv/live",
+                "rsync -a /srv/live /srv/PRIVATE_PROJECT_CANARY",
+            ),
+            (
+                "python3",
+                "python3 worker.py --input /srv/PRIVATE_PROJECT_CANARY",
+                "python3 worker.py --input /srv/live",
+            ),
+        ] {
+            for key in DecisionStore::pattern_keys(comm, first) {
+                let argument_key = key.rsplit('|').next().unwrap();
+                let digest = argument_key
+                    .strip_prefix("argv-v3:")
+                    .expect("every corrected level, including broad, has an opaque identity");
+                assert_eq!(digest.len(), 64);
+                assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            }
+            for verdict in [Verdict::Kill, Verdict::Spare] {
+                let directory = tempfile::tempdir().unwrap();
+                let mut store = DecisionStore::load(directory.path()).unwrap();
+                for _ in 0..8 {
+                    store.record_at(comm, first, verdict, test_time());
+                }
+                store.save().unwrap();
+                let saved = std::fs::read_to_string(directory.path().join(DECISIONS_FILE)).unwrap();
+                assert!(!saved.contains("PRIVATE_PROJECT_CANARY"), "{comm}");
+                assert!(!saved.contains("PRIVATE_TOKEN_CANARY"), "{comm}");
+                assert!(!saved.contains("PRIVATE_FILE_CANARY"), "{comm}");
+                assert!(!saved.contains("PRIVATE_FLAG_CANARY"), "{comm}");
+                let restored = DecisionStore::load(directory.path()).unwrap();
+                let learned = restored
+                    .learned_prior_at(comm, first, &global(), test_time())
+                    .expect("an explicit verdict still teaches its exact invocation");
+                assert_eq!(learned.specificity, "exact");
+                assert_eq!(learned.kill, 8 * u32::from(verdict == Verdict::Kill));
+                assert_eq!(learned.spare, 8 * u32::from(verdict == Verdict::Spare));
+                assert_eq!(
+                    learned.abandonment_prior > learned.base_abandonment_prior,
+                    verdict == Verdict::Kill,
+                );
+                assert!(
+                    restored
+                        .learned_prior_at(comm, second, &global(), test_time())
+                        .is_none(),
+                    "{verdict:?} for {first} must not label {second}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn path_operand_generalization_requires_independent_agreeing_invocations() {
+        for (comm, first, second, unseen) in [
+            (
+                "cargo",
+                "cargo test --manifest-path /srv/old/Cargo.toml",
+                "cargo test --manifest-path /srv/other/Cargo.toml",
+                "cargo test --manifest-path /srv/live/Cargo.toml",
+            ),
+            (
+                "nginx",
+                "nginx -c /etc/old.conf",
+                "nginx -c /etc/other.conf",
+                "nginx -c /etc/live.conf",
+            ),
+            (
+                "tail",
+                "tail -F /logs/old",
+                "tail -F /logs/other",
+                "tail -F /logs/live",
+            ),
+            (
+                "tail",
+                "tail --retry -F /logs/old -- --PRIVATE_FILE_CANARY",
+                "tail --retry -F /logs/other -- --OTHER_FILE",
+                "tail --retry -F /logs/live -- --UNSEEN_FILE",
+            ),
+        ] {
+            for verdict in [Verdict::Kill, Verdict::Spare] {
+                let directory = tempfile::tempdir().unwrap();
+                let mut store = DecisionStore::load(directory.path()).unwrap();
+                for _ in 0..8 {
+                    store.record_at(comm, first, verdict, test_time());
+                }
+                assert!(store
+                    .learned_prior_at(comm, unseen, &global(), test_time())
+                    .is_none());
+                let opposite = if verdict == Verdict::Kill {
+                    Verdict::Spare
+                } else {
+                    Verdict::Kill
+                };
+                store.record_at(comm, second, opposite, test_time());
+                assert!(store
+                    .learned_prior_at(comm, unseen, &global(), test_time())
+                    .is_none());
+                let explicit = store
+                    .learned_prior_at(comm, second, &global(), test_time())
+                    .unwrap();
+                assert_eq!(explicit.specificity, "exact");
+                assert_eq!(explicit.kill, u32::from(opposite == Verdict::Kill));
+                assert_eq!(explicit.spare, u32::from(opposite == Verdict::Spare));
+                // A tie does not establish a second source of agreement.
+                store.record_at(comm, second, verdict, test_time());
+                assert!(store
+                    .learned_prior_at(comm, unseen, &global(), test_time())
+                    .is_none());
+                store.record_at(comm, second, verdict, test_time());
+                store.save().unwrap();
+                let restored = DecisionStore::load(directory.path()).unwrap();
+                let generalized = restored
+                    .learned_prior_at(comm, unseen, &global(), test_time())
+                    .expect("two independently reviewed invocations may establish a habit");
+                assert_eq!(generalized.specificity, "broad");
+                assert!(generalized.pattern_key.contains("argv-v3:"));
+                assert_eq!(generalized.effective_sample_count, 11.0);
+                assert_eq!(
+                    generalized.abandonment_prior > generalized.base_abandonment_prior,
+                    verdict == Verdict::Kill,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_path_omitting_keys_cannot_supply_an_extra_source_vote() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = "cargo test --manifest-path /srv/old/Cargo.toml";
+        let second = "cargo test --manifest-path /srv/other/Cargo.toml";
+        let unseen = "cargo test --manifest-path /srv/live/Cargo.toml";
+        let legacy_keys = [
+            format!("exact|^cargo$|test {}", regex::escape("--manifest-path")),
+            "standard|cargo|test --manifest-path".to_string(),
+            "broad|cargo.*|--manifest-path".to_string(),
+        ];
+        let entries: BTreeMap<_, _> = legacy_keys
+            .iter()
+            .map(|key| {
+                (
+                    key.clone(),
+                    PatternCounts {
+                        kill: 50,
+                        updated_at: Some(test_time().to_rfc3339()),
+                        source_weights: BTreeMap::from([
+                            (
+                                source_id("old-source-a"),
+                                SourceWeights {
+                                    kill: 25.0,
+                                    spare: 0.0,
+                                },
+                            ),
+                            (
+                                source_id("old-source-b"),
+                                SourceWeights {
+                                    kill: 25.0,
+                                    spare: 0.0,
+                                },
+                            ),
+                        ]),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        std::fs::write(
+            directory.path().join(DECISIONS_FILE),
+            serde_json::to_vec(&entries).unwrap(),
+        )
+        .unwrap();
+        let mut store = DecisionStore::load(directory.path()).unwrap();
+        for command in [first, second, unseen] {
+            assert!(store
+                .learned_prior_at("cargo", command, &global(), test_time())
+                .is_none());
+        }
+        store.record_at("cargo", first, Verdict::Spare, test_time());
+        assert!(store
+            .learned_prior_at("cargo", unseen, &global(), test_time())
+            .is_none());
+        store.record_at("cargo", second, Verdict::Spare, test_time());
+        store.save().unwrap();
+        let restored = DecisionStore::load(directory.path()).unwrap();
+        let generalized = restored
+            .learned_prior_at("cargo", unseen, &global(), test_time())
+            .unwrap();
+        assert_eq!(generalized.specificity, "broad");
+        assert_eq!((generalized.kill, generalized.spare), (0, 2));
+        for key in legacy_keys {
+            assert_eq!(
+                restored.entries[&key].kill, 50,
+                "legacy evidence is preserved"
+            );
         }
     }
 

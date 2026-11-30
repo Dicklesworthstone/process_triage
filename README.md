@@ -282,6 +282,15 @@ To review a process from a saved session after it exits, supply `session` alongs
 
 The verdict updates future recommendations; a kill label does not terminate the process. With `session`, the tool uses the saved process incarnation and command without looking up the live PID. The session must belong to this host and retain its intact inventory, manifest and context; missing, ambiguous, corrupt or redacted evidence is refused. The response's `recorded_source` identifies the session, inventory checksum, observation time, host and recorded process identity. Omit `session` to label a live PID. Both forms record an identity-bound shadow event; command-only labels cannot supply a calibration outcome for a particular process. Model recommendations and defaults accepted in a batch are not human labels. Each successful call adds one learning observation, so do not retry a successful call; repeated judgments of one incarnation still count only once for shadow calibration.
 
+When a command contains a path operand that signature normalization would omit,
+learning keeps the complete recorded invocation. For example, a verdict on
+`cargo test --manifest-path /srv/old/Cargo.toml` is not an exact-match verdict on
+`/srv/live/Cargo.toml`. These invocation identities and their broad grouping keys
+are hashed before storage. Broader transfer still requires independently reviewed,
+agreeing invocations; historical keys that omitted the paths cannot supply those
+votes. Existing records remain stored, and fresh explicit kill and spare labels
+continue to work.
+
 ### Learning Tutorials
 
 ```bash
