@@ -1454,6 +1454,24 @@ pub struct DescriptorSafetyEvidence {
     pub critical_writes: Vec<crate::collect::CriticalFile>,
 }
 
+impl DescriptorSafetyEvidence {
+    fn hard_file_refusal(&self, check: PreCheck) -> Option<PreCheckResult> {
+        let file = self
+            .critical_writes
+            .iter()
+            .find(|file| file.strength == crate::collect::DetectionStrength::Hard)?;
+        Some(PreCheckResult::Blocked {
+            check,
+            reason: format!(
+                "process has critical file '{}' (rule: {}): {}",
+                file.path,
+                file.rule_id,
+                file.remediation_hint(),
+            ),
+        })
+    }
+}
+
 /// Collect writable regular descriptors only from complete, scoped lsof evidence.
 /// The inventory collector can return an empty list on errors, omit unknown
 /// fields and keep partial output; none of those outcomes proves a safe zero.
@@ -3716,18 +3734,27 @@ impl PreCheckProvider for LivePreCheckProvider {
     }
 
     fn check_suspension_locks(&self, pid: u32) -> PreCheckResult {
-        if !self.config.block_if_locked_files {
-            return PreCheckResult::Passed;
-        }
-        match observe_locked_files(pid) {
-            Ok(false) => PreCheckResult::Passed,
-            Ok(true) => PreCheckResult::Blocked {
-                check: PreCheck::CheckSuspensionLocks,
-                reason: SUSPENSION_LOCK_REASON.to_string(),
-            },
+        let check = PreCheck::CheckSuspensionLocks;
+        match collect_descriptor_safety_evidence(pid, self.config.block_if_locked_files) {
+            Ok(evidence) => {
+                if let Some(refusal) = evidence.hard_file_refusal(check.clone()) {
+                    return refusal;
+                }
+                match evidence.has_locked_files {
+                    Some(true) => PreCheckResult::Blocked {
+                        check,
+                        reason: SUSPENSION_LOCK_REASON.to_string(),
+                    },
+                    None if self.config.block_if_locked_files => PreCheckResult::Blocked {
+                        check,
+                        reason: "locked-file evidence unavailable for suspension".to_string(),
+                    },
+                    _ => PreCheckResult::Passed,
+                }
+            }
             Err(error) => PreCheckResult::Blocked {
-                check: PreCheck::CheckSuspensionLocks,
-                reason: format!("locked-file evidence unavailable: {error}"),
+                check,
+                reason: format!("suspension descriptor evidence unavailable: {error}"),
             },
         }
     }
@@ -3747,20 +3774,8 @@ impl PreCheckProvider for LivePreCheckProvider {
         // configured-gate diagnostics when independent evidence also refuses.
         let descriptors = collect_descriptor_safety_evidence(pid, false);
         if let Ok(evidence) = &descriptors {
-            if let Some(critical) = evidence
-                .critical_writes
-                .iter()
-                .find(|file| file.strength == crate::collect::DetectionStrength::Hard)
-            {
-                return PreCheckResult::Blocked {
-                    check: PreCheck::CheckDataLossGate,
-                    reason: format!(
-                        "process has critical file '{}' (rule: {}): {}",
-                        critical.path,
-                        critical.rule_id,
-                        critical.remediation_hint(),
-                    ),
-                };
+            if let Some(refusal) = evidence.hard_file_refusal(PreCheck::CheckDataLossGate) {
+                return refusal;
             }
         }
         if self.config.block_if_open_write_fds {
@@ -7271,12 +7286,12 @@ finally:
         }
 
         #[test]
-        fn suspension_refuses_unknown_locks_only_when_the_gate_is_enabled() {
+        fn suspension_requires_transaction_evidence_even_when_advisory_checks_are_disabled() {
             let enabled = lock_only_provider();
             assert!(matches!(
                 enabled.check_suspension_locks(u32::MAX),
                 PreCheckResult::Blocked { check: PreCheck::CheckSuspensionLocks, reason }
-                    if reason.contains("locked-file evidence unavailable")
+                    if reason.contains("suspension descriptor evidence unavailable")
             ));
             let disabled = LivePreCheckProvider::new(
                 None,
@@ -7286,7 +7301,10 @@ finally:
                 },
             )
             .unwrap();
-            assert!(disabled.check_suspension_locks(u32::MAX).is_passed());
+            assert!(matches!(
+                disabled.check_suspension_locks(u32::MAX),
+                PreCheckResult::Blocked { check: PreCheck::CheckSuspensionLocks, .. }
+            ));
         }
 
         #[test]
@@ -8862,6 +8880,16 @@ while True:
                             },
                         )
                         .unwrap();
+                        let suspension = provider.check_suspension_locks(pid);
+                        if let (true, Some(rule)) = (writable, rule) {
+                            assert!(matches!(
+                                suspension,
+                                PreCheckResult::Blocked { check: PreCheck::CheckSuspensionLocks, reason }
+                                    if reason.contains(rule)
+                            ));
+                        } else {
+                            assert!(suspension.is_passed(), "{name}: {suspension:?}");
+                        }
                         let result = provider.check_data_loss(pid);
                         if let (true, Some(rule)) = (writable, rule) {
                             assert!(matches!(
@@ -8912,6 +8940,11 @@ while True:
                 provider.check_data_loss(pid),
                 PreCheckResult::Blocked { reason, .. }
                     if reason.contains("critical file") && reason.contains("git_lock_file")
+            ));
+            assert!(matches!(
+                provider.check_suspension_locks(pid),
+                PreCheckResult::Blocked { check: PreCheck::CheckSuspensionLocks, reason }
+                    if reason.contains("git_lock_file")
             ));
             assert!(holder.fixture.child.try_wait().unwrap().is_none());
         }

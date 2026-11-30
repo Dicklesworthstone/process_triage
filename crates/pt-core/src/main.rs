@@ -4549,33 +4549,24 @@ fn action_file_policy_facts(
     proc: &ProcessRecord,
     action: Action,
 ) -> Result<ActionFilePolicyFacts, String> {
-    match action {
-        Action::Kill | Action::Restart => {
-            let observed = pt_core::action::prechecks::file_policy_evidence(
-                &process_identity_from_record(proc),
-                enforcer.requires_lock_evidence(),
-                enforcer.requires_cwd_evidence(),
-            )
-            .map_err(|error| format!("descriptor safety evidence unavailable: {error}"))?;
-            Ok(ActionFilePolicyFacts {
-                open_write_fds: Some(observed.open_write_fds),
-                has_locked_files: observed.has_locked_files,
-                cwd_deleted: observed.cwd_deleted,
-                critical_writes: observed.critical_writes,
-            })
-        }
-        Action::Pause | Action::Freeze if enforcer.requires_lock_evidence() => {
-            let locked = pt_core::action::prechecks::suspension_lock_evidence(
-                &process_identity_from_record(proc),
-            )
-            .map_err(|error| format!("locked-file evidence unavailable: {error}"))?;
-            Ok(ActionFilePolicyFacts {
-                has_locked_files: Some(locked),
-                ..Default::default()
-            })
-        }
-        _ => Ok(ActionFilePolicyFacts::default()),
+    let destructive = matches!(action, Action::Kill | Action::Restart);
+    if !destructive && !matches!(action, Action::Pause | Action::Freeze) {
+        return Ok(ActionFilePolicyFacts::default());
     }
+    // Suspending a transaction holds application-level locks such as Git's
+    // index.lock even when the kernel reports no advisory lock for the writer.
+    let observed = pt_core::action::prechecks::file_policy_evidence(
+        &process_identity_from_record(proc),
+        enforcer.requires_lock_evidence(),
+        destructive && enforcer.requires_cwd_evidence(),
+    )
+    .map_err(|error| format!("descriptor safety evidence unavailable: {error}"))?;
+    Ok(ActionFilePolicyFacts {
+        open_write_fds: destructive.then_some(observed.open_write_fds),
+        has_locked_files: observed.has_locked_files,
+        cwd_deleted: observed.cwd_deleted,
+        critical_writes: observed.critical_writes,
+    })
 }
 
 struct PlanningProtection<'a> {

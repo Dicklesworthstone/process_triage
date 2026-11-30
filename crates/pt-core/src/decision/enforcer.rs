@@ -877,6 +877,32 @@ impl PolicyEnforcer {
             }
         }
 
+        // Suspending an in-progress transaction also strands its application
+        // lock. These files need no kernel advisory lock to block other users.
+        if is_destructive || matches!(action, Action::Pause | Action::Freeze) {
+            if let Some(cf) = candidate
+                .critical_files
+                .iter()
+                .find(|file| file.strength == DetectionStrength::Hard)
+            {
+                return PolicyCheckResult::blocked(PolicyViolation {
+                    kind: ViolationKind::DataLossGate,
+                    message: format!(
+                        "process has critical lock: {} ({})",
+                        cf.path,
+                        cf.category.remediation_hint()
+                    ),
+                    rule: format!("data_loss_gates.critical_file.{}", cf.rule_id),
+                    context: Some(format!(
+                        "Detected {} with rule '{}'. Remediation: {}",
+                        format!("{:?}", cf.category).to_lowercase(),
+                        cf.rule_id,
+                        cf.category.remediation_hint()
+                    )),
+                });
+            }
+        }
+
         if matches!(action, Action::Pause | Action::Freeze)
             && self.data_loss_gates.block_if_locked_files
             && candidate.has_locked_files != Some(false)
@@ -1167,34 +1193,8 @@ impl PolicyEnforcer {
         None
     }
 
-    /// Check data loss prevention gates.
-    ///
-    /// Returns a violation if any critical file patterns are detected or if generic
-    /// data loss conditions are met. Hard detections (definite locks) always block;
-    /// soft detections (heuristics) provide warnings with remediation hints.
+    /// Evaluate configurable data-loss gates after the mandatory transaction-file check.
     fn check_data_loss_gates(&self, candidate: &ProcessCandidate) -> Option<PolicyViolation> {
-        // Check critical files first - these provide the most specific information
-        // Hard detections block immediately with remediation guidance
-        for cf in &candidate.critical_files {
-            if cf.strength == DetectionStrength::Hard {
-                return Some(PolicyViolation {
-                    kind: ViolationKind::DataLossGate,
-                    message: format!(
-                        "process has critical lock: {} ({})",
-                        cf.path,
-                        cf.category.remediation_hint()
-                    ),
-                    rule: format!("data_loss_gates.critical_file.{}", cf.rule_id),
-                    context: Some(format!(
-                        "Detected {} with rule '{}'. Remediation: {}",
-                        format!("{:?}", cf.category).to_lowercase(),
-                        cf.rule_id,
-                        cf.category.remediation_hint()
-                    )),
-                });
-            }
-        }
-
         // Check open write FDs
         if self.data_loss_gates.block_if_open_write_fds {
             if let Some(fds) = candidate.open_write_fds {
@@ -3183,12 +3183,17 @@ mod tests {
             rule_id: "sqlite-wal".to_string(),
         }];
 
-        let result = enforcer.check_action(&candidate, Action::Kill, false);
-        assert!(!result.allowed);
-        assert_eq!(
-            result.violation.as_ref().unwrap().kind,
-            ViolationKind::DataLossGate
-        );
+        for action in [Action::Kill, Action::Pause, Action::Freeze] {
+            let violation = enforcer
+                .check_action(&candidate, action, false)
+                .violation
+                .expect("active transaction must block termination or suspension");
+            assert_eq!(violation.kind, ViolationKind::DataLossGate);
+            assert_eq!(violation.rule, "data_loss_gates.critical_file.sqlite-wal");
+        }
+        for action in [Action::Resume, Action::Unfreeze] {
+            assert!(enforcer.check_action(&candidate, action, false).allowed);
+        }
     }
 
     // ── Protected group ─────────────────────────────────────────────
