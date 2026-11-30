@@ -2099,7 +2099,11 @@ pub fn suspension_lock_evidence(target: &pt_common::ProcessIdentity) -> Result<b
         let provider = super::signal::LiveIdentityProvider::new();
         descriptor_safety_for_identity(
             target,
-            || provider.revalidate(target).map_err(|error| error.to_string()),
+            || {
+                provider
+                    .revalidate(target)
+                    .map_err(|error| error.to_string())
+            },
             || observe_locked_files(target.pid.0),
         )
     }
@@ -7229,7 +7233,9 @@ finally:
                 let unrelated = descriptor_child(std::fs::File::open(&path).unwrap(), false);
                 assert_eq!(observe_locked_files(unrelated.child.id()), Ok(false));
                 assert!(provider.check_data_loss(unrelated.child.id()).is_passed());
-                assert!(provider.check_suspension_locks(unrelated.child.id()).is_passed());
+                assert!(provider
+                    .check_suspension_locks(unrelated.child.id())
+                    .is_passed());
 
                 let holder = descriptor_child(file, false);
                 let pid = holder.child.id();

@@ -2376,7 +2376,11 @@ mod tests {
         policy.data_loss_gates.block_if_locked_files = false;
         let disabled = PolicyEnforcer::new(&policy, None).unwrap();
         candidate.has_locked_files = Some(true);
-        assert!(disabled.check_action(&candidate, Action::Pause, false).allowed);
+        assert!(
+            disabled
+                .check_action(&candidate, Action::Pause, false)
+                .allowed
+        );
     }
 
     #[test]

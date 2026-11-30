@@ -3225,6 +3225,8 @@ fn placement_on(
 pub const SERVICE_DAEMON_RULE: &str = "builtin.service_daemon";
 
 pub const PROMPT_HELPER_RULE: &str = "builtin.shell_prompt_helper";
+const PROMPT_PARENT_UNAVAILABLE: &str =
+    "prompt helper parent is outside the visible PID namespace or unavailable";
 
 fn is_prompt_helper(comm: &str, cmd: &str) -> bool {
     let is_gitstatusd = |path: &str| {
@@ -3246,18 +3248,31 @@ pub fn prompt_helper_refusal(
     use super::types::ProcessState;
 
     if !is_prompt_helper(&child.comm, &child.cmd)
-        || child.ppid.0 <= 1
         || matches!(child.state, ProcessState::Dead | ProcessState::Zombie)
     {
         return None;
+    }
+    if child.ppid.0 == 0 {
+        return Some(PROMPT_PARENT_UNAVAILABLE.into());
     }
     let Some(parent) = parent.filter(|record| record.pid == child.ppid && record.pid != child.pid)
     else {
         return Some("prompt helper parent unavailable in this census".to_string());
     };
-    if child.uid != parent.uid
-        || !parent.has_tty()
-        || matches!(parent.state, ProcessState::Dead | ProcessState::Zombie)
+    if child.uid != parent.uid || matches!(parent.state, ProcessState::Dead | ProcessState::Zombie)
+    {
+        return None;
+    }
+    // ps can print a bracketed comm when it could not obtain argv.
+    let cmd = parent.cmd.trim();
+    if parent.state == ProcessState::Unknown
+        || matches!(parent.comm.trim(), "" | "?" | "-")
+        || matches!(cmd, "" | "?" | "-")
+        || cmd.strip_prefix('[').and_then(|s| s.strip_suffix(']')) == Some(parent.comm.as_str())
+    {
+        return Some("prompt helper parent metadata unavailable in this census".into());
+    }
+    if !parent.has_tty()
         || !matches!(
             builtin_protection_match("", &parent.cmd),
             Some(("builtin.interactive_shell", _))
@@ -3283,11 +3298,17 @@ pub fn live_prompt_helper_refusal(pid: u32, comm: &str, cmd: &str) -> Option<Str
     if !is_prompt_helper(comm, cmd) {
         return None;
     }
+    #[cfg(target_os = "linux")]
+    let ppid = match super::proc_parsers::read_required_proc_stat(pid) {
+        Ok(stat) => stat.ppid,
+        Err(error) => return Some(format!("cannot read prompt helper parent: {error}")),
+    };
+    #[cfg(not(target_os = "linux"))]
     let Some(ppid) = live_ppid(pid) else {
         return Some("cannot read prompt helper parent".to_string());
     };
-    if ppid <= 1 {
-        return None;
+    if ppid == 0 {
+        return Some(PROMPT_PARENT_UNAVAILABLE.into());
     }
     let scan = match super::quick_scan(&super::QuickScanOptions {
         pids: vec![pid, ppid],
@@ -3297,6 +3318,9 @@ pub fn live_prompt_helper_refusal(pid: u32, comm: &str, cmd: &str) -> Option<Str
         Ok(scan) => scan,
         Err(error) => return Some(format!("cannot recheck prompt helper ownership: {error}")),
     };
+    if !scan.metadata.warnings.is_empty() {
+        return Some("prompt helper ownership census is incomplete".into());
+    }
     let Some(child) = scan.processes.iter().find(|record| record.pid.0 == pid) else {
         return Some("prompt helper disappeared during ownership check".to_string());
     };
@@ -3876,7 +3900,8 @@ mod tests {
         unrelated.pid = ProcessId(303);
         unrelated.comm = "rg".into();
         unrelated.cmd = "rg gitstatusd-linux-x86_64".into();
-        let population = [helper.clone(), shell, stale, unrelated];
+        let init = make_test_record(1, 0, "systemd", "/sbin/init", "root");
+        let population = [helper.clone(), shell, stale, unrelated, init];
         let inspect = |builtin| {
             ProtectedFilter::new(&[], &[], &[], &[])
                 .unwrap()
@@ -3905,6 +3930,33 @@ mod tests {
             [302, 303]
         );
         assert_eq!(inspect(false).passed.len(), population.len());
+    }
+
+    #[test]
+    fn prompt_helper_parent_one_is_observed_and_invisible_ownership_is_refused() {
+        let mut helper = make_test_record(20, 1, "gitstatusd", "gitstatusd", "alice");
+        helper.sid = Some(1);
+        let mut owner = make_test_record(1, 0, "bash", "bash -i", "alice");
+        owner.tty = Some("pts/0".into());
+        assert!(prompt_helper_refusal(&helper, Some(&owner))
+            .unwrap()
+            .contains("pid 1, session 1"));
+        assert!(prompt_helper_refusal(&helper, None).is_some());
+        owner.cmd.clear();
+        assert!(prompt_helper_refusal(&helper, Some(&owner))
+            .unwrap()
+            .contains("metadata unavailable"));
+        owner.cmd = "[bash]".into();
+        assert!(prompt_helper_refusal(&helper, Some(&owner)).is_some());
+        owner.comm = "tini".into();
+        owner.cmd = "/sbin/tini -- worker".into();
+        assert!(prompt_helper_refusal(&helper, Some(&owner)).is_none());
+        helper.ppid = ProcessId(0);
+        owner.pid = ProcessId(0);
+        assert!(prompt_helper_refusal(&helper, Some(&owner))
+            .unwrap()
+            .contains("PID namespace"));
+        assert!(prompt_helper_refusal(&helper, None).is_some());
     }
 
     #[test]

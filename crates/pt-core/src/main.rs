@@ -38239,14 +38239,18 @@ fn candidate_recommendation(
             }
         });
     let files = subject
-        .filter(|_| fuse_refusal.is_none() && evidence_refusal.is_none() && session_refusal.is_none())
-        .and_then(|target| match action_file_policy_facts(enforcer, target, evidence_action) {
-            Ok(facts) => Some(facts),
-            Err(error) => {
-                evidence_refusal = Some(error);
-                None
-            }
+        .filter(|_| {
+            fuse_refusal.is_none() && evidence_refusal.is_none() && session_refusal.is_none()
         })
+        .and_then(
+            |target| match action_file_policy_facts(enforcer, target, evidence_action) {
+                Ok(facts) => Some(facts),
+                Err(error) => {
+                    evidence_refusal = Some(error);
+                    None
+                }
+            },
+        )
         .unwrap_or_default();
     #[cfg(target_os = "linux")]
     let provenance = score.provenance.as_ref();
