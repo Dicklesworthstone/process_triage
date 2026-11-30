@@ -187,6 +187,14 @@ descriptor table that changed during inspection. A time-budget refusal suggests
 retrying with a fresh observation after host load settles. Every case still
 requires complete, current evidence before an action can proceed.
 
+Anonymous Unix socket peers receive a separate Linux protection check for FUSE
+mount servers and protected infrastructure. Missing owner information, changed
+endpoints, and exhausted inspection budgets remain unresolved and require review.
+Cached peer information can retain a protection refusal, but clearing an anonymous
+transport requires a fresh ownership census within the same inspection deadline.
+Current kernel evidence can identify ordinary network or named local sockets
+without treating an absent peer-table entry as proof of safety.
+
 For standalone Linux and macOS deep scans, `pt deep --budget 5` (or `pt-core deep-scan --budget 5`) enforces a five-second collection deadline. The global `--timeout` also bounds this command; when both are supplied, the shorter duration applies. A deadline expiration, including a zero-second budget, returns exit code **22** without publishing a partial scan unless `--allow-partial` is explicitly supplied. With neither option, deep scanning uses native collection without an overall deadline.
 
 ### The TUI

@@ -1847,10 +1847,7 @@ mod tests {
                 .run_with_cancellation(
                     &ToolSpec::new(
                         "sh",
-                        vec![
-                            "-c".into(),
-                            "printf out; printf err >&2; exit 7".into(),
-                        ],
+                        vec!["-c".into(), "printf out; printf err >&2; exit 7".into()],
                     ),
                     || false,
                 )

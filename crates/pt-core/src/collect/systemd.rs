@@ -1781,7 +1781,7 @@ mod live_oomd_policy {
 
         fn respawn_target() -> pt_common::ProcessIdentity {
             pt_common::ProcessIdentity::full(
-                pt_common::ProcessId(42),
+                42,
                 pt_common::StartId::from_linux(BOOT, 100, 42),
                 1000,
                 Some(42),
