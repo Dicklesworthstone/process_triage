@@ -7303,7 +7303,10 @@ finally:
             .unwrap();
             assert!(matches!(
                 disabled.check_suspension_locks(u32::MAX),
-                PreCheckResult::Blocked { check: PreCheck::CheckSuspensionLocks, .. }
+                PreCheckResult::Blocked {
+                    check: PreCheck::CheckSuspensionLocks,
+                    ..
+                }
             ));
         }
 

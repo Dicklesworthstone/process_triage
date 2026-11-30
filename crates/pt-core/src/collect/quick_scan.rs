@@ -667,11 +667,12 @@ fn build_ps_command(platform: &str, options: &QuickScanOptions) -> Result<Comman
             ]);
         }
         "macos" => {
-            // macOS ps format (BSD style)
-            // Note: macOS ps has different field names
+            // BSD ps truncates a non-final comm and cannot delimit two free-form
+            // columns. Obtain argv[0] independently and leave args untruncated.
             cmd.args([
+                "-ww",
                 "-o",
-                "pid,ppid,uid,user,pgid,sess,state,%cpu,rss,vsz,tty,lstart,etime,comm,args",
+                "pid,ppid,uid,user,pgid,sess,state,%cpu,rss,vsz,tty,lstart,etime,args",
             ]);
         }
         other => {
@@ -740,8 +741,8 @@ fn parse_ps_line_with_timing(
     clock: Option<&LinuxClock>,
     confirms_birth: &dyn Fn(u32, u64) -> bool,
 ) -> Result<(ProcessRecord, Option<u64>), String> {
-    // Saved benchmark rows and BSD ps include a separate comm column.
-    let has_comm_column = platform != "linux" || synthetic_now_unix.is_some();
+    // Saved benchmark rows include a separate comm column.
+    let has_comm_column = synthetic_now_unix.is_some();
     let parsed = parse_ps_fields(line, platform, has_comm_column)?;
 
     // On Linux, prefer the kernel's exact start time over `ps etimes`.
@@ -754,23 +755,44 @@ fn parse_ps_line_with_timing(
     // On macOS, the exact start time (microseconds) from proc_pidinfo; the action layer
     // revalidates identity against the same value before signaling.
     #[cfg(target_os = "macos")]
-    let (mac_start_us, sid) = if platform == "macos" && synthetic_now_unix.is_none() {
+    let (mac_start_us, sid, mac_name) = if platform == "macos" && synthetic_now_unix.is_none() {
         let birth = crate::collect::macos::read_bsd_info(parsed.pid).map(|info| info.start_us);
-        let sid = birth.and_then(|start| {
+        let native = birth.and_then(|start| {
             crate::collect::macos::read_session_stat(parsed.pid)
                 .filter(|native| native.starttime == start)
-                .and_then(|native| u32::try_from(native.session).ok())
         });
-        // The final fence read follows both the BSD identity and session reads.
-        match birth.filter(|start| confirms_birth(parsed.pid, *start)) {
-            Some(start) => (Some(start), sid),
-            None => (None, None),
+        let name = native.as_ref().and_then(|native| {
+            // Apple's ps substitutes <defunct> for a zombie, or (p_comm) when
+            // it cannot read argv. Independently corroborate those exact rows.
+            if (native.state == 'Z' && parsed.cmd == "<defunct>")
+                || parsed
+                    .cmd
+                    .strip_prefix('(')
+                    .and_then(|s| s.strip_suffix(')'))
+                    == Some(native.comm.as_str())
+            {
+                Some(parsed.cmd.to_owned())
+            } else {
+                crate::collect::macos::read_ps_argv0(parsed.pid, parsed.cmd)
+            }
+        });
+        // The final birth fence follows all PID-addressed name and session reads.
+        match birth
+            .zip(name)
+            .filter(|(start, _)| confirms_birth(parsed.pid, *start))
+        {
+            Some((start, name)) => (
+                Some(start),
+                native.and_then(|stat| u32::try_from(stat.session).ok()),
+                Some(name),
+            ),
+            None => (None, None, None),
         }
     } else {
-        (None, parsed.sid)
+        (None, parsed.sid, None)
     };
     #[cfg(not(target_os = "macos"))]
-    let (mac_start_us, sid): (Option<u64>, _) = (None, parsed.sid);
+    let (mac_start_us, sid, mac_name): (Option<u64>, _, Option<String>) = (None, parsed.sid, None);
 
     let task_flags = exact.as_ref().and_then(|timing| timing.flags);
     let (start_time_unix, elapsed, start_id) = if let Some(exact) = exact.as_ref() {
@@ -827,7 +849,10 @@ fn parse_ps_line_with_timing(
         pgid: Some(parsed.pgid),
         sid,
         start_id,
-        comm: exact.map_or_else(|| parsed.comm.to_owned(), |timing| timing.comm),
+        comm: exact
+            .map(|timing| timing.comm)
+            .or(mac_name)
+            .unwrap_or_else(|| parsed.comm.to_owned()),
         cmd: parsed.cmd.to_owned(),
         state: ProcessState::from_char(parsed.state_char),
         cpu_percent: parsed.cpu_percent,
@@ -925,7 +950,12 @@ fn parse_ps_fields<'a>(
             .ok_or("Missing process command")?;
         // When the native birth cannot be verified the row is inventory-only.
         // Its own argv provides a display fallback without borrowing another PID's name.
-        (first.rsplit('/').next().unwrap_or(first), args)
+        let comm = if platform == "macos" {
+            "unknown"
+        } else {
+            first.rsplit('/').next().unwrap_or(first)
+        };
+        (comm, args)
     };
 
     Ok(ParsedPsFields {
@@ -1736,6 +1766,55 @@ mod tests {
         assert!(row.cmd.ends_with("arg  with spaces"), "{}", row.cmd);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn targeted_scan_preserves_darwin_app_paths_and_argv0_aliases() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir
+            .path()
+            .join("Example Browser.app/Contents/MacOS/Example Browser");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::copy("/bin/sleep", &executable).unwrap();
+        for name in [executable.to_str().unwrap(), "short alias"] {
+            let target = OwnedScanChild(
+                Command::new(&executable)
+                    .arg0(name)
+                    .arg("300")
+                    .spawn()
+                    .unwrap(),
+            );
+            let scan = quick_scan(&QuickScanOptions {
+                pids: vec![target.pid()],
+                ..Default::default()
+            })
+            .unwrap();
+            let row = &scan.processes[0];
+            assert_eq!(row.comm, name);
+            assert_eq!(row.cmd, format!("{name} 300"));
+            assert_ne!(row.start_id, StartId::unverified(target.pid()));
+        }
+    }
+
+    #[test]
+    fn darwin_args_only_row_keeps_an_unverified_app_in_inventory() {
+        let args =
+            "/Applications/Example Browser.app/Contents/MacOS/Example Browser --profile  work";
+        let line = format!("2147483647 1 501 alice 501 c0ffee S 0.0 8192 40960 ?? Mon Feb 24 09:00:00 2026 01:23 {args}");
+        let row = parse_ps_line_with_timing(&line, "macos", &None, None, None, &|_, _| false)
+            .unwrap()
+            .0;
+        assert_eq!(row.comm, "unknown");
+        assert_eq!(row.cmd, args);
+        assert_eq!(row.start_id, StartId::unverified(row.pid.0));
+        let command = build_ps_command("macos", &QuickScanOptions::default()).unwrap();
+        let fields: Vec<_> = command.get_args().collect();
+        assert!(fields.iter().any(|field| *field == "-ww"));
+        assert!(fields
+            .iter()
+            .any(|field| field.to_str().unwrap().ends_with("etime,args")));
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn targeted_quick_scan_returns_only_owned_requested_processes() {
@@ -2132,7 +2211,7 @@ mod tests {
         let line = "  501   1  501 alice  501  501 S  0.0  8192 40960 ??  Mon Feb 24 09:00:00 2026 1:23:45 sleep sleep";
         let boot_id: Option<String> = None;
 
-        let result = parse_ps_line(line, "macos", &boot_id);
+        let result = parse_ps_line_synthetic(line, "macos", &boot_id, 1_800_000_000);
         assert!(
             result.is_ok(),
             "macOS short line parse failed: {:?}",

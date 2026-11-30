@@ -1231,6 +1231,67 @@ pub struct MacBsdInfo {
     pub ppid: u32,
 }
 
+/// BSD ps's comm is argv[0], which may be a short alias or a full bundle path.
+/// KERN_PROCARGS2 starts with argc, the saved executable path, NUL padding,
+/// then the NUL-separated arguments. Retain only the first argument, and only
+/// when it agrees with the args printed by ps for this observation.
+fn ps_argv0<'a>(data: &'a [u8], ps_args: &str) -> Option<&'a str> {
+    let (argc, data) = data.split_at_checked(size_of::<i32>())?;
+    if i32::from_ne_bytes(argc.try_into().ok()?) <= 0 {
+        return None;
+    }
+    let path_end = data.iter().position(|&byte| byte == 0)?;
+    if path_end == 0 {
+        return None;
+    }
+    let arguments = &data[path_end + 1..];
+    let start = arguments.iter().position(|&byte| byte != 0)?;
+    let first = &arguments[start..];
+    let end = first.iter().position(|&byte| byte == 0)?;
+    let name = std::str::from_utf8(&first[..end]).ok()?;
+    let rest = ps_args.strip_prefix(name)?;
+    (rest.is_empty() || rest.starts_with(' ')).then_some(name)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn read_ps_argv0(pid: u32, ps_args: &str) -> Option<String> {
+    use std::sync::OnceLock;
+    static BUFFER_SIZE: OnceLock<Option<usize>> = OnceLock::new();
+    let capacity = (*BUFFER_SIZE.get_or_init(|| {
+        // XNU copies the tail of the process stack if given an undersized
+        // buffer. Use the system's ARG_MAX plus the leading argc word.
+        // SAFETY: sysconf takes only a constant selector.
+        let limit = unsafe { libc::sysconf(libc::_SC_ARG_MAX) };
+        usize::try_from(limit).ok()?.checked_add(size_of::<i32>())
+    }))?;
+    let mut mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROCARGS2,
+        i32::try_from(pid).ok()?,
+    ];
+    let mut bytes = Vec::<u8>::new();
+    bytes.try_reserve_exact(capacity).ok()?;
+    let mut len = capacity;
+    // SAFETY: sysctl can initialize up to capacity bytes in this allocation.
+    // No input data is supplied and only the returned prefix is exposed.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            bytes.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len > capacity {
+        return None;
+    }
+    // SAFETY: a successful KERN_PROCARGS2 returned len initialized bytes.
+    unsafe { bytes.set_len(len) };
+    ps_argv0(&bytes, ps_args).map(str::to_owned)
+}
+
 /// Raw `proc_bsdinfo` for `pid`; `None` if it is gone or not readable.
 #[cfg(target_os = "macos")]
 fn raw_bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
@@ -1730,6 +1791,26 @@ fn parse_etime_macos(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_argv0_preserves_app_paths_and_aliases_without_reading_past_argv0() {
+        let executable = "/Applications/Example Browser.app/Contents/MacOS/Example Browser";
+        for name in [executable, "browser", "Web Content", "Éditeur  Web"] {
+            let mut bytes = 2_i32.to_ne_bytes().to_vec();
+            bytes.extend_from_slice(executable.as_bytes());
+            bytes.extend_from_slice(b"\0\0\0");
+            bytes.extend_from_slice(name.as_bytes());
+            let args = format!("{name} --profile  work");
+            assert_eq!(ps_argv0(&bytes, &args), None, "unterminated argv[0]");
+            bytes.extend_from_slice(b"\0--profile  work\0PRIVATE_ENV=value\0");
+            assert_eq!(ps_argv0(&bytes, &args), Some(name));
+            assert_eq!(ps_argv0(&bytes, name), Some(name));
+            assert_eq!(ps_argv0(&bytes, &format!("{name}Suffix other")), None);
+            assert_eq!(ps_argv0(&bytes, "other --profile  work"), None);
+            bytes[..4].copy_from_slice(&0_i32.to_ne_bytes());
+            assert_eq!(ps_argv0(&bytes, &args), None, "no arguments");
+        }
+    }
 
     #[test]
     fn native_scan_fence_requires_both_births_and_strict_absolute_order() {
