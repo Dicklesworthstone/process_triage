@@ -300,6 +300,14 @@ fn scan_birth_check(pids: &[u32]) -> impl Fn(u32, u64) -> bool {
 /// # Errors
 /// * `QuickScanError` if ps fails or output cannot be parsed
 pub fn quick_scan(options: &QuickScanOptions) -> Result<ScanResult, QuickScanError> {
+    quick_scan_including(options, &[])
+}
+
+/// A full explanation census also retains kernel threads explicitly named by the caller.
+fn quick_scan_including(
+    options: &QuickScanOptions,
+    retain_kernel_pids: &[u32],
+) -> Result<ScanResult, QuickScanError> {
     let _span = span!(Level::DEBUG, "quick_scan").entered();
     debug!("Starting quick scan via ps");
 
@@ -327,7 +335,15 @@ pub fn quick_scan(options: &QuickScanOptions) -> Result<ScanResult, QuickScanErr
         .spawn()
         .map_err(|e| QuickScanError::CommandFailed(e.to_string()))?;
 
-    scan_ps_child(child, options, &platform, &boot_id, start, &confirms_birth)
+    scan_ps_child(
+        child,
+        options,
+        &platform,
+        &boot_id,
+        start,
+        &confirms_birth,
+        retain_kernel_pids,
+    )
 }
 
 /// The actual collector lifecycle, separated from command construction so tests
@@ -339,6 +355,7 @@ fn scan_ps_child(
     boot_id: &Option<String>,
     start: Instant,
     confirms_birth: &dyn Fn(u32, u64) -> bool,
+    retain_kernel_pids: &[u32],
 ) -> Result<ScanResult, QuickScanError> {
     let pid = child.id();
     let collector_pid = collector_pid_for_scan(platform, pid);
@@ -359,6 +376,7 @@ fn scan_ps_child(
     let mut processes = Vec::new();
     let mut warnings = Vec::new();
     let requested_pids: HashSet<u32> = options.pids.iter().copied().collect();
+    let retain_kernel_pids: HashSet<_> = retain_kernel_pids.iter().copied().collect();
     let mut returned_pids = HashSet::new();
     let mut selection_error = None;
 
@@ -397,7 +415,7 @@ fn scan_ps_child(
             clock.as_ref(),
             confirms_birth,
         ) {
-            Ok(record) => {
+            Ok((record, task_flags)) => {
                 if !requested_pids.is_empty() {
                     if !requested_pids.contains(&record.pid.0) {
                         selection_error =
@@ -417,7 +435,8 @@ fn scan_ps_child(
                 let is_targeting_specific_pids = !options.pids.is_empty();
                 if !options.include_kernel_threads
                     && !is_targeting_specific_pids
-                    && is_kernel_thread(&record)
+                    && is_kernel_thread(&record, task_flags)
+                    && !retain_kernel_pids.contains(&record.pid.0)
                 {
                     debug!(
                         pid = record.pid.0,
@@ -698,6 +717,7 @@ fn parse_ps_line(
         clock.as_ref(),
         &scan_birth_check(&[]),
     )
+    .map(|(record, _)| record)
 }
 
 /// Parse a single line of ps output like `parse_ps_line`, but with deterministic
@@ -709,6 +729,7 @@ fn parse_ps_line_synthetic(
     now_unix: i64,
 ) -> Result<ProcessRecord, String> {
     parse_ps_line_with_timing(line, platform, boot_id, Some(now_unix), None, &|_, _| false)
+        .map(|(record, _)| record)
 }
 
 fn parse_ps_line_with_timing(
@@ -718,7 +739,7 @@ fn parse_ps_line_with_timing(
     synthetic_now_unix: Option<i64>,
     clock: Option<&LinuxClock>,
     confirms_birth: &dyn Fn(u32, u64) -> bool,
-) -> Result<ProcessRecord, String> {
+) -> Result<(ProcessRecord, Option<u64>), String> {
     let parsed = parse_ps_fields(line, platform)?;
 
     // On Linux, prefer the kernel's exact start time over `ps etimes`.
@@ -749,6 +770,7 @@ fn parse_ps_line_with_timing(
     #[cfg(not(target_os = "macos"))]
     let (mac_start_us, sid): (Option<u64>, _) = (None, parsed.sid);
 
+    let task_flags = exact.as_ref().and_then(|timing| timing.flags);
     let (start_time_unix, elapsed, start_id) = if let Some(exact) = exact {
         let boot = boot_id.as_deref().unwrap_or("unknown");
         (
@@ -795,7 +817,7 @@ fn parse_ps_line_with_timing(
         Some(parsed.tty_raw.to_string())
     };
 
-    Ok(ProcessRecord {
+    let record = ProcessRecord {
         pid: ProcessId(parsed.pid),
         ppid: ProcessId(parsed.ppid),
         uid: parsed.uid,
@@ -814,7 +836,8 @@ fn parse_ps_line_with_timing(
         elapsed,
         source: "quick_scan".to_string(),
         container_info: None,
-    })
+    };
+    Ok((record, task_flags))
 }
 
 struct ParsedPsFields<'a> {
@@ -1008,6 +1031,7 @@ fn parse_etime_format(s: &str) -> Option<u64> {
 struct ExactTiming {
     /// `/proc/<pid>/stat` field 22: start time in clock ticks since boot.
     start_ticks: u64,
+    flags: Option<u64>,
     elapsed: Duration,
     start_time_unix: i64,
 }
@@ -1028,6 +1052,7 @@ fn linux_exact_timing(pid: u32, clock: &LinuxClock) -> Option<ExactTiming> {
     }
     Some(ExactTiming {
         start_ticks: stat.starttime,
+        flags: stat.flags,
         elapsed: Duration::from_secs_f64((clock.uptime - start_secs).max(0.0)),
         start_time_unix: clock.boot_time + (stat.starttime / clock.hz) as i64,
     })
@@ -1097,38 +1122,18 @@ fn clock_ticks_per_second() -> Option<u64> {
     }
 }
 
-/// Detect kernel threads by PPID.
-///
-/// On Linux, kernel threads are either:
-/// - PPID 0: Direct children of the scheduler (swapper). Only kthreadd (PID 2) has PPID 0.
-/// - PPID 2: Children of kthreadd (kernel thread daemon). This includes ALL other kernel threads.
-///
-/// CRITICAL: Do NOT use bracket pattern (e.g., [kthreadd]) because
-/// zombie processes ALSO show bracketed names like [cat] <defunct>.
-/// PPID is the ONLY reliable indicator.
-///
-/// Note: PID 0 (swapper) never appears in ps output.
-/// Note: PID 1 (init/systemd) has PPID 0 but is NOT a kernel thread.
-fn is_kernel_thread(record: &ProcessRecord) -> bool {
-    let ppid = record.ppid.0;
-
-    // Special case: PID 1 (init/systemd) has PPID 0 but is NOT a kernel thread
+/// Linux task flags come from the same birth-checked stat read as the row's identity.
+/// Without them retain the conservative parent filter. PID 2 can be an ordinary
+/// process in a PID namespace, and a user task's parent can be outside its view.
+fn is_kernel_thread(record: &ProcessRecord, task_flags: Option<u64>) -> bool {
     if record.pid.0 == 1 {
         return false;
     }
-
-    if ppid == 0 {
-        return true;
+    if let Some(flags) = task_flags {
+        const PF_KTHREAD: u64 = 0x0020_0000;
+        return flags & PF_KTHREAD != 0;
     }
-
-    #[cfg(target_os = "linux")]
-    {
-        if ppid == 2 {
-            return true;
-        }
-    }
-
-    false
+    record.ppid.0 == 0 || (cfg!(target_os = "linux") && record.ppid.0 == 2)
 }
 
 /// Inspect explicitly named targets alongside the ordinary planning population.
@@ -1138,7 +1143,7 @@ pub fn scan_explanation_population(
     pids: &[u32],
     timeout: Option<Duration>,
 ) -> Result<ScanResult, QuickScanError> {
-    explanation_population_with(pids, timeout, quick_scan)
+    explanation_population_with(pids, timeout, |options| quick_scan_including(options, pids))
 }
 
 fn explanation_population_with(
@@ -1147,18 +1152,13 @@ fn explanation_population_with(
     mut scan: impl FnMut(&QuickScanOptions) -> Result<ScanResult, QuickScanError>,
 ) -> Result<ScanResult, QuickScanError> {
     let mut options = QuickScanOptions {
-        include_kernel_threads: true,
         timeout,
         ..Default::default()
     };
     match scan(&options) {
         Ok(mut population) => {
-            let requested: HashSet<_> = pids.iter().copied().collect();
-            population
-                .processes
-                .retain(|record| !is_kernel_thread(record) || requested.contains(&record.pid.0));
             if !population.metadata.warnings.is_empty() {
-                let mut missing = requested;
+                let mut missing: HashSet<_> = pids.iter().copied().collect();
                 for process in &population.processes {
                     missing.remove(&process.pid.0);
                 }
@@ -1471,6 +1471,7 @@ mod tests {
             &read_boot_id(),
             start,
             &|_, _| false,
+            &[],
         );
         assert!(matches!(result, Err(QuickScanError::Timeout(_))));
         assert!(start.elapsed() < Duration::from_secs(2));
@@ -1545,6 +1546,7 @@ mod tests {
                 &read_boot_id(),
                 start,
                 &|_, _| false,
+                &[],
             );
             assert!(
                 matches!(result, Err(QuickScanError::Timeout(_))),
@@ -1624,6 +1626,7 @@ mod tests {
             &read_boot_id(),
             start,
             &|_, _| false,
+            &[],
         );
         assert!(matches!(result, Err(QuickScanError::Timeout(_))));
         assert!(start.elapsed() < Duration::from_secs(2));
@@ -1649,6 +1652,7 @@ mod tests {
             &read_boot_id(),
             Instant::now(),
             &|_, _| false,
+            &[],
         );
         assert!(matches!(
             result,
@@ -1671,6 +1675,7 @@ mod tests {
             &read_boot_id(),
             Instant::now(),
             &|_, _| false,
+            &[],
         );
         assert!(matches!(
             result,
@@ -1931,7 +1936,7 @@ mod tests {
             uptime: 2_323_130.0,
             boot_time: 1_788_000_000,
         };
-        let rec = parse_ps_line_with_timing(
+        let (rec, _) = parse_ps_line_with_timing(
             line,
             "linux",
             &Some("b".into()),
@@ -1962,6 +1967,7 @@ mod tests {
                 &|_, _| false,
             )
             .unwrap()
+            .0
         };
         let first = observe();
         assert_eq!(first.elapsed, Duration::from_secs(3600));
@@ -1985,7 +1991,7 @@ mod tests {
             .unwrap()
             .starttime;
         let calls = std::cell::Cell::new(0);
-        let result = parse_ps_line_with_timing(
+        let (result, _) = parse_ps_line_with_timing(
             &line,
             "linux",
             &boot,
@@ -2362,7 +2368,7 @@ mod tests {
     fn test_is_kernel_thread_kthreadd() {
         let kthreadd = make_record(2, 0, "[kthreadd]", ProcessState::Sleeping);
         assert!(
-            is_kernel_thread(&kthreadd),
+            is_kernel_thread(&kthreadd, None),
             "kthreadd should be detected as kernel thread"
         );
     }
@@ -2387,8 +2393,14 @@ mod tests {
             ],
         };
         let population = explanation_population_with(&[177], None, |options| {
-            assert!(options.include_kernel_threads && options.pids.is_empty());
-            Ok(census.clone())
+            assert!(!options.include_kernel_threads && options.pids.is_empty());
+            // The production scanner applies the kernel filter while the native
+            // evidence still belongs to this scan and retains the explicit PID.
+            let mut filtered = census.clone();
+            filtered
+                .processes
+                .retain(|p| p.pid.0 == 177 || !is_kernel_thread(p, None));
+            Ok(filtered)
         })
         .unwrap();
         assert_eq!(
@@ -2448,15 +2460,66 @@ mod tests {
         }
     }
 
-    // Children of kthreadd (PID 2) are kernel threads on Linux only.
+    // Without native flags retain the conservative Linux parent filter.
     #[cfg(target_os = "linux")]
     #[test]
     fn test_is_kernel_thread_kworker() {
         let kworker = make_record(42, 2, "[kworker/0:0-eve]", ProcessState::Idle);
         assert!(
-            is_kernel_thread(&kworker),
+            is_kernel_thread(&kworker, None),
             "kworker should be detected as kernel thread"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn full_census_keeps_verified_users_and_only_the_explicit_unknown_kernel_target() {
+        let pid = std::process::id();
+        let columns = "1000 u 8 8 S 0.0 1 2 ? Tue Jan 14 10:30:00 2026 60 worker worker";
+        // These two PIDs are outside Linux's assignable range and have no native flags.
+        let script = format!(
+            "printf '%s\\n' '{pid} 2 {columns}' '4194304 2 {columns}' '4194305 2 {columns}'"
+        );
+        let scan = scan_ps_child(
+            spawn_ps_fixture(&script),
+            &QuickScanOptions::default(),
+            "linux",
+            &read_boot_id(),
+            Instant::now(),
+            &|observed, _| observed == pid,
+            &[4194304],
+        )
+        .unwrap();
+        let pids: Vec<_> = scan.processes.iter().map(|record| record.pid.0).collect();
+        assert_eq!(pids, [pid, 4194304]);
+        assert_eq!(scan.metadata.process_count, pids.len());
+        assert!(scan.metadata.warnings.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn namespace_parents_cannot_hide_a_birth_verified_user_task() {
+        let pid = std::process::id();
+        let clock = LinuxClock::read().unwrap();
+        for ppid in [0, 2] {
+            let line = format!("{pid} {ppid} 1000 u {pid} {pid} S 0.0 1 2 ? Tue Jan 14 10:30:00 2026 60 worker worker");
+            for verified in [true, false] {
+                let (row, flags) = parse_ps_line_with_timing(
+                    &line,
+                    "linux",
+                    &read_boot_id(),
+                    None,
+                    Some(&clock),
+                    &|_, _| verified,
+                )
+                .unwrap();
+                assert_eq!(flags.is_some(), verified);
+                assert_eq!(is_kernel_thread(&row, flags), !verified);
+            }
+        }
+        let worker = make_record(90, 41, "worker", ProcessState::Sleeping);
+        assert!(is_kernel_thread(&worker, Some(0x0020_0040)));
+        assert!(!is_kernel_thread(&worker, Some(0x0040_0040)));
     }
 
     // On macOS PID 2 is an ordinary process; its children are not kernel threads.
@@ -2464,7 +2527,7 @@ mod tests {
     #[test]
     fn test_ppid_2_is_not_kernel_thread_on_macos() {
         let child = make_record(42, 2, "some-daemon", ProcessState::Sleeping);
-        assert!(!is_kernel_thread(&child));
+        assert!(!is_kernel_thread(&child, None));
     }
 
     #[test]
@@ -2472,7 +2535,7 @@ mod tests {
         // init (PID 1) has PPID 0 but is NOT a kernel thread
         let init = make_record(1, 0, "init", ProcessState::Sleeping);
         assert!(
-            !is_kernel_thread(&init),
+            !is_kernel_thread(&init, None),
             "init should NOT be detected as kernel thread"
         );
     }
@@ -2482,7 +2545,7 @@ mod tests {
         // Zombie with bracketed name but user-process parent
         let zombie = make_record(9999, 1234, "[cat]", ProcessState::Zombie);
         assert!(
-            !is_kernel_thread(&zombie),
+            !is_kernel_thread(&zombie, None),
             "Zombie should NOT be detected as kernel thread"
         );
     }
@@ -2492,7 +2555,7 @@ mod tests {
         // Orphaned process (PPID 1) is NOT a kernel thread
         let orphan = make_record(5000, 1, "defunct_daemon", ProcessState::Sleeping);
         assert!(
-            !is_kernel_thread(&orphan),
+            !is_kernel_thread(&orphan, None),
             "Orphan should NOT be detected as kernel thread"
         );
     }
@@ -2501,7 +2564,7 @@ mod tests {
     fn test_normal_process_not_kernel_thread() {
         let normal = make_record(5000, 1500, "bash", ProcessState::Running);
         assert!(
-            !is_kernel_thread(&normal),
+            !is_kernel_thread(&normal, None),
             "Normal process should NOT be kernel thread"
         );
     }
@@ -2520,16 +2583,14 @@ mod tests {
         let scan = result.unwrap();
 
         for proc in &scan.processes {
-            // PID 1 is allowed even with PPID 0
-            if proc.pid.0 == 1 {
-                continue;
+            // Compare with an independent kernel interface when the task is still visible.
+            if let Ok(status) = std::fs::read_to_string(format!("/proc/{}/status", proc.pid.0)) {
+                assert!(
+                    !status.lines().any(|line| line == "Kthread:\t1"),
+                    "Kernel thread PID {} in default census",
+                    proc.pid.0
+                );
             }
-            assert!(
-                proc.ppid.0 != 0 && proc.ppid.0 != 2,
-                "Found kernel thread PID {} (PPID {}) with default options",
-                proc.pid.0,
-                proc.ppid.0
-            );
         }
 
         crate::test_log!(
@@ -2550,17 +2611,20 @@ mod tests {
         assert!(result.is_ok(), "quick_scan failed: {:?}", result.err());
         let scan = result.unwrap();
 
-        let has_kthreads = scan.processes.iter().any(|p| p.ppid.0 == 2);
-        assert!(
-            has_kthreads,
-            "Expected kernel threads when include_kernel_threads=true"
-        );
+        // On host procfs PID 2 is the stable kernel manager. In a child PID
+        // namespace it can be a user process or no such PID may be visible.
+        let has_kthreadd = std::fs::read_to_string("/proc/2/status")
+            .is_ok_and(|status| status.lines().any(|line| line == "Kthread:\t1"));
+        if has_kthreadd {
+            assert!(scan.processes.iter().any(|p| p.pid.0 == 2));
+        }
+        assert!(scan.processes.iter().any(|p| p.pid.0 == std::process::id()));
 
         crate::test_log!(
             INFO,
             "quick_scan includes kernel threads when requested",
             process_count = scan.processes.len(),
-            has_kernel_threads = has_kthreads
+            has_kthreadd = has_kthreadd
         );
     }
 }

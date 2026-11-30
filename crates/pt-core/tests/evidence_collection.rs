@@ -166,104 +166,54 @@ fn quick_scan_collects_zombie_state_correctly() {
 // ============================================================================
 
 #[test]
-fn quick_scan_identifies_kernel_threads_when_enabled() {
+fn quick_scan_filters_only_kernel_threads_in_the_visible_pid_namespace() {
     if skip_if_proc_unavailable() {
         return;
     }
 
-    // Must enable include_kernel_threads to see them (they're filtered by default)
-    let options = QuickScanOptions {
+    let all = quick_scan(&QuickScanOptions {
         include_kernel_threads: true,
         ..QuickScanOptions::default()
-    };
-    let result = quick_scan(&options).expect("quick_scan should succeed");
-
-    // Kernel threads are children of kthreadd (pid 2) or kthreadd itself (pid 2, ppid 0)
-    let kernel_threads: Vec<_> = result
+    })
+    .expect("inclusive census");
+    let ordinary = quick_scan(&QuickScanOptions::default()).expect("default census");
+    let identities: std::collections::HashSet<_> = ordinary
         .processes
         .iter()
-        .filter(|p| p.ppid.0 == 2 || (p.pid.0 == 2 && p.ppid.0 == 0))
+        .map(|record| &record.start_id)
         .collect();
+    let boot = all.metadata.boot_id.as_deref().unwrap_or("unknown");
+    let own = std::process::id();
+    assert!(all.processes.iter().any(|p| p.pid.0 == own));
+    assert!(ordinary.processes.iter().any(|p| p.pid.0 == own));
 
-    // On any running Linux system, there should be kernel threads
-    assert!(
-        !kernel_threads.is_empty(),
-        "Expected to find kernel threads (ppid=2 or kthreadd itself) when include_kernel_threads=true"
-    );
-
-    // Verify kernel threads have expected properties
-    for kt in &kernel_threads {
-        // Kernel threads typically have:
-        // - ppid of 2 (kthreadd) or 0 (kthreadd itself)
-        // - uid 0 (root)
-        // - no TTY
-        assert!(
-            kt.ppid.0 == 0 || kt.ppid.0 == 2,
-            "Kernel thread {} should have ppid 0 or 2, got {}",
-            kt.comm,
-            kt.ppid.0
-        );
+    // Compare only tasks proven to span both scans. A container need not see
+    // any kernel threads; on a host this also exercises the real kthreadd tree.
+    for process in &all.processes {
+        let pid = process.pid.0;
+        let Ok(content) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let (_, fields) = content.rsplit_once(')').expect("stat comm");
+        let mut fields = fields.split_whitespace();
+        let flags: u64 = fields.nth(6).expect("flags").parse().unwrap();
+        let start: u64 = fields.nth(12).expect("start time").parse().unwrap();
+        if process.start_id != pt_common::StartId::from_linux(boot, start, pid) {
+            continue;
+        }
+        let expected = pid == 1 || flags & 0x0020_0000 == 0;
         assert_eq!(
-            kt.uid, 0,
-            "Kernel thread {} should be owned by root",
-            kt.comm
-        );
-        assert!(
-            kt.tty.is_none(),
-            "Kernel thread {} should not have a TTY",
-            kt.comm
+            identities.contains(&process.start_id),
+            expected,
+            "PID {pid}, PPID {}, flags {flags:#x}",
+            process.ppid.0
         );
     }
-}
-
-#[test]
-fn quick_scan_filters_kernel_threads_by_default() {
-    if skip_if_proc_unavailable() {
-        return;
-    }
-
-    // Default options should filter out kernel threads
-    let options = QuickScanOptions::default();
-    let result = quick_scan(&options).expect("quick_scan should succeed");
-
-    // With default options, kernel threads should be filtered out
-    let kernel_threads: Vec<_> = result
-        .processes
-        .iter()
-        .filter(|p| p.ppid.0 == 2 || (p.pid.0 == 2 && p.ppid.0 == 0))
-        .collect();
-
-    assert!(
-        kernel_threads.is_empty(),
-        "Kernel threads should be filtered out by default, found: {:?}",
-        kernel_threads.iter().map(|p| &p.comm).collect::<Vec<_>>()
-    );
-}
-
-#[test]
-fn quick_scan_distinguishes_kernel_thread_from_user_process() {
-    if skip_if_proc_unavailable() {
-        return;
-    }
-
-    let options = QuickScanOptions::default();
-    let result = quick_scan(&options).expect("quick_scan should succeed");
-
-    // Find a kernel thread (ppid 0 or 2) and a normal user process for comparison
-    let kernel_thread = result
-        .processes
-        .iter()
-        .find(|p| p.ppid.0 == 2 || (p.pid.0 == 2 && p.ppid.0 == 0));
-
-    let user_process = result.processes.iter().find(|p| p.ppid.0 > 2 && p.uid > 0);
-
-    if let (Some(kt), Some(up)) = (kernel_thread, user_process) {
-        // Key differentiator: kernel threads have ppid 0 or 2, user processes don't
-        assert!(kt.ppid.0 <= 2, "Kernel thread should have ppid <= 2");
-        assert!(
-            up.ppid.0 > 2,
-            "User process should have ppid > 2 (not init or kthreadd)"
-        );
+    if std::fs::read_to_string("/proc/2/status")
+        .is_ok_and(|s| s.lines().any(|line| line == "Kthread:\t1"))
+    {
+        assert!(all.processes.iter().any(|record| record.pid.0 == 2));
+        assert!(!ordinary.processes.iter().any(|record| record.pid.0 == 2));
     }
 }
 

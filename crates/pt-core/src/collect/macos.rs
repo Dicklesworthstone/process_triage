@@ -1305,6 +1305,7 @@ pub fn read_session_stat(pid: u32) -> Option<crate::collect::proc_parsers::Proce
         session,
         tty_nr,
         tpgid: info.e_tpgid as i32,
+        flags: None,
         utime: 0,
         stime: 0,
         starttime: info

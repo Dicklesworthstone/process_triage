@@ -413,6 +413,9 @@ pub struct ProcessStat {
     pub tty_nr: i32,
     /// Terminal process group ID.
     pub tpgid: i32,
+    /// Linux task flags (stat field 9), when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flags: Option<u64>,
     /// User time in clock ticks.
     pub utime: u64,
     /// System time in clock ticks.
@@ -533,7 +536,8 @@ pub fn parse_proc_stat_content(content: &str) -> Option<ProcessStat> {
         session: fields.get(3).and_then(|s| s.parse().ok()).unwrap_or(0),
         tty_nr: fields.get(4).and_then(|s| s.parse().ok()).unwrap_or(0),
         tpgid: fields.get(5).and_then(|s| s.parse().ok()).unwrap_or(0),
-        // Skip flags (6), minflt (7), cminflt (8), majflt (9), cmajflt (10)
+        flags: fields.get(6).and_then(|s| s.parse().ok()),
+        // Skip minflt (7), cminflt (8), majflt (9), cmajflt (10)
         utime: fields.get(11).and_then(|s| s.parse().ok()).unwrap_or(0),
         stime: fields.get(12).and_then(|s| s.parse().ok()).unwrap_or(0),
         // Skip cutime (13), cstime (14), priority (15)
