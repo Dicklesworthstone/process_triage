@@ -6,9 +6,8 @@
 //! command looks at it (GH #13: only `agent plan` applied signatures and provenance).
 //!
 //! A score combines:
-//! 1. the class prior: a human verdict learned for the command pattern
-//!    ([`DecisionStore`]), else a matching signature's priors, else
-//!    the configured priors;
+//! 1. the class prior from configuration and any matching signature, updated
+//!    by decayed human verdicts on the command pattern ([`DecisionStore`]);
 //! 2. the snapshot evidence (CPU, runtime, orphan, TTY, state, plus deep-scan signals
 //!    when the caller collected them);
 //! 3. desktop-application ownership (Linux): a process in an XDG application unit of
@@ -37,7 +36,7 @@ use crate::inference::posterior::compute_posterior_with_activity_expectations;
 use crate::inference::{
     apply_evidence_terms, resolve_priors, try_signature_fast_path, ClassScores, Classification,
     CpuEvidence, Evidence, EvidenceLedger, EvidenceTerm, FastPathConfig, FastPathResult,
-    FastPathSkipReason, PosteriorResult, PriorContext,
+    FastPathSkipReason, PosteriorResult, PriorContext, PriorSource,
 };
 use crate::supervision::signature::{
     BetaParams, MatchLevel, ProcessExpectations, ProcessMatchContext, SignatureDatabase,
@@ -2031,21 +2030,23 @@ impl Scorer {
                 });
         let prior_signature = gated_match.as_ref().or(signature.as_ref());
 
-        let learned_prior = self.decisions.learned_prior_at(
-            &proc.comm,
-            &proc.cmd,
-            &self.priors,
-            self.evaluation_time.unwrap_or_else(chrono::Utc::now),
-        );
-        let learned_overrides = learned_prior
-            .as_ref()
-            .map(|learned| DecisionStore::overrides_for(learned, &self.priors));
-        let prior_context = PriorContext {
+        let mut resolved = resolve_priors(&PriorContext {
             global_priors: &self.priors,
             signature_match: prior_signature,
             category_defaults: None,
-            user_overrides: learned_overrides.as_ref(),
-        };
+            user_overrides: None,
+        });
+        let signature_set_base = resolved.source_info.source == PriorSource::Signature;
+        let learned_prior = self.decisions.learned_prior_at(
+            &proc.comm,
+            &proc.cmd,
+            &resolved.priors,
+            self.evaluation_time.unwrap_or_else(chrono::Utc::now),
+        );
+        if let Some(learned) = &learned_prior {
+            let overrides = DecisionStore::overrides_for(learned, &resolved.priors);
+            resolved.apply_user_overrides(&overrides);
+        }
 
         // A human verdict on this pattern outranks the signature candidate.
         let mut fast_path_skip_reason = None;
@@ -2092,7 +2093,6 @@ impl Scorer {
                         .io_window_seconds
                         .is_some_and(|secs| secs.is_finite() && secs >= sample.requested_window_ms as f64 / 1000.0)
             });
-        let resolved = resolve_priors(&prior_context);
         let mut posterior = compute_posterior_with_activity_expectations(
             &resolved.priors,
             &evidence,
@@ -2109,13 +2109,15 @@ impl Scorer {
             fast_path_skip_reason = Some(reason);
         }
 
-        // Only when the signature actually set the prior (not a learned verdict, and
-        // not a match too weak for its priors to apply).
-        let signature_set_prior = prior_source == "signature";
+        // Desktop ownership is weak evidence for a workload whose age-adjusted
+        // prior still favors abandonment, including after a human update.
         let abandon_signature = signature
             .as_ref()
             .filter(|sig_match| {
-                signature_set_prior && signature_expects_abandoned(sig_match, &self.priors)
+                signature_set_base
+                    && signature_expects_abandoned(sig_match, &self.priors)
+                    && resolved.priors.classes.abandoned.prior_prob
+                        > resolved.priors.classes.useful.prior_prob
             })
             .map(|sig_match| sig_match.signature.name.clone());
         let mut desktop_app_credited = false;
@@ -2183,13 +2185,21 @@ impl Scorer {
             ledger.why_summary.push_str(&format!(" {explanation}."));
         }
 
-        // The age weight only shaped the prior when the signature set it.
-        let signature_age_weight = signature_age_weight.filter(|_| signature_set_prior);
+        let signature_age_weight = signature_age_weight.filter(|_| signature_set_base);
         if let Some(weight) = signature_age_weight {
             ledger.top_evidence.push(format!(
                 "Signature prior weighted {:.2} by age: {:.0}% of normal runs have finished by now",
                 weight,
                 weight * 100.0
+            ));
+        }
+        if let Some(learned) = &learned_prior {
+            ledger.top_evidence.push(format!(
+                "Human reviews ({:.2} effective verdicts) update the {} abandonment prior from {:.3} to {:.3}.",
+                learned.effective_sample_count,
+                if signature_set_base { "signature" } else { "workload" },
+                learned.base_abandonment_prior,
+                learned.abandonment_prior
             ));
         }
 
@@ -6479,8 +6489,8 @@ int main(int argc, char **argv) {
         );
     }
 
-    /// Signatures that expect the process to be in use keep the credit, and a
-    /// learned verdict (which replaces the signature prior) restores it.
+    /// Signatures that expect useful work keep the credit. Sufficient spare
+    /// evidence can reverse an abandonment-leaning workload prior and restore it.
     #[test]
     fn desktop_credit_kept_for_useful_signatures_and_learned_verdicts() {
         let mut db = SignatureDatabase::with_defaults();
@@ -6507,6 +6517,14 @@ int main(int argc, char **argv) {
             "node /home/alice/app/node_modules/.bin/jest --watch",
             FOUR_DAYS,
         );
+        let mut kill_scorer = scorer.clone();
+        kill_scorer
+            .decisions
+            .record(&jest.comm, &jest.cmd, Verdict::Kill);
+        let kill_score = kill_scorer
+            .score_with_desktop(&jest, Evidence::from_snapshot(&jest), unit.clone())
+            .unwrap();
+        assert!(!kill_score.desktop_app_credited && !has_desktop_term(&kill_score));
         for _ in 0..3 {
             scorer
                 .decisions
@@ -6587,6 +6605,59 @@ int main(int argc, char **argv) {
         assert_eq!(after.prior_source, "user");
         assert!(after.learned_prior.is_some());
         assert!(after.posterior.posterior.abandoned < abandoned_before);
+    }
+
+    #[test]
+    fn reviews_update_the_normalized_workload_prior_and_fade_back_to_it() {
+        let process = record(5302, "reviewed-job", "reviewed-job --task", FOUR_DAYS);
+        for (signature, verdict) in [
+            (SignaturePriors::likely_useful(), Verdict::Spare),
+            (SignaturePriors::likely_abandoned(), Verdict::Kill),
+        ] {
+            let mut db = SignatureDatabase::new();
+            db.add(
+                SupervisorSignature::new("reviewed-workload", SupervisorCategory::Other)
+                    .with_process_patterns(vec!["^reviewed-job$"])
+                    .with_priors(signature)
+                    .with_expectations(ProcessExpectations::short_lived_task()),
+            )
+            .unwrap();
+            let mut scorer = scorer(db);
+            let score = |scorer: &Scorer| {
+                let score = scorer
+                    .score_with_desktop(&process, Evidence::default(), None)
+                    .unwrap();
+                (
+                    score.posterior.posterior,
+                    score.signature_age_weight,
+                    score.learned_prior,
+                )
+            };
+            let (before, age_weight, _) = score(&scorer);
+            let base = before.abandonment_probability();
+            scorer
+                .decisions
+                .record(&process.comm, &process.cmd, verdict);
+            let (after, reviewed_age_weight, learned) = score(&scorer);
+            let learned = learned.unwrap();
+            assert!((learned.base_abandonment_prior - base).abs() < 1e-10);
+            assert_eq!(reviewed_age_weight, age_weight);
+            assert_eq!(reviewed_age_weight.is_some(), verdict == Verdict::Kill);
+            let expected = (2.0 * base + f64::from(u32::from(verdict == Verdict::Kill))) / 3.0;
+            assert!((after.abandonment_probability() - expected).abs() < 1e-6);
+            assert!(
+                (after.abandoned / after.zombie - before.abandoned / before.zombie).abs() < 1e-10
+            );
+            assert!(
+                (after.useful / after.useful_bad - before.useful / before.useful_bad).abs() < 1e-10
+            );
+
+            let future = chrono::Utc::now() + chrono::Duration::days(180 * 24);
+            let aged_scorer = scorer.with_evaluation_time(future);
+            let (aged, aged_weight, _) = score(&aged_scorer);
+            assert!((aged.abandonment_probability() - base).abs() < 1e-7);
+            assert_eq!(aged_weight, age_weight);
+        }
     }
 
     #[test]

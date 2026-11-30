@@ -607,7 +607,7 @@ fn merge_term_grace_observation(
     Ok(true)
 }
 
-/// Pseudo-observations given to the global prior when combining it with counts.
+/// Pseudo-observations given to the workload's prior when combining it with counts.
 /// With 2, one human "kill" moves P(abandoned) from a global 0.25 to 0.5.
 pub const PRIOR_STRENGTH: f64 = 2.0;
 
@@ -617,7 +617,7 @@ pub const LEARNED_PRIOR_MIN: f64 = 0.02;
 pub const LEARNED_PRIOR_MAX: f64 = 0.95;
 
 /// Each verdict loses half its weight for every this many days since it was given, so
-/// habits that changed long ago fade back toward the global prior.
+/// habits that changed long ago fade back toward the workload's unreviewed prior.
 pub const DECAY_HALF_LIFE_DAYS: f64 = 180.0;
 
 /// A generalized pattern only sets the prior once at least this many distinct
@@ -631,6 +631,23 @@ pub const MIN_SOURCES_FOR_GENERALIZATION: usize = 2;
 /// verdict remains material for one half-life; ties and vanishing old votes cannot
 /// establish consensus merely because their source identifiers were remembered.
 pub const MIN_SOURCE_SUPPORT_FOR_GENERALIZATION: f64 = 0.5;
+
+/// The inference engine normalizes all four class weights together. Partial
+/// signature overrides can leave their sum different from one.
+fn abandonment_base(priors: &Priors) -> Option<f64> {
+    let classes = &priors.classes;
+    let abandoned = classes.abandoned.prior_prob + classes.zombie.prior_prob;
+    let useful = classes.useful.prior_prob + classes.useful_bad.prior_prob;
+    let total = abandoned + useful;
+    (abandoned > 0.0 && useful > 0.0 && total.is_finite()).then(|| abandoned / total)
+}
+
+fn reviewed_probability(kill: f64, spare: f64, base: f64) -> f64 {
+    let probability = (kill + PRIOR_STRENGTH * base) / (kill + spare + PRIOR_STRENGTH);
+    // A configured workload may already be outside the learned limits. A
+    // reinforcing verdict can leave it there, but must never reverse direction.
+    probability.clamp(LEARNED_PRIOR_MIN.min(base), LEARNED_PRIOR_MAX.max(base))
+}
 
 /// Distinct source patterns remembered per key, without keeping a verdict history.
 const MAX_TRACKED_SOURCES: usize = 16;
@@ -762,16 +779,14 @@ impl PatternCounts {
         )
     }
 
-    fn supports_generalization(&self, now: chrono::DateTime<chrono::Utc>, global: f64) -> bool {
+    fn supports_generalization(&self, now: chrono::DateTime<chrono::Utc>, base: f64) -> bool {
         let (kill, spare) = self.weights_at(now);
         let Some(direction) = (SourceWeights { kill, spare }).direction(1.0) else {
             return false;
         };
         // The aggregate must actually move the prior in the agreed direction.
-        // For example, a narrow spare majority can still raise a low global prior.
-        let probability = ((kill + PRIOR_STRENGTH * global) / (kill + spare + PRIOR_STRENGTH))
-            .clamp(LEARNED_PRIOR_MIN, LEARNED_PRIOR_MAX);
-        let prior_shift = probability - global;
+        // For example, a narrow spare majority can still raise a low workload prior.
+        let prior_shift = reviewed_probability(kill, spare, base) - base;
         if !prior_shift.is_finite()
             || match direction {
                 Verdict::Kill => prior_shift <= 0.0,
@@ -835,9 +850,11 @@ pub struct LearnedPrior {
     pub spare: u32,
     /// Effective weight per verdict after age decay (1.0 = all labeled just now).
     pub weight: f64,
-    /// Sum of decayed human-verdict weights, excluding the global pseudo-counts.
+    /// Sum of decayed human-verdict weights, excluding prior pseudo-counts.
     pub effective_sample_count: f64,
-    /// Posterior mean P(abandoned or zombie) after combining with the global prior.
+    /// Normalized P(abandoned or zombie) before applying the verdicts.
+    pub base_abandonment_prior: f64,
+    /// Posterior mean P(abandoned or zombie) after applying the verdicts.
     pub abandonment_prior: f64,
 }
 
@@ -1186,7 +1203,7 @@ impl DecisionStore {
     }
 
     /// Learned prior for a process: decayed counts of the most specific pattern with
-    /// decisions that may speak for it, combined with the global prior (Beta-Binomial
+    /// decisions that may speak for it, combined with the supplied prior (Beta-Binomial
     /// posterior mean). The most specific key applies immediately. Any fallback
     /// to a standard or broad key needs material, concordant evidence from
     /// `MIN_SOURCES_FOR_GENERALIZATION` distinct specific patterns, agreeing with
@@ -1197,20 +1214,19 @@ impl DecisionStore {
         &self,
         comm: &str,
         cmdline: &str,
-        global: &Priors,
+        base_priors: &Priors,
     ) -> Option<LearnedPrior> {
-        self.learned_prior_at(comm, cmdline, global, chrono::Utc::now())
+        self.learned_prior_at(comm, cmdline, base_priors, chrono::Utc::now())
     }
 
     pub(crate) fn learned_prior_at(
         &self,
         comm: &str,
         cmdline: &str,
-        global: &Priors,
+        base_priors: &Priors,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Option<LearnedPrior> {
-        let g = &global.classes;
-        let global_ab = (g.abandoned.prior_prob + g.zombie.prior_prob).clamp(1e-6, 1.0 - 1e-6);
+        let base = abandonment_base(base_priors)?;
         Self::pattern_keys(comm, cmdline)
             .into_iter()
             .enumerate()
@@ -1220,14 +1236,12 @@ impl DecisionStore {
                     .filter(|c| c.total() > 0)
                     .filter(|c| {
                         (index == 0 && !key.starts_with("broad|"))
-                            || c.supports_generalization(now, global_ab)
+                            || c.supports_generalization(now, base)
                     })
                     .map(|c| (key, c))
             })
             .map(|(key, c)| {
                 let (kill_w, spare_w) = c.weights_at(now);
-                let p = (kill_w + PRIOR_STRENGTH * global_ab) / (kill_w + spare_w + PRIOR_STRENGTH);
-                let p = p.clamp(LEARNED_PRIOR_MIN, LEARNED_PRIOR_MAX);
                 LearnedPrior {
                     specificity: if key.starts_with("exact|") {
                         "exact"
@@ -1242,19 +1256,19 @@ impl DecisionStore {
                     // Two u32 counts fit exactly in f64, including their sum.
                     weight: (kill_w + spare_w) / c.total() as f64,
                     effective_sample_count: kill_w + spare_w,
-                    abandonment_prior: p,
+                    base_abandonment_prior: base,
+                    abandonment_prior: reviewed_probability(kill_w, spare_w, base),
                 }
             })
     }
 
     /// Class-prior overrides implementing a learned prior: the abandoned+zombie mass
-    /// becomes `abandonment_prior`, split in the global ratio; the rest keeps the
-    /// global useful : useful_bad ratio.
-    pub fn overrides_for(learned: &LearnedPrior, global: &Priors) -> UserPriorOverrides {
-        let g = &global.classes;
-        let p = learned.abandonment_prior.clamp(1e-6, 1.0 - 1e-6);
-        let ab_mass = (g.abandoned.prior_prob + g.zombie.prior_prob).max(1e-12);
-        let ok_mass = (g.useful.prior_prob + g.useful_bad.prior_prob).max(1e-12);
+    /// becomes `abandonment_prior`. Each pair keeps its workload-specific ratio.
+    pub fn overrides_for(learned: &LearnedPrior, base_priors: &Priors) -> UserPriorOverrides {
+        let g = &base_priors.classes;
+        let p = learned.abandonment_prior;
+        let ab_mass = g.abandoned.prior_prob + g.zombie.prior_prob;
+        let ok_mass = g.useful.prior_prob + g.useful_bad.prior_prob;
         UserPriorOverrides {
             abandoned: Some(p * g.abandoned.prior_prob / ab_mass),
             zombie: Some(p * g.zombie.prior_prob / ab_mass),
@@ -1733,6 +1747,22 @@ mod tests {
 
     fn global() -> Priors {
         Priors::default()
+    }
+
+    #[test]
+    fn verdict_limits_do_not_reverse_an_extreme_workload_prior() {
+        for base in [0.005, 0.02, 0.25, 0.95, 0.99] {
+            for weight in [0.0, 1e-10, 1.0, 1_000.0] {
+                let spared = reviewed_probability(0.0, weight, base);
+                let killed = reviewed_probability(weight, 0.0, base);
+                assert!(spared >= LEARNED_PRIOR_MIN.min(base) && spared <= base + 1e-15);
+                assert!(killed <= LEARNED_PRIOR_MAX.max(base) && killed >= base - 1e-15);
+                if weight < 1e-9 {
+                    assert!((spared - base).abs() < 1e-9);
+                    assert!((killed - base).abs() < 1e-9);
+                }
+            }
+        }
     }
 
     fn test_time() -> chrono::DateTime<chrono::Utc> {

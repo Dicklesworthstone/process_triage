@@ -363,11 +363,22 @@ pub fn resolve_priors(context: &PriorContext<'_>) -> ResolvedPriors {
         }
     }
 
-    // Apply user overrides (highest priority)
+    let mut resolved = ResolvedPriors {
+        priors,
+        source_info,
+    };
     if let Some(user) = context.user_overrides {
+        resolved.apply_user_overrides(user);
+    }
+    resolved
+}
+
+impl ResolvedPriors {
+    /// Apply the final user update after the workload's baseline has been resolved.
+    pub(crate) fn apply_user_overrides(&mut self, user: &UserPriorOverrides) {
         if user.has_any() {
-            let overrides = apply_user_overrides(&mut priors, user);
-            source_info = PriorSourceInfo {
+            let overrides = apply_user_overrides(&mut self.priors, user);
+            self.source_info = PriorSourceInfo {
                 source: PriorSource::User,
                 signature_name: None,
                 match_level: None,
@@ -376,11 +387,6 @@ pub fn resolve_priors(context: &PriorContext<'_>) -> ResolvedPriors {
                 applied_overrides: Some(overrides),
             };
         }
-    }
-
-    ResolvedPriors {
-        priors,
-        source_info,
     }
 }
 
