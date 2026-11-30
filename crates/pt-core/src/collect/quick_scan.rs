@@ -657,11 +657,11 @@ fn build_ps_command(platform: &str, options: &QuickScanOptions) -> Result<Comman
 
     match platform {
         "linux" => {
-            // Linux ps format: pid ppid uid user pgid sid state %cpu rss vsz tty start_time etimes comm cmd
-            // Using -o for custom format, -ww for wide output
+            // Only args may contain spaces after etimes. The verified stat read
+            // supplies comm independently, including names such as "Web Content".
             cmd.args([
                 "-o",
-                "pid,ppid,uid,user,pgid,sid,state,%cpu,rss,vsz,tty,lstart,etimes,comm,args",
+                "pid,ppid,uid,user,pgid,sid,state,%cpu,rss,vsz,tty,lstart,etimes,args",
                 "--no-headers",
                 "-ww",
             ]);
@@ -740,7 +740,9 @@ fn parse_ps_line_with_timing(
     clock: Option<&LinuxClock>,
     confirms_birth: &dyn Fn(u32, u64) -> bool,
 ) -> Result<(ProcessRecord, Option<u64>), String> {
-    let parsed = parse_ps_fields(line, platform)?;
+    // Saved benchmark rows and BSD ps include a separate comm column.
+    let has_comm_column = platform != "linux" || synthetic_now_unix.is_some();
+    let parsed = parse_ps_fields(line, platform, has_comm_column)?;
 
     // On Linux, prefer the kernel's exact start time over `ps etimes`.
     let exact = match (synthetic_now_unix, clock) {
@@ -771,7 +773,7 @@ fn parse_ps_line_with_timing(
     let (mac_start_us, sid): (Option<u64>, _) = (None, parsed.sid);
 
     let task_flags = exact.as_ref().and_then(|timing| timing.flags);
-    let (start_time_unix, elapsed, start_id) = if let Some(exact) = exact {
+    let (start_time_unix, elapsed, start_id) = if let Some(exact) = exact.as_ref() {
         let boot = boot_id.as_deref().unwrap_or("unknown");
         (
             exact.start_time_unix,
@@ -825,8 +827,8 @@ fn parse_ps_line_with_timing(
         pgid: Some(parsed.pgid),
         sid,
         start_id,
-        comm: parsed.comm.to_string(),
-        cmd: parsed.cmd,
+        comm: exact.map_or_else(|| parsed.comm.to_owned(), |timing| timing.comm),
+        cmd: parsed.cmd.to_owned(),
         state: ProcessState::from_char(parsed.state_char),
         cpu_percent: parsed.cpu_percent,
         rss_bytes: parsed.rss_bytes,
@@ -854,11 +856,15 @@ struct ParsedPsFields<'a> {
     tty_raw: &'a str,
     etimes_str: &'a str,
     comm: &'a str,
-    cmd: String,
+    cmd: &'a str,
 }
 
-fn parse_ps_fields<'a>(line: &'a str, platform: &str) -> Result<ParsedPsFields<'a>, String> {
-    let mut fields = line.split_whitespace();
+fn parse_ps_fields<'a>(
+    line: &'a str,
+    platform: &str,
+    has_comm_column: bool,
+) -> Result<ParsedPsFields<'a>, String> {
+    let mut fields = line;
     let mut seen = 0usize;
 
     let pid: u32 = next_ps_field(&mut fields, &mut seen)?
@@ -907,8 +913,20 @@ fn parse_ps_fields<'a>(line: &'a str, platform: &str) -> Result<ParsedPsFields<'
     }
 
     let etimes_str = next_ps_field(&mut fields, &mut seen)?;
-    let comm = next_ps_field(&mut fields, &mut seen)?;
-    let cmd = command_from_tail(&mut fields, comm);
+    let (comm, cmd) = if has_comm_column {
+        let comm = next_ps_field(&mut fields, &mut seen)?;
+        let args = fields.trim_start();
+        (comm, if args.is_empty() { comm } else { args })
+    } else {
+        let args = fields.trim_start();
+        let first = args
+            .split_whitespace()
+            .next()
+            .ok_or("Missing process command")?;
+        // When the native birth cannot be verified the row is inventory-only.
+        // Its own argv provides a display fallback without borrowing another PID's name.
+        (first.rsplit('/').next().unwrap_or(first), args)
+    };
 
     Ok(ParsedPsFields {
         pid,
@@ -928,28 +946,21 @@ fn parse_ps_fields<'a>(line: &'a str, platform: &str) -> Result<ParsedPsFields<'
     })
 }
 
-fn next_ps_field<'a>(
-    fields: &mut std::str::SplitWhitespace<'a>,
-    seen: &mut usize,
-) -> Result<&'a str, String> {
-    let field = fields
-        .next()
-        .ok_or_else(|| format!("Insufficient fields: expected at least 18, got {}", *seen))?;
+fn next_ps_field<'a>(fields: &mut &'a str, seen: &mut usize) -> Result<&'a str, String> {
+    let remaining = fields.trim_start();
+    if remaining.is_empty() {
+        return Err(format!(
+            "Insufficient fields: expected at least 18, got {}",
+            *seen
+        ));
+    }
+    let end = remaining
+        .find(char::is_whitespace)
+        .unwrap_or(remaining.len());
+    let (field, rest) = remaining.split_at(end);
+    *fields = rest;
     *seen += 1;
     Ok(field)
-}
-
-fn command_from_tail<'a>(fields: &mut std::str::SplitWhitespace<'a>, comm: &'a str) -> String {
-    let Some(first) = fields.next() else {
-        return comm.to_string();
-    };
-
-    let mut cmd = String::from(first);
-    for field in fields {
-        cmd.push(' ');
-        cmd.push_str(field);
-    }
-    cmd
 }
 
 /// Parse timing fields from ps output.
@@ -1029,6 +1040,7 @@ fn parse_etime_format(s: &str) -> Option<u64> {
 /// Exact process timing read from the kernel.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct ExactTiming {
+    comm: String,
     /// `/proc/<pid>/stat` field 22: start time in clock ticks since boot.
     start_ticks: u64,
     flags: Option<u64>,
@@ -1050,7 +1062,14 @@ fn linux_exact_timing(pid: u32, clock: &LinuxClock) -> Option<ExactTiming> {
     if start_secs > clock.uptime + 1.0 {
         return None;
     }
+    // ps escapes control characters for display. Do the same for the kernel
+    // name before it reaches the terminal, logs, or evidence matching.
+    let mut comm = stat.comm;
+    if comm.contains(char::is_control) {
+        comm = comm.replace(char::is_control, "?");
+    }
     Some(ExactTiming {
+        comm,
         start_ticks: stat.starttime,
         flags: stat.flags,
         elapsed: Duration::from_secs_f64((clock.uptime - start_secs).max(0.0)),
@@ -1684,6 +1703,39 @@ mod tests {
         assert_collector_reaped(pid);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn targeted_scan_preserves_native_task_name_and_command_spacing() {
+        use std::io::{BufRead, BufReader};
+        let mut target = OwnedScanChild(
+            Command::new("sh")
+                .args([
+                    "-c",
+                    "printf 'Web Content' > /proc/self/comm && echo ready && read line",
+                    "arg  with spaces",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut ready = String::new();
+        BufReader::new(target.0.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready, "ready\n");
+        let scan = quick_scan(&QuickScanOptions {
+            pids: vec![target.pid()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(scan.processes.len(), 1);
+        let row = &scan.processes[0];
+        assert_eq!(row.comm, "Web Content");
+        assert!(row.cmd.starts_with("sh -c printf"), "{}", row.cmd);
+        assert!(row.cmd.ends_with("arg  with spaces"), "{}", row.cmd);
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn targeted_quick_scan_returns_only_owned_requested_processes() {
@@ -1951,7 +2003,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn unavailable_kernel_birth_preserves_ps_inventory_without_an_action_identity() {
-        let line = "4194304 1 1000 u 4194304 4194304 S 0.0 10 20 ? Tue Jan 14 10:30:00 2026 3600 worker worker --job";
+        let line = "4194304 1 1000 u 4194304 4194304 S 0.0 10 20 ? Tue Jan 14 10:30:00 2026 3600 worker --job";
         let clock = LinuxClock {
             hz: 100,
             uptime: 8000.0,
@@ -1984,7 +2036,9 @@ mod tests {
     #[test]
     fn later_native_birth_cannot_promote_a_ps_row_for_that_pid() {
         let pid = std::process::id();
-        let line = format!("{pid} 1 1000 user {pid} {pid} S 0.0 1 2 ? Tue Jan 14 10:30:00 2026 0 old-worker old-worker job");
+        let line = format!(
+            "{pid} 1 1000 user {pid} {pid} S 0.0 1 2 ? Tue Jan 14 10:30:00 2026 0 old-worker job"
+        );
         let boot = read_boot_id();
         let clock = LinuxClock::read().unwrap();
         let native = super::super::proc_parsers::read_required_proc_stat(pid)
@@ -2133,7 +2187,7 @@ mod tests {
         let line = "1 0 0 root 1 1 S 0.0 0 0 ? Thu Feb 20 00:00:00 2026 3600 init";
         let boot_id = Some("test".to_string());
 
-        let result = parse_ps_line(line, "linux", &boot_id);
+        let result = parse_ps_line_synthetic(line, "linux", &boot_id, 1_800_000_000);
         assert!(result.is_ok(), "Minimal field parse failed: {:?}", result);
 
         let record = result.unwrap();
