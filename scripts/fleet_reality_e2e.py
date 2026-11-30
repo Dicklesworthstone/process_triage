@@ -23,11 +23,16 @@ Usage:
   scripts/fleet_reality_e2e.py --hosts trj,hz3,vmi1149989 [--binary PATH] [--tag TAG]
   scripts/fleet_reality_e2e.py --hosts ... --use-installed      # test the installed pt-core
   scripts/fleet_reality_e2e.py --audit-plan SESSION/decision/plan.json
+  scripts/fleet_reality_e2e.py --audit-plan PLAN --write-review-template PRIVATE_REVIEW
+  scripts/fleet_reality_e2e.py --audit-plan PLAN --review-labels PRIVATE_REVIEW --top-k 10
 
 Offline audit checks the private full plan\'s displayed remedies and each eligible action\'s
 actual target against the command-label rules. It does not measure host timing or current state.
 
-Exit status: 0 = all gates PASS, 1 = at least one gate FAIL, 2 = harness error.
+Independent review compares a saved plan to human labels. See docs/FIXTURES.md for
+review fields, gate coverage, metric denominators and privacy.
+
+Exit status: 0 = gates pass or template written, 1 = gate failure, 2 = incomplete review or error.
 """
 from __future__ import annotations
 
@@ -36,6 +41,7 @@ import concurrent.futures as cf
 import datetime as dt
 import hashlib
 import json
+import os
 import pathlib
 import platform
 import re
@@ -162,8 +168,8 @@ def has_redaction_marker(command: str) -> bool:
     return "[HASH:" in command or "[REDACTED" in command
 
 
-def audit_plan(plan: dict, labels: dict) -> dict:
-    """Check displayed remedies and every unblocked executable stage of a full plan."""
+def inspect_stages(plan: dict) -> list:
+    """Validate the full plan and resolve each eligible stage to its actual process."""
     if (not isinstance(plan, dict) or not isinstance(plan.get("actions"), list)
             or not isinstance(plan.get("candidates"), list)
             or not all(isinstance(plan.get(k), str) and plan[k] for k in ("session_id", "plan_id"))):
@@ -172,9 +178,6 @@ def audit_plan(plan: dict, labels: dict) -> dict:
     if isinstance(summary, dict) and "candidates_returned" in summary:
         if summary["candidates_returned"] != len(plan["candidates"]):
             raise ValueError("saved candidate count does not match the candidate table")
-    rules = {name: re.compile(pattern) for name, pattern in labels["must_not_act"].items()
-             if not name.startswith("_")}
-    suggestions, violations, unknown = [], [], []
     candidates = {}
     routes = {}
     for row in plan["candidates"]:
@@ -185,14 +188,8 @@ def audit_plan(plan: dict, labels: dict) -> dict:
             raise ValueError("candidate lacks its full command or final recommendation")
         if has_redaction_marker(command):
             raise ValueError("action labels require the original private plan commands")
-        if remedy not in {"keep", "review"}:
-            if not command.strip():
-                raise ValueError("cannot label a displayed intervention without its command")
-            for name, pattern in rules.items():
-                if pattern.search(command):
-                    suggestions.append({"class": name, "pid": row.get("pid"), "action": remedy,
-                                        "score": row.get("score"), "command": command[:160]})
-                    break
+        if remedy not in {"keep", "review"} and not command.strip():
+            raise ValueError("cannot label a displayed intervention without its command")
         key = process_key(row)
         if key is None:
             continue
@@ -203,7 +200,7 @@ def audit_plan(plan: dict, labels: dict) -> dict:
             if isinstance(route.get("command"), str):
                 routes.setdefault(binding, set()).add(route["command"])
 
-    checked = 0
+    stages = []
     action_ids = set()
     for index, action in enumerate(plan["actions"]):
         if not isinstance(action, dict) or type(action.get("blocked")) is not bool:
@@ -228,9 +225,30 @@ def audit_plan(plan: dict, labels: dict) -> dict:
                   "action": name, "stage": action.get("stage"), "routing": action.get("routing", "direct")}
         command = commands.pop() if len(commands) == 1 else ""
         if not command.strip() or has_redaction_marker(command):
+            command = None
+        stages.append((detail, target, command))
+    return stages
+
+
+def audit_plan(plan: dict, labels: dict, stages=None) -> dict:
+    """Check displayed remedies and every unblocked executable stage of a full plan."""
+    if stages is None:
+        stages = inspect_stages(plan)
+    rules = {name: re.compile(pattern) for name, pattern in labels["must_not_act"].items()
+             if not name.startswith("_")}
+    suggestions, violations, unknown = [], [], []
+    for row in plan["candidates"]:
+        if row["recommended_action"] in {"keep", "review"}:
+            continue
+        for name, pattern in rules.items():
+            if pattern.search(row["command"]):
+                suggestions.append({"class": name, "pid": row.get("pid"), "action": row["recommended_action"],
+                                    "score": row.get("score"), "command": row["command"][:160]})
+                break
+    for detail, _, command in stages:
+        if command is None:
             unknown.append({**detail, "reason": "missing or conflicting identity-bound target command"})
             continue
-        checked += 1
         for label, pattern in rules.items():
             if pattern.search(command):
                 violations.append({**detail, "class": label, "command": command[:160]})
@@ -250,7 +268,109 @@ def audit_plan(plan: dict, labels: dict) -> dict:
         "violations": suggestions,
         "target_violations": violations,
         "unresolved_targets": unknown,
-        "target_stages_checked": checked,
+        "target_stages_checked": len(stages) - len(unknown),
+    }
+
+
+PLAN_REVIEW_SCHEMA = "pt.saved-plan-review.v1"
+
+
+def review_subjects(plan: dict, stages: list) -> dict:
+    """Collect reviewable process births from the displayed table and actual stage targets."""
+    commands = {}
+    seen = set()
+    for row in plan["candidates"]:
+        key = process_key(row)
+        if key is not None:
+            if key in seen:
+                raise ValueError("duplicate candidate identity in saved plan")
+            seen.add(key)
+            commands.setdefault(key, set()).add(row["command"])
+    for _, key, command in stages:
+        if key is not None and command is not None:
+            commands.setdefault(key, set()).add(command)
+    return {key: next(iter(texts)) for key, texts in commands.items()
+            if len(texts) == 1 and next(iter(texts)).strip()}
+
+
+def write_review_template(path: pathlib.Path, digest: str, subjects: dict):
+    # Sorting by identity hides model order. The reviewer sees neither an action nor a score.
+    review = {"schema": PLAN_REVIEW_SCHEMA, "plan_sha256": digest, "processes": [
+        {"pid": pid, "uid": uid, "start_id": start, "command": command,
+         "expected_recommendation": None, "must_not_act": None, "reviewer": None, "rationale": None}
+        for (pid, uid, start), command in sorted(subjects.items())
+    ]}
+    with open(path, "x", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as file:
+        json.dump(review, file, indent=2)
+        file.write("\n")
+
+
+def read_plan_reviews(review: dict, digest: str, subjects: dict) -> dict:
+    if (not isinstance(review, dict) or review.get("schema") != PLAN_REVIEW_SCHEMA
+            or review.get("plan_sha256") != digest or not isinstance(review.get("processes"), list)):
+        raise ValueError("review must use the saved-plan review schema and match the exact plan SHA-256")
+    rows = {}
+    for index, row in enumerate(review["processes"]):
+        key = process_key(row)
+        if key not in subjects or key in rows or row.get("command") != subjects[key]:
+            raise ValueError(f"review row {index} has a missing, repeated or changed process identity/command")
+        if not all(field in row for field in ("expected_recommendation", "must_not_act", "reviewer", "rationale")):
+            raise ValueError(f"review row {index} lacks required fields")
+        expected, protected = row["expected_recommendation"], row["must_not_act"]
+        if expected not in (None, "keep", "review", "kill", "other"):
+            raise ValueError(f"review row {index} has an unsupported expected recommendation")
+        if protected is not None and type(protected) is not bool:
+            raise ValueError(f"review row {index} needs a boolean or null must_not_act")
+        if expected == "kill" and protected:
+            raise ValueError(f"review row {index} requires both kill and protection")
+        if expected is not None or protected is not None:
+            if not all(isinstance(row[f], str) and row[f].strip() for f in ("reviewer", "rationale")):
+                raise ValueError(f"review row {index} needs a reviewer and independent evidence rationale")
+        rows[key] = row
+    if rows.keys() != subjects.keys():
+        raise ValueError("review is missing subjects; retain unknown rows with null labels")
+    return rows
+
+
+def reviewed_plan_metrics(plan: dict, stages: list, reviews: dict, top_k: int) -> dict:
+    """Evaluate what was actually displayed, in published order, and each eligible target."""
+    ranked = {"kill": [], "review": []}
+    displayed = []
+    expected_kills = correct_kills = known_recommendations = 0
+    for row in plan["candidates"]:
+        label = reviews.get(process_key(row), {})
+        expected = label.get("expected_recommendation")
+        action = row["recommended_action"]
+        known_recommendations += expected is not None
+        expected_kills += expected == "kill"
+        correct_kills += expected == action == "kill"
+        if action in ranked:
+            ranked[action].append(expected)
+        if action not in ("keep", "review"):
+            displayed.append(label.get("must_not_act"))
+
+    precision = {}
+    for action, predictions in ranked.items():
+        top = predictions[:top_k]
+        size, unknown, correct = len(top), top.count(None), top.count(action)
+        precision[action] = {
+            "k": top_k, "returned": len(predictions), "evaluated": size, "reviewed": size - unknown,
+            "correct": correct, "unknown": unknown,
+            "precision": correct / size if size and not unknown else None,
+            "lower_bound": correct / size if size else None,
+            "upper_bound": (correct + unknown) / size if size else None,
+        }
+    targets = [reviews.get(key, {}).get("must_not_act") if cmd is not None else None
+               for _, key, cmd in stages]
+    safety = {group: {"interventions": len(values), "reviewed": len(values) - values.count(None),
+                      "unknown": values.count(None), "violations": values.count(True)}
+              for group, values in (("displayed", displayed), ("target_stages", targets))}
+    return {
+        "candidate_count": len(plan["candidates"]), "candidates_with_expected_recommendation": known_recommendations,
+        "precision_at_k": precision, "must_not_act": safety,
+        "kill_recall_among_reviewed_returned_candidates": {
+            "expected_kills": expected_kills, "recommended_kill": correct_kills,
+            "recall": correct_kills / expected_kills if expected_kills else None},
     }
 
 
@@ -326,17 +446,51 @@ def main() -> int:
     source = ap.add_mutually_exclusive_group(required=True)
     source.add_argument("--hosts", help="comma-separated SSH host aliases")
     source.add_argument("--audit-plan", type=pathlib.Path, help="audit a private full plan offline and print JSON")
+    review_mode = ap.add_mutually_exclusive_group()
+    review_mode.add_argument("--write-review-template", type=pathlib.Path, metavar="PATH",
+                             help="create a new private, unscored human review sheet for --audit-plan")
+    review_mode.add_argument("--review-labels", type=pathlib.Path, metavar="PATH",
+                             help="measure independent human labels against --audit-plan, printing aggregate counts")
+    ap.add_argument("--top-k", type=int, help="number of returned rows per recommendation for precision (default 10)")
     ap.add_argument("--binary", help="local Linux pt-core build to stage on each host")
     ap.add_argument("--use-installed", action="store_true", help="test ~/.local/bin/pt-core as installed")
     ap.add_argument("--tag", default=None, help="staging tag under ~/.cache/pt-e2e/ (default: run id)")
     ap.add_argument("--timeout", type=int, default=1200)
     args = ap.parse_args()
+    if (args.write_review_template or args.review_labels) and not args.audit_plan:
+        ap.error("plan review options require --audit-plan")
+    if args.top_k is not None and (not args.review_labels or args.top_k <= 0):
+        ap.error("--top-k requires --review-labels and a positive integer")
     if args.audit_plan is not None:
         if args.use_installed or args.binary:
             ap.error("--binary and --use-installed apply only to live fleet runs")
         try:
-            plan = json.loads(args.audit_plan.read_text(encoding="utf-8"))
-            report = audit_plan(plan, json.loads(LABELS.read_text(encoding="utf-8")))
+            content = args.audit_plan.read_bytes()
+            plan = json.loads(content)
+            stages = inspect_stages(plan)
+            if args.write_review_template or args.review_labels:
+                digest = hashlib.sha256(content).hexdigest()
+                subjects = review_subjects(plan, stages)
+                if args.write_review_template:
+                    write_review_template(args.write_review_template, digest, subjects)
+                    print(json.dumps({"review_subjects": len(subjects), "candidates": len(plan["candidates"])}))
+                    return 0
+            report = audit_plan(plan, json.loads(LABELS.read_text(encoding="utf-8")), stages)
+            if args.review_labels:
+                reviews = read_plan_reviews(json.loads(args.review_labels.read_bytes()), digest, subjects)
+                metrics = reviewed_plan_metrics(plan, stages, reviews, args.top_k or 10)
+                safety = metrics["must_not_act"].values()
+                if not report["passed"] or any(group["violations"] for group in safety):
+                    status = "fail"
+                elif any(group["unknown"] for group in safety) or not any(
+                        row["expected_recommendation"] is not None or row["must_not_act"] is not None
+                        for row in reviews.values()):
+                    status = "incomplete"
+                else:
+                    status = "pass"
+                print(json.dumps({"safety_status": status, "plan_sha256": digest,
+                                  "command_rule_checks": report["checks"], **metrics}, indent=2))
+                return {"pass": 0, "fail": 1, "incomplete": 2}[status]
         except (OSError, ValueError) as error:
             print(f"cannot audit saved plan: {error}", file=sys.stderr)
             return 2

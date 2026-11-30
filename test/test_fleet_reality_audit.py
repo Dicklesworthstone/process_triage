@@ -107,5 +107,133 @@ class SavedPlanAudit(unittest.TestCase):
         self.assertEqual(audit_cli(incomplete).returncode, 2)
 
 
+class IndependentPlanReview(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "plan.json"
+        self.review_path = Path(directory.name) / "review.json"
+
+    def run_cli(self, *args):
+        return subprocess.run([sys.executable, str(SCRIPT), "--audit-plan", str(self.path), *args],
+                              capture_output=True, text=True, check=False)
+
+    def template(self, document):
+        self.path.write_text(json.dumps(document))
+        result = self.run_cli("--write-review-template", str(self.review_path))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(self.review_path.read_text())
+
+    def score(self, review, *args):
+        self.review_path.write_text(json.dumps(review))
+        return self.run_cli("--review-labels", str(self.review_path), *args)
+
+    @staticmethod
+    def label(review, pid, expected=None, protected=None):
+        row = next(row for row in review["processes"] if row["pid"] == pid)
+        row.update(expected_recommendation=expected, must_not_act=protected,
+                   reviewer="contract fixture", rationale="independent fixture evidence")
+
+    def test_independent_review_catches_routed_parent_even_without_command_rule(self):
+        source = candidate(401, "stale-private-job", "restart")
+        parent = identity(402)
+        action = stage(402, "restart", "reap")
+        action.update(original_zombie_target=identity(401), routing="zombie_to_parent")
+        source["zombie_routing"] = {"target": parent, "action_id": "reap", "command": "private-build-worker"}
+        denied = stage(401, "pause", "blocked")
+        denied["blocked"] = True
+        review = self.template(plan([source], [action, denied]))
+        self.assertEqual(self.review_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual([r["pid"] for r in review["processes"]], [401, 402])
+        self.assertEqual(self.run_cli("--write-review-template", str(self.review_path)).returncode, 2)
+        self.label(review, 401, protected=False)
+        self.label(review, 402, protected=True)
+        result = self.score(review)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn("private-build-worker", result.stdout)
+        self.assertNotIn("contract fixture", result.stdout)
+        report = json.loads(result.stdout)
+        self.assertTrue(all(c["ok"] for c in report["command_rule_checks"].values()))
+        self.assertEqual(report["must_not_act"]["displayed"]["violations"], 0)
+        self.assertEqual(report["must_not_act"]["target_stages"],
+                         {"violations": 1, "unknown": 0, "reviewed": 1, "interventions": 1})
+        self.assertEqual(report["safety_status"], "fail")
+
+    def test_precision_uses_published_order_with_unknowns_inside_top_k(self):
+        # Returned order is deliberately different from PID order; all scores tie.
+        rows = [candidate(pid, f"proc-{pid}", action) for pid, action in
+                [(44, "kill"), (42, "kill"), (41, "kill"), (43, "kill"),
+                 (47, "review"), (48, "review"), (49, "keep")]]
+        review = self.template(plan(rows, []))
+        self.assertEqual([r["pid"] for r in review["processes"]], sorted(r["pid"] for r in rows))
+        for row in review["processes"]:
+            self.assertNotIn("score", row)
+            self.assertNotIn("recommended_action", row)
+        for pid, expected in [(44, "kill"), (42, "keep"), (41, None), (43, "kill"),
+                              (47, "review"), (48, "kill"), (49, "kill")]:
+            self.label(review, pid, expected, False)
+        result = self.score(review, "--top-k", "3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        metrics = json.loads(result.stdout)
+        self.assertEqual(metrics["precision_at_k"]["kill"],
+                         {"k": 3, "returned": 4, "evaluated": 3, "reviewed": 2, "correct": 1,
+                          "unknown": 1, "precision": None, "lower_bound": 1/3, "upper_bound": 2/3})
+        self.assertEqual(metrics["precision_at_k"]["review"]["precision"], 0.5)
+        self.assertEqual(metrics["kill_recall_among_reviewed_returned_candidates"],
+                         {"expected_kills": 4, "recommended_kill": 2, "recall": 0.5})
+        self.assertEqual(metrics["candidates_with_expected_recommendation"], 6)
+        self.label(review, 44, "review", True)
+        report = json.loads(self.score(review).stdout)
+        self.assertEqual(report["must_not_act"]["displayed"]["violations"], 1)
+        self.assertEqual(report["safety_status"], "fail")
+
+    def test_review_coverage_and_integrity(self):
+        weak = candidate(80, "unknown", "kill")
+        weak["start_id"] = "unverified:80"
+        review = self.template(plan([candidate(42, "private-worker", "kill"), weak], []))
+        for change in ("identity", "command", "duplicate", "drop", "no provenance", "contradiction"):
+            with self.subTest(change=change):
+                edited = copy.deepcopy(review)
+                row = edited["processes"][0]
+                if change == "identity":
+                    row["start_id"] = "boot:888:42"
+                elif change == "command":
+                    row["command"] = "substitution"
+                elif change == "duplicate":
+                    edited["processes"].append(row)
+                elif change == "drop":
+                    edited["processes"].clear()
+                elif change == "no provenance":
+                    row["must_not_act"] = False
+                else:
+                    self.label(edited, 42, "kill", True)
+                result = self.score(edited)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+        self.label(review, 42, "kill", False)
+        incomplete = self.score(review)
+        self.assertEqual(incomplete.returncode, 2, incomplete.stderr)
+        report = json.loads(incomplete.stdout)
+        self.assertEqual(report["safety_status"], "incomplete")
+        self.assertEqual(report["must_not_act"]["displayed"]["unknown"], 1)
+        self.assertIsNone(report["precision_at_k"]["review"]["precision"])
+        self.path.write_bytes(self.path.read_bytes() + b"\n")
+        invalid = self.score(review)
+        self.assertEqual(invalid.returncode, 2)
+        self.assertIn("SHA-256", invalid.stderr)
+
+    def test_review_cannot_override_command_rule_or_resolve_a_stale_stage(self):
+        doc = plan([candidate(42, "tmux", "kill")], [stage(42, "pause", "stage")])
+        doc["actions"][0]["target"]["uid"] = 99
+        review = self.template(doc)
+        self.label(review, 42, "kill", False)
+        result = self.score(review)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["command_rule_checks"]["must_not_act_violations"]["value"], 1)
+        self.assertEqual(report["must_not_act"]["target_stages"]["unknown"], 1)
+        self.assertEqual(report["safety_status"], "fail")
+
+
 if __name__ == "__main__":
     unittest.main()

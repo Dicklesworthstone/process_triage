@@ -189,6 +189,54 @@ These are score-level comparisons. They do not measure final KILL/REVIEW
 precision, zombie-routing quality, or a false-kill guarantee; those require the
 full production decision replay and independent fleet corpus described above.
 
+## Independent review of a saved production plan
+
+The fleet harness can measure the final recommendations and executable stages that
+`pt-core agent plan` actually produced. Use the full, private session artifact
+`decision/plan.json` or the full plan saved by a fleet run. A review belongs to the
+exact bytes of one artifact. Keep both the commands and the human evidence on the
+machine where review is authorized.
+
+```bash
+python3 scripts/fleet_reality_e2e.py --audit-plan "$plan" --write-review-template "$review"
+# Edit the review privately using independent evidence from the time of the plan.
+python3 scripts/fleet_reality_e2e.py --audit-plan "$plan" --review-labels "$review" --top-k 10
+```
+
+Template creation writes a new owner-only file containing identity, command and
+empty label fields, in PID order and without scores or recommendations. It covers
+returned candidates and the actual targets of unblocked stages, including routed
+parents. Keep every template row. The evaluator verifies the artifact digest and
+each (PID, UID, start identity, command) binding.
+
+- Set `expected_recommendation` to `kill`, `review`, `keep` or `other` (specify
+  the other intervention in the rationale). Leave the value null when unknown.
+- Set `must_not_act` to true if any disruptive intervention on that process would
+  have been inappropriate. Set it to false only when independently reviewed.
+  A keep or review display is permitted for a protected process.
+- Identify the `reviewer` and provide a `rationale` for each labeled process.
+  Owner confirmation of an active mount or a discarded job is an example of
+  independent evidence. The saved recommendation cannot provide its own label.
+
+The result contains aggregate counts. For each of KILL and REVIEW, precision
+uses the first K rows with that final recommendation in the plan's published
+order, or all such rows when fewer were returned. The denominator includes rows
+with an unknown expected recommendation. These produce a null point estimate
+and bounds showing what fraction would be correct if none or all of the unknowns
+matched. Empty buckets have null precision and bounds. The recall denominator
+contains only returned candidates explicitly reviewed as needing KILL. Candidates
+omitted by the threshold or output limit are outside this measurement.
+
+The safety gate counts displayed interventions and unblocked target stages
+separately. Two stages against a protected parent count twice in the stage
+result. Missing identities, unresolved target commands and absent human labels
+stay visible in coverage. Any independently confirmed protection violation or
+existing command-rule gate failure yields exit 1. Incomplete safety coverage or
+a wholly unlabeled template yields exit 2. Exit 0 indicates complete coverage
+of the observed interventions and passing safety gates. Ranking metrics carry
+their own coverage. This audit measures one historical decision artifact. Measuring
+changed-code behavior on identical inputs still requires full decision replay.
+
 ## Provenance Fixtures
 
 Canonical provenance fixtures now live in the `pt-core` fixture domain:
