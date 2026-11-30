@@ -2065,9 +2065,10 @@ fn descriptor_safety_from_metadata(
             // A malformed/unrepresentable path is not evidence that no named
             // transaction is in progress. Never classify device/FIFO paths as
             // lock files merely because their names resemble a critical file.
-            if let Some(critical) =
-                crate::collect::proc_parsers::detect_critical_file(fd, observation.target.to_str()?)
-            {
+            if let Some(critical) = crate::collect::proc_parsers::detect_procfs_critical_file(
+                fd,
+                observation.target.to_str()?,
+            ) {
                 evidence.critical_writes.push(critical);
             }
         }
@@ -8918,6 +8919,50 @@ while True:
             assert!(
                 matches!(result, PreCheckResult::Blocked { reason, .. } if reason.contains("open write fds"))
             );
+        }
+
+        #[test]
+        fn unlinked_transaction_with_a_surviving_hard_link_keeps_its_mandatory_gate() {
+            let dir = tempfile::tempdir().unwrap();
+            let refs = dir.path().join(".git/refs/heads");
+            std::fs::create_dir_all(&refs).unwrap();
+            let provider = LivePreCheckProvider::new(
+                None,
+                LivePreCheckConfig {
+                    block_if_open_write_fds: false,
+                    block_if_locked_files: false,
+                    block_if_deleted_cwd: false,
+                    block_if_recent_io_seconds: 0,
+                    ..LivePreCheckConfig::default()
+                },
+            )
+            .unwrap();
+            for (parent, suffix, rule) in [
+                (dir.path(), "-wal", "sqlite_wal_journal"),
+                (refs.as_path(), ".lock", "git_lock_file"),
+            ] {
+                let file = tempfile::Builder::new()
+                    .suffix(suffix)
+                    .tempfile_in(parent)
+                    .unwrap();
+                let surviving = parent.join("other-name");
+                std::fs::hard_link(file.path(), &surviving).unwrap();
+                let child = descriptor_child(file.as_file().try_clone().unwrap(), false);
+                drop(file);
+                let pid = child.child.id();
+                let observed = std::fs::read_link(format!("/proc/{pid}/fd/2")).unwrap();
+                assert!(observed
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .ends_with(b" (deleted)"));
+                assert!(surviving.is_file());
+                let result = provider.check_data_loss(pid);
+                assert!(
+                    matches!(result, PreCheckResult::Blocked { ref reason, .. }
+                        if reason.contains(rule) && reason.contains(" (deleted)")),
+                    "{result:?}"
+                );
+            }
         }
 
         #[test]

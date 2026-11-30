@@ -793,7 +793,7 @@ pub fn parse_fd_dir(dir: &Path, fdinfo_dir: Option<&Path>) -> Option<FdInfo> {
 
                 // Check for critical files if open for writing
                 if mode.write && fd_type != FdType::Device {
-                    if let Some(critical) = detect_critical_file(fd_num, &target_str) {
+                    if let Some(critical) = detect_procfs_critical_file(fd_num, &target_str) {
                         info.critical_writes.push(critical);
                     }
                 }
@@ -843,7 +843,19 @@ pub fn parse_fdinfo_content(content: &str) -> Option<OpenMode> {
     None
 }
 
-/// Detect if a file path is a critical file for safety gates.
+/// procfs annotates the original dentry after unlink, even if a hard link
+/// leaves the inode named and writable. Match the possible transaction name
+/// conservatively and retain the observed target for diagnostics.
+pub(crate) fn detect_procfs_critical_file(fd: u32, target: &str) -> Option<CriticalFile> {
+    if let Some(original) = target.strip_suffix(" (deleted)") {
+        let mut critical = detect_critical_file(fd, original)?;
+        critical.path = target.to_owned();
+        Some(critical)
+    } else {
+        detect_critical_file(fd, target)
+    }
+}
+
 fn has_ascii_suffix(path: &str, suffix: &str) -> bool {
     let path_bytes = path.as_bytes();
     let suffix_bytes = suffix.as_bytes();
@@ -873,7 +885,24 @@ pub(crate) fn detect_critical_file(fd: u32, path: &str) -> Option<CriticalFile> 
     }
 
     // Git rebase/merge in progress markers - HARD block
-    if path.contains(".git/") {
+    if let Some((_, git_path)) = path.rsplit_once(".git/") {
+        // Per-worktree refs live below worktrees/<id>. The common ref store
+        // includes branches, tags, remote-tracking refs and custom namespaces.
+        let metadata_path = git_path
+            .strip_prefix("worktrees/")
+            .and_then(|path| path.split_once('/'))
+            .map_or(git_path, |(_, rest)| rest);
+        if metadata_path.ends_with(".lock")
+            && (metadata_path.starts_with("refs/") || metadata_path.starts_with("logs/refs/"))
+        {
+            return Some(CriticalFile {
+                fd,
+                path: path.to_string(),
+                category: CriticalFileCategory::GitLock,
+                strength: DetectionStrength::Hard,
+                rule_id: "git_lock_file".to_string(),
+            });
+        }
         let rebase_merge_markers = [
             "/rebase-merge/",
             "/rebase-apply/",
@@ -1812,6 +1841,34 @@ nice                                         :                    0
         assert_eq!(cf.category, CriticalFileCategory::GitLock);
         assert_eq!(cf.strength, DetectionStrength::Hard);
         assert_eq!(cf.rule_id, "git_lock_file");
+    }
+
+    #[test]
+    fn git_ref_and_reflog_transactions_require_a_git_metadata_path() {
+        for path in [
+            "/work/.git/refs/heads/feature/topic.lock",
+            "/work/.git/refs/tags/v1.lock",
+            "/work/.git/refs/remotes/origin/main.lock",
+            "/bare.git/logs/refs/heads/main.lock",
+            "/work/.git/worktrees/topic/refs/bisect/bad.lock",
+        ] {
+            let file = detect_critical_file(5, path).unwrap();
+            assert_eq!(file.strength, DetectionStrength::Hard, "{path}");
+            assert_eq!(file.rule_id, "git_lock_file", "{path}");
+        }
+        for path in [
+            "/work/refs/heads/main.lock",
+            "/work/.git/hooks/scratch/refs/heads/main.lock",
+            "/work/.git/worktrees/topic/tmp/refs/heads/main.lock",
+            "/work/.git/refs-backup/heads/main.lock",
+        ] {
+            assert_eq!(
+                detect_critical_file(5, path).unwrap().strength,
+                DetectionStrength::Soft,
+                "{path}"
+            );
+        }
+        assert!(detect_critical_file(5, "/work/.git/refs/heads/main").is_none());
     }
 
     #[test]
