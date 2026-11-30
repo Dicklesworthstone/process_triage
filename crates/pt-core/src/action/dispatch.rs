@@ -568,6 +568,7 @@ fn ensure_cgroup_identity(target: &pt_common::ProcessIdentity) -> Result<String,
         .map_err(|error| ActionError::Failed(format!("cannot read target command: {error}")))?;
     let cmd = String::from_utf8_lossy(&cmd).replace('\0', " ");
     if crate::collect::protected::builtin_protection_match(comm.trim(), &cmd).is_some()
+        || crate::collect::protected::live_prompt_helper_refusal(pid, comm.trim(), &cmd).is_some()
         || crate::collect::protected::live_service_ancestor(pid).is_some()
         || crate::collect::read_cgroup_role(pid).is_supervised_service()
     {

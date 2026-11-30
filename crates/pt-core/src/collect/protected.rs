@@ -886,6 +886,21 @@ impl ProtectedFilter {
                 };
                 self.is_protected_with_role_and_restart(record, role, bound_restart)
                     .or_else(|| {
+                        if !self.builtin {
+                            return None;
+                        }
+                        let notes =
+                            prompt_helper_refusal(record, by_pid.get(&record.ppid.0).copied())?;
+                        Some(ProtectedMatch {
+                            pid: record.pid.0,
+                            comm: record.comm.clone(),
+                            cmd_truncated: truncate_cmd(&record.cmd, 80),
+                            matched_field: MatchedField::Builtin,
+                            pattern: PROMPT_HELPER_RULE.to_string(),
+                            notes: Some(notes),
+                        })
+                    })
+                    .or_else(|| {
                         let daemon = self
                             .builtin
                             .then(|| service_ancestors.nearest(record.pid.0))??;
@@ -3209,6 +3224,91 @@ fn placement_on(
 /// Name of the built-in rule for database / web / message servers.
 pub const SERVICE_DAEMON_RULE: &str = "builtin.service_daemon";
 
+pub const PROMPT_HELPER_RULE: &str = "builtin.shell_prompt_helper";
+
+fn is_prompt_helper(comm: &str, cmd: &str) -> bool {
+    let is_gitstatusd = |path: &str| {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        name == "gitstatusd"
+            || name.starts_with("gitstatusd-linux-")
+            || name.starts_with("gitstatusd-darwin-")
+    };
+    is_gitstatusd(comm) || cmd.split_whitespace().next().is_some_and(is_gitstatusd)
+}
+
+/// A prompt daemon normally spends its life asleep between commands. Protect a
+/// helper of a live interactive shell without exempting abandoned helpers or
+/// unrelated jobs in that shell. Both rows must come from the same census.
+pub fn prompt_helper_refusal(
+    child: &ProcessRecord,
+    parent: Option<&ProcessRecord>,
+) -> Option<String> {
+    use super::types::ProcessState;
+
+    if !is_prompt_helper(&child.comm, &child.cmd)
+        || child.ppid.0 <= 1
+        || matches!(child.state, ProcessState::Dead | ProcessState::Zombie)
+    {
+        return None;
+    }
+    let Some(parent) = parent.filter(|record| record.pid == child.ppid && record.pid != child.pid)
+    else {
+        return Some("prompt helper parent unavailable in this census".to_string());
+    };
+    if child.uid != parent.uid
+        || !parent.has_tty()
+        || matches!(parent.state, ProcessState::Dead | ProcessState::Zombie)
+        || !matches!(
+            builtin_protection_match("", &parent.cmd),
+            Some(("builtin.interactive_shell", _))
+        )
+    {
+        return None;
+    }
+    match (child.sid, parent.sid) {
+        (Some(a), Some(b)) if a != 0 && b != 0 && a != b => None,
+        (Some(a), Some(b)) if a != 0 && a == b => Some(format!(
+            "prompt helper serving interactive shell {} (pid {}, session {a})",
+            parent.comm, parent.pid.0
+        )),
+        _ => {
+            Some("cannot establish the session of an interactive shell's prompt helper".to_string())
+        }
+    }
+}
+
+/// Recheck only recognized helpers. A two-PID scan observes both rows with the
+/// same platform-specific session and command parsing used during planning.
+pub fn live_prompt_helper_refusal(pid: u32, comm: &str, cmd: &str) -> Option<String> {
+    if !is_prompt_helper(comm, cmd) {
+        return None;
+    }
+    let Some(ppid) = live_ppid(pid) else {
+        return Some("cannot read prompt helper parent".to_string());
+    };
+    if ppid <= 1 {
+        return None;
+    }
+    let scan = match super::quick_scan(&super::QuickScanOptions {
+        pids: vec![pid, ppid],
+        timeout: Some(std::time::Duration::from_secs(2)),
+        ..Default::default()
+    }) {
+        Ok(scan) => scan,
+        Err(error) => return Some(format!("cannot recheck prompt helper ownership: {error}")),
+    };
+    let Some(child) = scan.processes.iter().find(|record| record.pid.0 == pid) else {
+        return Some("prompt helper disappeared during ownership check".to_string());
+    };
+    if child.ppid.0 != ppid || !is_prompt_helper(&child.comm, &child.cmd) {
+        return Some("prompt helper identity or parent changed during ownership check".to_string());
+    }
+    prompt_helper_refusal(
+        child,
+        scan.processes.iter().find(|record| record.pid.0 == ppid),
+    )
+}
+
 /// Nearest matching ancestors in one captured census. The inclusive answer
 /// for each examined parent is cached, including missing or cyclic branches.
 /// Each distinct record is classified at most once across all queries.
@@ -3753,6 +3853,90 @@ mod tests {
 
     fn default_filter() -> ProtectedFilter {
         ProtectedFilter::from_guardrails(&crate::config::policy::Guardrails::default()).unwrap()
+    }
+
+    #[test]
+    fn prompt_daemon_of_a_live_terminal_shell_is_protected_by_ownership() {
+        let mut shell = make_test_record(300, 22, "zsh", "-zsh", "alice");
+        shell.tty = Some("pts/10".into());
+        let mut helper = make_test_record(
+            301,
+            300,
+            "gitstatusd-linu",
+            "/home/alice/.cache/gitstatus/gitstatusd-linux-x86_64 -t 4",
+            "alice",
+        );
+        helper.sid = shell.sid;
+        helper.elapsed = Duration::from_secs(68 * 3600);
+        helper.state = super::super::types::ProcessState::Sleeping;
+        let mut stale = helper.clone();
+        stale.pid = ProcessId(302);
+        stale.ppid = ProcessId(1);
+        let mut unrelated = helper.clone();
+        unrelated.pid = ProcessId(303);
+        unrelated.comm = "rg".into();
+        unrelated.cmd = "rg gitstatusd-linux-x86_64".into();
+        let population = [helper.clone(), shell, stale, unrelated];
+        let inspect = |builtin| {
+            ProtectedFilter::new(&[], &[], &[], &[])
+                .unwrap()
+                .with_builtin_protection(builtin)
+                .filter_with_observations(
+                    &population,
+                    &HashSet::new(),
+                    |_| CgroupRole::Unknown,
+                    |_| None,
+                )
+        };
+        let filtered = inspect(true);
+        let reason = filtered
+            .filtered
+            .iter()
+            .find(|m| m.pid == helper.pid.0)
+            .unwrap();
+        assert_eq!(reason.pattern, PROMPT_HELPER_RULE);
+        assert!(reason
+            .notes
+            .as_deref()
+            .unwrap()
+            .contains("pid 300, session 300"));
+        assert_eq!(
+            filtered.passed.iter().map(|p| p.pid.0).collect::<Vec<_>>(),
+            [302, 303]
+        );
+        assert_eq!(inspect(false).passed.len(), population.len());
+    }
+
+    #[test]
+    fn prompt_helper_requires_a_matching_shell_session_and_preserves_unknown_ownership() {
+        let mut child = make_test_record(501, 500, "gitstatusd", "gitstatusd", "alice");
+        let mut shell = make_test_record(500, 42, "zsh", "zsh -i", "alice");
+        shell.tty = Some("pts/4".into());
+        child.sid = shell.sid;
+        assert!(prompt_helper_refusal(&child, Some(&shell)).is_some());
+        assert!(prompt_helper_refusal(&child, None)
+            .unwrap()
+            .contains("unavailable"));
+        let mut other = shell.clone();
+        other.cmd = "zsh -c ./build".into();
+        assert!(prompt_helper_refusal(&child, Some(&other)).is_none());
+        other = shell.clone();
+        other.tty = None;
+        assert!(prompt_helper_refusal(&child, Some(&other)).is_none());
+        other = shell.clone();
+        other.uid += 1;
+        assert!(prompt_helper_refusal(&child, Some(&other)).is_none());
+        other = shell.clone();
+        other.state = super::super::types::ProcessState::Zombie;
+        assert!(prompt_helper_refusal(&child, Some(&other)).is_none());
+        child.sid = Some(502);
+        assert!(prompt_helper_refusal(&child, Some(&shell)).is_none());
+        child.sid = None;
+        assert!(prompt_helper_refusal(&child, Some(&shell))
+            .unwrap()
+            .contains("session"));
+        child.state = super::super::types::ProcessState::Zombie;
+        assert!(prompt_helper_refusal(&child, Some(&shell)).is_none());
     }
 
     #[cfg(target_os = "linux")]

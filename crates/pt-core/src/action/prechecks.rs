@@ -3333,6 +3333,17 @@ impl LivePreCheckProvider {
                         reason: format!("{rule}: {notes}"),
                     };
                 }
+                if let Some(reason) =
+                    crate::collect::protected::live_prompt_helper_refusal(pid, &comm, &cmd)
+                {
+                    return PreCheckResult::Blocked {
+                        check: PreCheck::CheckNotProtected,
+                        reason: format!(
+                            "{}: {reason}",
+                            crate::collect::protected::PROMPT_HELPER_RULE
+                        ),
+                    };
+                }
                 // Prefer direct descriptor evidence to ancestry heuristics so
                 // a FUSE server always gets mount-specific remediation.
                 #[cfg(target_os = "linux")]

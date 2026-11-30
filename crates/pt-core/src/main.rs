@@ -4577,11 +4577,20 @@ fn planned_zombie_parent_refusal(
         {
             return Some("parent is protected by builtin.invoker_chain".to_string());
         }
-        let by_pid = protection
+        let by_pid: std::collections::HashMap<_, _> = protection
             .population
             .iter()
             .map(|process| (process.pid.0, process))
             .collect();
+        if let Some(reason) = pt_core::collect::protected::prompt_helper_refusal(
+            parent,
+            by_pid.get(&parent.ppid.0).copied(),
+        ) {
+            return Some(format!(
+                "parent is protected by {}: {reason}",
+                pt_core::collect::protected::PROMPT_HELPER_RULE
+            ));
+        }
         if let Some((pid, comm)) =
             pt_core::collect::protected::service_ancestor(parent.pid.0, &by_pid)
         {

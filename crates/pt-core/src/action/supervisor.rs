@@ -300,6 +300,7 @@ fn ensure_restart_subject(target: &ProcessIdentity) -> Result<(), ActionError> {
     let cmd = crate::collect::proc_parsers::parse_proc_cmdline(pid)
         .ok_or_else(|| ActionError::Failed("restart command evidence unavailable".to_string()))?;
     if crate::collect::protected::builtin_protection_match(&stat.comm, &cmd).is_some()
+        || crate::collect::protected::live_prompt_helper_refusal(pid, &stat.comm, &cmd).is_some()
         || crate::collect::protected::builtin_force_review_match(&cmd).is_some()
         || crate::collect::protected::live_service_ancestor(pid).is_some()
     {
