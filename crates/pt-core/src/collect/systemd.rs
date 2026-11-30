@@ -15,11 +15,145 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 /// Which local manager supplied a unit's effective, loaded properties.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum OomdManager {
     System,
     User { uid: u32 },
+}
+
+/// Read-only service attribution for a particular process incarnation. This is
+/// evidence for reviewing a respawn loop, never authorization to stop a unit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SystemdServiceObservation {
+    pub target: pt_common::ProcessIdentity,
+    pub manager: OomdManager,
+    pub unit: String,
+    pub control_group: String,
+    pub invocation_id: String,
+}
+
+impl SystemdServiceObservation {
+    pub fn is_valid_for(&self, target: &pt_common::ProcessIdentity) -> bool {
+        self.target == *target
+            && target.quality == pt_common::IdentityQuality::Full
+            && target.pid.0 > 1
+            && service_manager_at_path(&self.control_group, target.uid)
+                == Some((self.manager, self.unit.as_str()))
+            && self.invocation_id.len() == 32
+            && self
+                .invocation_id
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+            && self.invocation_id.bytes().any(|byte| byte != b'0')
+    }
+
+    pub fn stop_command_for_review(&self) -> String {
+        match self.manager {
+            OomdManager::System => format!("systemctl --system stop -- {}", self.unit),
+            OomdManager::User { .. } => format!("systemctl --user stop -- {}", self.unit),
+        }
+    }
+
+    /// Recheck the process and its namespace/placement without spawning tools.
+    /// The manager's invocation itself is refreshed once when history is loaded.
+    pub fn matches_live_process(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            live_oomd_policy::service_still_matches(self)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+}
+
+/// A small shared observation budget. Only verified respawn histories use this
+/// collector; ordinary candidates never launch systemctl. Unit queries, including
+/// failures, are shared within the snapshot and capped independently of time.
+pub struct SystemdServiceObserver {
+    #[cfg(target_os = "linux")]
+    inner: live_oomd_policy::ServiceObserver,
+}
+
+impl SystemdServiceObserver {
+    pub fn new(budget: Duration) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self {
+                inner: live_oomd_policy::ServiceObserver::new(budget),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = budget;
+            Self {}
+        }
+    }
+
+    pub fn observe(
+        &mut self,
+        target: &pt_common::ProcessIdentity,
+    ) -> Option<SystemdServiceObservation> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.observe(target).ok()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = target;
+            None
+        }
+    }
+}
+
+/// Support literal leaf services in the local system manager or the target's
+/// own user manager. Container, session, delegated and ambiguous paths are not
+/// inferred to be managed services.
+fn service_manager_at_path(path: &str, uid: u32) -> Option<(OomdManager, &str)> {
+    if path.len() > 4096 || !path.starts_with('/') || path.chars().any(char::is_control) {
+        return None;
+    }
+    let mut parts: Vec<&str> = path[1..].split('/').collect();
+    if parts
+        .iter()
+        .any(|part| part.is_empty() || matches!(*part, "." | ".."))
+    {
+        return None;
+    }
+    let unit = parts.pop()?;
+    if !is_literal_service_unit(unit) {
+        return None;
+    }
+    let user_prefix = format!("/user.slice/user-{uid}.slice/user@{uid}.service/");
+    if path.starts_with(&user_prefix) {
+        if parts.len() < 3
+            || parts[3..]
+                .iter()
+                .any(|part| !part.ends_with(".slice") || !literal_slice(part))
+        {
+            return None;
+        }
+        Some((OomdManager::User { uid }, unit))
+    } else if parts.first() == Some(&"system.slice")
+        && parts.iter().all(|part| literal_slice(part))
+        && !unit.starts_with("user@")
+    {
+        Some((OomdManager::System, unit))
+    } else {
+        None
+    }
+}
+
+fn literal_slice(value: &str) -> bool {
+    value.len() > ".slice".len()
+        && value.ends_with(".slice")
+        && !value.starts_with(['-', '.'])
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.@:-".contains(&byte))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1008,6 +1142,200 @@ mod live_oomd_policy {
         String::from_utf8(output.stdout).map_err(|_| "systemctl policy output is not UTF-8".into())
     }
 
+    pub(super) struct ServiceObserver {
+        deadline: Instant,
+        context: Option<Context>,
+        queries: BTreeMap<(OomdManager, String), Option<Properties>>,
+    }
+
+    impl ServiceObserver {
+        pub(super) fn new(budget: Duration) -> Self {
+            let deadline = Instant::now() + budget.min(Duration::from_secs(2));
+            let context = crate::action::signal::ensure_action_pid_namespace()
+                .ok()
+                .and_then(|()| Context::read(Path::new("/proc")).ok());
+            Self {
+                deadline,
+                context,
+                queries: BTreeMap::new(),
+            }
+        }
+
+        fn properties(
+            queries: &mut BTreeMap<(OomdManager, String), Option<Properties>>,
+            deadline: Instant,
+            manager: OomdManager,
+            unit: &str,
+        ) -> Result<Properties, String> {
+            deadline_check(deadline)?;
+            let key = (manager, unit.to_string());
+            if let Some(cached) = queries.get(&key) {
+                return cached
+                    .clone()
+                    .ok_or_else(|| "service observation unavailable".into());
+            }
+            if queries.len() >= 8 {
+                return Err("respawn service query limit exhausted".into());
+            }
+            let requested = [unit.to_string()];
+            let result = query(
+                manager,
+                &requested,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .and_then(|output| parse_batch(&output, &requested))
+            .ok()
+            .and_then(|mut units| units.remove(unit));
+            queries.insert(key, result.clone());
+            deadline_check(deadline)?;
+            result.ok_or_else(|| "service observation unavailable".into())
+        }
+
+        pub(super) fn observe(
+            &mut self,
+            target: &pt_common::ProcessIdentity,
+        ) -> Result<SystemdServiceObservation, String> {
+            deadline_check(self.deadline)?;
+            crate::action::signal::ensure_action_pid_namespace()
+                .map_err(|error| error.to_string())?;
+            let context = self
+                .context
+                .as_ref()
+                .ok_or("local manager context unavailable")?;
+            let root = Path::new("/proc");
+            let pin = service_process_pin(target, context, root)?;
+            let (manager, unit) = service_manager_at_path(&pin.membership, target.uid)
+                .ok_or("process is not in a supported literal service")?;
+            let user_manager = if let OomdManager::User { uid } = manager {
+                let manager_unit = format!("user@{uid}.service");
+                let properties = Self::properties(
+                    &mut self.queries,
+                    self.deadline,
+                    OomdManager::System,
+                    &manager_unit,
+                )?;
+                let expected_group = format!("/user.slice/user-{uid}.slice/{manager_unit}");
+                if property(&properties, "ControlGroup")? != expected_group {
+                    return Err("user manager placement changed".into());
+                }
+                Some(user_manager_pin(&properties, uid, context, root, &[])?)
+            } else {
+                None
+            };
+            let properties = Self::properties(&mut self.queries, self.deadline, manager, unit)?;
+            let observation = service_observation(target, &pin.membership, &properties)?;
+            let after = Context::read(root)?;
+            if !context.same_reader_and_manager(&after) || context.mountinfo != after.mountinfo {
+                return Err("reader or manager changed during service observation".into());
+            }
+            pin.validate(&after)?;
+            validate_service_job_control(target, &pin)?;
+            if let Some(manager) = user_manager {
+                manager.validate(&after)?;
+            }
+            crate::action::signal::ensure_action_pid_namespace()
+                .map_err(|error| error.to_string())?;
+            deadline_check(self.deadline)?;
+            Ok(observation)
+        }
+    }
+
+    fn service_process_pin(
+        target: &pt_common::ProcessIdentity,
+        context: &Context,
+        proc_root: &Path,
+    ) -> Result<WitnessPin, String> {
+        if target.quality != pt_common::IdentityQuality::Full || target.pid.0 <= 1 {
+            return Err("service attribution requires a full process identity".into());
+        }
+        let path = proc_root.join(target.pid.0.to_string());
+        let directory = open_directory(&path).map_err(|reason| reason.to_string())?;
+        let membership = WitnessPin::membership(&directory)?;
+        let pin = WitnessPin {
+            directory,
+            path,
+            identity: AttributionIdentity {
+                pid: target.pid.0,
+                uid: target.uid,
+                start_id: target.start_id.clone(),
+            },
+            membership,
+        };
+        pin.validate(context)?;
+        validate_service_job_control(target, &pin)?;
+        Ok(pin)
+    }
+
+    fn validate_service_job_control(
+        target: &pt_common::ProcessIdentity,
+        pin: &WitnessPin,
+    ) -> Result<(), String> {
+        let stat = read_text(&directory_path(&pin.directory, "stat"), 8192)?;
+        let stat = parse_required_proc_stat_content(target.pid.0, &stat)
+            .map_err(|_| "service process state unavailable")?;
+        if matches!(stat.state, 'Z' | 'X' | 'x')
+            || target
+                .pgid
+                .is_some_and(|pgid| Some(pgid) != u32::try_from(stat.pgrp).ok())
+            || target
+                .sid
+                .is_some_and(|sid| Some(sid) != u32::try_from(stat.session).ok())
+        {
+            return Err("service process state or job-control membership changed".into());
+        }
+        Ok(())
+    }
+
+    fn service_observation(
+        target: &pt_common::ProcessIdentity,
+        membership: &str,
+        properties: &Properties,
+    ) -> Result<SystemdServiceObservation, String> {
+        let (manager, unit) = service_manager_at_path(membership, target.uid)
+            .ok_or("process is not in a supported literal service")?;
+        if property(properties, "Id")? != unit
+            || property(properties, "LoadState")? != "loaded"
+            || property(properties, "ActiveState")? != "active"
+            || property(properties, "SubState")? != "running"
+            || property(properties, "ControlGroup")? != membership
+            || property(properties, "MainPID")?
+                .parse::<u32>()
+                .ok()
+                .is_none_or(|pid| pid <= 1)
+        {
+            return Err("manager does not confirm the observed running service".into());
+        }
+        let observation = SystemdServiceObservation {
+            target: target.clone(),
+            manager,
+            unit: unit.to_string(),
+            control_group: membership.to_string(),
+            invocation_id: property(properties, "InvocationID")?.to_string(),
+        };
+        if !observation.is_valid_for(target) {
+            return Err("service invocation or manager identity is incomplete".into());
+        }
+        Ok(observation)
+    }
+
+    pub(super) fn service_still_matches(observation: &SystemdServiceObservation) -> bool {
+        let check = || -> Result<(), String> {
+            if !observation.is_valid_for(&observation.target) {
+                return Err("invalid service observation".into());
+            }
+            crate::action::signal::ensure_action_pid_namespace()
+                .map_err(|error| error.to_string())?;
+            let root = Path::new("/proc");
+            let context = Context::read(root)?;
+            let pin = service_process_pin(&observation.target, &context, root)?;
+            if pin.membership != observation.control_group {
+                return Err("service process moved".into());
+            }
+            pin.validate(&context)
+        };
+        check().is_ok()
+    }
+
     fn insert_candidate(
         candidates: &mut BTreeMap<(OomdManager, String), Option<Candidate>>,
         candidate: Candidate,
@@ -1449,6 +1777,173 @@ mod live_oomd_policy {
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
+        }
+
+        fn respawn_target() -> pt_common::ProcessIdentity {
+            pt_common::ProcessIdentity::full(
+                pt_common::ProcessId(42),
+                pt_common::StartId::from_linux(BOOT, 100, 42),
+                1000,
+                Some(42),
+                Some(42),
+                pt_common::IdentityQuality::Full,
+            )
+        }
+
+        #[test]
+        fn respawn_service_requires_complete_matching_manager_properties() {
+            let requested = ["fixture.service".to_string()];
+            let text = properties(&requested[0], GROUP);
+            let parsed = parse_batch(&text, &requested).unwrap();
+            let props = &parsed[&requested[0]];
+            let target = respawn_target();
+            let observed = service_observation(&target, GROUP, props).unwrap();
+            assert_eq!(observed.manager, OomdManager::System);
+            assert_eq!(
+                observed.stop_command_for_review(),
+                "systemctl --system stop -- fixture.service"
+            );
+            assert!(observed.is_valid_for(&target));
+            for key in [
+                "Id",
+                "LoadState",
+                "ActiveState",
+                "SubState",
+                "MainPID",
+                "ControlGroup",
+                "InvocationID",
+            ] {
+                let mut missing = props.clone();
+                missing.remove(key);
+                assert!(
+                    service_observation(&target, GROUP, &missing).is_err(),
+                    "missing {key}"
+                );
+            }
+            for (key, value) in [
+                ("Id", "alias.service"),
+                ("LoadState", "not-found"),
+                ("ActiveState", "inactive"),
+                ("SubState", "exited"),
+                ("MainPID", "0"),
+                ("MainPID", "bad"),
+                ("ControlGroup", "/system.slice/other.service"),
+                ("InvocationID", "00000000000000000000000000000000"),
+                ("InvocationID", "unknown"),
+            ] {
+                let mut changed = props.clone();
+                changed.insert(key.into(), value.into());
+                assert!(
+                    service_observation(&target, GROUP, &changed).is_err(),
+                    "{key}={value}"
+                );
+            }
+        }
+
+        #[test]
+        fn respawn_service_pin_rejects_process_reuse_moves_and_incomplete_evidence() {
+            for change in [
+                "birth",
+                "owner",
+                "membership",
+                "pgid",
+                "sid",
+                "zombie",
+                "unreadable",
+            ] {
+                let fixture = Fixture::new(true);
+                let context = Context::read(&fixture.proc_root).unwrap();
+                let target = respawn_target();
+                let pin = service_process_pin(&target, &context, &fixture.proc_root).unwrap();
+                assert!(pin.validate(&context).is_ok());
+                let process = fixture.proc_root.join("42");
+                match change {
+                    "birth" => {
+                        fs::write(process.join("stat"), stat(42, "replacement", 101)).unwrap()
+                    }
+                    "owner" => {
+                        fs::write(process.join("status"), "Uid:\t1001\t1001\t1001\t1001\n").unwrap()
+                    }
+                    "membership" => {
+                        fs::write(process.join("cgroup"), "0::/system.slice/other.service\n")
+                            .unwrap()
+                    }
+                    "pgid" => fs::write(
+                        process.join("stat"),
+                        stat(42, "fixture", 100).replace("S 1 42 42", "S 1 43 42"),
+                    )
+                    .unwrap(),
+                    "sid" => fs::write(
+                        process.join("stat"),
+                        stat(42, "fixture", 100).replace("S 1 42 42", "S 1 42 43"),
+                    )
+                    .unwrap(),
+                    "zombie" => fs::write(
+                        process.join("stat"),
+                        stat(42, "fixture", 100).replace(") S ", ") Z "),
+                    )
+                    .unwrap(),
+                    "unreadable" => fs::write(process.join("status"), "Name:\tfixture\n").unwrap(),
+                    _ => unreachable!(),
+                }
+                assert!(
+                    pin.validate(&context)
+                        .and_then(|()| validate_service_job_control(&target, &pin))
+                        .is_err(),
+                    "{change}"
+                );
+            }
+        }
+
+        #[test]
+        fn respawn_service_query_cache_and_total_budget_bound_observation() {
+            let mut cache = BTreeMap::new();
+            for index in 0..8 {
+                cache.insert(
+                    (OomdManager::System, format!("failed-{index}.service")),
+                    None,
+                );
+            }
+            let deadline = Instant::now() + Duration::from_secs(1);
+            assert!(ServiceObserver::properties(
+                &mut cache,
+                deadline,
+                OomdManager::System,
+                "failed-0.service"
+            )
+            .is_err());
+            assert!(ServiceObserver::properties(
+                &mut cache,
+                deadline,
+                OomdManager::System,
+                "new.service"
+            )
+            .unwrap_err()
+            .contains("query limit"));
+            let mut props = Properties::new();
+            props.insert("Id".into(), "failed-0.service".into());
+            cache.insert(
+                (OomdManager::System, "failed-0.service".into()),
+                Some(props.clone()),
+            );
+            assert_eq!(
+                ServiceObserver::properties(
+                    &mut cache,
+                    deadline,
+                    OomdManager::System,
+                    "failed-0.service"
+                )
+                .unwrap(),
+                props
+            );
+            assert!(ServiceObserver::properties(
+                &mut cache,
+                Instant::now(),
+                OomdManager::System,
+                "failed-0.service"
+            )
+            .is_err());
+            assert_eq!(cache.len(), 8);
         }
 
         struct Fixture {
@@ -2513,6 +3008,37 @@ pub fn is_systemd_managed(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn respawn_service_manager_scope_requires_a_literal_leaf_and_matching_user() {
+        assert_eq!(
+            service_manager_at_path("/system.slice/work.slice/worker.service", 1000),
+            Some((OomdManager::System, "worker.service"))
+        );
+        assert_eq!(
+            service_manager_at_path(
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/worker.service",
+                1000
+            ),
+            Some((OomdManager::User { uid: 1000 }, "worker.service"))
+        );
+        for path in [
+            "/user.slice/user-1001.slice/user@1001.service/worker.service",
+            "/user.slice/user-1000.slice/user@1000.service",
+            "/user.slice/user-1000.slice/session-1.scope",
+            "/system.slice/user@1000.service",
+            "/system.slice/worker.service/delegated.service",
+            "/system.slice/docker-deadbeef.scope/worker.service",
+            "/system.slice/../worker.service",
+            "/system.slice//worker.service",
+            "/system.slice/worker*.service",
+            "/system.slice/worker@.service",
+            "/system.slice/-worker.service",
+            "/system.slice/worker.service\n",
+        ] {
+            assert!(service_manager_at_path(path, 1000).is_none(), "{path}");
+        }
+    }
 
     fn isolated_user_service() -> String {
         [

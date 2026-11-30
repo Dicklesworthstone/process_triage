@@ -4,6 +4,7 @@
 //! and provides planning adjustments: down-weight kill contribution for processes
 //! that always respawn, and recommend supervisor-level actions instead.
 
+use crate::collect::systemd::{OomdManager, SystemdServiceObservation, SystemdServiceObserver};
 use crate::collect::ProcessRecord;
 use crate::plan::PlanAction;
 use crate::verify::{detect_respawn, SavedActionOutcome};
@@ -302,6 +303,10 @@ pub struct RespawnLoopSummary {
     pub last_observed_at: DateTime<Utc>,
     pub detection: RespawnLoopDetection,
     pub review_message: String,
+    /// A freshly confirmed service containing this exact replacement. This
+    /// observation and its review guidance never authorize a supervisor action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor: Option<SystemdServiceObservation>,
 }
 
 /// Result of persisting an observation. Replaying a saved execution returns
@@ -337,9 +342,21 @@ pub enum RespawnHistoryError {
 /// Host-local history shared by apply, verify, and later planning sessions.
 /// Reads observe an atomic file version. Writers lock a stable sibling inode,
 /// reread and merge, then atomically replace the history while holding the lock.
-#[derive(Debug, Clone)]
+/// One store (including its clones) shares one bounded service-observation
+/// budget for an ingestion batch. A later CLI invocation creates a fresh store.
+#[derive(Clone)]
 pub struct RespawnHistoryStore {
     path: PathBuf,
+    service_observer: std::sync::Arc<std::sync::Mutex<Option<SystemdServiceObserver>>>,
+}
+
+impl std::fmt::Debug for RespawnHistoryStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RespawnHistoryStore")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -356,6 +373,24 @@ struct DurableRespawnEvent {
     executed_at: DateTime<Utc>,
     observed_at: DateTime<Utc>,
     respawn_delay_secs: f64,
+    #[serde(
+        default,
+        deserialize_with = "optional_supervisor_observation",
+        skip_serializing_if = "Option::is_none"
+    )]
+    supervisor: Option<SystemdServiceObservation>,
+}
+
+/// Attribution is optional advice, not part of the verified kill/respawn fact.
+/// Invalid optional metadata must not erase valid loop counts and discounts.
+fn optional_supervisor_observation<'de, D>(
+    deserializer: D,
+) -> Result<Option<SystemdServiceObservation>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 impl DurableRespawnEvent {
@@ -363,9 +398,11 @@ impl DurableRespawnEvent {
         let kill_ts = epoch_seconds(self.executed_at);
         RespawnEvent {
             identity_key: self.identity_key.clone(),
-            // A parent command is not proof of a supervisor unit or cgroup.
-            supervisor_unit: None,
-            cgroup: None,
+            supervisor_unit: self.supervisor.as_ref().map(|binding| binding.unit.clone()),
+            cgroup: self
+                .supervisor
+                .as_ref()
+                .map(|binding| binding.control_group.clone()),
             kill_ts,
             respawn_ts: kill_ts + self.respawn_delay_secs,
             respawn_delay_secs: self.respawn_delay_secs,
@@ -436,6 +473,8 @@ impl Default for RespawnHistoryFile {
 #[derive(Debug, Clone, Default)]
 pub struct RespawnHistorySnapshot {
     events: HashMap<String, Vec<DurableRespawnEvent>>,
+    // Saved attribution alone cannot justify current service-specific advice.
+    supervisors: HashMap<String, SystemdServiceObservation>,
 }
 
 impl RespawnHistorySnapshot {
@@ -449,6 +488,45 @@ impl RespawnHistorySnapshot {
                 .push(event);
         }
         snapshot
+    }
+
+    fn refresh_supervisors(
+        &mut self,
+        now: DateTime<Utc>,
+        mut observe: impl FnMut(&ProcessIdentity) -> Option<SystemdServiceObservation>,
+    ) {
+        self.supervisors.clear();
+        let mut latest: Vec<_> = self
+            .events
+            .iter()
+            .filter_map(|(key, events)| {
+                let event = events
+                    .iter()
+                    .filter(|event| event.is_current(now))
+                    .max_by_key(|event| (event.executed_at, event.observed_at))?;
+                Some((key, event))
+            })
+            .collect();
+        latest.sort_by(|(left_key, left), (right_key, right)| {
+            (right.executed_at, right.observed_at, right_key).cmp(&(
+                left.executed_at,
+                left.observed_at,
+                left_key,
+            ))
+        });
+        // Most recent loops first; a corrupt or huge history cannot create an
+        // unbounded procfs walk. The collector also shares a two-second budget
+        // and at most eight manager queries across this entire snapshot.
+        for (key, event) in latest.into_iter().take(32) {
+            let Some(saved) = &event.supervisor else {
+                continue;
+            };
+            if let Some(current) = observe(&event.replacement)
+                .filter(|current| current == saved && current.is_valid_for(&event.replacement))
+            {
+                self.supervisors.insert(key.clone(), current);
+            }
+        }
     }
 
     pub fn event_count(&self) -> usize {
@@ -476,6 +554,18 @@ impl RespawnHistorySnapshot {
         parent: Option<&ProcessRecord>,
         now: DateTime<Utc>,
     ) -> Option<RespawnLoopSummary> {
+        self.for_process_with_parent_and_check(process, parent, now, |binding| {
+            binding.matches_live_process()
+        })
+    }
+
+    fn for_process_with_parent_and_check(
+        &self,
+        process: &ProcessRecord,
+        parent: Option<&ProcessRecord>,
+        now: DateTime<Utc>,
+        current_binding: impl FnOnce(&SystemdServiceObservation) -> bool,
+    ) -> Option<RespawnLoopSummary> {
         let parent = parent?;
         if process.ppid != parent.pid || process.state.is_zombie() || parent.state.is_zombie() {
             return None;
@@ -487,7 +577,11 @@ impl RespawnHistorySnapshot {
         }
         let command = normalize_command(&process.cmd);
         let key = respawn_identity_key(process.uid, &command, &parent_identity);
-        self.summarize(&key, now, Some(&parent.cmd))
+        let supervisor = self
+            .supervisors
+            .get(&key)
+            .filter(|binding| binding.is_valid_for(&child_identity) && current_binding(binding));
+        self.summarize(&key, now, Some(&parent.cmd), supervisor)
     }
 
     fn summarize(
@@ -495,28 +589,66 @@ impl RespawnHistorySnapshot {
         key: &str,
         now: DateTime<Utc>,
         parent_command: Option<&str>,
+        supervisor: Option<&SystemdServiceObservation>,
     ) -> Option<RespawnLoopSummary> {
         let events = self.events.get(key)?;
+        let config = RespawnLoopConfig::default();
+        let latest = events
+            .iter()
+            .filter(|event| event.is_current(now))
+            .max_by_key(|event| (event.executed_at, event.observed_at))?;
+        // Attribute a loop to one service only when multiple verified events
+        // observed that same manager/unit/placement and the latest replacement
+        // still has its recorded invocation. Older or missing bindings do not
+        // inherit a newly observed service name.
+        let supervisor = supervisor.filter(|current| {
+            latest.supervisor.as_ref() == Some(*current)
+                && events
+                    .iter()
+                    .filter(|event| event.is_current(now))
+                    .filter(|event| {
+                        event.supervisor.as_ref().is_some_and(|saved| {
+                            saved.manager == current.manager
+                                && saved.unit == current.unit
+                                && saved.control_group == current.control_group
+                        })
+                    })
+                    .count()
+                    >= config.min_respawns
+        });
         let mut tracker = RespawnTracker::new();
-        let mut latest: Option<&DurableRespawnEvent> = None;
         for event in events.iter().filter(|event| event.is_current(now)) {
-            tracker.record_event(event.tracker_event());
-            if latest.is_none_or(|old| {
-                (event.executed_at, event.observed_at) > (old.executed_at, old.observed_at)
-            }) {
-                latest = Some(event);
+            let mut tracked = event.tracker_event();
+            if supervisor.is_none() {
+                tracked.supervisor_unit = None;
+                tracked.cgroup = None;
             }
+            tracker.record_event(tracked);
         }
-        let latest = latest?;
-        let detection = tracker.detect_loop(key, &RespawnLoopConfig::default(), epoch_seconds(now));
+        let mut detection = tracker.detect_loop(key, &config, epoch_seconds(now));
         if detection.loop_count == 0 {
             return None;
         }
         let parent_command = normalize_command(parent_command.unwrap_or(&latest.parent_command));
-        let review_message = format!(
+        let mut review_message = format!(
             "Spawner PID {} ({:?}) has replaced {:?} after {} verified kill(s). Review this spawner and its supervisor before repeating a child kill; no parent action has been authorized.",
             latest.parent.pid.0, parent_command, latest.command, detection.loop_count,
         );
+        if let Some(binding) = supervisor {
+            // Respawn count alone does not establish that disabling a service
+            // is appropriate. Offer a bounded review of stopping it instead.
+            if detection.recommendation == RespawnRecommendation::SupervisorDisable {
+                detection.recommendation = RespawnRecommendation::SupervisorStop;
+            }
+            let manager = match binding.manager {
+                OomdManager::System => "the system manager".to_string(),
+                OomdManager::User { uid } => format!("the user manager for UID {uid}"),
+            };
+            review_message.push_str(&format!(
+                " The replacement is currently observed in service {:?} under {manager}. Review this unit and its dependents before considering `{}`; stopping affects the whole unit. No supervisor action is authorized or executed.",
+                binding.unit, binding.stop_command_for_review(),
+            ));
+        }
         Some(RespawnLoopSummary {
             identity_key: key.to_string(),
             uid: latest.target.uid,
@@ -531,13 +663,24 @@ impl RespawnHistorySnapshot {
                 .max()?,
             detection,
             review_message,
+            supervisor: supervisor.cloned(),
         })
     }
 }
 
 impl RespawnHistoryStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            service_observer: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    fn observe_service(&self, target: &ProcessIdentity) -> Option<SystemdServiceObservation> {
+        let mut observer = self.service_observer.lock().ok()?;
+        observer
+            .get_or_insert_with(|| SystemdServiceObserver::new(std::time::Duration::from_secs(2)))
+            .observe(target)
     }
 
     pub fn from_data_dir(data_dir: &Path) -> Self {
@@ -561,7 +704,17 @@ impl RespawnHistoryStore {
     pub fn load(&self, now: DateTime<Utc>) -> Result<RespawnHistorySnapshot, RespawnHistoryError> {
         let mut history = self.read_history()?;
         self.prune_history(&mut history, now)?;
-        Ok(RespawnHistorySnapshot::from_history(history))
+        let mut snapshot = RespawnHistorySnapshot::from_history(history);
+        if snapshot
+            .events
+            .values()
+            .flatten()
+            .any(|event| event.supervisor.is_some())
+        {
+            let mut observer = SystemdServiceObserver::new(std::time::Duration::from_secs(2));
+            snapshot.refresh_supervisors(now, |target| observer.observe(target));
+        }
+        Ok(snapshot)
     }
 
     /// Learn only from the shared verifier's positive replacement match, plus a
@@ -576,11 +729,33 @@ impl RespawnHistoryStore {
         session_id: &str,
         observed_at: DateTime<Utc>,
     ) -> Result<Option<RecordedRespawn>, RespawnHistoryError> {
-        let Some(event) =
+        self.ingest_verified_respawn_with(
+            action,
+            execution,
+            current,
+            session_id,
+            observed_at,
+            |target| self.observe_service(target),
+        )
+    }
+
+    fn ingest_verified_respawn_with(
+        &self,
+        action: &PlanAction,
+        execution: &SavedActionOutcome,
+        current: &[ProcessRecord],
+        session_id: &str,
+        observed_at: DateTime<Utc>,
+        observe: impl FnOnce(&ProcessIdentity) -> Option<SystemdServiceObservation>,
+    ) -> Result<Option<RecordedRespawn>, RespawnHistoryError> {
+        let Some(mut event) =
             verified_respawn_event(action, execution, current, session_id, observed_at)
         else {
             return Ok(None);
         };
+        event.supervisor =
+            observe(&event.replacement).filter(|binding| binding.is_valid_for(&event.replacement));
+        let supervisor = event.supervisor.clone();
         let _lock = HistoryLock::acquire(&self.path)?;
         let mut history = self.read_history()?;
         self.prune_history(&mut history, observed_at)?;
@@ -604,7 +779,7 @@ impl RespawnHistoryStore {
         }
         let snapshot = RespawnHistorySnapshot::from_history(history);
         Ok(snapshot
-            .summarize(&key, observed_at, None)
+            .summarize(&key, observed_at, None, supervisor.as_ref())
             .map(|summary| RecordedRespawn { inserted, summary }))
     }
 
@@ -637,11 +812,20 @@ impl RespawnHistoryStore {
                 "history exceeds its size bound".to_string(),
             ));
         }
-        let history: RespawnHistoryFile =
+        let mut history: RespawnHistoryFile =
             serde_json::from_slice(&bytes).map_err(|source| RespawnHistoryError::Json {
                 path: self.path.clone(),
                 source,
             })?;
+        for event in &mut history.events {
+            if event
+                .supervisor
+                .as_ref()
+                .is_some_and(|binding| !binding.is_valid_for(&event.replacement))
+            {
+                event.supervisor = None;
+            }
+        }
         if history.schema_version != HISTORY_SCHEMA_VERSION
             || history.events.iter().any(|event| !event.valid())
         {
@@ -756,6 +940,7 @@ fn verified_respawn_event(
         executed_at,
         observed_at,
         respawn_delay_secs: delay,
+        supervisor: None,
     };
     (event.valid() && event.is_current(observed_at)).then_some(event)
 }
@@ -1296,6 +1481,347 @@ mod tests {
                 vec![replacement, parent],
                 at(killed_at + 2),
             )
+        }
+
+        fn service(target: &ProcessIdentity, attempt: u32) -> SystemdServiceObservation {
+            SystemdServiceObservation {
+                target: target.clone(),
+                manager: OomdManager::User { uid: target.uid },
+                unit: "worker.service".into(),
+                control_group: format!(
+                    "/user.slice/user-{}.slice/user@{}.service/app.slice/worker.service",
+                    target.uid, target.uid,
+                ),
+                invocation_id: format!("{:032x}", attempt + 1),
+            }
+        }
+
+        #[test]
+        fn observed_service_respawns_produce_review_only_advice_across_sessions() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = RespawnHistoryStore::from_data_dir(dir.path());
+            for attempt in 0..6 {
+                let (action, execution, current, observed) = fixture(attempt);
+                let recorded = store
+                    .ingest_verified_respawn_with(
+                        &action,
+                        &execution,
+                        &current,
+                        "service-session",
+                        observed,
+                        |target| Some(service(target, attempt)),
+                    )
+                    .unwrap()
+                    .unwrap();
+                if attempt == 0 {
+                    assert!(recorded.summary.supervisor.is_none());
+                    continue;
+                }
+                assert_eq!(
+                    recorded.summary.detection.recommendation,
+                    RespawnRecommendation::SupervisorStop
+                );
+                assert!(recorded
+                    .summary
+                    .review_message
+                    .contains("systemctl --user stop -- worker.service"));
+                assert!(recorded
+                    .summary
+                    .review_message
+                    .contains("No supervisor action is authorized or executed"));
+                assert!(!recorded.summary.review_message.contains("disable"));
+                assert_eq!(
+                    recorded.summary.supervisor.as_ref().unwrap().target,
+                    current[0].identity()
+                );
+
+                let mut snapshot =
+                    RespawnHistorySnapshot::from_history(store.read_history().unwrap());
+                let binding = service(&current[0].identity(), attempt);
+                snapshot.refresh_supervisors(observed, |target| {
+                    assert_eq!(target, &binding.target);
+                    Some(binding.clone())
+                });
+                let next_plan = snapshot
+                    .for_process_with_parent_and_check(
+                        &current[0],
+                        Some(&current[1]),
+                        observed,
+                        |_| true,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    next_plan.detection.recommendation,
+                    RespawnRecommendation::SupervisorStop
+                );
+                assert_eq!(next_plan.detection.loop_count, attempt as usize + 1);
+                assert_eq!(
+                    next_plan.detection.kill_utility_multiplier,
+                    recorded.summary.detection.kill_utility_multiplier
+                );
+
+                let replay = store
+                    .ingest_verified_respawn_with(
+                        &action,
+                        &execution,
+                        &current,
+                        "service-session",
+                        observed,
+                        |target| Some(service(target, attempt)),
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert!(!replay.inserted);
+                assert_eq!(replay.summary.detection.loop_count, attempt as usize + 1);
+            }
+        }
+
+        #[test]
+        fn changed_or_missing_service_binding_keeps_generic_warning_and_discount() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = RespawnHistoryStore::from_data_dir(dir.path());
+            for attempt in 0..2 {
+                let (action, execution, current, observed) = fixture(attempt);
+                store
+                    .ingest_verified_respawn_with(
+                        &action,
+                        &execution,
+                        &current,
+                        "service-session",
+                        observed,
+                        |target| Some(service(target, attempt)),
+                    )
+                    .unwrap();
+            }
+            let (_, _, current, observed) = fixture(1);
+            for change in [
+                "missing",
+                "invocation",
+                "unit",
+                "manager",
+                "owner",
+                "birth",
+                "moved_after_load",
+            ] {
+                let mut snapshot =
+                    RespawnHistorySnapshot::from_history(store.read_history().unwrap());
+                snapshot.refresh_supervisors(observed, |target| {
+                    let mut binding = service(target, 1);
+                    match change {
+                        "missing" => return None,
+                        "invocation" => binding.invocation_id = "f".repeat(32),
+                        "unit" => {
+                            binding.unit = "other.service".into();
+                            binding.control_group = binding
+                                .control_group
+                                .replace("worker.service", "other.service");
+                        }
+                        "manager" => {
+                            binding.manager = OomdManager::System;
+                            binding.control_group = "/system.slice/worker.service".into();
+                        }
+                        "owner" => binding.target.uid += 1,
+                        "birth" => {
+                            binding.target.start_id =
+                                StartId::from_linux("other-boot", 1, target.pid.0)
+                        }
+                        _ => {}
+                    }
+                    Some(binding)
+                });
+                let summary = snapshot
+                    .for_process_with_parent_and_check(
+                        &current[0],
+                        Some(&current[1]),
+                        observed,
+                        |_| change != "moved_after_load",
+                    )
+                    .unwrap();
+                assert!(summary.supervisor.is_none(), "{change}");
+                assert_eq!(
+                    summary.detection.recommendation,
+                    RespawnRecommendation::WarnRespawn,
+                    "{change}"
+                );
+                assert_eq!(summary.detection.loop_count, 2);
+                assert!((summary.detection.kill_utility_multiplier - 0.68).abs() < 1e-12);
+                assert!(!summary.review_message.contains("systemctl"), "{change}");
+            }
+        }
+
+        #[test]
+        fn older_service_binding_does_not_fill_in_an_unobserved_latest_respawn() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = RespawnHistoryStore::from_data_dir(dir.path());
+            for attempt in 0..3 {
+                let (action, execution, current, observed) = fixture(attempt);
+                let recorded = store
+                    .ingest_verified_respawn_with(
+                        &action,
+                        &execution,
+                        &current,
+                        "service-session",
+                        observed,
+                        |target| (attempt < 2).then(|| service(target, attempt)),
+                    )
+                    .unwrap()
+                    .unwrap();
+                if attempt == 2 {
+                    assert!(recorded.summary.supervisor.is_none());
+                    assert_eq!(
+                        recorded.summary.detection.recommendation,
+                        RespawnRecommendation::WarnRespawn
+                    );
+                }
+            }
+            let (_, _, current, observed) = fixture(2);
+            let mut snapshot = RespawnHistorySnapshot::from_history(store.read_history().unwrap());
+            snapshot.refresh_supervisors(observed, |_| {
+                panic!("latest event has no supervisor to refresh")
+            });
+            let summary = snapshot
+                .for_process_with_parent_and_check(&current[0], Some(&current[1]), observed, |_| {
+                    panic!("no current binding")
+                })
+                .unwrap();
+            assert!(summary.supervisor.is_none());
+            assert_eq!(summary.detection.loop_count, 3);
+        }
+
+        #[test]
+        fn legacy_respawn_history_loads_without_service_observations_or_queries() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = RespawnHistoryStore::from_data_dir(dir.path());
+            for attempt in 0..2 {
+                let (action, execution, current, observed) = fixture(attempt);
+                store
+                    .ingest_verified_respawn_with(
+                        &action,
+                        &execution,
+                        &current,
+                        "legacy-session",
+                        observed,
+                        |_| None,
+                    )
+                    .unwrap();
+            }
+            let raw = fs::read_to_string(&store.path).unwrap();
+            assert!(!raw.contains("supervisor"));
+            let (_, _, current, observed) = fixture(1);
+            let snapshot = store.load(observed).unwrap();
+            let summary = snapshot
+                .for_process_with_parent(&current[0], Some(&current[1]), observed)
+                .unwrap();
+            assert_eq!(
+                summary.detection.recommendation,
+                RespawnRecommendation::WarnRespawn
+            );
+            assert_eq!(summary.detection.loop_count, 2);
+            assert!(summary.supervisor.is_none());
+        }
+
+        #[test]
+        fn invalid_optional_service_advice_preserves_verified_respawn_history() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = RespawnHistoryStore::from_data_dir(dir.path());
+            for attempt in 0..2 {
+                let (action, execution, current, observed) = fixture(attempt);
+                store
+                    .ingest_verified_respawn_with(
+                        &action,
+                        &execution,
+                        &current,
+                        "service-session",
+                        observed,
+                        |target| Some(service(target, attempt)),
+                    )
+                    .unwrap();
+            }
+            let original: serde_json::Value =
+                serde_json::from_slice(&fs::read(&store.path).unwrap()).unwrap();
+            let (_, _, current, observed) = fixture(1);
+            for change in [
+                "missing_fields",
+                "wrong_shape",
+                "manager",
+                "invocation",
+                "replacement",
+            ] {
+                let mut value = original.clone();
+                for event in value["events"].as_array_mut().unwrap() {
+                    let binding = &mut event["supervisor"];
+                    match change {
+                        "missing_fields" => {
+                            binding.as_object_mut().unwrap().remove("unit");
+                        }
+                        "wrong_shape" => *binding = serde_json::json!("unavailable"),
+                        "manager" => binding["manager"] = serde_json::json!({"kind":"other"}),
+                        "invocation" => binding["invocation_id"] = serde_json::json!("bad"),
+                        "replacement" => binding["target"]["pid"] = serde_json::json!(999),
+                        _ => unreachable!(),
+                    }
+                }
+                fs::write(&store.path, serde_json::to_vec(&value).unwrap()).unwrap();
+                let snapshot = store.load(observed).unwrap();
+                assert_eq!(snapshot.event_count(), 2, "{change}");
+                let summary = snapshot
+                    .for_process_with_parent(&current[0], Some(&current[1]), observed)
+                    .unwrap();
+                assert!(summary.supervisor.is_none(), "{change}");
+                assert_eq!(
+                    summary.detection.recommendation,
+                    RespawnRecommendation::WarnRespawn,
+                    "{change}"
+                );
+                assert!((summary.detection.kill_utility_multiplier - 0.68).abs() < 1e-12);
+            }
+            // Core execution evidence remains strict, even when attribution is optional.
+            let mut invalid_execution = original;
+            invalid_execution["events"][0]["attempt_id"] = serde_json::json!("unbound");
+            fs::write(&store.path, serde_json::to_vec(&invalid_execution).unwrap()).unwrap();
+            assert!(matches!(
+                store.load(observed),
+                Err(RespawnHistoryError::InvalidHistory(_))
+            ));
+        }
+
+        #[test]
+        fn changed_service_on_duplicate_observation_cannot_rewrite_recorded_attribution() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = RespawnHistoryStore::from_data_dir(dir.path());
+            for attempt in 0..2 {
+                let (action, execution, current, observed) = fixture(attempt);
+                store
+                    .ingest_verified_respawn_with(
+                        &action,
+                        &execution,
+                        &current,
+                        "service-session",
+                        observed,
+                        |target| Some(service(target, attempt)),
+                    )
+                    .unwrap();
+            }
+            let before = fs::read(&store.path).unwrap();
+            let (action, execution, current, observed) = fixture(1);
+            let replay = store
+                .ingest_verified_respawn_with(
+                    &action,
+                    &execution,
+                    &current,
+                    "service-session",
+                    observed,
+                    |target| Some(service(target, 99)),
+                )
+                .unwrap()
+                .unwrap();
+            assert!(!replay.inserted);
+            assert_eq!(fs::read(&store.path).unwrap(), before);
+            assert!(replay.summary.supervisor.is_none());
+            assert_eq!(
+                replay.summary.detection.recommendation,
+                RespawnRecommendation::WarnRespawn
+            );
         }
 
         #[test]
