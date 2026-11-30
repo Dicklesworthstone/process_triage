@@ -11,7 +11,7 @@ use super::{
     proc_parsers::{parse_required_proc_stat_content, read_required_proc_stat},
     procfs::{directory_path, open_directory, read_bounded, task_descriptor_snapshot},
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -95,6 +95,7 @@ fn is_sftp_transport(cmdline: &[u8]) -> Option<bool> {
     destination.then_some(false)
 }
 
+#[cfg(test)]
 fn socket_inode(pid: u32, fd: u32) -> Option<u64> {
     socket_link_inode(&std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok()?)
 }
@@ -208,38 +209,52 @@ impl TargetSockets {
         })
     }
 
-    fn contains(&self, inode: u64, deadline: Instant) -> bool {
+    /// `None` is incomplete evidence, not a closed endpoint. Only a successful
+    /// link read (or a missing descriptor on the same task) can clear a copy.
+    fn contains(&self, inode: u64, deadline: Instant) -> Option<bool> {
         if Instant::now() >= deadline
             || proc_identity(&self.directory, &self.path, self.pid) != Some(self.identity)
         {
-            return false;
+            return None;
         }
         let Some(descriptors) = self.sockets.get(&inode) else {
-            return false;
+            return Some(false);
         };
-        descriptors
-            .iter()
-            .take_while(|_| Instant::now() < deadline)
-            .any(|descriptor| {
-                let task_path =
-                    directory_path(&self.directory, &format!("task/{}", descriptor.tid));
-                let Ok(task) = open_directory(&task_path) else {
-                    return false;
-                };
-                if proc_identity(&task, &task_path, descriptor.tid)
-                    != Some(descriptor.task_identity)
-                {
-                    return false;
-                }
-                let observed =
-                    std::fs::read_link(directory_path(&task, &format!("fd/{}", descriptor.fd)))
-                        .ok()
-                        .and_then(|link| socket_link_inode(&link));
-                observed == Some(inode)
-                    && proc_identity(&task, &task_path, descriptor.tid)
-                        == Some(descriptor.task_identity)
-                    && proc_identity(&self.directory, &self.path, self.pid) == Some(self.identity)
-            })
+        let mut complete = true;
+        for descriptor in descriptors {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let task_path = directory_path(&self.directory, &format!("task/{}", descriptor.tid));
+            let Ok(task) = open_directory(&task_path) else {
+                complete = false;
+                continue;
+            };
+            if proc_identity(&task, &task_path, descriptor.tid) != Some(descriptor.task_identity) {
+                complete = false;
+                continue;
+            }
+            let present = match std::fs::read_link(directory_path(
+                &task,
+                &format!("fd/{}", descriptor.fd),
+            )) {
+                Ok(link) => Some(socket_link_inode(&link) == Some(inode)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+                Err(_) => None,
+            };
+            if proc_identity(&task, &task_path, descriptor.tid) != Some(descriptor.task_identity)
+                || proc_identity(&self.directory, &self.path, self.pid) != Some(self.identity)
+            {
+                complete = false;
+                continue;
+            }
+            match present {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => complete = false,
+            }
+        }
+        (complete && Instant::now() < deadline).then_some(false)
     }
 }
 
@@ -252,11 +267,22 @@ struct Peer {
 }
 
 impl Peer {
-    fn holds_endpoint(&self, deadline: Instant) -> bool {
-        self.fds
-            .iter()
-            .take_while(|_| Instant::now() < deadline)
-            .any(|&fd| socket_inode(self.pid, fd) == Some(self.server_inode))
+    fn holds_endpoint(&self, deadline: Instant) -> Option<bool> {
+        let mut complete = true;
+        for fd in &self.fds {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            match std::fs::read_link(format!("/proc/{}/fd/{fd}", self.pid)) {
+                Ok(link) if socket_link_inode(&link) == Some(self.server_inode) => {
+                    return Some(true);
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => complete = false,
+            }
+        }
+        (complete && !self.fds.is_empty()).then_some(false)
     }
 }
 
@@ -292,40 +318,83 @@ impl PeerProtection {
 /// Classify the live endpoint holder itself, never the command name reported
 /// by ss. The caller binds these observations to the holder's kernel birth and
 /// rechecks both endpoints afterwards. FUSE keeps its mount-specific guidance.
-fn protected_peer(pid: u32) -> Option<PeerProtection> {
-    if super::protected::holds_fuse_device(pid) == Some(true) {
-        return Some(PeerProtection::Fuse(super::protected::fuse_mountpoints(
+fn protected_peer(pid: u32) -> Result<Option<PeerProtection>, &'static str> {
+    classify_peer(
+        pid,
+        super::protected::holds_fuse_device(pid),
+        || {
+            read_bounded(Path::new(&format!("/proc/{pid}/comm")), 4096)
+                .map_err(|_| "peer task name is unavailable")
+        },
+        || {
+            read_bounded(Path::new(&format!("/proc/{pid}/cmdline")), 128 * 1024)
+                .map_err(|_| "peer command arguments are unavailable")
+        },
+    )
+}
+
+fn classify_peer(
+    pid: u32,
+    fuse: Option<bool>,
+    read_comm: impl FnOnce() -> Result<Vec<u8>, &'static str>,
+    read_cmdline: impl FnOnce() -> Result<Vec<u8>, &'static str>,
+) -> Result<Option<PeerProtection>, &'static str> {
+    if fuse == Some(true) {
+        return Ok(Some(PeerProtection::Fuse(super::protected::fuse_mountpoints(
             pid,
-        )));
+        ))));
     }
-    let comm = read_bounded(Path::new(&format!("/proc/{pid}/comm")), 4096).ok()?;
-    let comm = std::str::from_utf8(&comm).ok()?.trim_end();
-    let (rule, notes) = super::protected::builtin_protection_match(comm, "").or_else(|| {
+    let comm = read_comm()?;
+    let comm = std::str::from_utf8(&comm)
+        .map_err(|_| "peer task name is unreadable")?
+        .trim_end();
+    if comm.is_empty() {
+        return Err("peer task name is empty");
+    }
+    let matched = if let Some(rule) = super::protected::builtin_protection_match(comm, "") {
+        Some(rule)
+    } else {
         // A positively identified infrastructure name remains protective even
         // when its argv is private. Argument-dependent rules need the real argv.
-        let raw = read_bounded(Path::new(&format!("/proc/{pid}/cmdline")), 128 * 1024).ok()?;
-        let cmd = String::from_utf8_lossy(&raw)
+        let raw = read_cmdline()?;
+        if raw.is_empty() || raw.first() == Some(&0) || !raw.ends_with(&[0]) {
+            return Err("peer command arguments are empty or incomplete");
+        }
+        let cmd = std::str::from_utf8(&raw)
+            .map_err(|_| "peer command arguments are unreadable")?
             .split('\0')
             .filter(|arg| !arg.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
         super::protected::builtin_protection_match(comm, &cmd)
-    })?;
-    Some(PeerProtection::Infrastructure {
-        comm: comm.to_owned(),
-        rule,
-        notes,
-    })
+    };
+    if let Some((rule, notes)) = matched {
+        return Ok(Some(PeerProtection::Infrastructure {
+            comm: comm.to_owned(),
+            rule,
+            notes,
+        }));
+    }
+    // A non-matching command does not establish that an uninspected descriptor
+    // table has no FUSE device. Both facts are required to release a live peer.
+    fuse.ok_or("peer FUSE descriptor evidence is unavailable, changed, or over budget")?;
+    Ok(None)
 }
 
 /// Read the reverse socket row: the local endpoint belongs to a server FD,
 /// and the opposite endpoint must match a descriptor of this very transport.
 /// Only anonymous stream and sequenced-packet pairs qualify: a client of a named
 /// database, bus or agent socket does not inherit the server's protection.
-type PeerTable = HashMap<u64, Vec<Peer>>;
+#[derive(Debug, Default)]
+struct PeerTable {
+    owners: HashMap<u64, Vec<Peer>>,
+    /// Valid anonymous-pair rows whose owner metadata is absent or incomplete.
+    /// Keep the topology even when ss cannot disclose the process behind it.
+    incomplete_owners: HashSet<u64>,
+}
 
 fn index_peers(table: &str) -> PeerTable {
-    let mut peers = PeerTable::new();
+    let mut peers = PeerTable::default();
     for row in table.lines() {
         let mut fields = row.split_ascii_whitespace();
         if !matches!(fields.next(), Some("u_str" | "u_seq")) || fields.next() != Some("ESTAB") {
@@ -349,20 +418,33 @@ fn index_peers(table: &str) -> PeerTable {
         // The output byte cap bounds this index. Keep every owner: a worker
         // may inherit the endpoint after a server has duplicated it many times.
         let mut owner_fds = BTreeMap::<u32, Vec<u32>>::new();
+        let mut complete = true;
+        let mut parsed_owners = 0;
         for owner in row.split(",pid=").skip(1) {
             let Some((pid, rest)) = owner.split_once(",fd=") else {
+                complete = false;
                 continue;
             };
             let Some((fd, _)) = rest.split_once(')') else {
+                complete = false;
                 continue;
             };
             if let (Ok(pid), Ok(fd)) = (pid.parse::<u32>(), fd.parse::<u32>()) {
-                if pid != 0 {
+                if pid != 0 && pid <= i32::MAX as u32 {
                     owner_fds.entry(pid).or_default().push(fd);
+                    parsed_owners += 1;
+                } else {
+                    complete = false;
                 }
+            } else {
+                complete = false;
             }
         }
+        if !complete || owner_fds.is_empty() || parsed_owners != row.matches(",fd=").count() {
+            peers.incomplete_owners.insert(remote);
+        }
         peers
+            .owners
             .entry(remote)
             .or_default()
             .extend(owner_fds.into_iter().map(|(pid, fds)| Peer {
@@ -417,7 +499,7 @@ impl FusePeerLookup {
         pid: u32,
         comm: &str,
         read: impl FnOnce() -> Option<PeerTable>,
-        server_protection: impl Fn(u32) -> Option<PeerProtection>,
+        server_protection: impl Fn(u32) -> Result<Option<PeerProtection>, &'static str>,
     ) -> Option<String> {
         let deadline = Instant::now() + DESCRIPTOR_BUDGET;
         let Some(target) =
@@ -435,7 +517,7 @@ impl FusePeerLookup {
                 let owners = target
                     .sockets
                     .keys()
-                    .filter_map(|inode| table.get(inode))
+                    .filter_map(|inode| table.owners.get(inode))
                     .flatten()
                     .filter(|peer| peer.pid != pid);
                 if let Some(reason) = check_indexed_peers(
@@ -444,6 +526,15 @@ impl FusePeerLookup {
                     |peer| confirm_peer(&target, peer, &server_protection, deadline),
                 ) {
                     return Some(reason);
+                }
+                for inode in target
+                    .sockets
+                    .keys()
+                    .filter(|inode| table.incomplete_owners.contains(*inode))
+                {
+                    if target.contains(*inode, deadline) != Some(false) {
+                        return Some("anonymous Unix socket peer ownership is unavailable; review the transport before taking action".into());
+                    }
                 }
             }
         }
@@ -457,12 +548,20 @@ impl FusePeerLookup {
 fn check_indexed_peers<'a>(
     owners: impl Iterator<Item = &'a Peer>,
     expired: impl Fn() -> bool,
-    mut confirm: impl FnMut(&Peer) -> Option<String>,
+    mut confirm: impl FnMut(&Peer) -> Result<Option<String>, &'static str>,
 ) -> Option<String> {
+    let mut unavailable = None;
     for owner in owners {
         if !expired() {
-            if let Some(reason) = confirm(owner) {
-                return Some(reason);
+            match confirm(owner) {
+                Ok(Some(reason)) => return Some(reason),
+                Ok(None) => {}
+                Err(reason) => {
+                    unavailable.get_or_insert_with(|| format!(
+                        "anonymous Unix socket peer PID {} could not be checked: {reason}; review the transport before taking action",
+                        owner.pid
+                    ));
+                }
             }
         }
         if expired() {
@@ -472,7 +571,7 @@ fn check_indexed_peers<'a>(
             );
         }
     }
-    None
+    unavailable
 }
 
 /// Verify that the reported owner still holds the exact peer endpoint, the
@@ -481,24 +580,46 @@ fn check_indexed_peers<'a>(
 fn confirm_peer(
     target: &TargetSockets,
     peer: &Peer,
-    server_protection: impl FnOnce(u32) -> Option<PeerProtection>,
+    server_protection: impl FnOnce(u32) -> Result<Option<PeerProtection>, &'static str>,
     deadline: Instant,
-) -> Option<String> {
-    let before = read_required_proc_stat(peer.pid).ok()?;
-    if target.pid == peer.pid
-        || !peer.holds_endpoint(deadline)
-        || !target.contains(peer.target_inode, deadline)
+) -> Result<Option<String>, &'static str> {
+    if target.pid == peer.pid {
+        return Ok(None);
+    }
+    // The owner must remain inspectable even for a missing FD: procfs can hide
+    // a process's directory, which is not proof that its endpoint was closed.
+    let before = read_required_proc_stat(peer.pid)
+        .map_err(|_| "peer process identity is unavailable")?;
+    if !peer
+        .holds_endpoint(deadline)
+        .ok_or("peer endpoint evidence is unavailable or over budget")?
+        || !target
+            .contains(peer.target_inode, deadline)
+            .ok_or("transport endpoint identity or descriptor evidence changed or is unavailable")?
     {
-        return None;
+        let after = read_required_proc_stat(peer.pid)
+            .map_err(|_| "peer process identity became unavailable")?;
+        if after.starttime != before.starttime {
+            return Err("peer process identity changed");
+        }
+        return Ok(None);
     }
     let protection = server_protection(peer.pid)?;
-    if read_required_proc_stat(peer.pid).ok()?.starttime != before.starttime
-        || !peer.holds_endpoint(deadline)
-        || !target.contains(peer.target_inode, deadline)
-    {
-        return None;
+    let after = read_required_proc_stat(peer.pid)
+        .map_err(|_| "peer process identity became unavailable")?;
+    if after.starttime != before.starttime {
+        return Err("peer process identity changed");
     }
-    Some(protection.refusal(peer.pid))
+    if !peer
+        .holds_endpoint(deadline)
+        .ok_or("peer endpoint evidence became unavailable or exceeded its budget")?
+        || !target
+            .contains(peer.target_inode, deadline)
+            .ok_or("transport endpoint identity or descriptor evidence changed or is unavailable")?
+    {
+        return Ok(None);
+    }
+    Ok(protection.map(|protection| protection.refusal(peer.pid)))
 }
 
 /// Absence of owner attribution cannot release a recognizable SFTP transport.
@@ -588,10 +709,10 @@ mod tests {
         assert_eq!(target.sockets[&500].len(), 3);
         assert_eq!(target.sockets[&900].len(), 1);
         let deadline = Instant::now() + Duration::from_secs(5);
-        assert!(target.contains(500, deadline));
-        assert!(target.contains(900, deadline));
-        assert!(!target.contains(901, deadline));
-        assert!(!target.contains(500, Instant::now()));
+        assert_eq!(target.contains(500, deadline), Some(true));
+        assert_eq!(target.contains(900, deadline), Some(true));
+        assert_eq!(target.contains(901, deadline), Some(false));
+        assert_eq!(target.contains(500, Instant::now()), None);
     }
 
     #[test]
@@ -609,7 +730,10 @@ mod tests {
             let worker = fixture_task(&process, 43, 101);
             symlink("socket:[900]", worker.join("fd/8")).unwrap();
             let target = fixture_sockets(&process);
-            assert!(target.contains(900, Instant::now() + Duration::from_secs(5)));
+            assert_eq!(
+                target.contains(900, Instant::now() + Duration::from_secs(5)),
+                Some(true)
+            );
             match change {
                 "descriptor" => {
                     std::fs::rename(worker.join("fd/8"), worker.join("retained-fd-8")).unwrap();
@@ -632,8 +756,9 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
-            assert!(
-                !target.contains(900, Instant::now() + Duration::from_secs(5)),
+            assert_ne!(
+                target.contains(900, Instant::now() + Duration::from_secs(5)),
+                Some(true),
                 "{change} must invalidate the old endpoint evidence"
             );
         }
@@ -655,7 +780,7 @@ mod tests {
 
         let missing_pid = u32::MAX;
         let refusal = FusePeerLookup::default()
-            .refusal_with(missing_pid, "ssh", || None, |_| None)
+            .refusal_with(missing_pid, "ssh", || None, |_| Ok(None))
             .unwrap();
         assert!(refusal.contains(RULE));
         assert!(refusal.contains("arguments unavailable"));
@@ -664,11 +789,99 @@ mod tests {
                 missing_pid,
                 "custom-helper",
                 || panic!("incomplete descriptor evidence must stop before the peer query"),
-                |_| None,
+                |_| Ok(None),
             )
             .unwrap();
         assert!(generic.contains("descriptor evidence unavailable"));
         assert!(!generic.contains("builtin.fuse_transport"));
+    }
+
+    #[test]
+    fn endpoint_read_failures_are_unknown_but_replaced_links_are_absent() {
+        use std::os::unix::fs::symlink;
+
+        let process = fixture_process();
+        let fd = process.join("task/42/fd/8");
+        symlink("socket:[900]", &fd).unwrap();
+        let target = fixture_sockets(&process);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(target.contains(900, deadline), Some(true));
+
+        // An unreadable descriptor entry must not look like a successfully
+        // observed different endpoint. Preserve both fixture versions.
+        std::fs::rename(&fd, fd.with_extension("retained-link")).unwrap();
+        std::fs::write(&fd, "not a procfs descriptor link").unwrap();
+        assert_eq!(target.contains(900, deadline), None);
+        std::fs::rename(&fd, fd.with_extension("retained-unreadable")).unwrap();
+        symlink("/dev/null", &fd).unwrap();
+        assert_eq!(target.contains(900, deadline), Some(false));
+    }
+
+    #[test]
+    fn ordinary_peer_requires_complete_negative_protection_evidence() {
+        let ordinary_comm = || Ok(b"worker\n".to_vec());
+        let ordinary_argv = || Ok(b"worker\0--task\0".to_vec());
+        assert!(classify_peer(42, Some(false), ordinary_comm, ordinary_argv)
+            .unwrap()
+            .is_none());
+        assert!(classify_peer(42, None, ordinary_comm, ordinary_argv).is_err());
+        assert!(classify_peer(
+            42,
+            Some(false),
+            || Err("peer task name is unavailable"),
+            ordinary_argv,
+        )
+        .is_err());
+        assert!(classify_peer(
+            42,
+            Some(false),
+            ordinary_comm,
+            || Err("peer command arguments are unavailable"),
+        )
+        .is_err());
+        for invalid in [Vec::new(), vec![0xff]] {
+            assert!(classify_peer(42, Some(false), || Ok(invalid), ordinary_argv).is_err());
+        }
+        for invalid in [
+            Vec::new(),
+            vec![0xff, 0],
+            b"worker".to_vec(),
+            b"\0".to_vec(),
+            b"\0--task\0".to_vec(),
+        ] {
+            assert!(classify_peer(42, Some(false), ordinary_comm, || Ok(invalid)).is_err());
+        }
+
+        // Positive infrastructure evidence remains protective even if other
+        // classification inputs are unavailable.
+        assert!(matches!(
+            classify_peer(
+                42,
+                None,
+                || Ok(b"ssh-agent\n".to_vec()),
+                || panic!("positive infrastructure evidence does not require argv"),
+            ),
+            Ok(Some(PeerProtection::Infrastructure { .. }))
+        ));
+        assert!(matches!(
+            classify_peer(
+                42,
+                None,
+                || Ok(b"ssh\n".to_vec()),
+                || Ok(b"ssh\0-M\0host\0".to_vec()),
+            ),
+            Ok(Some(PeerProtection::Infrastructure { .. }))
+        ));
+        assert!(matches!(
+            classify_peer(
+                u32::MAX,
+                Some(true),
+                || panic!("an observed FUSE device already protects its holder"),
+                || panic!("an observed FUSE device already protects its holder"),
+            ),
+            Ok(Some(PeerProtection::Fuse(_)))
+        ));
+        assert!(protected_peer(u32::MAX).is_err());
     }
 
     #[test]
@@ -687,7 +900,7 @@ mod tests {
                     "exec 9<&2; exec 8<&2; exec 2>/dev/null; \
                      printf 'ready\\n'; read -r first; exec 9</dev/null; \
                      printf 'one_closed\\n'; read -r last; exec 8</dev/null; \
-                     printf 'all_closed\\n'",
+                     printf 'all_closed\\n'; read -r finished",
                 ])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -718,7 +931,7 @@ mod tests {
             Some(index_peers(&rows))
         };
         let mount = |server| {
-            (server == owner_pid).then(|| PeerProtection::Fuse(vec!["/owned".to_string()]))
+            Ok((server == owner_pid).then(|| PeerProtection::Fuse(vec!["/owned".to_string()])))
         };
         let lookup = FusePeerLookup::default();
         assert!(lookup
@@ -726,7 +939,7 @@ mod tests {
             .unwrap()
             .contains("builtin.fuse_transport"));
         assert!(lookup
-            .refusal_with(pid, "custom-helper", read, |_| None)
+            .refusal_with(pid, "custom-helper", read, |_| Ok(None))
             .is_none());
 
         let target = TargetSockets::collect(
@@ -740,7 +953,10 @@ mod tests {
         line.clear();
         output.read_line(&mut line).unwrap();
         assert_eq!(line.trim(), "one_closed");
-        assert!(target.contains(remote, Instant::now() + Duration::from_secs(5)));
+        assert_eq!(
+            target.contains(remote, Instant::now() + Duration::from_secs(5)),
+            Some(true)
+        );
         assert!(lookup
             .refusal_with(pid, "custom-helper", read, mount)
             .unwrap()
@@ -762,12 +978,13 @@ mod tests {
                 line.clear();
                 output.read_line(&mut line).unwrap();
                 assert_eq!(line.trim(), "all_closed");
-                assert!(child.0.wait().unwrap().success());
                 mount(server)
             },
             Instant::now() + Duration::from_secs(5),
         );
-        assert!(description.is_none());
+        assert!(description.unwrap().is_none());
+        input.write_all(b"finish\n").unwrap();
+        assert!(child.0.wait().unwrap().success());
     }
 
     #[test]
@@ -794,7 +1011,7 @@ mod tests {
                 child.0.id(),
                 "custom-helper",
                 || panic!("a pipe-only process has no Unix socket peers"),
-                |_| None,
+                |_| Ok(None),
             )
             .is_none());
         drop(child.0.stdin.take());
@@ -997,6 +1214,121 @@ mod tests {
     }
 
     #[test]
+    fn live_anonymous_peer_keeps_missing_owner_and_protection_evidence_unknown() {
+        use crate::action::prechecks::fuse_target_precheck_with;
+        use crate::decision::Action;
+        use std::os::unix::net::UnixStream;
+
+        let (peer, transport) = UnixStream::pair().unwrap();
+        let (mut server, control, _output) = spawn_endpoint_holder(peer, "pt-peer");
+        let (mut helper, input, _helper_output) = spawn_endpoint_holder(transport, "pt-helper");
+        let pid = helper.0.id();
+        let owner_pid = server.0.id();
+        let local = socket_inode(owner_pid, 9).unwrap();
+        let remote = socket_inode(pid, 9).unwrap();
+        let rows = format!(
+            "u_str ESTAB 0 0 * {local} * {remote} users:((\"peer\",pid={owner_pid},fd=9))"
+        );
+        let lookup = FusePeerLookup::default();
+        assert!(lookup
+            .refusal_with(pid, "pt-helper", || Some(index_peers(&rows)), protected_peer)
+            .is_none());
+        for reason in [
+            "peer task name is unavailable",
+            "peer command arguments are unavailable",
+            "peer FUSE descriptor evidence is unavailable",
+        ] {
+            let refusal = lookup
+                .refusal_with(
+                    pid,
+                    "pt-helper",
+                    || panic!("the topology is already cached"),
+                    |owner| {
+                        assert_eq!(owner, owner_pid);
+                        Err(reason)
+                    },
+                )
+                .unwrap();
+            assert!(refusal.contains(reason), "{refusal}");
+            assert!(refusal.contains(&format!("PID {owner_pid}")));
+        }
+
+        // ss may expose a genuine anonymous socket pair but hide some or all
+        // owners. Neither a missing owner nor an undecodable additional owner
+        // grants permission to stop the transport.
+        for owners in [
+            String::new(),
+            format!("users:((\"visible\",pid={owner_pid},fd=9),(\"hidden\",pid=?,fd=8))"),
+        ] {
+            let rows = format!("u_str ESTAB 0 0 * {local} * {remote} {owners}");
+            let incomplete = FusePeerLookup::default();
+            let refusal = incomplete
+                .refusal_with(
+                    pid,
+                    "pt-helper",
+                    || Some(index_peers(&rows)),
+                    protected_peer,
+                )
+                .unwrap();
+            assert!(refusal.contains("ownership is unavailable"), "{refusal}");
+            for action in [
+                Action::Pause,
+                Action::Freeze,
+                Action::Kill,
+                Action::Restart,
+                Action::Renice,
+                Action::Throttle,
+                Action::CapMemory,
+                Action::Quarantine,
+            ] {
+                assert!(
+                    !fuse_target_precheck_with(pid, "pt-helper", Some(false), action, &incomplete)
+                        .is_passed(),
+                    "{action:?} must preserve an unresolved anonymous dependency"
+                );
+            }
+            for action in [
+                Action::Keep,
+                Action::Resume,
+                Action::Unfreeze,
+                Action::Unquarantine,
+            ] {
+                assert!(
+                    fuse_target_precheck_with(pid, "pt-helper", Some(false), action, &incomplete)
+                        .is_passed(),
+                    "{action:?} must remain available for recovery"
+                );
+            }
+        }
+
+        // Unrelated, named, datagram, and listening sockets do not inherit this
+        // refusal merely because their owner metadata is unavailable.
+        for rows in [
+            String::new(),
+            format!("u_str ESTAB 0 0 * {remote} * {local}"),
+            format!("u_str ESTAB 0 0 /run/service.sock {local} * {remote}"),
+            format!("u_dgr ESTAB 0 0 * {local} * {remote}"),
+            format!("u_str LISTEN 0 0 * {local} * {remote}"),
+        ] {
+            assert!(
+                FusePeerLookup::default()
+                    .refusal_with(
+                        pid,
+                        "pt-helper",
+                        || Some(index_peers(&rows)),
+                        |_| panic!("no matching anonymous connected owner"),
+                    )
+                    .is_none(),
+                "{rows}"
+            );
+        }
+        drop(control);
+        drop(input);
+        assert!(server.0.wait().unwrap().success());
+        assert!(helper.0.wait().unwrap().success());
+    }
+
+    #[test]
     fn live_named_socket_client_does_not_inherit_server_protection() {
         use std::os::unix::net::{UnixListener, UnixStream};
 
@@ -1012,7 +1344,7 @@ mod tests {
         let pid = helper.0.id();
         assert!(matches!(
             protected_peer(server.0.id()),
-            Some(PeerProtection::Infrastructure { .. })
+            Ok(Some(PeerProtection::Infrastructure { .. }))
         ));
         assert!(socket_inode(pid, 9).is_some());
         assert!(FusePeerLookup::default()
@@ -1057,6 +1389,7 @@ mod tests {
             .find_map(|_| read_peer_table())
             .expect("the socket table fits the output cap");
         let owners = table
+            .owners
             .get(&inode(&target))
             .expect("the target's peer row is indexed");
         assert!(
@@ -1155,7 +1488,7 @@ mod tests {
         let table = index_peers(&format!(
             "u_str ESTAB 0 0 * {server} * {target} users:((\"worker\",pid={owner},fd={fd}))"
         ));
-        let peers = &table[&target];
+        let peers = &table.owners[&target];
         let expired = Cell::new(false);
         let refusal = check_indexed_peers(
             peers.iter(),
@@ -1163,11 +1496,11 @@ mod tests {
             |peer| {
                 assert_eq!(socket_inode(peer.pid, peer.fds[0]), Some(server));
                 expired.set(true); // deadline reached while examining the last owner
-                None
+                Ok(None)
             },
         );
         assert!(refusal.unwrap().contains("time budget"));
-        assert!(check_indexed_peers(peers.iter(), || false, |_| None).is_none());
+        assert!(check_indexed_peers(peers.iter(), || false, |_| Ok(None)).is_none());
         assert!(check_indexed_peers(peers.iter(), || true, |_| panic!("past deadline")).is_some());
         // A named service is absent from this index, even when ss reports an
         // established connection and the local owner. It cannot time out here.
@@ -1175,7 +1508,7 @@ mod tests {
             "u_str ESTAB 0 0 /run/service.sock {server} * {target} users:((\"worker\",pid={owner},fd={fd}))"
         ));
         assert!(check_indexed_peers(
-            named.get(&target).into_iter().flatten(),
+            named.owners.get(&target).into_iter().flatten(),
             || true,
             |_| panic!("named client is outside the anonymous-pair check")
         )
@@ -1202,13 +1535,19 @@ mod tests {
         let table = index_peers(&format!(
             "u_str ESTAB 0 0 * {local} * {remote} users:({owners})"
         ));
-        let peers = &table[&remote];
+        let peers = &table.owners[&remote];
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].fds.len(), 33);
         drop(duplicates);
-        assert!(peers[0].holds_endpoint(Instant::now() + Duration::from_secs(1)));
+        assert_eq!(
+            peers[0].holds_endpoint(Instant::now() + Duration::from_secs(1)),
+            Some(true)
+        );
         drop(held);
-        assert!(!peers[0].holds_endpoint(Instant::now() + Duration::from_secs(1)));
+        assert_eq!(
+            peers[0].holds_endpoint(Instant::now() + Duration::from_secs(1)),
+            Some(false)
+        );
     }
 
     #[test]
@@ -1222,9 +1561,9 @@ mod tests {
             "u_str LISTEN 0 0 * 500 * 100 users:((\"wrong\",pid=46,fd=0))\n",
         );
         let mut table = index_peers(rows);
-        assert_eq!(table[&301][0].server_inode, 300);
+        assert_eq!(table.owners[&301][0].server_inode, 300);
         assert_eq!(
-            table.remove(&100).unwrap(),
+            table.owners.remove(&100).unwrap(),
             [Peer {
                 target_inode: 100,
                 server_inode: 200,
@@ -1262,8 +1601,9 @@ mod tests {
             calls.set(calls.get() + 1);
             Some(index_peers(&rows))
         };
-        let mount =
-            |server| (server == owner_pid).then(|| PeerProtection::Fuse(vec!["/owned".to_owned()]));
+        let mount = |server| {
+            Ok((server == owner_pid).then(|| PeerProtection::Fuse(vec!["/owned".to_owned()])))
+        };
         let lookup = FusePeerLookup::default();
         for name in ["custom-helper", "ssh"] {
             assert!(lookup
@@ -1271,7 +1611,7 @@ mod tests {
                 .unwrap()
                 .contains("/owned"));
             assert!(
-                lookup.refusal_with(pid, name, read, |_| None).is_none(),
+                lookup.refusal_with(pid, name, read, |_| Ok(None)).is_none(),
                 "an unrelated ordinary peer does not establish mount protection"
             );
         }
@@ -1344,8 +1684,8 @@ mod tests {
             target_inode: socket_inode(pid, 0).unwrap(),
         };
         let mount = |server| {
-            (server == std::process::id())
-                .then(|| PeerProtection::Fuse(vec!["/stand-in".to_string()]))
+            Ok((server == std::process::id())
+                .then(|| PeerProtection::Fuse(vec!["/stand-in".to_string()])))
         };
         let target = TargetSockets::collect(
             Path::new(&format!("/proc/{pid}")),
@@ -1359,6 +1699,7 @@ mod tests {
             mount,
             Instant::now() + Duration::from_secs(5),
         )
+        .unwrap()
         .unwrap();
         assert!(description.contains("/stand-in"));
         assert!(description.contains(&format!("PID {}", owner.pid)));
@@ -1369,6 +1710,7 @@ mod tests {
             mount,
             Instant::now() + Duration::from_secs(5),
         )
+        .unwrap()
         .is_none());
         let fallback = FusePeerLookup::default()
             .refusal_with(pid, &comm, || None, mount)
