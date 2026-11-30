@@ -26661,60 +26661,155 @@ impl From<serde_json::Error> for ShadowExportError {
 }
 
 fn collect_shadow_observations(
-    base_dir: &PathBuf,
+    base_dir: &Path,
     limit: Option<usize>,
     preserve_label_context: bool,
 ) -> Result<Vec<Observation>, ShadowExportError> {
     let mut files = Vec::new();
-    collect_shadow_files(base_dir, &mut files)?;
-
-    let mut observations: Vec<Observation> = Vec::new();
-    for path in files {
-        let content = std::fs::read_to_string(&path)?;
-        let mut batch: Vec<Observation> = serde_json::from_str(&content)?;
-        observations.append(&mut batch);
-    }
-
-    observations.sort_by_key(|b| std::cmp::Reverse(b.timestamp));
-    if let Some(max) = limit {
-        if preserve_label_context && max < observations.len() {
-            // A prior verdict may already have trained a newer prediction.
-            // Keep that context even outside the report window, otherwise a
-            // repeated label could turn an in-sample prediction into calibration
-            // evidence. Verdict-only records do not add prediction samples.
-            let older = observations.split_off(max);
-            observations.extend(older.into_iter().filter(|obs| {
-                obs.events
-                    .iter()
-                    .any(pt_core::calibrate::validation::is_explicit_shadow_verdict)
-            }));
-        } else {
-            observations.truncate(max);
+    let entries = match std::fs::read_dir(base_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        match entry.file_name().to_str() {
+            // Reports, exports and storage metadata may also live in this
+            // directory. Only published batches are calibration inputs.
+            Some("shadow_observations.json") if kind.is_file() => files.push(entry.path()),
+            Some("observations") if kind.is_dir() => {
+                collect_shadow_batch_files(&entry.path(), true, &mut files)?;
+            }
+            Some("hot" | "warm" | "cold" | "archive") if kind.is_dir() => {
+                for partition in std::fs::read_dir(entry.path())? {
+                    let partition = partition?;
+                    let partition_name = partition.file_name();
+                    let pid = partition_name
+                        .to_str()
+                        .and_then(|name| name.strip_prefix("pid_"))
+                        .and_then(|number| number.parse::<u32>().ok());
+                    if partition.file_type()?.is_dir() && pid.is_some() {
+                        collect_shadow_batch_files(&partition.path(), false, &mut files)?;
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    observations.sort_by_key(|a| a.timestamp);
+    // Stable file and within-batch order breaks ties at the window boundary.
+    files.sort_unstable();
+    let batch = |path: &Path| -> Result<Vec<Observation>, ShadowExportError> {
+        let reader = std::io::BufReader::new(std::fs::File::open(path)?);
+        Ok(serde_json::from_reader(reader)?)
+    };
+    let Some(max) = limit else {
+        let mut all = Vec::new();
+        for file in files {
+            all.extend(batch(&file)?);
+        }
+        all.sort_by_key(|obs| obs.timestamp);
+        return Ok(all);
+    };
+    if max == 0 {
+        return Ok(Vec::new());
+    }
 
-    Ok(observations)
+    // Scans can run for weeks. Keep just the requested window and one input
+    // batch in memory, including when timestamps across files overlap.
+    let mut window = BTreeMap::new();
+    let mut evicted = false;
+    for (file_index, file) in files.iter().enumerate() {
+        for (index, obs) in batch(file)?.into_iter().enumerate() {
+            window.insert((obs.timestamp, file_index, index), obs);
+            if window.len() > max {
+                window.pop_first();
+                evicted = true;
+            }
+        }
+    }
+    if preserve_label_context && evicted {
+        use pt_core::calibrate::validation::is_explicit_shadow_verdict;
+        use pt_telemetry::shadow::EventType;
+
+        // A repeated verdict inside the window must not validate a prediction
+        // trained on an earlier label. Find one earlier verdict per relevant
+        // incarnation, without retaining the entire historical label stream.
+        let mut needed: HashSet<_> = window
+            .values()
+            .filter(|obs| obs.events.iter().any(is_explicit_shadow_verdict))
+            .map(|obs| (obs.pid, obs.identity_hash.clone()))
+            .collect();
+        let cutoff = *window.first_key_value().expect("non-empty window").0;
+        for (file_index, file) in files.iter().enumerate() {
+            if needed.is_empty() {
+                break;
+            }
+            for (index, obs) in batch(file)?.into_iter().enumerate() {
+                let key = (obs.timestamp, file_index, index);
+                if key >= cutoff {
+                    continue;
+                }
+                // Replay gives human events precedence over legacy exit hints
+                // and accepts an event only when it predates its observation.
+                let human = obs
+                    .events
+                    .iter()
+                    .any(|e| e.event_type == EventType::HumanVerdict);
+                let valid = |event: &&pt_telemetry::shadow::ProcessEvent| {
+                    event.timestamp <= obs.timestamp && is_explicit_shadow_verdict(event)
+                };
+                let verdict = if human {
+                    obs.events
+                        .iter()
+                        .filter(|e| e.event_type == EventType::HumanVerdict)
+                        .find(valid)
+                } else {
+                    obs.events
+                        .iter()
+                        .find(|e| e.event_type == EventType::ProcessExit)
+                        .filter(valid)
+                };
+                if let Some(verdict) = verdict {
+                    if needed.remove(&(obs.pid, obs.identity_hash.clone())) {
+                        let events = vec![verdict.clone()];
+                        window.insert(key, Observation { events, ..obs });
+                    }
+                }
+            }
+        }
+    }
+    Ok(window.into_values().collect())
 }
 
-fn collect_shadow_files(dir: &PathBuf, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    if !dir.exists() {
-        return Ok(());
-    }
+fn collect_shadow_batch_files(
+    dir: &Path,
+    imports: bool,
+    files: &mut Vec<PathBuf>,
+) -> std::io::Result<()> {
+    // v2.0 wrote seconds, newer writers include microseconds and optional
+    // collision suffixes. Diagnostic files even inside a PID partition are
+    // not part of its history.
+    static PUBLISHED_BATCH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^[0-9]{8}_[0-9]{6}(\.[0-9]{6})?_[0-9]+(_[0-9]+)*\.json$")
+            .expect("static shadow batch filename pattern")
+    });
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_shadow_files(&path, files)?;
-        } else if path.is_file() {
-            if path.file_name().and_then(|s| s.to_str()) == Some("stats.json") {
-                continue;
-            }
-            if path.file_name().and_then(|s| s.to_str()) == Some("pending.json") {
-                continue;
-            }
-            if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                files.push(path);
+        let kind = entry.file_type()?;
+        if imports && kind.is_dir() {
+            collect_shadow_batch_files(&entry.path(), true, files)?;
+        } else if kind.is_file() {
+            let name = entry.file_name();
+            if let Some(name) = name.to_str() {
+                let keep = if imports {
+                    name.ends_with(".json") && !matches!(name, "stats.json" | "pending.json")
+                } else {
+                    name == "shadow_observations.json" || PUBLISHED_BATCH.is_match(name)
+                };
+                if keep {
+                    files.push(entry.path());
+                }
             }
         }
     }

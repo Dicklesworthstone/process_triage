@@ -753,6 +753,86 @@ fn test_shadow_export_to_file() {
 }
 
 #[test]
+fn shadow_history_window_selects_across_batches_and_keeps_prior_verdict_context() {
+    use pt_telemetry::shadow::EventType;
+
+    let dir = tempdir().unwrap();
+    let store = dir.path().join("shadow");
+    let first_batch = write_fixture_observations(&store, 1);
+    let seed: Vec<Value> = serde_json::from_slice(&fs::read(&first_batch).unwrap()).unwrap();
+    let observation = |minute: u8, verdict: bool| {
+        let mut obs = seed[0].clone();
+        let timestamp = format!("2026-01-15T10:{minute:02}:00Z");
+        obs["timestamp"] = serde_json::json!(timestamp);
+        obs["events"] = if verdict {
+            serde_json::json!([{
+                "timestamp": timestamp,
+                "event_type": EventType::HumanVerdict,
+                "details": r#"{"source":"agent_label","verdict":"kill"}"#,
+            }])
+        } else {
+            serde_json::json!([])
+        };
+        obs
+    };
+    let initial = observation(0, false);
+    let label = observation(1, true);
+    let trained = observation(2, false);
+    let repeated = observation(3, true);
+    fs::write(
+        &first_batch,
+        serde_json::to_vec(&[&repeated, &initial]).unwrap(),
+    )
+    .unwrap();
+    let other = store.join("warm/pid_1000");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(
+        other.join("20260115_100100.000000_1000_1.json"),
+        serde_json::to_vec(&[&trained, &label]).unwrap(),
+    )
+    .unwrap();
+
+    fs::write(store.join("observations/stats.json"), b"{}").unwrap();
+    fs::write(other.join("pending.json"), b"{}").unwrap();
+    // Neither output is an input batch when the commands run again, even
+    // when the export is placed next to an actual published batch.
+    let report = store.join("recent-report.json");
+    let export = other.join("recent-export.json");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&store, other.join("loop")).unwrap();
+    let full = pt_core()
+        .env("PROCESS_TRIAGE_DATA", dir.path())
+        .args(["--format", "json", "shadow", "report"])
+        .assert()
+        .success();
+    let full = parse_last_json_object(&full.get_output().stdout);
+    assert_eq!(full["positive_labels"], 1);
+    for _ in 0..2 {
+        pt_core()
+            .env("PROCESS_TRIAGE_DATA", dir.path())
+            .args(["--format", "json", "shadow", "export", "--limit", "2", "-o"])
+            .arg(&export)
+            .assert()
+            .success();
+        let rows: Vec<Value> = serde_json::from_slice(&fs::read(&export).unwrap()).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["timestamp"], trained["timestamp"]);
+        assert_eq!(rows[1]["timestamp"], repeated["timestamp"]);
+
+        pt_core()
+            .env("PROCESS_TRIAGE_DATA", dir.path())
+            .args(["--format", "json", "shadow", "report", "--limit", "2", "-o"])
+            .arg(&report)
+            .assert()
+            .success();
+        let summary: Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+        assert_eq!(summary["total_predictions"], 1);
+        assert_eq!(summary["pending_predictions"], 1);
+        assert_eq!(summary["positive_labels"], 0);
+    }
+}
+
+#[test]
 fn test_shadow_export_jsonl_format() {
     let dir = tempdir().expect("tempdir");
     let shadow_dir = dir.path().join("shadow");
