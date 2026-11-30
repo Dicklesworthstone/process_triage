@@ -432,24 +432,47 @@ impl FusePeerLookup {
         if !target.sockets.is_empty() {
             if let Some(table) = self.table.get_or_init(read).as_ref() {
                 let deadline = Instant::now() + DESCRIPTOR_BUDGET;
-                for peer in target
+                let owners = target
                     .sockets
                     .keys()
                     .filter_map(|inode| table.get(inode))
                     .flatten()
-                {
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                    if let Some(refusal) = confirm_peer(&target, peer, &server_protection, deadline)
-                    {
-                        return Some(refusal);
-                    }
+                    .filter(|peer| peer.pid != pid);
+                if let Some(reason) = check_indexed_peers(
+                    owners,
+                    || Instant::now() >= deadline,
+                    |peer| confirm_peer(&target, peer, &server_protection, deadline),
+                ) {
+                    return Some(reason);
                 }
             }
         }
         unresolved_ssh_refusal(pid, comm)
     }
+}
+
+/// A budget may expire inside the last owner's descriptor or protection check.
+/// An unfinished check of an indexed anonymous peer is insufficient to release
+/// the helper. A socket without a matching external owner never enters this loop.
+fn check_indexed_peers<'a>(
+    owners: impl Iterator<Item = &'a Peer>,
+    expired: impl Fn() -> bool,
+    mut confirm: impl FnMut(&Peer) -> Option<String>,
+) -> Option<String> {
+    for owner in owners {
+        if !expired() {
+            if let Some(reason) = confirm(owner) {
+                return Some(reason);
+            }
+        }
+        if expired() {
+            return Some(
+                "anonymous Unix socket peer inspection exceeded its time budget; review the transport before taking action"
+                    .to_owned(),
+            );
+        }
+    }
+    None
 }
 
 /// Verify that the reported owner still holds the exact peer endpoint, the
@@ -1116,6 +1139,47 @@ mod tests {
         assert_eq!(is_sftp_transport(b"ssh\0-s\0host\0sftp"), None);
         assert_eq!(is_sftp_transport(b""), None);
         assert_eq!(is_sftp_transport(b"ssh: rewritten title\0"), None);
+    }
+
+    #[test]
+    fn peer_inspection_timeout_requires_a_matching_external_owner() {
+        use std::cell::Cell;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let (local, remote) = UnixStream::pair().unwrap();
+        let owner = std::process::id();
+        let fd = local.as_raw_fd() as u32;
+        let server = socket_inode(owner, fd).unwrap();
+        let target = socket_inode(owner, remote.as_raw_fd() as u32).unwrap();
+        let table = index_peers(&format!(
+            "u_str ESTAB 0 0 * {server} * {target} users:((\"worker\",pid={owner},fd={fd}))"
+        ));
+        let peers = &table[&target];
+        let expired = Cell::new(false);
+        let refusal = check_indexed_peers(
+            peers.iter(),
+            || expired.get(),
+            |peer| {
+                assert_eq!(socket_inode(peer.pid, peer.fds[0]), Some(server));
+                expired.set(true); // deadline reached while examining the last owner
+                None
+            },
+        );
+        assert!(refusal.unwrap().contains("time budget"));
+        assert!(check_indexed_peers(peers.iter(), || false, |_| None).is_none());
+        assert!(check_indexed_peers(peers.iter(), || true, |_| panic!("past deadline")).is_some());
+        // A named service is absent from this index, even when ss reports an
+        // established connection and the local owner. It cannot time out here.
+        let named = index_peers(&format!(
+            "u_str ESTAB 0 0 /run/service.sock {server} * {target} users:((\"worker\",pid={owner},fd={fd}))"
+        ));
+        assert!(check_indexed_peers(
+            named.get(&target).into_iter().flatten(),
+            || true,
+            |_| panic!("named client is outside the anonymous-pair check")
+        )
+        .is_none());
     }
 
     #[test]
