@@ -181,6 +181,12 @@ On Linux, `pt deep` reads 12+ files per process (raw records; the TUI turns netw
 
 Critical file detection recognizes 20+ patterns: git locks (`.git/index.lock`), package manager locks (dpkg, apt, rpm, npm, pnpm, yarn, cargo), SQLite WAL/journal files, database write handles, and generic `.lock`/`.lck` files. Planning and apply inspect current descriptors bound to the process identity. Hard critical-file rules block destructive actions even if the generic writable-file count gate is disabled or permits some open files. Apply repeats the observation, so a lock acquired after planning still blocks execution. Missing or incomplete descriptor evidence refuses the action.
 
+On Linux, descriptor refusals distinguish an exhausted inspection time budget
+from size limits, unavailable evidence, malformed metadata, and a process or
+descriptor table that changed during inspection. A time-budget refusal suggests
+retrying with a fresh observation after host load settles. Every case still
+requires complete, current evidence before an action can proceed.
+
 For standalone Linux and macOS deep scans, `pt deep --budget 5` (or `pt-core deep-scan --budget 5`) enforces a five-second collection deadline. The global `--timeout` also bounds this command; when both are supplied, the shorter duration applies. A deadline expiration, including a zero-second budget, returns exit code **22** without publishing a partial scan unless `--allow-partial` is explicitly supplied. With neither option, deep scanning uses native collection without an overall deadline.
 
 ### The TUI

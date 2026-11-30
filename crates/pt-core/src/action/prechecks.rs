@@ -1244,7 +1244,8 @@ fn read_locked_files_from_proc(pid: u32, proc_root: &std::path::Path) -> Result<
         .checked_add(WRITE_FD_INSPECTION_TIMEOUT)
         .ok_or_else(|| "locked-file inspection deadline is unavailable".to_string())?;
     let locks_path = proc_root.join("locks");
-    let content = read_bounded_lock_table(&locks_path, deadline, MAX_LOCK_TABLE_BYTES)?;
+    let content = read_bounded_lock_table(&locks_path, deadline, MAX_LOCK_TABLE_BYTES)
+        .map_err(|error| error.to_string())?;
     let process_dir = proc_root.join(pid.to_string());
     locked_file_evidence(&content, deadline, || {
         write_fd_snapshot_from(
@@ -1266,28 +1267,29 @@ fn read_bounded_lock_table(
     path: &std::path::Path,
     deadline: Instant,
     max_bytes: u64,
-) -> Result<String, String> {
+) -> Result<String, DescriptorInspectionError> {
     use std::io::Read;
 
-    if Instant::now() >= deadline {
-        return Err("locked-file inspection deadline expired".to_string());
-    }
+    descriptor_inspection_deadline(deadline, "locked-file table")?;
     let mut content = String::new();
     std::fs::File::open(path)
         .and_then(|file| {
             file.take(max_bytes.saturating_add(1))
                 .read_to_string(&mut content)
         })
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        .map_err(|error| {
+            descriptor_inspection_unavailable(
+                "locked-file table",
+                format!("cannot read {}: {error}", path.display()),
+            )
+        })?;
     if content.len() as u64 > max_bytes {
-        return Err(format!(
-            "{} exceeds the {max_bytes}-byte locked-file inspection limit",
-            path.display()
-        ));
+        return Err(DescriptorInspectionError::Limit {
+            resource: "locked-file table bytes",
+            limit: max_bytes,
+        });
     }
-    if Instant::now() >= deadline {
-        return Err("locked-file inspection deadline expired".to_string());
-    }
+    descriptor_inspection_deadline(deadline, "locked-file table")?;
     Ok(content)
 }
 
@@ -1299,22 +1301,17 @@ fn read_bounded_lock_table(
 fn locked_file_evidence(
     global_locks: &str,
     deadline: Instant,
-    mut snapshot: impl FnMut() -> Option<WriteFdSnapshot>,
+    mut snapshot: impl FnMut() -> Result<WriteFdSnapshot, DescriptorInspectionError>,
 ) -> Result<bool, String> {
-    if Instant::now() >= deadline {
-        return Err("locked-file inspection deadline expired".to_string());
-    }
-    let unavailable = || {
-        "cannot inspect complete task identity and fdinfo evidence within locked-file limits"
-            .to_string()
-    };
-    let before = snapshot().ok_or_else(unavailable)?;
+    descriptor_inspection_deadline(deadline, "locked-file inspection")
+        .map_err(|error| error.to_string())?;
+    let before = snapshot().map_err(|error| error.to_string())?;
     let globally_locked =
         proc_locks_mentions_target(global_locks, |owner| before.tasks.contains_key(&owner))?;
     if globally_locked || before.descriptors.values().any(|fd| fd.has_lock) {
         return Ok(true);
     }
-    let after = snapshot().ok_or_else(unavailable)?;
+    let after = snapshot().map_err(|error| error.to_string())?;
     if after.descriptors.values().any(|fd| fd.has_lock) {
         return Ok(true);
     }
@@ -1323,9 +1320,8 @@ fn locked_file_evidence(
             "task identities or descriptor tables changed during lock inspection".to_string(),
         );
     }
-    if Instant::now() >= deadline {
-        return Err("locked-file inspection deadline expired".to_string());
-    }
+    descriptor_inspection_deadline(deadline, "locked-file inspection")
+        .map_err(|error| error.to_string())?;
     Ok(false)
 }
 
@@ -1665,6 +1661,47 @@ const MAX_WRITE_FD_INSPECTION: usize = 50_000;
 #[cfg(target_os = "linux")]
 const MAX_WRITE_FD_TASKS: usize = 1024;
 
+/// Failed inspection is never evidence of an empty descriptor table. Keep
+/// transient time-budget exhaustion distinct from unreadable, malformed or
+/// changing evidence so callers can suggest a retry without hiding a refusal.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Error, PartialEq, Eq)]
+enum DescriptorInspectionError {
+    #[error("descriptor inspection time budget exhausted during {phase}; no action admitted; retry with a fresh observation when host load has settled")]
+    Deadline { phase: &'static str },
+    #[error("descriptor inspection limit exceeded: {resource} (limit {limit}); complete evidence is required")]
+    Limit { resource: &'static str, limit: u64 },
+    #[error("descriptor evidence unavailable during {phase}: {detail}")]
+    Unavailable { phase: &'static str, detail: String },
+    #[error("malformed or incomplete descriptor evidence during {phase}")]
+    Malformed { phase: &'static str },
+    #[error("descriptor evidence changed during {phase}; inspect the target again before acting")]
+    Changed { phase: &'static str },
+}
+
+#[cfg(target_os = "linux")]
+fn descriptor_inspection_deadline(
+    deadline: Instant,
+    phase: &'static str,
+) -> Result<(), DescriptorInspectionError> {
+    if Instant::now() >= deadline {
+        Err(DescriptorInspectionError::Deadline { phase })
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn descriptor_inspection_unavailable(
+    phase: &'static str,
+    error: impl fmt::Display,
+) -> DescriptorInspectionError {
+    DescriptorInspectionError::Unavailable {
+        phase,
+        detail: error.to_string(),
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WriteFdObservation {
@@ -1703,24 +1740,33 @@ struct WriteFdTaskIdentity {
 }
 
 #[cfg(target_os = "linux")]
-fn write_fd_task_identity(task_dir: &std::path::Path, tid: u32) -> Option<WriteFdTaskIdentity> {
+fn write_fd_task_identity(
+    task_dir: &std::path::Path,
+    tid: u32,
+) -> Result<WriteFdTaskIdentity, DescriptorInspectionError> {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
 
-    let metadata = std::fs::metadata(task_dir).ok()?;
+    let metadata = std::fs::metadata(task_dir)
+        .map_err(|error| descriptor_inspection_unavailable("task identity", error))?;
     let mut content = String::new();
     const MAX_STAT_BYTES: u64 = 16 * 1024;
     std::fs::File::open(task_dir.join("stat"))
-        .ok()?
+        .map_err(|error| descriptor_inspection_unavailable("task identity", error))?
         .take(MAX_STAT_BYTES + 1)
         .read_to_string(&mut content)
-        .ok()?;
+        .map_err(|error| descriptor_inspection_unavailable("task identity", error))?;
     if content.len() as u64 > MAX_STAT_BYTES {
-        return None;
+        return Err(DescriptorInspectionError::Limit {
+            resource: "task identity bytes",
+            limit: MAX_STAT_BYTES,
+        });
     }
-    let stat =
-        crate::collect::proc_parsers::parse_required_proc_stat_content(tid, &content).ok()?;
-    Some(WriteFdTaskIdentity {
+    let stat = crate::collect::proc_parsers::parse_required_proc_stat_content(tid, &content)
+        .map_err(|_| DescriptorInspectionError::Malformed {
+            phase: "task identity",
+        })?;
+    Ok(WriteFdTaskIdentity {
         device: metadata.dev(),
         inode: metadata.ino(),
         birth_ticks: stat.starttime,
@@ -1734,24 +1780,41 @@ fn write_fd_task_ids(
     pid: u32,
     deadline: Instant,
     max_tasks: usize,
-) -> Option<std::collections::BTreeSet<u32>> {
+) -> Result<std::collections::BTreeSet<u32>, DescriptorInspectionError> {
     let mut tids = std::collections::BTreeSet::new();
-    for entry in std::fs::read_dir(process_dir.join("task")).ok()? {
-        if Instant::now() >= deadline || tids.len() >= max_tasks {
-            return None;
+    descriptor_inspection_deadline(deadline, "task enumeration")?;
+    let entries = std::fs::read_dir(process_dir.join("task"))
+        .map_err(|error| descriptor_inspection_unavailable("task enumeration", error))?;
+    for entry in entries {
+        descriptor_inspection_deadline(deadline, "task enumeration")?;
+        if tids.len() >= max_tasks {
+            return Err(DescriptorInspectionError::Limit {
+                resource: "tasks",
+                limit: max_tasks as u64,
+            });
         }
-        let entry = entry.ok()?;
+        let entry =
+            entry.map_err(|error| descriptor_inspection_unavailable("task enumeration", error))?;
         let name = entry.file_name();
-        let name = name.to_str()?;
+        let invalid = || DescriptorInspectionError::Malformed {
+            phase: "task enumeration",
+        };
+        let name = name.to_str().ok_or_else(invalid)?;
         if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
+            return Err(invalid());
         }
-        let tid = name.parse::<u32>().ok()?;
+        let tid = name.parse::<u32>().map_err(|_| invalid())?;
         if tid == 0 || name != tid.to_string() || !tids.insert(tid) {
-            return None;
+            return Err(invalid());
         }
     }
-    (tids.contains(&pid) && Instant::now() < deadline).then_some(tids)
+    if !tids.contains(&pid) {
+        return Err(DescriptorInspectionError::Malformed {
+            phase: "task census (leader missing)",
+        });
+    }
+    descriptor_inspection_deadline(deadline, "task enumeration")?;
+    Ok(tids)
 }
 
 /// Read all required kernel fields, preserving unknown/duplicate/truncated
@@ -1799,7 +1862,10 @@ fn write_fd_flags_and_identity(content: &str) -> Option<(u32, u64, u64)> {
 }
 
 #[cfg(target_os = "linux")]
-fn write_fd_snapshot(pid: u32, deadline: Instant) -> Option<WriteFdSnapshot> {
+fn write_fd_snapshot(
+    pid: u32,
+    deadline: Instant,
+) -> Result<WriteFdSnapshot, DescriptorInspectionError> {
     write_fd_snapshot_from(
         &std::path::PathBuf::from(format!("/proc/{pid}")),
         pid,
@@ -1816,7 +1882,7 @@ fn write_fd_snapshot_from(
     deadline: Instant,
     max_tasks: usize,
     max_descriptors: usize,
-) -> Option<WriteFdSnapshot> {
+) -> Result<WriteFdSnapshot, DescriptorInspectionError> {
     use std::io::Read;
 
     let tids = write_fd_task_ids(process_dir, pid, deadline, max_tasks)?;
@@ -1827,37 +1893,67 @@ fn write_fd_snapshot_from(
     for &tid in &tids {
         let task_dir = process_dir.join("task").join(tid.to_string());
         let identity = write_fd_task_identity(&task_dir, tid)?;
-        let entries = std::fs::read_dir(task_dir.join("fd")).ok()?;
+        let entries = std::fs::read_dir(task_dir.join("fd"))
+            .map_err(|error| descriptor_inspection_unavailable("descriptor enumeration", error))?;
         for entry in entries {
-            if Instant::now() >= deadline || observed.descriptors.len() >= max_descriptors {
-                return None;
+            descriptor_inspection_deadline(deadline, "descriptor enumeration")?;
+            if observed.descriptors.len() >= max_descriptors {
+                return Err(DescriptorInspectionError::Limit {
+                    resource: "descriptor references",
+                    limit: max_descriptors as u64,
+                });
             }
-            let entry = entry.ok()?;
+            let entry = entry.map_err(|error| {
+                descriptor_inspection_unavailable("descriptor enumeration", error)
+            })?;
             let name = entry.file_name();
-            let name = name.to_str()?;
+            let invalid = || DescriptorInspectionError::Malformed {
+                phase: "descriptor enumeration",
+            };
+            let name = name.to_str().ok_or_else(invalid)?;
             if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
-                return None;
+                return Err(invalid());
             }
-            let fd = name.parse::<u32>().ok()?;
+            let fd = name.parse::<u32>().map_err(|_| invalid())?;
             if name != fd.to_string() {
-                return None;
+                return Err(invalid());
             }
-            let target = std::fs::read_link(entry.path()).ok()?;
+            let target = std::fs::read_link(entry.path())
+                .map_err(|error| descriptor_inspection_unavailable("descriptor target", error))?;
             // Large lock/event tables can make fdinfo arbitrarily long. Its
             // required header must fit within a fixed per-descriptor bound.
             const MAX_FDINFO_BYTES: u64 = 64 * 1024;
             let mut content = String::new();
             std::fs::File::open(task_dir.join("fdinfo").join(name))
-                .ok()?
+                .map_err(|error| {
+                    descriptor_inspection_unavailable("descriptor access and locks", error)
+                })?
                 .take(MAX_FDINFO_BYTES + 1)
                 .read_to_string(&mut content)
-                .ok()?;
+                .map_err(|error| {
+                    descriptor_inspection_unavailable("descriptor access and locks", error)
+                })?;
             if content.len() as u64 > MAX_FDINFO_BYTES {
-                return None;
+                return Err(DescriptorInspectionError::Limit {
+                    resource: "per-descriptor information bytes",
+                    limit: MAX_FDINFO_BYTES,
+                });
             }
-            let (flags, inode, mount_id) = write_fd_flags_and_identity(&content)?;
-            let has_lock = fdinfo_has_lock(&content).ok()?;
-            let path = task_dir.join("fd").join(name).to_str()?.to_string();
+            let (flags, inode, mount_id) = write_fd_flags_and_identity(&content).ok_or(
+                DescriptorInspectionError::Malformed {
+                    phase: "descriptor access and identity",
+                },
+            )?;
+            let has_lock =
+                fdinfo_has_lock(&content).map_err(|_| DescriptorInspectionError::Malformed {
+                    phase: "descriptor locks",
+                })?;
+            let path = task_dir
+                .join("fd")
+                .join(name)
+                .to_str()
+                .ok_or_else(invalid)?
+                .to_string();
             if observed
                 .descriptors
                 .insert(
@@ -1872,18 +1968,23 @@ fn write_fd_snapshot_from(
                 )
                 .is_some()
             {
-                return None;
+                return Err(invalid());
             }
         }
         if write_fd_task_identity(&task_dir, tid)? != identity {
-            return None;
+            return Err(DescriptorInspectionError::Changed {
+                phase: "task identity",
+            });
         }
         observed.tasks.insert(tid, identity);
     }
     if write_fd_task_ids(process_dir, pid, deadline, max_tasks)? != tids {
-        return None;
+        return Err(DescriptorInspectionError::Changed {
+            phase: "task census",
+        });
     }
-    (Instant::now() < deadline).then_some(observed)
+    descriptor_inspection_deadline(deadline, "descriptor snapshot")?;
+    Ok(observed)
 }
 
 /// Count only a complete, successful metadata response for the exact requested
@@ -1978,13 +2079,21 @@ fn descriptor_safety_from_metadata(
 fn descriptor_safety_with_probe<F>(
     pid: u32,
     inspect_locks: bool,
+    deadline: Instant,
     probe: F,
-) -> Option<DescriptorSafetyEvidence>
+) -> Result<DescriptorSafetyEvidence, DescriptorInspectionError>
 where
-    F: FnOnce(&[String], Duration) -> Option<crate::collect::tool_runner::ToolOutput>,
+    F: FnOnce(
+        &[String],
+        Duration,
+    ) -> Result<
+        crate::collect::tool_runner::ToolOutput,
+        crate::collect::tool_runner::ToolError,
+    >,
 {
-    let deadline = Instant::now().checked_add(WRITE_FD_INSPECTION_TIMEOUT)?;
-    let birth = read_io_birth(pid).ok()?;
+    descriptor_inspection_deadline(deadline, "initial process identity")?;
+    let birth = read_io_birth(pid)
+        .map_err(|error| descriptor_inspection_unavailable("process identity", error))?;
     let before = write_fd_snapshot(pid, deadline)?;
     // The task walk already captured every descriptor's fdinfo, including
     // read-only and unshared tables. The system lock table also records POSIX
@@ -1994,10 +2103,11 @@ where
             std::path::Path::new("/proc/locks"),
             deadline,
             MAX_LOCK_TABLE_BYTES,
-        )
-        .ok()?;
-        let owned =
-            proc_locks_mentions_target(&table, |owner| before.tasks.contains_key(&owner)).ok()?;
+        )?;
+        let owned = proc_locks_mentions_target(&table, |owner| before.tasks.contains_key(&owner))
+            .map_err(|_| DescriptorInspectionError::Malformed {
+            phase: "locked-file table",
+        })?;
         Some(owned || before.descriptors.values().any(|fd| fd.has_lock))
     } else {
         None
@@ -2011,18 +2121,83 @@ where
     let mut evidence = if requested.is_empty() {
         DescriptorSafetyEvidence::default()
     } else {
-        let remaining = deadline.checked_duration_since(Instant::now())?;
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or(DescriptorInspectionError::Deadline {
+                phase: "descriptor metadata probe",
+            })?;
         let paths: Vec<_> = requested.keys().cloned().collect();
-        descriptor_safety_from_metadata(&requested, &probe(&paths, remaining)?)?
+        let output = checked_descriptor_probe_output(probe(&paths, remaining))?;
+        descriptor_safety_from_metadata(&requested, &output).ok_or(
+            DescriptorInspectionError::Malformed {
+                phase: "descriptor metadata response",
+            },
+        )?
     };
     // The command inspected live numeric descriptors. Reject a close/reopen,
     // changed access mode, mount, pathname, task census or process incarnation
     // instead of mixing one file's metadata with another file's access flags.
-    if before != write_fd_snapshot(pid, deadline)? || read_io_birth(pid).ok()? != birth {
-        return None;
+    if before != write_fd_snapshot(pid, deadline)? {
+        return Err(DescriptorInspectionError::Changed {
+            phase: "task identities or descriptor tables",
+        });
+    }
+    if read_io_birth(pid)
+        .map_err(|error| descriptor_inspection_unavailable("process identity recheck", error))?
+        != birth
+    {
+        return Err(DescriptorInspectionError::Changed {
+            phase: "process identity",
+        });
     }
     evidence.has_locked_files = has_locked_files;
-    (Instant::now() < deadline).then_some(evidence)
+    descriptor_inspection_deadline(deadline, "final descriptor identity recheck")?;
+    Ok(evidence)
+}
+
+#[cfg(target_os = "linux")]
+fn checked_descriptor_probe_output(
+    output: Result<crate::collect::tool_runner::ToolOutput, crate::collect::tool_runner::ToolError>,
+) -> Result<crate::collect::tool_runner::ToolOutput, DescriptorInspectionError> {
+    use crate::collect::tool_runner::ToolError;
+
+    let phase = "descriptor metadata probe";
+    let output = output.map_err(|error| match error {
+        ToolError::Timeout(_) | ToolError::BudgetExhausted { .. } => {
+            DescriptorInspectionError::Deadline { phase }
+        }
+        ToolError::OutputTruncated { limit, .. } => DescriptorInspectionError::Limit {
+            resource: "metadata output bytes",
+            limit: limit as u64,
+        },
+        other => descriptor_inspection_unavailable(phase, other),
+    })?;
+    if output.timed_out {
+        return Err(DescriptorInspectionError::Deadline { phase });
+    }
+    if output.truncated {
+        return Err(DescriptorInspectionError::Limit {
+            resource: "metadata output bytes",
+            limit: (MAX_WRITE_FD_INSPECTION * 128) as u64,
+        });
+    }
+    if !output.success() || !output.stderr.is_empty() {
+        return Err(descriptor_inspection_unavailable(
+            phase,
+            format!(
+                "metadata tool exit {:?}, diagnostic: {}",
+                output.exit_code,
+                output
+                    .stderr_str()
+                    .chars()
+                    .take(512)
+                    .collect::<String>()
+                    .trim(),
+            ),
+        ));
+    }
+    Ok(output)
 }
 
 #[cfg(all(target_os = "linux", test))]
@@ -2034,11 +2209,23 @@ fn count_write_fd_metadata(
 }
 
 #[cfg(all(target_os = "linux", test))]
-fn open_write_fd_count_with_probe<F>(pid: u32, probe: F) -> Option<u32>
+fn open_write_fd_count_with_probe<F>(pid: u32, probe: F) -> Result<u32, DescriptorInspectionError>
 where
-    F: FnOnce(&[String], Duration) -> Option<crate::collect::tool_runner::ToolOutput>,
+    F: FnOnce(
+        &[String],
+        Duration,
+    ) -> Result<
+        crate::collect::tool_runner::ToolOutput,
+        crate::collect::tool_runner::ToolError,
+    >,
 {
-    descriptor_safety_with_probe(pid, false, probe).map(|evidence| evidence.open_write_fds)
+    descriptor_safety_with_probe(
+        pid,
+        false,
+        Instant::now() + WRITE_FD_INSPECTION_TIMEOUT,
+        probe,
+    )
+    .map(|evidence| evidence.open_write_fds)
 }
 
 #[cfg(target_os = "linux")]
@@ -2215,7 +2402,10 @@ fn collect_descriptor_safety_evidence(
     #[cfg(target_os = "linux")]
     {
         use crate::collect::tool_runner::ToolSpec;
-        descriptor_safety_with_probe(pid, inspect_locks, |paths, remaining| {
+        let deadline = Instant::now()
+            .checked_add(WRITE_FD_INSPECTION_TIMEOUT)
+            .ok_or_else(|| "descriptor inspection deadline is unavailable".to_string())?;
+        descriptor_safety_with_probe(pid, inspect_locks, deadline, |paths, remaining| {
             let mut args = vec![
                 "-L".to_string(),
                 "-c".to_string(),
@@ -2223,14 +2413,10 @@ fn collect_descriptor_safety_evidence(
                 "--".to_string(),
             ];
             args.extend_from_slice(paths);
-            write_fd_probe_runner(remaining)
-                .run(&ToolSpec::new("stat", args))
-                .ok()
+            write_fd_probe_runner(remaining).run(&ToolSpec::new("stat", args))
         })
-        .ok_or_else(|| {
-            format!(
-                "cannot establish complete data-loss evidence for pid {pid}: descriptor tables, access modes, file metadata, required lock evidence or process identity are unavailable, changed or over budget"
-            )
+        .map_err(|error| {
+            format!("cannot establish complete data-loss evidence for pid {pid}: {error}")
         })
     }
     #[cfg(target_os = "macos")]
@@ -5529,11 +5715,20 @@ mod tests {
                 "deadline" => deadline = Instant::now(),
                 _ => unreachable!(),
             }
-            assert!(
-                write_fd_snapshot_from(&process, pid, deadline, max_tasks, max_descriptors)
-                    .is_none(),
-                "{failure} must not produce complete descriptor evidence"
-            );
+            let error = write_fd_snapshot_from(&process, pid, deadline, max_tasks, max_descriptors)
+                .expect_err("partial inspection must never produce complete evidence");
+            let expected = match failure {
+                "deadline" => matches!(error, DescriptorInspectionError::Deadline { .. }),
+                "task_limit" | "descriptor_limit" | "oversized_fdinfo" | "oversized_stat" => {
+                    matches!(error, DescriptorInspectionError::Limit { .. })
+                }
+                "unreadable_task" | "unreadable_fdinfo" => {
+                    matches!(error, DescriptorInspectionError::Unavailable { .. })
+                }
+                _ => matches!(error, DescriptorInspectionError::Malformed { .. }),
+            };
+            assert!(expected, "{failure}: {error}");
+            assert_eq!(error.to_string().contains("retry"), failure == "deadline");
         }
     }
 
@@ -6893,11 +7088,13 @@ mod tests {
             assert!(
                 read_bounded_lock_table(&locks, deadline, content.len() as u64 - 1)
                     .unwrap_err()
+                    .to_string()
                     .contains("inspection limit")
             );
-            assert!(read_bounded_lock_table(&locks, Instant::now(), u64::MAX)
-                .unwrap_err()
-                .contains("deadline"));
+            assert!(matches!(
+                read_bounded_lock_table(&locks, Instant::now(), u64::MAX),
+                Err(DescriptorInspectionError::Deadline { .. })
+            ));
             assert!(locked_file_evidence("", Instant::now(), || {
                 panic!("an expired probe cannot start new reads")
             })
@@ -7197,12 +7394,12 @@ finally:
                         .unwrap(),
                     "changed"
                 );
-                Some(output)
+                Ok(output)
             });
             assert!(invoked.get());
-            assert_eq!(
-                count, None,
-                "a new task invalidates the complete-process observation"
+            assert!(
+                matches!(count, Err(DescriptorInspectionError::Changed { .. })),
+                "a new task invalidates the complete-process observation: {count:?}"
             );
             let stable =
                 write_fd_snapshot(pid, Instant::now() + WRITE_FD_INSPECTION_TIMEOUT).unwrap();
@@ -8750,12 +8947,93 @@ while True:
                     ))
                     .unwrap();
                 assert!(output.timed_out);
-                Some(output)
+                Ok(output)
             });
             assert!(invoked.get());
-            assert_eq!(count, None);
+            let error = count.expect_err("metadata timeout cannot establish safe descriptors");
+            assert!(matches!(error, DescriptorInspectionError::Deadline { .. }));
+            assert!(error.to_string().contains("retry with a fresh observation"));
             assert!(began.elapsed() < Duration::from_secs(2));
             assert!(fixture.child.try_wait().unwrap().is_none());
+            assert_eq!(open_write_fd_count(pid), Some(0));
+        }
+
+        #[test]
+        fn data_loss_descriptor_failures_keep_distinct_causes_and_refuse_the_target() {
+            use crate::collect::tool_runner::ToolError;
+
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/null")
+                .unwrap();
+            let mut fixture = descriptor_child(file, false);
+            let pid = fixture.child.id();
+            let expired = descriptor_safety_with_probe(pid, true, Instant::now(), |_, _| {
+                panic!("an expired inspection cannot invoke its metadata probe")
+            })
+            .expect_err("expired inspection must refuse before collecting evidence");
+            assert!(matches!(
+                expired,
+                DescriptorInspectionError::Deadline { .. }
+            ));
+
+            for failure in [
+                "missing_tool",
+                "permission",
+                "tool_timeout",
+                "tool_budget",
+                "output_timeout",
+                "truncated",
+                "nonzero",
+                "diagnostic",
+                "malformed",
+            ] {
+                let invoked = std::cell::Cell::new(false);
+                let error = open_write_fd_count_with_probe(pid, |paths, remaining| {
+                    invoked.set(true);
+                    assert!(!paths.is_empty());
+                    assert!(remaining <= WRITE_FD_INSPECTION_TIMEOUT);
+                    let mut output = lsof_output("incomplete metadata\n");
+                    match failure {
+                        "missing_tool" => return Err(ToolError::CommandNotFound("stat".into())),
+                        "permission" => {
+                            return Err(ToolError::Io(std::io::Error::from(
+                                std::io::ErrorKind::PermissionDenied,
+                            )))
+                        }
+                        "tool_timeout" => return Err(ToolError::Timeout(remaining)),
+                        "tool_budget" => {
+                            return Err(ToolError::BudgetExhausted {
+                                used_ms: 500,
+                                budget_ms: 500,
+                            })
+                        }
+                        "output_timeout" => output.timed_out = true,
+                        "truncated" => output.truncated = true,
+                        "nonzero" => output.exit_code = Some(1),
+                        "diagnostic" => output.stderr = b"metadata unavailable".to_vec(),
+                        "malformed" => {}
+                        _ => unreachable!(),
+                    }
+                    Ok(output)
+                })
+                .expect_err("failed metadata observation cannot admit a target");
+                assert!(invoked.get(), "{failure}");
+                let timed_out =
+                    matches!(failure, "tool_timeout" | "tool_budget" | "output_timeout");
+                let correct_cause = if timed_out {
+                    matches!(error, DescriptorInspectionError::Deadline { .. })
+                } else {
+                    match failure {
+                        "truncated" => matches!(error, DescriptorInspectionError::Limit { .. }),
+                        "malformed" => matches!(error, DescriptorInspectionError::Malformed { .. }),
+                        _ => matches!(error, DescriptorInspectionError::Unavailable { .. }),
+                    }
+                };
+                assert!(correct_cause, "{failure}: {error}");
+                assert_eq!(error.to_string().contains("retry"), timed_out, "{failure}");
+                assert!(fixture.child.try_wait().unwrap().is_none());
+            }
             assert_eq!(open_write_fd_count(pid), Some(0));
         }
 
@@ -8830,10 +9108,12 @@ while True:
                         .unwrap(),
                     "changed"
                 );
-                Some(output)
+                Ok(output)
             });
             assert!(invoked.get());
-            assert_eq!(count, None);
+            let error = count.expect_err("reopened descriptor cannot establish safe evidence");
+            assert!(matches!(error, DescriptorInspectionError::Changed { .. }));
+            assert!(!error.to_string().contains("retry"));
             let after = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/3")).unwrap();
             let (flags_after, inode_after, mount_after) =
                 write_fd_flags_and_identity(&after).unwrap();
