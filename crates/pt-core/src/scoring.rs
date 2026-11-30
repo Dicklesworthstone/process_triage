@@ -2292,13 +2292,13 @@ mod provenance {
     use crate::action::{IdentityProvider, LiveIdentityProvider};
     use crate::collect::network_resource_collector::{
         collect_fd_ipc_resources_with_runner, collect_listener_resources_for_identity,
+        mark_listener_conflicts,
     };
     use crate::collect::resource_collector::{
         collect_local_resource_evidence_with_runner, resource_probe_runner,
     };
     use crate::collect::{
-        collect_lineage_for_pid, detect_listener_conflicts, parse_fd, NetworkSnapshot,
-        ProcessRecord, SharedResourceGraph,
+        collect_lineage_for_pid, parse_fd, NetworkSnapshot, ProcessRecord, SharedResourceGraph,
     };
     use crate::decision::{
         estimate_blast_radius, BlastRadiusEstimate, BlastRadiusEstimatorConfig, RiskLevel,
@@ -2654,7 +2654,6 @@ mod provenance {
         }
 
         let mut per_process_resources = Vec::new();
-        let mut all_resources = Vec::new();
         // Targets consume optional probe budgets first. All peers still receive
         // their own observation and any exhausted budget is retained as unknown.
         let ordered = population_by_pid
@@ -2739,7 +2738,6 @@ mod provenance {
                             .or_default()
                             .extend(observed.unavailable);
                     }
-                    all_resources.extend(observed.resources.iter().cloned());
                     per_process_resources.push((pid, observed.resources));
                 }
                 Err(reason) => {
@@ -2756,28 +2754,7 @@ mod provenance {
             }
         }
 
-        let index_of_pid: HashMap<u32, usize> = per_process_resources
-            .iter()
-            .enumerate()
-            .map(|(i, (pid, _))| (*pid, i))
-            .collect();
-        for conflict in detect_listener_conflicts(&all_resources) {
-            if let Some((_, resources)) = index_of_pid
-                .get(&conflict.owner_pid)
-                .map(|&i| &mut per_process_resources[i])
-            {
-                if let Some(existing) = resources
-                    .iter_mut()
-                    .find(|resource| resource.key == conflict.key && resource.kind == conflict.kind)
-                {
-                    existing.state = conflict.state;
-                    existing.observed_at = conflict.observed_at.clone();
-                } else {
-                    resources.push(conflict);
-                }
-            }
-        }
-
+        mark_listener_conflicts(&mut per_process_resources);
         bundle.resource_graph = SharedResourceGraph::from_evidence(&per_process_resources);
         bundle
     }

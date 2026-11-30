@@ -63,6 +63,7 @@ impl SharedResourceGraph {
     /// collected resource evidence.
     pub fn from_evidence(per_process: &[(u32, Vec<RawResourceEvidence>)]) -> Self {
         let mut graph = SharedResourceGraph::default();
+        let mut holder_indices = HashMap::new();
 
         for (pid, evidence_list) in per_process {
             for ev in evidence_list {
@@ -79,25 +80,38 @@ impl SharedResourceGraph {
                             has_conflict: false,
                         });
 
-                // Only add each PID once per resource.
-                if !resource.holder_pids.contains(pid) {
-                    resource.holder_pids.push(*pid);
-                    resource.holder_states.push(HolderState {
-                        pid: *pid,
-                        state: ev.state,
-                        observed_at: ev.observed_at.clone(),
-                    });
+                let holder = holder_indices.entry((*pid, ev.key.as_str()));
+                match holder {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(resource.holder_states.len());
+                        resource.holder_pids.push(*pid);
+                        resource.holder_states.push(HolderState {
+                            pid: *pid,
+                            state: ev.state,
+                            observed_at: ev.observed_at.clone(),
+                        });
+                        graph
+                            .process_resources
+                            .entry(*pid)
+                            .or_default()
+                            .insert(ev.key.clone());
+                    }
+                    std::collections::hash_map::Entry::Occupied(entry)
+                        if ev.kind == ResourceKind::Listener =>
+                    {
+                        // A partial duplicate cannot erase a verified socket holder.
+                        let previous = &mut resource.holder_states[*entry.get()];
+                        if ev.state == ResourceState::Conflicted
+                            || (ev.state == ResourceState::Active
+                                && previous.state != ResourceState::Conflicted)
+                        {
+                            previous.state = ev.state;
+                            previous.observed_at.clone_from(&ev.observed_at);
+                        }
+                    }
+                    _ => {}
                 }
-
-                if ev.state == ResourceState::Conflicted {
-                    resource.has_conflict = true;
-                }
-
-                graph
-                    .process_resources
-                    .entry(*pid)
-                    .or_default()
-                    .insert(ev.key.clone());
+                resource.has_conflict |= ev.state == ResourceState::Conflicted;
             }
         }
 
@@ -106,7 +120,11 @@ impl SharedResourceGraph {
             let active_count = resource
                 .holder_states
                 .iter()
-                .filter(|h| h.state == ResourceState::Active)
+                .filter(|h| {
+                    h.state == ResourceState::Active
+                        || (resource.kind == ResourceKind::Listener
+                            && h.state == ResourceState::Conflicted)
+                })
                 .count();
             resource.contested = active_count > 1;
         }
@@ -285,6 +303,36 @@ mod tests {
 
         let resource = graph.resources.get("/tmp/test.lock").unwrap();
         assert!(!resource.contested); // Only one active.
+    }
+
+    #[test]
+    fn conflicted_listener_holders_count_once_in_blast_radius() {
+        let shared = |pid, state| listener_ev(pid, 8080, state);
+        let evidence = vec![
+            (
+                100,
+                vec![
+                    shared(100, ResourceState::Partial),
+                    shared(100, ResourceState::Conflicted),
+                ],
+            ),
+            (
+                200,
+                vec![
+                    shared(200, ResourceState::Conflicted),
+                    shared(200, ResourceState::Stale),
+                ],
+            ),
+        ];
+        let graph = SharedResourceGraph::from_evidence(&evidence);
+        let resource = &graph.resources["tcp:8080"];
+        assert_eq!(resource.holder_pids, [100, 200]);
+        assert!(resource.has_conflict && resource.contested);
+        assert!(resource
+            .holder_states
+            .iter()
+            .all(|h| h.state == ResourceState::Conflicted));
+        assert_eq!(graph.blast_radius(100).contested_resource_count, 1);
     }
 
     #[test]

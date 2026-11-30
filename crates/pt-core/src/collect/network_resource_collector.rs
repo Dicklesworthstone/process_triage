@@ -156,44 +156,59 @@ fn listener_resources_from_info(
 pub fn detect_listener_conflicts(
     all_resources: &[RawResourceEvidence],
 ) -> Vec<RawResourceEvidence> {
-    use std::collections::HashMap;
+    let shared = conflicting_listener_keys(all_resources.iter());
+    let mut emitted = std::collections::HashSet::new();
+    let now = chrono::Utc::now().to_rfc3339();
+    all_resources
+        .iter()
+        .filter(|r| listener_claim(r) && shared.contains(&r.key))
+        .filter(|r| emitted.insert((&r.key, r.owner_pid)))
+        .map(|r| RawResourceEvidence {
+            state: ResourceState::Conflicted,
+            observed_at: now.clone(),
+            ..r.clone()
+        })
+        .collect()
+}
 
-    let mut port_owners: HashMap<String, Vec<u32>> = HashMap::new();
+fn listener_claim(row: &RawResourceEvidence) -> bool {
+    row.kind == ResourceKind::Listener
+        && matches!(row.state, ResourceState::Active | ResourceState::Conflicted)
+}
 
-    for resource in all_resources {
-        if resource.kind == ResourceKind::Listener {
-            port_owners
-                .entry(resource.key.clone())
-                .or_default()
-                .push(resource.owner_pid);
+/// Only distinct processes can conflict. A process may hold several sockets
+/// bound to the same endpoint, for example with SO_REUSEPORT.
+fn conflicting_listener_keys<'a>(
+    observations: impl Iterator<Item = &'a RawResourceEvidence>,
+) -> std::collections::HashSet<String> {
+    let mut first_owner = std::collections::HashMap::new();
+    let mut shared = std::collections::HashSet::new();
+    for listener in observations.filter(|r| listener_claim(r)) {
+        let first = first_owner
+            .entry(&listener.key)
+            .or_insert(listener.owner_pid);
+        if *first != listener.owner_pid {
+            shared.insert(&listener.key);
         }
     }
+    shared.into_iter().cloned().collect()
+}
 
-    let now = chrono::Utc::now().to_rfc3339();
-    let mut conflicts = Vec::new();
-
-    for (key, pids) in &port_owners {
-        if pids.len() > 1 {
-            for &pid in pids {
-                if let Some(original) = all_resources
-                    .iter()
-                    .find(|r| r.key == *key && r.owner_pid == pid)
-                {
-                    conflicts.push(RawResourceEvidence {
-                        kind: original.kind,
-                        key: original.key.clone(),
-                        owner_pid: pid,
-                        collection_method: original.collection_method,
-                        state: ResourceState::Conflicted,
-                        details: original.details.clone(),
-                        observed_at: now.clone(),
-                    });
-                }
+/// Mark observations in the census itself to avoid copying the entire
+/// resource inventory and searching it again for every conflicting holder.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn mark_listener_conflicts(per_process: &mut [(u32, Vec<RawResourceEvidence>)]) {
+    let shared = conflicting_listener_keys(per_process.iter().flat_map(|(_, rows)| rows));
+    if shared.is_empty() {
+        return;
+    }
+    for (_, rows) in per_process {
+        for row in rows {
+            if listener_claim(row) && shared.contains(&row.key) {
+                row.state = ResourceState::Conflicted;
             }
         }
     }
-
-    conflicts
 }
 
 /// Collect shared memory and named FIFO evidence from /proc/[pid]/fd.
@@ -715,7 +730,29 @@ mod tests {
             },
         ];
 
-        let conflicts = detect_listener_conflicts(&resources);
+        let one_owner = vec![resources[0].clone(), resources[0].clone()];
+        assert!(detect_listener_conflicts(&one_owner).is_empty());
+        for state in [
+            ResourceState::Stale,
+            ResourceState::Partial,
+            ResourceState::Missing,
+        ] {
+            let mut uncertain = resources.clone();
+            uncertain[1].state = state;
+            assert!(detect_listener_conflicts(&uncertain).is_empty());
+        }
+        let mut census = vec![(100, one_owner), (200, vec![resources[1].clone()])];
+        mark_listener_conflicts(&mut census[..1]);
+        assert!(census[0].1.iter().all(|r| r.state == ResourceState::Active));
+        mark_listener_conflicts(&mut census);
+        for (_, rows) in &census {
+            assert!(rows.iter().all(|r| r.state == ResourceState::Conflicted));
+            assert!(rows
+                .iter()
+                .all(|r| r.observed_at == resources[0].observed_at));
+        }
+        let flattened: Vec<_> = census.into_iter().flat_map(|(_, rows)| rows).collect();
+        let conflicts = detect_listener_conflicts(&flattened);
         assert_eq!(conflicts.len(), 2);
         assert!(conflicts
             .iter()
