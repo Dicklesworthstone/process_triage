@@ -898,7 +898,10 @@ fn confirm_peer(
         if proc_identity(&directory, &path, peer.pid) != Some(before) {
             return Err("peer process identity changed or became unavailable");
         }
-        return Ok(None);
+        // A disappearing endpoint is not evidence that the other owner is
+        // harmless. It may have passed the socket to an unseen protected
+        // process after the census. Require a new observation.
+        return Err("peer or transport endpoint changed after the ownership census");
     }
     let protection = server_protection(peer.pid)?;
     // A negative protection result needs the same identity/endpoint rechecks as
@@ -913,7 +916,9 @@ fn confirm_peer(
             .contains(peer.target_inode, deadline)
             .ok_or("transport endpoint identity or descriptor evidence changed or is unavailable")?
     {
-        return Ok(None);
+        // An endpoint may be duplicated or transferred while classification
+        // runs. A stale negative cannot authorize a disruptive action.
+        return Err("peer or transport endpoint changed during protection inspection");
     }
     Ok(protection.map(|protection| protection.refusal(peer.pid)))
 }
@@ -1506,6 +1511,24 @@ mod tests {
             "{changed}"
         );
         assert!(!changed.contains("builtin.peer_transport"));
+
+        // Explicitly exercise the early peer-loss branch. The owner has
+        // detached from fd 9, but an absent endpoint is not permission to
+        // disrupt the still-live opposite endpoint.
+        let stale_owner = Peer {
+            target_inode: remote,
+            server_inode: local,
+            pid: server.0.id(),
+            fds: vec![9],
+        };
+        let error = confirm_peer(
+            &target,
+            &stale_owner,
+            |_| panic!("detached endpoint must not be classified"),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(error.contains("changed after the ownership census"), "{error}");
 
         drop(control);
         drop(input);
