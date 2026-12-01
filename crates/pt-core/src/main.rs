@@ -9422,8 +9422,8 @@ fn tui_goal_summary(goal_str: &str, output: &GoalPlanOutput) -> Vec<String> {
             return vec![
                 format!("Goal: {goal_str}"),
                 format!(
-                    "Already met at {}% host PSI some avg10. No actions selected.",
-                    output.resource_observations["observed_percent"]
+                    "Already met at {}. No actions selected.",
+                    pressure_reading_text(&output.resource_observations)
                 ),
             ];
         }
@@ -11643,13 +11643,21 @@ fn goal_summary_json(goal_str: &str, goal: &Goal, output: &GoalPlanOutput) -> se
     })
 }
 
+fn pressure_reading_text(observation: &serde_json::Value) -> String {
+    if let Some(ratio) = observation.get("observed_ratio") {
+        format!("{ratio} one-minute load per online CPU")
+    } else {
+        format!("{}% host PSI some avg10", observation["observed_percent"])
+    }
+}
+
 fn pressure_goal_summary_text(summary: &serde_json::Value) -> Option<String> {
     let tier = summary.get("selected_tier")?;
     let goal = summary["parsed"].as_str().unwrap_or("relieve");
     if summary["status"] == "already_satisfied" {
         return Some(format!(
-            "Pressure goal {goal} already met at {}% host PSI some avg10; no actions selected.",
-            summary["pressure_target"]["observed_percent"]
+            "Pressure goal {goal} already met at {}; no actions selected.",
+            pressure_reading_text(&summary["pressure_target"])
         ));
     }
     let Some(tier) = tier.as_str() else {
@@ -11965,12 +11973,16 @@ fn finalize_goal_action_plan(
     if let Some(scope) = goal.relief_scope() {
         let mut observation = serde_json::Value::Null;
         if let Goal::PressureBelow(target) = goal {
-            let Some((_, before)) = resources.pressure_baseline.filter(|(observed_scope, pct)| {
-                *observed_scope == scope && (0.0..=100.0).contains(pct)
-            }) else {
+            let Some((_, before)) = resources
+                .pressure_baseline
+                .filter(|(observed_scope, value)| {
+                    *observed_scope == scope && scope.valid_observation(*value)
+                })
+            else {
                 constrain_plan_to_goal_selection(plan, candidates, &[]);
                 return Err(format!(
-                    "No host PSI some avg10 observation for {}",
+                    "No {} observation for {}",
+                    scope.observation_label(),
                     scope.canonical()
                 ));
             };
@@ -12468,6 +12480,27 @@ mod executable_goal_tests {
         assert_eq!(summary["status"], "already_satisfied");
         assert_eq!(summary["pressure_target"]["observed_percent"], 5.0);
         assert_eq!(summary["goal_achievable"], true);
+        let observed_load = Some((ReliefGoal::Load, 101.0));
+        let (actions, summary) = plan_for("load-ratio < 101", observed_load);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].action, Action::Renice);
+        let target = summary.unwrap()["pressure_target"].clone();
+        assert_eq!(target["basis"], "host_load1_per_online_cpu");
+        assert_eq!(target["target_ratio"], 101.0);
+        assert_eq!(target["observed_ratio"], 101.0);
+        assert!(target.get("observed_percent").is_none());
+        let (actions, summary) = plan_for("load-ratio <= 101", observed_load);
+        assert!(actions.is_empty());
+        let summary = summary.unwrap();
+        assert_eq!(summary["status"], "already_satisfied");
+        assert!(pressure_goal_summary_text(&summary)
+            .unwrap()
+            .contains("one-minute load per online CPU"));
+        for unavailable in [None, observed, Some((ReliefGoal::Load, f64::INFINITY))] {
+            let (actions, result) = plan_for("load-ratio < 1", unavailable);
+            assert!(actions.is_empty());
+            assert!(result.is_err());
+        }
         for missing in [
             None,
             Some((ReliefGoal::Io, 8.0)),
@@ -35820,10 +35853,7 @@ impl PlanningPressure {
         let Goal::PressureBelow(target) = goal else {
             return None;
         };
-        Some((
-            target.scope,
-            target.observed_percent(self.snapshot.as_ref()?)?,
-        ))
+        Some((target.scope(), target.observation(self.snapshot.as_ref()?)?))
     }
 
     fn from_system_state(system: &serde_json::Value) -> Self {
@@ -37135,8 +37165,18 @@ mod planning_pressure_tests {
             w.samples[0].pressure.io = psi(io);
             w
         };
-        let first = window(1000, 20.0, 1.0);
-        let second = window(2000, 5.0, 10.0);
+        let mut first = window(1000, 20.0, 1.0);
+        let mut second = window(2000, 5.0, 10.0);
+        for (window, normalized_load) in [(&mut first, 2.0), (&mut second, 1.0)] {
+            let point = &mut window.samples[0].pressure;
+            point.load = Some(pt_core::collect::pressure::LoadAvg {
+                one: normalized_load * f64::from(point.cpus),
+                five: 1.0,
+                fifteen: 1.0,
+                runnable: None,
+                total: None,
+            });
+        }
         let mut delta = compare_resource_windows(&first, &second);
         let doc = serde_json::json!({"goal": "relieve"});
         assert!(
@@ -37177,6 +37217,17 @@ mod planning_pressure_tests {
         let inclusive = run("cpu-pressure <= 5%", &delta);
         assert_eq!(inclusive["met"], true);
         assert_eq!(inclusive["targets"][0]["comparison"], "<=");
+        let load = run("load-ratio < 1", &delta);
+        assert_eq!(load["met"], false);
+        assert_eq!(load["observed_effect"], "improved");
+        assert_eq!(load["basis"], "host_load1_per_online_cpu");
+        assert_eq!(load["targets"][0]["before_ratio"], 2.0);
+        assert_eq!(load["targets"][0]["after_ratio"], 1.0);
+        assert_eq!(run("load-ratio <= 1", &delta)["met"], true);
+        second.samples[0].pressure.cpus *= 2;
+        let mut changed_capacity = compare_resource_windows(&first, &second);
+        changed_capacity.binding = delta.binding.clone();
+        assert!(run("load-ratio <= 1", &changed_capacity)["met"].is_null());
         assert!(run("mem-pressure < 3%", &delta)["met"].is_null());
         assert_eq!(run("mem-pressure", &delta)["observed_effect"], "unknown");
         delta.io_pressure.some_avg10_percent = Default::default();
@@ -42253,7 +42304,7 @@ fn saved_goal_text(document: &serde_json::Value) -> Option<&str> {
         .find_map(|path| document.pointer(path)?.as_str())
 }
 
-/// Compare the same host PSI "some" ten-second average at the two endpoints.
+/// Compare the requested host metric at the two execution-bound endpoints.
 fn pressure_goal_observation(
     goal: &Goal,
     scope: ReliefGoal,
@@ -42270,27 +42321,34 @@ fn pressure_goal_observation(
     let mut worsened = false;
     let mut missing = false;
     let mut targets = Vec::new();
-    for resource in [ReliefGoal::Cpu, ReliefGoal::Memory, ReliefGoal::Io] {
-        if scope != ReliefGoal::All && scope != resource {
-            continue;
-        }
+    let resources = match scope {
+        ReliefGoal::All => &[ReliefGoal::Cpu, ReliefGoal::Memory, ReliefGoal::Io][..],
+        _ => std::slice::from_ref(&scope),
+    };
+    for &resource in resources {
         let observed = evidence.and_then(|delta| {
-            let psi = match resource {
-                ReliefGoal::Cpu => &delta.cpu_pressure,
-                ReliefGoal::Memory => &delta.memory_pressure,
-                ReliefGoal::Io => &delta.io_pressure,
+            let reading = match resource {
+                ReliefGoal::Cpu => &delta.cpu_pressure.some_avg10_percent,
+                ReliefGoal::Memory => &delta.memory_pressure.some_avg10_percent,
+                ReliefGoal::Io => &delta.io_pressure.some_avg10_percent,
+                ReliefGoal::Load
+                    if delta.cpu_capacity_comparable
+                        && delta.observed_logical_cpus.is_some_and(|cpus| cpus > 0) =>
+                {
+                    &delta.load_ratio
+                }
+                ReliefGoal::Load => return Err("Comparable online CPU capacity unavailable"),
                 ReliefGoal::All => unreachable!(),
             };
-            let reading = &psi.some_avg10_percent;
             reading
                 .before
                 .zip(reading.after)
                 .filter(|(before, after)| {
-                    (0.0..=100.0).contains(before)
-                        && (0.0..=100.0).contains(after)
+                    resource.valid_observation(*before)
+                        && resource.valid_observation(*after)
                         && reading.delta.is_some()
                 })
-                .ok_or("Comparable host PSI some avg10 readings unavailable")
+                .ok_or("Comparable host readings unavailable")
         });
         let (effect, before, after) = match observed {
             Ok((before, after)) => {
@@ -42310,13 +42368,16 @@ fn pressure_goal_observation(
                 ("unknown", None, None)
             }
         };
+        let unit = resource.observation_unit();
         let mut row = serde_json::json!({
-            "resource": resource.canonical(), "before_percent": before, "after_percent": after,
+            "resource": resource.canonical(),
             "observed_effect": effect, "unavailable_reason": observed.err(),
         });
+        row[format!("before_{unit}")] = serde_json::json!(before);
+        row[format!("after_{unit}")] = serde_json::json!(after);
         if let Goal::PressureBelow(limit) = goal {
             row["comparison"] = serde_json::json!(limit.comparison());
-            row["target_percent"] = serde_json::json!(limit.percent);
+            row[format!("target_{unit}")] = serde_json::json!(limit.limit());
             row["met"] = serde_json::json!(after.map(|observed| limit.meets(observed)));
         }
         targets.push(row);
@@ -42330,7 +42391,7 @@ fn pressure_goal_observation(
     };
     serde_json::json!({
         "goal": goal.canonical(), "met": targets.first().and_then(|target| target["met"].as_bool()), "observed_effect": effect, "targets": targets,
-        "basis": "host_psi_some_avg10_percent", "attribution": "whole_host_observation",
+        "basis": scope.observation_basis(), "attribution": "whole_host_observation",
     })
 }
 

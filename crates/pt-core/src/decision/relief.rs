@@ -20,6 +20,8 @@ pub enum ReliefGoal {
     Cpu,
     Memory,
     Io,
+    /// Runnable and uninterruptible work both contribute to host load.
+    Load,
 }
 
 impl ReliefGoal {
@@ -29,6 +31,35 @@ impl ReliefGoal {
             Self::Cpu => "cpu-pressure",
             Self::Memory => "mem-pressure",
             Self::Io => "io-pressure",
+            Self::Load => "load-ratio",
+        }
+    }
+
+    pub fn observation_basis(self) -> &'static str {
+        match self {
+            Self::Load => "host_load1_per_online_cpu",
+            _ => "host_psi_some_avg10_percent",
+        }
+    }
+
+    pub fn observation_unit(self) -> &'static str {
+        match self {
+            Self::Load => "ratio",
+            _ => "percent",
+        }
+    }
+
+    pub fn observation_label(self) -> &'static str {
+        match self {
+            Self::Load => "one-minute load per online CPU",
+            _ => "host PSI some avg10",
+        }
+    }
+
+    pub fn valid_observation(self, value: f64) -> bool {
+        match self {
+            Self::Load => value.is_finite() && value >= 0.0,
+            _ => (0.0..=100.0).contains(&value),
         }
     }
 
@@ -36,7 +67,10 @@ impl ReliefGoal {
         self == Self::All
             || matches!(
                 (self, resource),
-                (Self::Cpu, "cpu") | (Self::Memory, "memory") | (Self::Io, "io")
+                (Self::Cpu, "cpu")
+                    | (Self::Memory, "memory")
+                    | (Self::Io, "io")
+                    | (Self::Load, "cpu" | "io")
             )
     }
 }
@@ -992,6 +1026,13 @@ mod tests {
         let io = select_relief_plan(ReliefGoal::Io, &candidates, &actions, None);
         assert_eq!(io.status, ReliefStatus::NoEligibleRemedies);
         assert!(io.selected_action_ids.is_empty());
+        let load = select_relief_plan(ReliefGoal::Load, &candidates, &actions, None);
+        assert_eq!(load.selected_pids, [100]);
+        assert!(load.alternatives.is_empty());
+        let io_only = candidate(200, Action::Kill, [0.0, 0.0, 2.0], 1.0);
+        let load = select_relief_plan(ReliefGoal::Load, &[io_only], &actions, None);
+        assert_eq!(load.selected_pids, [200]);
+        assert_eq!(load.total_modeled_relief, 2.0);
     }
 
     #[test]

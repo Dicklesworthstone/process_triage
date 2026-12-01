@@ -171,8 +171,8 @@ fn approved_pressure_remedies(
             serde_json::from_value(document["system_state"]["pressure"].clone())
                 .map_err(|_| "Missing saved host pressure baseline")?;
         let before = target
-            .observed_percent(&snapshot)
-            .ok_or("Missing saved host PSI some avg10")?;
+            .observation(&snapshot)
+            .ok_or_else(|| format!("Missing saved {}", scope.observation_label()))?;
         if summary["pressure_target"] != target.plan_observation(before)
             || (target.meets(before) && !plan.actions.is_empty())
         {
@@ -1812,6 +1812,34 @@ mod tests {
         assert!(validate(&missing).is_err());
         document["system_state"]["pressure"]["cpu"]["some"]["avg10"] = serde_json::json!(4.0);
         document["goal_summary"]["pressure_target"] = target.plan_observation(4.0);
+        assert!(validate(&document).is_err());
+
+        let goal = "load-ratio < 1";
+        for path in [
+            "/goal",
+            "/args/goal",
+            "/goal_summary/goal",
+            "/goal_summary/parsed",
+        ] {
+            *document.pointer_mut(path).unwrap() = serde_json::json!(goal);
+        }
+        let crate::decision::goal_parser::Goal::PressureBelow(load) =
+            crate::decision::goal_parser::parse_goal(goal).unwrap()
+        else {
+            unreachable!()
+        };
+        document["system_state"]["pressure"]["load"] =
+            serde_json::json!({"one":4.0,"five":2.0,"fifteen":1.0});
+        document["goal_summary"]["pressure_target"] = load.plan_observation(1.0);
+        assert_eq!(validate(&document).unwrap().len(), 1);
+        document["system_state"]["pressure"]["cpus"] = serde_json::json!(8);
+        assert!(validate(&document).is_err());
+        document["goal_summary"]["pressure_target"] = load.plan_observation(0.5);
+        assert!(
+            validate(&document).is_err(),
+            "a met limit cannot dispatch remedies"
+        );
+        document["system_state"]["pressure"]["cpus"] = serde_json::json!(0);
         assert!(validate(&document).is_err());
     }
 

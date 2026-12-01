@@ -12,7 +12,7 @@ pub enum Goal {
     /// Choose the least disruptive available tier of pressure remedies.
     /// This is an observed-pressure request, not a quantitative resource target.
     Relieve(ReliefGoal),
-    /// An upper bound on host PSI some avg10 for one pressure resource.
+    /// An upper bound on a measured host pressure or load metric.
     PressureBelow(PressureTarget),
     /// A single resource target.
     Target(ResourceTarget),
@@ -23,15 +23,43 @@ pub enum Goal {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct PressureTarget {
-    pub scope: ReliefGoal,
-    pub percent: f64,
-    pub inclusive: bool,
+#[serde(untagged)]
+pub enum PressureTarget {
+    // Preserve the wire representation of saved PSI goals.
+    Psi {
+        scope: ReliefGoal,
+        percent: f64,
+        inclusive: bool,
+    },
+    LoadRatio {
+        ratio: f64,
+        inclusive: bool,
+    },
 }
 
 impl PressureTarget {
+    pub fn scope(self) -> ReliefGoal {
+        match self {
+            Self::Psi { scope, .. } => scope,
+            Self::LoadRatio { .. } => ReliefGoal::Load,
+        }
+    }
+
+    pub fn limit(self) -> f64 {
+        match self {
+            Self::Psi { percent, .. } => percent,
+            Self::LoadRatio { ratio, .. } => ratio,
+        }
+    }
+
+    fn inclusive(self) -> bool {
+        match self {
+            Self::Psi { inclusive, .. } | Self::LoadRatio { inclusive, .. } => inclusive,
+        }
+    }
+
     pub fn comparison(self) -> &'static str {
-        if self.inclusive {
+        if self.inclusive() {
             "<="
         } else {
             "<"
@@ -39,10 +67,10 @@ impl PressureTarget {
     }
 
     pub fn meets(self, observed: f64) -> bool {
-        if self.inclusive {
-            observed <= self.percent
+        if self.inclusive() {
+            observed <= self.limit()
         } else {
-            observed < self.percent
+            observed < self.limit()
         }
     }
 }
@@ -51,7 +79,7 @@ impl Goal {
     pub fn relief_scope(&self) -> Option<ReliefGoal> {
         match self {
             Self::Relieve(scope) => Some(*scope),
-            Self::PressureBelow(target) => Some(target.scope),
+            Self::PressureBelow(target) => Some(target.scope()),
             _ => None,
         }
     }
@@ -71,10 +99,15 @@ impl Goal {
         match self {
             Goal::Relieve(scope) => scope.canonical().to_string(),
             Goal::PressureBelow(target) => format!(
-                "{} {} {}%",
-                target.scope.canonical(),
+                "{} {} {}{}",
+                target.scope().canonical(),
                 target.comparison(),
-                target.percent
+                target.limit(),
+                if matches!(target, PressureTarget::Psi { .. }) {
+                    "%"
+                } else {
+                    ""
+                }
             ),
             Goal::Target(t) => t.canonical(),
             Goal::And(goals) => {
@@ -202,6 +235,7 @@ impl std::fmt::Display for GoalParseError {
 /// Supported formats:
 /// - "relieve", "cpu-pressure", "mem-pressure", "io-pressure"
 /// - "cpu-pressure < 5%", "mem-pressure <= 2.5%", "io-pressure < 10%"
+/// - "load-ratio < 1" (one-minute host load divided by online logical CPUs)
 /// - "free 4GB RAM"
 /// - "free 500MB memory"
 /// - "reduce CPU below 50%"
@@ -231,10 +265,15 @@ pub fn parse_goal(input: &str) -> Result<Goal, GoalParseError> {
     if lower == "relieve" {
         return Ok(Goal::Relieve(ReliefGoal::All));
     }
-    for scope in [ReliefGoal::Cpu, ReliefGoal::Memory, ReliefGoal::Io] {
+    for scope in [
+        ReliefGoal::Cpu,
+        ReliefGoal::Memory,
+        ReliefGoal::Io,
+        ReliefGoal::Load,
+    ] {
         if let Some(rest) = lower.strip_prefix(scope.canonical()) {
             let rest = rest.trim_start();
-            if rest.is_empty() {
+            if rest.is_empty() && scope != ReliefGoal::Load {
                 return Ok(Goal::Relieve(scope));
             }
             let (value, inclusive) = rest
@@ -242,13 +281,25 @@ pub fn parse_goal(input: &str) -> Result<Goal, GoalParseError> {
                 .map(|v| (v, true))
                 .or_else(|| rest.strip_prefix('<').map(|v| (v, false)))
                 .ok_or_else(|| GoalParseError::UnrecognizedFormat(trimmed.into()))?;
+            if scope == ReliefGoal::Load {
+                let ratio = value
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .ok_or_else(|| GoalParseError::InvalidNumber(value.trim().into()))?;
+                return Ok(Goal::PressureBelow(PressureTarget::LoadRatio {
+                    ratio,
+                    inclusive,
+                }));
+            }
             let percent = value
                 .trim()
                 .strip_suffix('%')
                 .and_then(|v| v.trim().parse::<f64>().ok())
                 .filter(|v| (0.0..=100.0).contains(v))
                 .ok_or_else(|| GoalParseError::InvalidNumber(value.trim().into()))?;
-            return Ok(Goal::PressureBelow(PressureTarget {
+            return Ok(Goal::PressureBelow(PressureTarget::Psi {
                 scope,
                 percent,
                 inclusive,
@@ -720,7 +771,7 @@ mod tests {
             let Goal::PressureBelow(target) = goal else {
                 panic!("expected pressure target")
             };
-            assert_eq!(target.meets(target.percent), equal);
+            assert_eq!(target.meets(target.limit()), equal);
         }
         for invalid in [
             "cpu-pressure < 4",
@@ -732,6 +783,40 @@ mod tests {
             "io-pressure > 0%",
             "io-pressure < 5% AND cpu-pressure",
             "cpu-pressure < 2% OR free 1GB RAM",
+        ] {
+            assert!(parse_goal(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn load_ratio_targets_are_dimensionless_and_preserve_saved_psi_goals() {
+        for (input, canonical, equal) in [
+            ("LOAD-RATIO<1.250", "load-ratio < 1.25", false),
+            ("load-ratio <= 101", "load-ratio <= 101", true),
+        ] {
+            let goal = parse_goal(input).unwrap();
+            assert_eq!(goal.canonical(), canonical);
+            assert_eq!(parse_goal(canonical).unwrap(), goal);
+            assert_eq!(goal.relief_scope(), Some(ReliefGoal::Load));
+            let saved = serde_json::to_value(&goal).unwrap();
+            assert_eq!(serde_json::from_value::<Goal>(saved).unwrap(), goal);
+            let Goal::PressureBelow(target) = goal else {
+                panic!("expected load threshold")
+            };
+            assert_eq!(target.meets(target.limit()), equal);
+        }
+        let legacy = serde_json::json!({"PressureBelow":{"scope":"cpu","percent":5.0,"inclusive":false}});
+        let psi = parse_goal("cpu-pressure < 5%").unwrap();
+        assert_eq!(serde_json::from_value::<Goal>(legacy.clone()).unwrap(), psi);
+        assert_eq!(serde_json::to_value(psi).unwrap(), legacy);
+        for invalid in [
+            "load-ratio",
+            "load-ratio > 1",
+            "load-ratio < 50%",
+            "load-ratio < -1",
+            "load-ratio < NaN",
+            "load-ratio < inf",
+            "load-ratio < 1 OR free 1GB RAM",
         ] {
             assert!(parse_goal(invalid).is_err(), "{invalid}");
         }

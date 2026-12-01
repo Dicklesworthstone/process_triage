@@ -72,24 +72,25 @@ pub struct GoalResourceSnapshot {
 impl PressureTarget {
     /// Capture the measurement and comparison that authorize a bounded relief plan.
     pub fn plan_observation(self, before: f64) -> serde_json::Value {
-        serde_json::json!({
-            "resource": self.scope.canonical(),
-            "basis": "host_psi_some_avg10_percent",
+        let scope = self.scope();
+        let mut observation = serde_json::json!({
+            "resource": scope.canonical(),
+            "basis": scope.observation_basis(),
             "comparison": self.comparison(),
-            "target_percent": self.percent,
-            "observed_percent": before,
             "met_at_plan": self.meets(before),
-        })
+        });
+        let unit = scope.observation_unit();
+        observation[format!("target_{unit}")] = serde_json::json!(self.limit());
+        observation[format!("observed_{unit}")] = serde_json::json!(before);
+        observation
     }
 
-    pub fn observed_percent(
-        self,
-        snapshot: &crate::collect::pressure::PressureSnapshot,
-    ) -> Option<f64> {
-        let psi = match self.scope {
+    pub fn observation(self, snapshot: &crate::collect::pressure::PressureSnapshot) -> Option<f64> {
+        let psi = match self.scope() {
             ReliefGoal::Cpu => snapshot.cpu,
             ReliefGoal::Memory => snapshot.memory,
             ReliefGoal::Io => snapshot.io,
+            ReliefGoal::Load => return snapshot.load_ratio(),
             ReliefGoal::All => return None,
         }?;
         psi.some
