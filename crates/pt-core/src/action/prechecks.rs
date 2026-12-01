@@ -3327,6 +3327,88 @@ impl LivePreCheckProvider {
         Some((write_count > self.config.max_open_write_fds, write_count))
     }
 
+    fn check_current_file_safety(&self, pid: u32) -> PreCheckResult {
+        let unavailable = |error: &str| PreCheckResult::Blocked {
+            check: PreCheck::CheckDataLossGate,
+            reason: format!(
+                "cannot inspect open files; refusing without complete data-loss evidence: {error}"
+            ),
+        };
+        // Hard transaction/lock markers are mandatory even when the generic
+        // writable-file policy is disabled or allows some ordinary writers.
+        // The same complete observation supplies both rules. Preserve specific
+        // configured-gate diagnostics when independent evidence also refuses.
+        let descriptors = collect_descriptor_safety_evidence(pid, false);
+        if let Ok(evidence) = &descriptors {
+            if let Some(refusal) = evidence.hard_file_refusal(PreCheck::CheckDataLossGate) {
+                return refusal;
+            }
+        }
+        if self.config.block_if_open_write_fds {
+            let evidence = match &descriptors {
+                Ok(evidence) => evidence,
+                Err(error) => return unavailable(error),
+            };
+            let write_count = evidence.open_write_fds;
+            if write_count > self.config.max_open_write_fds {
+                debug!(pid, write_count, "process has open write fds");
+                return PreCheckResult::Blocked {
+                    check: PreCheck::CheckDataLossGate,
+                    reason: format!(
+                        "{write_count} open write fds across task tables (conservative count; max: {})",
+                        self.config.max_open_write_fds
+                    ),
+                };
+            }
+        }
+
+        // Check locked files
+        if self.config.block_if_locked_files {
+            match observe_locked_files(pid) {
+                Ok(false) => {}
+                Ok(true) => {
+                    debug!(pid, "process has locked files");
+                    return PreCheckResult::Blocked {
+                        check: PreCheck::CheckDataLossGate,
+                        reason: "process has locked files".to_string(),
+                    };
+                }
+                Err(error) => {
+                    return PreCheckResult::Blocked {
+                        check: PreCheck::CheckDataLossGate,
+                        reason: format!("locked-file evidence unavailable: {error}"),
+                    };
+                }
+            }
+        }
+
+        // This gate is supported on Linux, where procfs exposes deleted CWDs.
+        #[cfg(target_os = "linux")]
+        if self.config.block_if_deleted_cwd {
+            match deleted_cwd(pid) {
+                Ok(false) => {}
+                Ok(true) => {
+                    debug!(pid, "process has deleted cwd");
+                    return PreCheckResult::Blocked {
+                        check: PreCheck::CheckDataLossGate,
+                        reason: "process CWD is deleted".to_string(),
+                    };
+                }
+                Err(error) => {
+                    return PreCheckResult::Blocked {
+                        check: PreCheck::CheckDataLossGate,
+                        reason: error,
+                    };
+                }
+            }
+        }
+
+        match descriptors {
+            Ok(_) => PreCheckResult::Passed,
+            Err(error) => unavailable(&error),
+        }
+    }
+
     /// Observe a full I/O window, retaining unreadable and invalid evidence.
     fn has_recent_io(&self, pid: u32, window: Duration) -> RecentIoEvidence {
         if let Some(reason) = self.io_deadline_refusal(Duration::ZERO) {
@@ -3948,95 +4030,30 @@ impl PreCheckProvider for LivePreCheckProvider {
 
     fn check_data_loss(&self, pid: u32) -> PreCheckResult {
         trace!(pid, "checking data loss risk");
-
-        let unavailable = |error: &str| PreCheckResult::Blocked {
-            check: PreCheck::CheckDataLossGate,
-            reason: format!(
-                "cannot inspect open files; refusing without complete data-loss evidence: {error}"
-            ),
-        };
-        // Hard transaction/lock markers are mandatory even when the generic
-        // writable-file policy is disabled or allows some ordinary writers.
-        // The same complete observation supplies both rules. Preserve specific
-        // configured-gate diagnostics when independent evidence also refuses.
-        let descriptors = collect_descriptor_safety_evidence(pid, false);
-        if let Ok(evidence) = &descriptors {
-            if let Some(refusal) = evidence.hard_file_refusal(PreCheck::CheckDataLossGate) {
-                return refusal;
-            }
-        }
-        if self.config.block_if_open_write_fds {
-            let evidence = match &descriptors {
-                Ok(evidence) => evidence,
-                Err(error) => return unavailable(error),
-            };
-            let write_count = evidence.open_write_fds;
-            if write_count > self.config.max_open_write_fds {
-                debug!(pid, write_count, "process has open write fds");
-                return PreCheckResult::Blocked {
-                    check: PreCheck::CheckDataLossGate,
-                    reason: format!(
-                        "{write_count} open write fds across task tables (conservative count; max: {})",
-                        self.config.max_open_write_fds
-                    ),
-                };
-            }
-        }
-
-        // Check locked files
-        if self.config.block_if_locked_files {
-            match observe_locked_files(pid) {
-                Ok(false) => {}
-                Ok(true) => {
-                    debug!(pid, "process has locked files");
-                    return PreCheckResult::Blocked {
-                        check: PreCheck::CheckDataLossGate,
-                        reason: "process has locked files".to_string(),
-                    };
-                }
-                Err(error) => {
-                    return PreCheckResult::Blocked {
-                        check: PreCheck::CheckDataLossGate,
-                        reason: format!("locked-file evidence unavailable: {error}"),
-                    };
+        let window = Duration::from_secs(self.config.block_if_recent_io_seconds);
+        if !window.is_zero() {
+            let primed = self
+                .recent_io
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .contains_key(&pid);
+            // Refuse an existing writer immediately when the alternative is
+            // waiting a full observation window (60 seconds by default).
+            if !primed {
+                let files = self.check_current_file_safety(pid);
+                if !files.is_passed() {
+                    return files;
                 }
             }
-        }
-
-        // This gate is supported on Linux, where procfs exposes deleted CWDs.
-        #[cfg(target_os = "linux")]
-        if self.config.block_if_deleted_cwd {
-            match deleted_cwd(pid) {
-                Ok(false) => {}
-                Ok(true) => {
-                    debug!(pid, "process has deleted cwd");
-                    return PreCheckResult::Blocked {
-                        check: PreCheck::CheckDataLossGate,
-                        reason: "process CWD is deleted".to_string(),
-                    };
-                }
-                Err(error) => {
-                    return PreCheckResult::Blocked {
-                        check: PreCheck::CheckDataLossGate,
-                        reason: error,
-                    };
-                }
-            }
-        }
-
-        // Enabled I/O gates require a complete observation, including identity.
-        if self.config.block_if_recent_io_seconds > 0 {
-            let window = Duration::from_secs(self.config.block_if_recent_io_seconds);
             let result = recent_io_precheck(self.has_recent_io(pid, window), window);
             if !result.is_passed() {
                 return result;
             }
         }
-
-        match descriptors {
-            Ok(_) => PreCheckResult::Passed,
-            Err(error) => unavailable(&error),
-        }
+        // Opening a writer, taking a lock, or unlinking a working directory
+        // need not increment this target's write counters. Inspect those live
+        // facts after any observation wait, including when I/O remained idle.
+        self.check_current_file_safety(pid)
     }
 
     fn check_supervisor(&self, pid: u32) -> PreCheckResult {
@@ -8276,6 +8293,62 @@ finally:
                 active.revalidate(Ok(io_sample_at(start + window * 10, 42, 10, 10))),
                 RecentIoEvidence::Unknown(reason) if reason.contains("stale")
             ));
+        }
+
+        #[test]
+        fn data_loss_rechecks_writers_acquired_during_an_idle_io_window() {
+            use std::io::Write;
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+            let directory = tempfile::tempdir().unwrap();
+            let data = directory.path().join("pending-transaction");
+            std::fs::write(&data, b"existing transaction").unwrap();
+            let (mut fixture, ready) = session_child(
+                r#"printf 'ready\n'; IFS= read -r path; exec 3>>"$path"; read -r done"#,
+                std::fs::File::open("/dev/null").unwrap(),
+                false,
+            );
+            assert_eq!(ready, "ready\n");
+            let pid = fixture.child.id();
+            let mut provider = io_only_provider(1);
+            provider.config.block_if_open_write_fds = true;
+            let mut input = fixture.child.stdin.take().unwrap();
+            // Synchronize to the actual first sample rather than guessing how
+            // long the initial descriptor inspection will take on a busy host.
+            let io = std::ffi::CString::new(format!("/proc/{pid}/io")).unwrap();
+            // SAFETY: inotify_init1 takes only flags and returns a new descriptor.
+            let raw = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+            assert!(raw >= 0, "{}", std::io::Error::last_os_error());
+            // SAFETY: raw is the owned descriptor returned above.
+            let events = unsafe { OwnedFd::from_raw_fd(raw) };
+            // SAFETY: the live C string and descriptor outlive this call.
+            let watch = unsafe {
+                libc::inotify_add_watch(events.as_raw_fd(), io.as_ptr(), libc::IN_CLOSE_NOWRITE)
+            };
+            assert!(watch >= 0, "{}", std::io::Error::last_os_error());
+            std::thread::scope(|scope| {
+                let result = scope.spawn(|| provider.check_data_loss(pid));
+                let mut wait = libc::pollfd {
+                    fd: events.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: wait names a single initialized pollfd.
+                assert_eq!(unsafe { libc::poll(&mut wait, 1, 10_000) }, 1);
+                writeln!(input, "{}", data.display()).unwrap();
+                let result = result.join().unwrap();
+                assert!(
+                    matches!(result, PreCheckResult::Blocked { ref reason, .. }
+                        if reason.contains("open write fds")),
+                    "{result:?}"
+                );
+            });
+            let cache = provider.recent_io.lock().unwrap();
+            assert_eq!(cache[&pid].evidence(), RecentIoEvidence::Idle);
+            assert_eq!(
+                std::fs::read_link(format!("/proc/{pid}/fd/3")).unwrap(),
+                data
+            );
         }
 
         #[test]
