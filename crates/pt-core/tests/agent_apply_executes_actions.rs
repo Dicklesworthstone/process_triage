@@ -7396,6 +7396,59 @@ mod live_agent_verify {
             respawner.parent.identity.start_id.0
         );
 
+        assert_eq!(outcomes[0]["respawn_detected"]["parent_role"]["kind"], "shell");
+        // A second independently executed kill establishes a loop. A new plan
+        // must point to the actual shell even when its posterior cannot enter
+        // the candidate set. It must never plan an action on that shell.
+        let (_, second_plan) = plan_owned(
+            &log_dir,
+            "second_replacement_plan",
+            replacement.pid.0,
+            "kill",
+            &data_dir,
+            &config_dir,
+        );
+        apply_owned(&log_dir, "second_replacement_apply", &second_plan, &data_dir, &config_dir);
+        let output = run_step(
+            &log_dir,
+            "second_replacement_verify",
+            &["--format", "json", "agent", "verify", "--session", &second_plan.session_id,
+              "--check-respawn", "--wait", "2"],
+            &data_dir,
+            &config_dir,
+            None,
+        );
+        let verified: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(3), "{verified}");
+        assert_eq!(verified["action_outcomes"][0]["outcome"], "respawned");
+        let output = run_step(
+            &log_dir,
+            "review_spawner_above_candidate_threshold",
+            &["--format", "json", "agent", "plan", "--pids", &parent_pid.to_string(),
+              "--min-posterior", "1", "--brief"],
+            &data_dir,
+            &config_dir,
+            None,
+        );
+        let parent_plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{parent_plan}");
+        let brief = parent_plan["spawner_reviews"].as_array().unwrap();
+        assert_eq!(brief.len(), 1, "{parent_plan}");
+        assert_eq!(brief[0]["parent_pid"], parent_pid);
+        assert_eq!(brief[0]["verified_respawns"], 2);
+        let session = SessionId::parse(parent_plan["sid"].as_str().unwrap()).unwrap();
+        let handle = SessionStore::at_data_dir(&data_dir).open(&session).unwrap();
+        let bytes = fs::read(handle.dir.join("decision/plan.json")).unwrap();
+        let document: Value = serde_json::from_slice(&bytes).unwrap();
+        let reviews = document["recommendations"]["spawner_reviews"].as_array().unwrap();
+        assert_eq!(reviews.len(), 1, "{parent_plan}");
+        assert_eq!(reviews[0]["parent"]["pid"], parent_pid);
+        assert_eq!(reviews[0]["parent"]["start_id"], respawner.parent.identity.start_id.0);
+        assert_eq!(reviews[0]["parent_role"]["kind"], "shell");
+        assert_eq!(reviews[0]["detection"]["loop_count"], 2);
+        let saved: Plan = serde_json::from_slice(&bytes).unwrap();
+        assert!(saved.actions.is_empty(), "reviewing a spawner authorized an action");
+
         let (_orphan, original_orphan) = orphan(
             "sleep 1000 </dev/null >/dev/null 2>&1 & child=$!; printf '%s %s\\n' \"$$\" \"$child\"",
         );

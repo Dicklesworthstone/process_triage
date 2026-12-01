@@ -41074,6 +41074,19 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         .flat_map(|process| scorer.spawner_reviews_for(process))
         .collect();
     spawner_reviews.sort_by_key(|review| review.parent.pid.0);
+    let no_findings = candidates.is_empty() && spawner_reviews.is_empty();
+    let brief_spawner_reviews = || {
+        spawner_reviews
+            .iter()
+            .map(|review| serde_json::json!({
+                "parent_pid": review.parent.pid.0,
+                "parent_start_id": review.parent.start_id.0,
+                "role": review.parent_role,
+                "child": truncate_ascii(&review.command, 80),
+                "verified_respawns": review.detection.loop_count,
+            }))
+            .collect::<Vec<_>>()
+    };
 
     // Build recommendations section (new structured format)
     let mut recommendations = serde_json::json!({
@@ -41353,13 +41366,16 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             expected_memory_freed_gb,
         );
         println!("{}", narrative);
+        for review in &spawner_reviews {
+            println!("{}", review.review_message);
+        }
         if let Some(text) = goal_summary.as_ref().and_then(pressure_goal_summary_text) {
             println!("\n{text}");
         }
         if let Some(comparison) = &differential {
             println!("\n{}", agent_plan_differential_summary(comparison));
         }
-        return plan_decision_exit(&decision_skipped, candidates.is_empty());
+        return plan_decision_exit(&decision_skipped, no_findings);
     }
 
     // Output based on format
@@ -41418,6 +41434,9 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             }
             if let Some(comparison) = &differential {
                 output_json["differential"] = comparison.clone();
+            }
+            if args.brief && !spawner_reviews.is_empty() {
+                output_json["spawner_reviews"] = serde_json::json!(brief_spawner_reviews());
             }
             if args.brief || args.minimal {
                 record_decision_coverage(&mut output_json["summary"], &decision_skipped);
@@ -41493,6 +41512,9 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             }
             if let Some(comparison) = &differential {
                 output_json["differential"] = comparison.clone();
+            }
+            if args.brief && !spawner_reviews.is_empty() {
+                output_json["spawner_reviews"] = serde_json::json!(brief_spawner_reviews());
             }
             if args.brief || args.minimal {
                 record_decision_coverage(&mut output_json["summary"], &decision_skipped);
@@ -41577,7 +41599,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
     }
 
     // Return appropriate exit code
-    plan_decision_exit(&decision_skipped, candidates.is_empty())
+    plan_decision_exit(&decision_skipped, no_findings)
 }
 
 fn parse_explain_target(target: &str) -> Result<(u32, pt_common::StartId), String> {
