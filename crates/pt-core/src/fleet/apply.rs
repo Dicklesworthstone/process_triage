@@ -1094,88 +1094,94 @@ where
     };
     let mut stopped = false;
     for batch in prepared.chunks(config.parallel.clamp(1, MAX_FLEET_PARALLEL)) {
-        let results = std::thread::scope(|scope| {
-            let handles: Vec<_> = batch
-                .iter()
-                .map(|host| {
-                    let executor = &executor;
-                    let preflight_refusal = &preflight_refusal;
-                    scope.spawn(move || {
-                        if let Some(error) = preflight_refusal {
-                            let mut result = HostApplyResult::new(host, HostApplyStatus::Blocked);
-                            result.error = Some(error.clone());
-                            return result;
-                        }
-                        if stopped {
-                            let mut result =
-                                HostApplyResult::new(host, HostApplyStatus::NotStarted);
-                            result.error =
-                                Some("not started after an earlier host or receipt failure".into());
-                            return result;
-                        }
-                        let Some(request) = &host.request else {
-                            return HostApplyResult::new(host, HostApplyStatus::Blocked);
-                        };
-                        if request.targets.is_empty() {
-                            return HostApplyResult::new(host, HostApplyStatus::NoActions);
-                        }
-                        let args = match remote_apply_args(request, transport, config) {
-                            Ok(args) => args,
-                            Err(error) => {
-                                let mut result =
-                                    HostApplyResult::new(host, HostApplyStatus::Blocked);
-                                result.error = Some(error);
-                                return result;
-                            }
-                        };
-                        if !execute {
-                            return HostApplyResult::new(host, HostApplyStatus::Preview);
-                        }
-                        match executor(
-                            request,
-                            &args,
-                            Duration::from_secs(config.timeout_secs.max(1)),
-                        ) {
-                            Ok(output) => interpret_remote_result(host, output),
-                            Err(error) => {
-                                let mut result =
-                                    HostApplyResult::new(host, HostApplyStatus::Unknown);
-                                result.attempted = true;
-                                result.error = Some(format!(
-                                    "SSH transport failed; remote completion is unknown: {error}"
-                                ));
-                                result
-                            }
-                        }
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .zip(batch)
-                .map(|(handle, host)| {
-                    handle.join().unwrap_or_else(|_| {
+        let batch_stopped = stopped;
+        let run_host = |host: &PreparedHostApply| {
+            if let Some(error) = &preflight_refusal {
+                let mut result = HostApplyResult::new(host, HostApplyStatus::Blocked);
+                result.error = Some(error.clone());
+                return result;
+            }
+            if batch_stopped {
+                let mut result = HostApplyResult::new(host, HostApplyStatus::NotStarted);
+                result.error =
+                    Some("not started after an earlier host or receipt failure".into());
+                return result;
+            }
+            let Some(request) = &host.request else {
+                return HostApplyResult::new(host, HostApplyStatus::Blocked);
+            };
+            if request.targets.is_empty() {
+                return HostApplyResult::new(host, HostApplyStatus::NoActions);
+            }
+            let args = match remote_apply_args(request, transport, config) {
+                Ok(args) => args,
+                Err(error) => {
+                    let mut result = HostApplyResult::new(host, HostApplyStatus::Blocked);
+                    result.error = Some(error);
+                    return result;
+                }
+            };
+            if !execute {
+                return HostApplyResult::new(host, HostApplyStatus::Preview);
+            }
+            match executor(
+                request,
+                &args,
+                Duration::from_secs(config.timeout_secs.max(1)),
+            ) {
+                Ok(output) => interpret_remote_result(host, output),
+                Err(error) => {
+                    let mut result = HostApplyResult::new(host, HostApplyStatus::Unknown);
+                    result.attempted = true;
+                    result.error = Some(format!(
+                        "SSH transport failed; remote completion is unknown: {error}"
+                    ));
+                    result
+                }
+            }
+        };
+        let mut results = std::thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            for (index, host) in batch.iter().enumerate() {
+                let send = send.clone();
+                let run_host = &run_host;
+                scope.spawn(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_host(host)
+                    }))
+                    .unwrap_or_else(|_| {
                         let mut result = HostApplyResult::new(host, HostApplyStatus::Unknown);
                         result.attempted = execute;
                         result.error =
                             Some("transport worker panicked; remote completion is unknown".into());
                         result
-                    })
-                })
-                .collect::<Vec<_>>()
-        });
-        for result in results {
-            if execute && result.status.is_failure() && !config.continue_on_error {
-                stopped = true;
+                    });
+                    let _ = send.send((index, result));
+                });
             }
-            if report.persistence_error.is_none() {
-                if let Err(error) = record(&result) {
-                    report.persistence_error = Some(error);
+            drop(send);
+            // Acknowledgments must survive a coordinator interruption while a
+            // slower sibling is still in SSH. Keep the admission barrier between
+            // batches, but journal each response as soon as it arrives.
+            let mut results = Vec::with_capacity(batch.len());
+            for (index, result) in receive {
+                if execute && result.status.is_failure() && !config.continue_on_error {
                     stopped = true;
                 }
+                if report.persistence_error.is_none() {
+                    if let Err(error) = record(&result) {
+                        report.persistence_error = Some(error);
+                        stopped = true;
+                    }
+                }
+                results.push((index, result));
             }
-            report.hosts.push(result);
-        }
+            results
+        });
+        results.sort_unstable_by_key(|(index, _)| *index);
+        report
+            .hosts
+            .extend(results.into_iter().map(|(_, host)| host));
     }
     report
 }
@@ -3034,6 +3040,49 @@ mod tests {
             report.persistence_error.as_deref(),
             Some("receipt disk full")
         );
+    }
+
+    #[test]
+    fn journals_a_finished_host_while_its_batch_peer_is_still_running() {
+        let fleet = retained_fleet(vec![
+            ("alpha", remote_document("alpha", &[(101, 0.999)])),
+            ("beta", remote_document("beta", &[(201, 0.999)])),
+        ]);
+        let prepared = prepare_fleet_apply(&fleet).unwrap();
+        let (release, wait_for_receipt) = std::sync::mpsc::channel();
+        let wait_for_receipt = Mutex::new(wait_for_receipt);
+        let mut recorded = Vec::new();
+        let report = execute_fleet_apply_with(
+            &prepared,
+            &fleet.execution.as_ref().unwrap().transport,
+            &FleetApplyConfig {
+                parallel: 2,
+                ..config()
+            },
+            |request, _, _| {
+                if request.host == "alpha" {
+                    wait_for_receipt
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(|_| "peer completed but was never journaled".to_string())?;
+                }
+                Ok(result_output(request, "success", 2))
+            },
+            |result| {
+                recorded.push(result.host.clone());
+                if result.host == "beta" {
+                    release.send(()).unwrap();
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(recorded, ["beta", "alpha"]);
+        assert_eq!(report.hosts[0].host, "alpha");
+        assert!(report
+            .hosts
+            .iter()
+            .all(|host| host.status == HostApplyStatus::Applied));
     }
 
     #[test]
