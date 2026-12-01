@@ -2446,13 +2446,17 @@ Plans with retained receipts keep their original bytes. To plan again, create
 a new session by omitting `agent plan --session`; replacing the old plan would
 invalidate the evidence needed for undo and verification.
 
-**Expiring freezes and pauses.** A new journaled Linux `Freeze` records a fixed
+**Expiring freezes, pauses and memory caps.** A new journaled Linux `Freeze` records a fixed
 30-minute lease before changing `cgroup.freeze` from `0` to `1`. A new journaled
 Linux `Pause` records the same lease before sending SIGSTOP to a previously
-running process. The deadline uses the suspend-aware boot clock and records its
+running process. New journaled `CapMemory` actions also record the lease before
+lowering `memory.high`, then restore the exact original soft limit after expiry.
+This covers interrupted or failed executions that may already have written the
+cap. It never changes `memory.max`. The deadline uses the suspend-aware boot clock and records its
 time namespace, so wall-clock adjustments cannot bring recovery forward.
 Already frozen or stopped targets, old receipts without leases, and unjournaled
-TUI actions acquire no automatic thaw or resume authority. A pause known to have
+TUI actions acquire no automatic recovery authority. Older unleased memory caps
+continue to require explicit `agent undo`. A pause known to have
 failed before any signal attempt clears its lease; an interrupted or failed
 attempt that may have delivered SIGSTOP retains its first recovery opportunity.
 
@@ -2460,13 +2464,15 @@ The running daemon attempts recovery after expiry, including ticks on which
 normal planning is deferred by its overhead budget. Real `agent apply` and
 confirmed TUI execution also attempt a bounded recovery pass before executing
 their new actions. Agent output includes `freeze_recovery`; the TUI session
-retains `action/freeze_recovery.json`. These existing report names cover both
-freeze and pause recovery. These invocations share an advisory
+retains `action/freeze_recovery.json`. These existing report names cover freeze,
+pause and memory-cap recovery. These invocations share an advisory
 continuation cursor, so bounded passes advance through session history even
 without a daemon. Recovery holds the same
 execution lock as apply and undo, checks the original process identity, boot,
-namespaces and, for freezes, cgroup, and refuses conflicting owners or changed
-controls. Pause recovery requires a current job-control stop and sends SIGCONT
+namespaces and, for cgroup actions, the isolated cgroup. It refuses conflicting
+owners or changed controls. Memory-cap recovery also rechecks current
+`memory.low`/`memory.min` protection and uses the same bounded, nonblocking
+write as manual undo. Pause recovery requires a current job-control stop and sends SIGCONT
 through a pidfd pinned to the original process. The shared recovery deadline
 covers signal preflight, delivery and verification. It
 retains the exact approved action in the receipt, so later plan-file changes
@@ -2475,10 +2481,10 @@ durable journal, and daemon state retains the recovery report and continuation
 cursor. Work is bounded per tick; lock contention, budget limits, and failed
 identity checks are reported rather than claimed as successful restorations. No
 background timer is created by `agent apply`: without a running recovery path,
-the deadline alone does not thaw or resume a process. Dry-run, shadow,
+the deadline alone does not restore a control. Dry-run, shadow,
 and read-only inspection paths never perform recovery.
 
-Refused automatic thaws use persisted exponential backoff, starting at one
+Refused automatic cgroup restorations use persisted exponential backoff, starting at one
 minute and capped at one hour, with at most eight automatic attempts per lease.
 Manual `agent undo` remains available afterward. Each pass inspects at most 64
 sessions and 4,096 receipts, attempts at most 16 restorations, and stops starting

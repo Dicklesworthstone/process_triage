@@ -38,9 +38,9 @@ const MAX_RESTORATIONS: usize = 64;
 #[cfg(target_os = "linux")]
 const MAX_RESTORE_VERIFY_MS: u64 = 10_000;
 
-/// New journaled freezes and pauses schedule recovery after this many seconds.
-/// The daemon or next mutating invocation attempts conditional thaw or resume;
-/// read-only scans do not.
+/// New journaled freezes, pauses and memory caps schedule recovery after this
+/// many seconds. The daemon or next mutating invocation attempts conditional
+/// restoration; read-only scans do not.
 pub const DEFAULT_FREEZE_TTL_SECS: u64 = 30 * 60;
 
 #[cfg(target_os = "linux")]
@@ -56,8 +56,8 @@ const MAX_AUTOMATIC_THAW_ATTEMPTS: u8 = 8;
 
 /// A deadline in Linux's suspend-aware boot clock. The recorded cgroup or process
 /// supplies the boot identity; the time namespace must match before clocks compare.
-/// Only a new freeze request or pause of a previously running process is eligible.
-/// The existing type and serialized field names also cover signal-pause leases.
+/// Only a newly owned freeze, pause or memory.high reduction is eligible.
+/// The existing type and serialized field names also cover pause and cap leases.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FreezeLease {
@@ -202,24 +202,16 @@ fn action_digest(action: &PlanAction) -> Result<String, ActionError> {
 #[cfg(target_os = "linux")]
 impl FreezeLease {
     fn validate(&self, record: &ReversalRecord) -> Result<(), ActionError> {
-        let owns_stop = matches!(
-            (record.action, &record.operation),
-            (
-                Action::Freeze,
-                ReversalOperation::CgroupV2 {
-                    before: ReversalValue::Freeze { requested: false },
-                    applied: ReversalValue::Freeze { requested: true },
-                    ..
-                }
-            ) | (
-                Action::Pause,
-                ReversalOperation::SignalStop {
-                    was_stopped: false,
-                    ..
-                }
-            )
-        );
-        if !owns_stop
+        let owns_control = match &record.operation {
+            ReversalOperation::CgroupV2 { before, applied, .. } => {
+                owns_automatic_cgroup_recovery(record.action, before, applied)
+            }
+            ReversalOperation::SignalStop { was_stopped, .. } => {
+                record.action == Action::Pause && !was_stopped
+            }
+            _ => false,
+        };
+        if !owns_control
             || record.status == ReversalStatus::NotApplied
             || self.time_namespace_inode == 0
             || self
@@ -236,12 +228,39 @@ impl FreezeLease {
                 .last_recovery_boottime_ms
                 .is_some_and(|last| last < self.expires_boottime_ms)
         {
-            return Err(failed("invalid or unowned automatic freeze or pause lease"));
+            return Err(failed("invalid or unowned automatic recovery lease"));
         }
         self.approved_action
             .validate_signal_timing()
             .map_err(failed)?;
         record.check_action(&self.approved_action)
+    }
+}
+
+/// Recovery may release only a restriction introduced by this action. An
+/// already frozen cgroup or unchanged/pre-existing cap conveys no authority.
+/// Complete target, cgroup and planned memory-limit validation still happens
+/// before the receipt is written and immediately before restoration.
+#[cfg(target_os = "linux")]
+fn owns_automatic_cgroup_recovery(
+    action: Action,
+    before: &ReversalValue,
+    applied: &ReversalValue,
+) -> bool {
+    match (action, before, applied) {
+        (
+            Action::Freeze,
+            ReversalValue::Freeze { requested: false },
+            ReversalValue::Freeze { requested: true },
+        ) => true,
+        (
+            Action::CapMemory,
+            ReversalValue::MemoryHigh { limit_bytes: before },
+            ReversalValue::MemoryHigh {
+                limit_bytes: Some(applied),
+            },
+        ) => *applied > 0 && before.is_none_or(|before| *applied < before),
+        _ => false,
     }
 }
 
@@ -264,7 +283,7 @@ fn freeze_lease_due(
         }
         _ => {
             return Err(failed(
-                "automatic recovery requires a recorded freeze or pause",
+                "automatic recovery requires a recorded freeze, pause or memory cap",
             ))
         }
     };
@@ -542,8 +561,8 @@ pub struct ReversalRecord {
     pub original_zombie_target: Option<ProcessIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_cap: Option<super::memory_cap::MemoryCapPlan>,
-    /// Present only for a new, owned freeze. Older unleased records and a
-    /// pre-existing freeze never acquire automatic thaw authority on read.
+    /// Present only for a new, owned freeze, pause or memory cap. Older unleased
+    /// records and pre-existing controls never acquire recovery authority on read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freeze_lease: Option<FreezeLease>,
     pub operation: ReversalOperation,
@@ -1032,13 +1051,13 @@ impl ReversalJournal {
         if let Some((clock, _)) = recovery {
             if !freeze_lease_due(&record, clock)? {
                 return Err(failed(
-                    "freeze receipt has no due, unresolved automatic lease",
+                    "receipt has no due, unresolved automatic recovery lease",
                 ));
             }
             let lease = record.freeze_lease.as_ref().expect("due lease");
             if lease.approved_action_sha256 != action_digest(action)? {
                 return Err(failed(
-                    "automatic thaw action differs from its approved snapshot",
+                    "automatic recovery action differs from its approved snapshot",
                 ));
             }
         }
@@ -1133,16 +1152,10 @@ impl ReversalJournal {
     ) -> Result<PreparedReversal, ActionError> {
         let scope = ReversalScope::capture(cgroup_path, handle)?;
         validate_target(&action.target, &scope.boot_id)?;
-        let freeze_lease = if matches!(
-            (&before, &applied),
-            (
-                ReversalValue::Freeze { requested: false },
-                ReversalValue::Freeze { requested: true }
-            )
-        ) {
+        let freeze_lease = if owns_automatic_cgroup_recovery(action.action, &before, &applied) {
             let clock = FreezeRecoveryClock::read()?;
             if clock.boot_id != scope.boot_id {
-                return Err(failed("boot changed before preparing the freeze lease"));
+                return Err(failed("boot changed before preparing the recovery lease"));
             }
             Some(clock.lease(action, &self.plan_sha256)?)
         } else {
@@ -1355,7 +1368,7 @@ impl ReversalJournal {
     }
 }
 
-/// Release due, owned freezes and signal pauses using their approved action.
+/// Restore due, owned freezes, signal pauses and memory caps using their approved action.
 ///
 /// The caller must hold the same execution-policy lock as apply/undo for this
 /// entire call and must not invoke it from dry-run, shadow, or read-only paths.
@@ -1402,7 +1415,7 @@ pub fn recover_expired_freezes(
     _after_session: Option<&str>,
 ) -> Result<FreezeRecoveryReport, ActionError> {
     Err(failed(
-        "automatic freeze recovery is supported only on Linux",
+        "automatic control recovery is supported only on Linux",
     ))
 }
 
@@ -2793,7 +2806,7 @@ fn restore_live_before(
             ..
         } = &record.operation
         else {
-            return Err(failed("automatic thaw requires a cgroup control"));
+            return Err(failed("automatic recovery requires a cgroup control"));
         };
         restore_control_before(
             &pinned,
@@ -4568,6 +4581,275 @@ mod tests {
             );
             assert!(sent.get(), "{failure}");
             assert!(result.is_err(), "{failure}");
+        }
+    }
+
+    fn leased_memory_cap(
+        journal: &ReversalJournal,
+        original: Option<u64>,
+        status: ReversalStatus,
+    ) -> (PlanAction, ReversalRecord) {
+        let mut action = action(Action::CapMemory);
+        let before = ReversalValue::MemoryHigh {
+            limit_bytes: original,
+        };
+        let applied = ReversalValue::MemoryHigh {
+            limit_bytes: Some(180 * 1024 * 1024),
+        };
+        assert!(owns_automatic_cgroup_recovery(
+            action.action,
+            &before,
+            &applied,
+        ));
+        let operation = operation(before, applied);
+        let ReversalOperation::CgroupV2 { scope, .. } = &operation else {
+            unreachable!()
+        };
+        action.memory_cap = Some(super::super::memory_cap::MemoryCapPlan {
+            target: action.target.clone(),
+            scope: scope.clone(),
+            limit_bytes: 180 * 1024 * 1024,
+            observed_high_bytes: original,
+            observed_current_bytes: 200 * 1024 * 1024,
+            observed_low_bytes: 0,
+            observed_min_bytes: 0,
+            page_size_bytes: 4096,
+        });
+        let lease = freeze_clock(1000)
+            .lease(&action, &journal.plan_sha256)
+            .unwrap();
+        let record = journal
+            .insert_with_lease(&action, operation, status, Some(lease))
+            .unwrap();
+        (action, record)
+    }
+
+    #[test]
+    fn memory_cap_leases_require_owned_reductions_and_preserve_legacy_undo() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = journal(directory.path());
+        let (action, record) = leased_memory_cap(&journal, None, ReversalStatus::Prepared);
+        let expired = freeze_clock(record.freeze_lease.as_ref().unwrap().expires_boottime_ms);
+        assert!(!freeze_lease_due(&record, &freeze_clock(expired.boottime_ms - 1)).unwrap());
+        assert!(freeze_lease_due(&record, &expired).unwrap());
+        let mut rebooted = expired.clone();
+        rebooted.boot_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into();
+        assert!(!freeze_lease_due(&record, &rebooted).unwrap());
+        let mut other_namespace = expired.clone();
+        other_namespace.time_namespace_inode += 1;
+        assert!(freeze_lease_due(&record, &other_namespace).is_err());
+
+        let applied = ReversalValue::MemoryHigh {
+            limit_bytes: Some(180 * 1024 * 1024),
+        };
+        for original in [Some(180 * 1024 * 1024), Some(170 * 1024 * 1024)] {
+            assert!(!owns_automatic_cgroup_recovery(
+                Action::CapMemory,
+                &ReversalValue::MemoryHigh {
+                    limit_bytes: original,
+                },
+                &applied,
+            ));
+        }
+        assert!(!owns_automatic_cgroup_recovery(
+            Action::Throttle,
+            &ReversalValue::MemoryHigh { limit_bytes: None },
+            &applied,
+        ));
+        for limit in [None, Some(0)] {
+            assert!(!owns_automatic_cgroup_recovery(
+                Action::CapMemory,
+                &ReversalValue::MemoryHigh { limit_bytes: None },
+                &ReversalValue::MemoryHigh { limit_bytes: limit },
+            ));
+        }
+
+        for changed in ["snapshot", "limit", "plan"] {
+            let mut altered = record.clone();
+            match changed {
+                "snapshot" => {
+                    altered.freeze_lease.as_mut().unwrap().approved_action.order += 1;
+                }
+                "limit" => altered.memory_cap.as_mut().unwrap().limit_bytes -= 4096,
+                _ => altered.plan_sha256 = "b".repeat(64),
+            }
+            assert!(validate_record(&altered).is_err(), "{changed}");
+        }
+        let mut legacy = serde_json::to_value(&record).unwrap();
+        legacy.as_object_mut().unwrap().remove("freeze_lease");
+        let legacy: ReversalRecord = serde_json::from_value(legacy).unwrap();
+        validate_record(&legacy).unwrap();
+        legacy.check_action(&action).unwrap();
+        assert!(!freeze_lease_due(&legacy, &expired).unwrap());
+    }
+
+    #[test]
+    fn expired_memory_caps_restore_the_original_limit_once_from_durable_receipts() {
+        for original in [None, Some(200 * 1024 * 1024)] {
+            for status in [
+                ReversalStatus::Prepared,
+                ReversalStatus::Applied,
+                ReversalStatus::Verified,
+                ReversalStatus::Failed,
+            ] {
+                let directory = tempfile::tempdir().unwrap();
+                let journal = journal(directory.path());
+                let (action, record) = leased_memory_cap(&journal, original, status);
+                let expires = record.freeze_lease.as_ref().unwrap().expires_boottime_ms;
+                let expired = freeze_clock(expires);
+                let saved = journal.inspect(&action).unwrap();
+                assert_eq!(saved[0].status, status);
+                assert!(saved[0].freeze_lease.is_some());
+
+                // These are real ordinary files, not a claim of kernel cgroup
+                // delegation. Exercise the actual journal and conditional writer.
+                let control = directory.path().join("control");
+                fs::create_dir(&control).unwrap();
+                fs::write(control.join("memory.high"), (180 * 1024 * 1024).to_string()).unwrap();
+                fs::write(control.join("memory.low"), "0\n").unwrap();
+                fs::write(control.join("memory.min"), "0\n").unwrap();
+                fs::write(control.join("memory.max"), "300000000\n").unwrap();
+                let decision = journal
+                    .directory()
+                    .parent()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .join("decision");
+                fs::create_dir(&decision).unwrap();
+                fs::write(decision.join("plan.json"), "a later unrelated plan").unwrap();
+
+                let early = recover_expired_freezes_with(
+                    &journal.sessions_root,
+                    None,
+                    &freeze_clock(expires - 1),
+                    &FreezeRecoveryLimits::default(),
+                    |_, _, _, _, _| panic!("a memory cap cannot expire early"),
+                )
+                .unwrap();
+                assert!(early.outcomes.is_empty());
+                let report = recover_expired_freezes_with(
+                    &journal.sessions_root,
+                    None,
+                    &expired,
+                    &FreezeRecoveryLimits::default(),
+                    |journal, action, attempt, clock, deadline| {
+                        journal.restore_before_with(
+                            action,
+                            Some(attempt),
+                            Some((clock, deadline)),
+                            |record, deadline| {
+                                let ReversalOperation::CgroupV2 { before, applied, .. } =
+                                    &record.operation
+                                else {
+                                    unreachable!()
+                                };
+                                restore_control_before(
+                                    &control, before, applied, 0, true, deadline, || Ok(()),
+                                )
+                            },
+                        )
+                    },
+                )
+                .unwrap();
+                assert!(report.errors.is_empty(), "{:?}", report.errors);
+                assert_eq!(report.candidates.len(), 1);
+                assert_eq!(report.outcomes.len(), 1);
+                let outcome = report.outcomes[0].outcome.as_ref().unwrap();
+                assert_eq!(outcome.status, RestorationStatus::Restored);
+                assert_eq!(outcome.changed, Some(true));
+                let original = ReversalValue::MemoryHigh {
+                    limit_bytes: original,
+                };
+                assert_eq!(read_control(&control, &original).unwrap(), original);
+                assert_eq!(
+                    fs::read_to_string(control.join("memory.max")).unwrap(),
+                    "300000000\n"
+                );
+                let retained = journal.inspect(&action).unwrap();
+                assert_eq!(retained[0].restorations[0].restore_id, outcome.restore_id);
+                assert_eq!(
+                    retained[0].freeze_lease.as_ref().unwrap().recovery_attempts,
+                    1
+                );
+
+                fs::write(control.join("memory.high"), "123456789\n").unwrap();
+                let repeat = recover_expired_freezes_with(
+                    &journal.sessions_root,
+                    None,
+                    &expired,
+                    &FreezeRecoveryLimits::default(),
+                    |_, _, _, _, _| panic!("restored memory cap cannot authorize another write"),
+                )
+                .unwrap();
+                assert!(repeat.candidates.is_empty());
+                assert!(repeat.outcomes.is_empty());
+                assert_eq!(
+                    fs::read_to_string(control.join("memory.high")).unwrap(),
+                    "123456789\n"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn expired_memory_caps_preserve_external_limits_protection_and_newer_owners() {
+        for conflict in ["limit", "protection", "newer_owner"] {
+            let directory = tempfile::tempdir().unwrap();
+            let journal = journal(directory.path());
+            let (action, record) =
+                leased_memory_cap(&journal, Some(200 * 1024 * 1024), ReversalStatus::Verified);
+            let expired = freeze_clock(record.freeze_lease.as_ref().unwrap().expires_boottime_ms);
+            let control = directory.path().join("control");
+            fs::create_dir(&control).unwrap();
+            fs::write(control.join("memory.high"), (180 * 1024 * 1024).to_string()).unwrap();
+            fs::write(control.join("memory.low"), "0\n").unwrap();
+            fs::write(control.join("memory.min"), "0\n").unwrap();
+            match conflict {
+                "limit" => fs::write(control.join("memory.high"), "123456789\n").unwrap(),
+                "protection" => fs::write(control.join("memory.low"), "250000000\n").unwrap(),
+                _ => {
+                    let mut later = action.clone();
+                    later.action_id = "later-memory-owner".into();
+                    journal
+                        .insert(&later, record.operation.clone(), ReversalStatus::Applied)
+                        .unwrap();
+                }
+            }
+            let unchanged = fs::read_to_string(control.join("memory.high")).unwrap();
+            let report = recover_expired_freezes_with(
+                &journal.sessions_root,
+                None,
+                &expired,
+                &FreezeRecoveryLimits::default(),
+                |journal, action, attempt, clock, deadline| {
+                    journal.restore_before_with(
+                        action,
+                        Some(attempt),
+                        Some((clock, deadline)),
+                        |record, _| {
+                            assert_ne!(conflict, "newer_owner");
+                            restore_record_at(record, &control, || Ok(()))
+                        },
+                    )
+                },
+            )
+            .unwrap();
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert_eq!(report.outcomes.len(), 1, "{conflict}");
+            assert_eq!(
+                report.outcomes[0].outcome.as_ref().unwrap().status,
+                RestorationStatus::Failed,
+                "{conflict}"
+            );
+            assert_eq!(
+                fs::read_to_string(control.join("memory.high")).unwrap(),
+                unchanged
+            );
+            let retained = journal.inspect(&action).unwrap();
+            assert_eq!(retained[0].restorations.len(), 1);
+            assert!(retained[0].has_unresolved_control());
+            assert!(!freeze_lease_due(&retained[0], &expired).unwrap());
         }
     }
 
