@@ -135,7 +135,7 @@ fn approved_pressure_remedies(
     candidates: &[Value],
 ) -> Result<Vec<PlanAction>, String> {
     use crate::decision::goal_parser::{parse_goal, Goal};
-    use crate::decision::relief::select_relief_plan;
+    use crate::decision::relief::select_relief_plan_with_swap_target;
 
     let goal_text = document["goal"].as_str();
     let argument_goal = document["args"]["goal"].as_str();
@@ -166,6 +166,7 @@ fn approved_pressure_remedies(
         return Err("pressure goal and its saved selection summary disagree".into());
     }
 
+    let mut required_swap_bytes = None;
     if let Some(Goal::PressureBelow(target)) = parsed {
         let snapshot: crate::collect::pressure::PressureSnapshot =
             serde_json::from_value(document["system_state"]["pressure"].clone())
@@ -173,13 +174,14 @@ fn approved_pressure_remedies(
         let before = target
             .observation(&snapshot)
             .ok_or_else(|| format!("Missing saved {}", scope.observation_label()))?;
+        required_swap_bytes = target.required_swap_reduction(before);
         if summary["pressure_target"] != target.plan_observation(before)
             || (target.meets(before) && !plan.actions.is_empty())
         {
             return Err("Saved pressure baseline and selected remedies disagree".into());
         }
     }
-    let relief = select_relief_plan(scope, candidates, plan, None);
+    let relief = select_relief_plan_with_swap_target(scope, candidates, plan, None, required_swap_bytes);
     let selected_ids: HashSet<&str> = relief
         .selected_action_ids
         .iter()

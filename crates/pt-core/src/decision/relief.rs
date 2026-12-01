@@ -22,6 +22,8 @@ pub enum ReliefGoal {
     Io,
     /// Runnable and uninterruptible work both contribute to host load.
     Load,
+    /// Swap occupied on the host.
+    Swap,
 }
 
 impl ReliefGoal {
@@ -32,12 +34,14 @@ impl ReliefGoal {
             Self::Memory => "mem-pressure",
             Self::Io => "io-pressure",
             Self::Load => "load-ratio",
+            Self::Swap => "swap",
         }
     }
 
     pub fn observation_basis(self) -> &'static str {
         match self {
             Self::Load => "host_load1_per_online_cpu",
+            Self::Swap => "host_swap_total_minus_free_bytes",
             _ => "host_psi_some_avg10_percent",
         }
     }
@@ -45,6 +49,7 @@ impl ReliefGoal {
     pub fn observation_unit(self) -> &'static str {
         match self {
             Self::Load => "ratio",
+            Self::Swap => "bytes",
             _ => "percent",
         }
     }
@@ -52,6 +57,7 @@ impl ReliefGoal {
     pub fn observation_label(self) -> &'static str {
         match self {
             Self::Load => "one-minute load per online CPU",
+            Self::Swap => "host swap used",
             _ => "host PSI some avg10",
         }
     }
@@ -59,6 +65,7 @@ impl ReliefGoal {
     pub fn valid_observation(self, value: f64) -> bool {
         match self {
             Self::Load => value.is_finite() && value >= 0.0,
+            Self::Swap => (0.0..((1u64 << 53) as f64)).contains(&value) && value.fract() == 0.0,
             _ => (0.0..=100.0).contains(&value),
         }
     }
@@ -68,7 +75,7 @@ impl ReliefGoal {
             || matches!(
                 (self, resource),
                 (Self::Cpu, "cpu")
-                    | (Self::Memory, "memory")
+                    | (Self::Memory | Self::Swap, "memory")
                     | (Self::Io, "io")
                     | (Self::Load, "cpu" | "io")
             )
@@ -115,6 +122,10 @@ pub struct ReliefStep {
     pub tier: ReliefTier,
     pub modeled_relief: f64,
     pub expected_loss: f64,
+    /// Process VmSwap at observation time. Shared pages and subsequent work
+    /// can make realized host recovery smaller than this footprint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_swap_bytes: Option<u64>,
     pub rationale: String,
 }
 
@@ -164,6 +175,18 @@ pub fn select_relief_plan(
     plan: &Plan,
     max_actions: Option<usize>,
 ) -> ReliefPlan {
+    select_relief_plan_with_swap_target(goal, candidates, plan, max_actions, None)
+}
+
+/// A bounded swap request can stop once observed footprints cover the deficit.
+/// Other goals continue to select the normal next tier within the action budget.
+pub fn select_relief_plan_with_swap_target(
+    goal: ReliefGoal,
+    candidates: &[Value],
+    plan: &Plan,
+    max_actions: Option<usize>,
+    mut remaining_swap_bytes: Option<u64>,
+) -> ReliefPlan {
     let mut pid_counts = BTreeMap::new();
     for candidate in candidates {
         if let Some(pid) = candidate_pid(candidate) {
@@ -205,7 +228,10 @@ pub fn select_relief_plan(
         steps.sort_by(|a, b| {
             // Both inputs are finite and nonnegative. The denominator keeps
             // zero-loss actions well-defined without claiming a probability.
-            let priority = |step: &ReliefStep| step.modeled_relief / (1.0 + step.expected_loss);
+            let priority = |step: &ReliefStep| {
+                step.observed_swap_bytes.map_or(step.modeled_relief, |bytes| bytes as f64)
+                    / (1.0 + step.expected_loss)
+            };
             priority(b)
                 .total_cmp(&priority(a))
                 .then_with(|| a.expected_loss.total_cmp(&b.expected_loss))
@@ -225,10 +251,17 @@ pub fn select_relief_plan(
     for (tier, steps) in tiers {
         let mut remaining = Vec::new();
         for step in steps {
-            if Some(tier) == selected_tier && remediation_ladder.len() < budget {
+            if Some(tier) == selected_tier && remediation_ladder.len() < budget
+                && remaining_swap_bytes != Some(0)
+            {
                 let next_total = total_modeled_relief + step.modeled_relief;
                 if next_total.is_finite() {
                     total_modeled_relief = next_total;
+                    if let (Some(remaining), Some(footprint)) =
+                        (&mut remaining_swap_bytes, step.observed_swap_bytes)
+                    {
+                        *remaining = remaining.saturating_sub(footprint);
+                    }
                     remediation_ladder.push(step);
                     continue;
                 }
@@ -408,6 +441,23 @@ fn candidate_step(
         return Err("unsupported_or_incomplete_action_sequence");
     }
     let (modeled_relief, expected_loss) = pressure_credit(goal, candidate, action)?;
+    let observed_swap_bytes = if goal == ReliefGoal::Swap {
+        // Suspend and throttle leave existing swap occupied. A soft memory cap
+        // can itself trigger more reclaim and swap-out.
+        if action != Action::Kill {
+            return Err("action_does_not_release_existing_swap");
+        }
+        let reading = &candidate["swap_footprint"];
+        let identity = serde_json::from_value::<ProcessIdentity>(reading["identity"].clone()).ok();
+        if reading["source"] != "proc_status_vmswap" || identity.as_ref() != Some(&primary.target) {
+            return Err("swap_footprint_not_bound_to_target");
+        }
+        Some(reading["bytes"].as_u64()
+            .filter(|bytes| *bytes > 0 && *bytes < 1u64 << 53)
+            .ok_or("positive_process_swap_unobserved")?)
+    } else {
+        None
+    };
     Ok(ReliefStep {
         action_id: primary.action_id.clone(),
         action_ids: ordered_actions
@@ -419,6 +469,7 @@ fn candidate_step(
         tier,
         modeled_relief,
         expected_loss,
+        observed_swap_bytes,
         rationale: candidate["action_rationale"]
             .as_str()
             .unwrap_or("Final executable recommendation with positive modeled pressure relief")
@@ -983,6 +1034,37 @@ mod tests {
             result.excluded[0].reason,
             "blocked_routed_or_ambiguous_plan_action"
         );
+    }
+
+    #[test]
+    fn swap_goal_only_credits_observed_incarnations_and_stops_at_the_deficit() {
+        let actions = plan(vec![
+            plan_action(100, Action::Kill, 0),
+            plan_action(200, Action::Kill, 0),
+            plan_action(300, Action::Kill, 0),
+            plan_action(400, Action::Renice, 0),
+        ]);
+        let holder = |pid, action, costs, bytes| {
+            let mut c = candidate(pid, action, costs, 1.0);
+            c["swap_footprint"] = json!({"source":"proc_status_vmswap","identity":identity(pid),"bytes":bytes});
+            c
+        };
+        let mut swapped = vec![
+            holder(100, Action::Kill, [0.0, 1.0, 0.0], 9_000),
+            holder(200, Action::Kill, [0.0, 2.0, 0.0], 800),
+            holder(300, Action::Kill, [0.0, 3.0, 0.0], 200),
+            holder(400, Action::Renice, [4.0, 0.0, 0.0], 10_000),
+        ];
+        swapped[0]["swap_footprint"]["identity"] = json!(identity(99));
+        let select = |rows: &[Value], needed| {
+            select_relief_plan_with_swap_target(ReliefGoal::Swap, rows, &actions, None, Some(needed))
+        };
+        assert_eq!(select(&swapped, 800).selected_pids, [200]);
+        assert_eq!(select(&swapped, 801).selected_pids, [200, 300]);
+        assert_eq!(select(&swapped, 801).remediation_ladder[0].observed_swap_bytes, Some(800));
+        swapped[1]["swap_footprint"] = Value::Null;
+        swapped[2]["swap_footprint"]["bytes"] = json!(0);
+        assert!(select(&swapped, 1).selected_pids.is_empty());
     }
 
     #[test]

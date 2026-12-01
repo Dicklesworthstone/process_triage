@@ -1476,7 +1476,7 @@ use pt_core::decision::{
         optimize_holder_sets_with_limit, OptCandidate, OptimizationResult, ResourceGoal,
     },
     goal_parser::{parse_goal, Comparator, Goal, Metric, ResourceTarget},
-    relief::{select_relief_plan, ReliefGoal, ReliefPlan},
+    relief::{select_relief_plan, select_relief_plan_with_swap_target, ReliefGoal, ReliefPlan},
     ConstraintChecker, RobotCandidate, RuntimeRobotConstraints,
 };
 use pt_core::plan::{Plan, PlanAction};
@@ -9742,6 +9742,7 @@ fn build_tui_rows(
             _ => "REVIEW",
         };
 
+        let swap_footprint = observed_process_swap(proc, score.activity.as_ref());
         let score = posterior_result.posterior.suspicion_score();
         let runtime = format_duration_human(proc.elapsed.as_secs());
         let memory = format_memory_human(proc.rss_bytes);
@@ -9887,6 +9888,7 @@ fn build_tui_rows(
                 "cpu_host_percent": cpu_host_percent,
                 "expected_loss": expected_loss_entries,
                 "pressure_decision": pressure_decision,
+                "swap_footprint": swap_footprint,
             }),
         );
     }
@@ -11764,6 +11766,8 @@ fn goal_summary_json(goal_str: &str, goal: &Goal, output: &GoalPlanOutput) -> se
 fn pressure_reading_text(observation: &serde_json::Value) -> String {
     if let Some(ratio) = observation.get("observed_ratio") {
         format!("{ratio} one-minute load per online CPU")
+    } else if let Some(bytes) = observation.get("observed_bytes") {
+        format!("{bytes} bytes of host swap used")
     } else {
         format!("{}% host PSI some avg10", observation["observed_percent"])
     }
@@ -12006,13 +12010,14 @@ fn constrain_plan_to_relief_selection(
 /// Removing an identity bounds the retries by the original candidate count.
 fn finalize_relief_action_plan(
     scope: ReliefGoal,
+    required_swap_bytes: Option<u64>,
     candidates: &mut [serde_json::Value],
     plan: &mut Plan,
     population: &[ProcessRecord],
     builtin_protection: bool,
 ) -> GoalPlanOutput {
     loop {
-        let relief = select_relief_plan(scope, candidates, plan, None);
+        let relief = select_relief_plan_with_swap_target(scope, candidates, plan, None, required_swap_bytes);
         let selected: HashSet<_> = relief.selected_targets.iter().collect();
         let mut selected_candidates: Vec<_> = candidates
             .iter()
@@ -12090,6 +12095,7 @@ fn finalize_goal_action_plan(
     };
     if let Some(scope) = goal.relief_scope() {
         let mut observation = serde_json::Value::Null;
+        let mut required_swap_bytes = None;
         if let Goal::PressureBelow(target) = goal {
             let Some((_, before)) = resources
                 .pressure_baseline
@@ -12105,12 +12111,13 @@ fn finalize_goal_action_plan(
                 ));
             };
             observation = target.plan_observation(before);
+            required_swap_bytes = target.required_swap_reduction(before);
             if target.meets(before) {
                 constrain_plan_to_goal_selection(plan, candidates, &[]);
             }
         }
         let mut output =
-            finalize_relief_action_plan(scope, candidates, plan, population, builtin_protection);
+            finalize_relief_action_plan(scope, required_swap_bytes, candidates, plan, population, builtin_protection);
         output.resource_observations = observation;
         return Ok(output);
     }
@@ -12600,6 +12607,14 @@ mod executable_goal_tests {
         assert_eq!(summary["status"], "already_satisfied");
         assert_eq!(summary["pressure_target"]["observed_percent"], 5.0);
         assert_eq!(summary["goal_achievable"], true);
+        let (actions, summary) = plan_for("swap <= 5B", Some((ReliefGoal::Swap, 5.0)));
+        assert!(actions.is_empty());
+        let summary = summary.unwrap();
+        assert_eq!(summary["pressure_target"]["observed_bytes"], 5.0);
+        assert_eq!(summary["status"], "already_satisfied");
+        let (actions, unavailable) = plan_for("swap < 5B", None);
+        assert!(actions.is_empty());
+        assert!(unavailable.is_err());
         let observed_load = Some((ReliefGoal::Load, 101.0));
         let (actions, summary) = plan_for("load-ratio < 101", observed_load);
         assert_eq!(actions.len(), 1);
@@ -12640,6 +12655,7 @@ mod executable_goal_tests {
         ]);
         let output = finalize_relief_action_plan(
             ReliefGoal::Cpu,
+            None,
             &mut candidates,
             &mut plan,
             &relief_population(),
@@ -12679,6 +12695,7 @@ mod executable_goal_tests {
         ]);
         let output = finalize_relief_action_plan(
             ReliefGoal::Memory,
+            None,
             &mut candidates,
             &mut plan,
             &relief_population(),
@@ -36260,6 +36277,22 @@ impl PlanningPressure {
     }
 }
 
+/// A process status reading is meaningful only for the original incarnation.
+fn observed_process_swap(
+    process: &ProcessRecord,
+    activity: Option<&pt_core::collect::ProcessActivity>,
+) -> Option<serde_json::Value> {
+    let sample = activity.filter(|sample| {
+        sample.source == "procfs_window" && sample.pid == process.pid.0
+            && sample.uid == process.uid && sample.start_id == process.start_id
+    })?;
+    let pressure = sample.pressure.as_ref()?;
+    let memory = pressure.memory.as_ref().filter(|_| pressure.memory_error.is_none())?;
+    Some(serde_json::json!({
+        "source": "proc_status_vmswap", "identity": process.identity(), "bytes": memory.swap_bytes
+    }))
+}
+
 /// Prioritize modeled pressure relief only while the finalized recommendation
 /// still permits the modeled remedy. A safety downgrade receives no relief credit.
 fn candidate_pressure_relief(candidate: &serde_json::Value) -> f64 {
@@ -36381,6 +36414,20 @@ mod planning_pressure_tests {
                 ..ProcessPressureActivity::default()
             }),
         }
+    }
+
+    #[test]
+    fn process_swap_is_bound_to_the_sampled_identity_and_observation() {
+        let process = process();
+        let mut sample = activity(&process);
+        let observed = observed_process_swap(&process, Some(&sample)).unwrap();
+        assert_eq!(observed["identity"], serde_json::json!(process.identity()));
+        assert_eq!(observed["bytes"], 200);
+        sample.pressure.as_mut().unwrap().memory_error = Some("unavailable".into());
+        assert!(observed_process_swap(&process, Some(&sample)).is_none());
+        sample.pressure.as_mut().unwrap().memory_error = None;
+        sample.start_id = StartId::from_linux("other", 1, process.pid.0);
+        assert!(observed_process_swap(&process, Some(&sample)).is_none());
     }
 
     #[test]
@@ -37391,6 +37438,11 @@ mod planning_pressure_tests {
         };
         let mut first = window(1000, 20.0, 1.0);
         let mut second = window(2000, 5.0, 10.0);
+        for (window, free) in [(&mut first, 100), (&mut second, 500)] {
+            let memory = window.samples[0].pressure.meminfo.as_mut().unwrap();
+            memory.swap_total = Some(1000);
+            memory.swap_free = Some(free);
+        }
         for (window, normalized_load) in [(&mut first, 2.0), (&mut second, 1.0)] {
             let point = &mut window.samples[0].pressure;
             point.load = Some(pt_core::collect::pressure::LoadAvg {
@@ -37441,6 +37493,12 @@ mod planning_pressure_tests {
         let inclusive = run("cpu-pressure <= 5%", &delta);
         assert_eq!(inclusive["met"], true);
         assert_eq!(inclusive["targets"][0]["comparison"], "<=");
+        let swap = run("swap < 500B", &delta);
+        assert_eq!(swap["met"], false);
+        assert_eq!(swap["basis"], "host_swap_total_minus_free_bytes");
+        assert_eq!(swap["targets"][0]["before_bytes"], 900.0);
+        assert_eq!(swap["targets"][0]["after_bytes"], 500.0);
+        assert_eq!(run("swap <= 500B", &delta)["met"], true);
         let load = run("load-ratio < 1", &delta);
         assert_eq!(load["met"], false);
         assert_eq!(load["observed_effect"], "improved");
@@ -40413,6 +40471,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             "voi": voi_summary,
             "expected_loss": expected_loss_values,
             "pressure_decision": pressure_decision,
+            "swap_footprint": observed_process_swap(proc, activity.as_ref()),
             "policy_blocked": policy_blocked,
             "policy": policy_value,
             "responsible_unit": responsible_unit_summary(responsible_units.unit_for(proc)),
@@ -42639,6 +42698,7 @@ fn pressure_goal_observation(
                     &delta.load_ratio
                 }
                 ReliefGoal::Load => return Err("Comparable online CPU capacity unavailable"),
+                ReliefGoal::Swap => &delta.swap_used_bytes,
                 ReliefGoal::All => unreachable!(),
             };
             reading

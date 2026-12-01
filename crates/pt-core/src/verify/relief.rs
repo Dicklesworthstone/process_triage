@@ -1411,8 +1411,8 @@ pub fn compare_resource_windows(
     let swap_used_bytes = delta("swap_used_bytes", |sample| {
         sample
             .meminfo
-            .and_then(|memory| memory.swap_total.zip(memory.swap_free))
-            .and_then(|(total, free)| total.checked_sub(free))
+            .and_then(|memory| memory.swap_used())
+            .filter(|bytes| *bytes < 1u64 << 53)
             .map(|bytes| bytes as f64)
     });
     let allocated_file_handles = delta("allocated_file_handles", |sample| {

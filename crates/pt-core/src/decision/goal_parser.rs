@@ -35,6 +35,10 @@ pub enum PressureTarget {
         ratio: f64,
         inclusive: bool,
     },
+    SwapUsed {
+        bytes: u64,
+        inclusive: bool,
+    },
 }
 
 impl PressureTarget {
@@ -42,6 +46,7 @@ impl PressureTarget {
         match self {
             Self::Psi { scope, .. } => scope,
             Self::LoadRatio { .. } => ReliefGoal::Load,
+            Self::SwapUsed { .. } => ReliefGoal::Swap,
         }
     }
 
@@ -49,12 +54,15 @@ impl PressureTarget {
         match self {
             Self::Psi { percent, .. } => percent,
             Self::LoadRatio { ratio, .. } => ratio,
+            Self::SwapUsed { bytes, .. } => bytes as f64,
         }
     }
 
     fn inclusive(self) -> bool {
         match self {
-            Self::Psi { inclusive, .. } | Self::LoadRatio { inclusive, .. } => inclusive,
+            Self::Psi { inclusive, .. }
+            | Self::LoadRatio { inclusive, .. }
+            | Self::SwapUsed { inclusive, .. } => inclusive,
         }
     }
 
@@ -64,6 +72,15 @@ impl PressureTarget {
         } else {
             "<"
         }
+    }
+
+    /// Footprint to cover before waiting for a measured host outcome.
+    pub fn required_swap_reduction(self, before: f64) -> Option<u64> {
+        let Self::SwapUsed { bytes, inclusive } = self else {
+            return None;
+        };
+        let ceiling = if inclusive { bytes } else { bytes.checked_sub(1)? };
+        Some((before as u64).saturating_sub(ceiling))
     }
 
     pub fn meets(self, observed: f64) -> bool {
@@ -103,10 +120,10 @@ impl Goal {
                 target.scope().canonical(),
                 target.comparison(),
                 target.limit(),
-                if matches!(target, PressureTarget::Psi { .. }) {
-                    "%"
-                } else {
-                    ""
+                match target {
+                    PressureTarget::Psi { .. } => "%",
+                    PressureTarget::LoadRatio { .. } => "",
+                    PressureTarget::SwapUsed { .. } => "B",
                 }
             ),
             Goal::Target(t) => t.canonical(),
@@ -236,6 +253,7 @@ impl std::fmt::Display for GoalParseError {
 /// - "relieve", "cpu-pressure", "mem-pressure", "io-pressure"
 /// - "cpu-pressure < 5%", "mem-pressure <= 2.5%", "io-pressure < 10%"
 /// - "load-ratio < 1" (one-minute host load divided by online logical CPUs)
+/// - "swap < 512MiB" or "swap <= 0B" (whole-host used swap)
 /// - "free 4GB RAM"
 /// - "free 500MB memory"
 /// - "reduce CPU below 50%"
@@ -270,10 +288,11 @@ pub fn parse_goal(input: &str) -> Result<Goal, GoalParseError> {
         ReliefGoal::Memory,
         ReliefGoal::Io,
         ReliefGoal::Load,
+        ReliefGoal::Swap,
     ] {
         if let Some(rest) = lower.strip_prefix(scope.canonical()) {
             let rest = rest.trim_start();
-            if rest.is_empty() && scope != ReliefGoal::Load {
+            if rest.is_empty() && !matches!(scope, ReliefGoal::Load | ReliefGoal::Swap) {
                 return Ok(Goal::Relieve(scope));
             }
             let (value, inclusive) = rest
@@ -281,6 +300,13 @@ pub fn parse_goal(input: &str) -> Result<Goal, GoalParseError> {
                 .map(|v| (v, true))
                 .or_else(|| rest.strip_prefix('<').map(|v| (v, false)))
                 .ok_or_else(|| GoalParseError::UnrecognizedFormat(trimmed.into()))?;
+            if scope == ReliefGoal::Swap {
+                let bytes = parse_swap_bytes(value.trim())?;
+                if bytes == 0 && !inclusive {
+                    return Err(GoalParseError::InvalidNumber(value.trim().into()));
+                }
+                return Ok(Goal::PressureBelow(PressureTarget::SwapUsed { bytes, inclusive }));
+            }
             if scope == ReliefGoal::Load {
                 let ratio = value
                     .trim()
@@ -615,6 +641,27 @@ fn parse_cpu_fraction(amount: &str) -> Result<f64, GoalParseError> {
     Ok(percent / 100.0)
 }
 
+/// Parse an exact byte threshold representable in saved host metric windows.
+fn parse_swap_bytes(input: &str) -> Result<u64, GoalParseError> {
+    let invalid = || GoalParseError::InvalidNumber(input.to_owned());
+    let end = input.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(input.len());
+    let (number, unit) = input.split_at(end);
+    if number.is_empty() || !unit.trim().bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err(invalid());
+    }
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    let fraction = fraction.trim_end_matches('0');
+    let scale = 10u128.checked_pow(fraction.len().try_into().map_err(|_| invalid())?)
+        .ok_or_else(invalid)?;
+    let units = parse_memory_amount(&format!("1{}", unit.trim()))? as u128;
+    let digits = format!("{whole}{fraction}").parse::<u128>().map_err(|_| invalid())?;
+    let scaled = digits.checked_mul(units).ok_or_else(invalid)?;
+    if scaled % scale != 0 || scaled / scale >= 1u128 << 53 {
+        return Err(invalid());
+    }
+    Ok((scaled / scale) as u64)
+}
+
 /// Parse a memory amount string like "4GB", "500MB", "1024B" into bytes.
 fn parse_memory_amount(s: &str) -> Result<f64, GoalParseError> {
     let s = s.to_lowercase();
@@ -818,6 +865,22 @@ mod tests {
             "load-ratio < inf",
             "load-ratio < 1 OR free 1GB RAM",
         ] {
+            assert!(parse_goal(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn swap_limits_round_trip_as_exact_bytes_and_respect_equality() {
+        let goal = parse_goal("SWAP < 0.5 KiB").unwrap();
+        assert_eq!(goal.canonical(), "swap < 512B");
+        assert_eq!(parse_goal(&goal.canonical()).unwrap(), goal);
+        let Goal::PressureBelow(target) = goal else { unreachable!() };
+        assert_eq!(target.required_swap_reduction(512.0), Some(1));
+        assert_eq!(target.required_swap_reduction(511.0), Some(0));
+        let Goal::PressureBelow(zero) = parse_goal("swap <= 0B").unwrap() else { unreachable!() };
+        assert!(zero.meets(0.0));
+        for invalid in ["swap", "swap < 0B", "swap < 3%", "swap < 1 2", "swap < -3B",
+                        "swap < .5B", "swap < NaN", "swap < 9007199254740992B"] {
             assert!(parse_goal(invalid).is_err(), "{invalid}");
         }
     }

@@ -1910,11 +1910,14 @@ pt agent plan --goal mem-pressure --format json
 pt agent plan --goal io-pressure --format json
 pt agent plan --goal 'cpu-pressure < 5%' --format json
 pt agent plan --goal 'load-ratio < 1.5' --format json
+pt agent plan --goal 'swap < 512MiB' --format json
 pt run --goal 'mem-pressure <= 2.5%'
 pt run --goal relieve
 ```
 
 For CPU, memory, and I/O pressure, an explicit `<` or `<=` limit compares the host PSI **some avg10** percentage with a threshold from 0 to 100. For `load-ratio`, the reading is the one-minute host load divided by the observed online logical CPU count. A load average of 12 on an eight-CPU host gives a ratio of 1.5. The planner considers remedies with attributed CPU or I/O relief because runnable and uninterruptible work can both contribute to load.
+
+For a swap limit, the baseline is total swap minus free swap, in bytes. A goal of `swap <= 0B` requests empty swap. When the limit is exceeded, the planner considers evidence-authorized terminations with attributed memory relief and a positive Linux `VmSwap` reading for the same process incarnation. It ranks their observed swap footprints relative to expected loss and stops selecting once the footprints cover the requested decrease. Shared pages, concurrent swapping, and respawns can reduce actual recovery. Apply and verify compare measured whole-host swap usage with the original limit. A missing process observation gives that process no swap credit.
 
 Quote the goal to pass the comparison through the shell. If the planning observation already satisfies the limit, the plan selects zero actions. Missing measurements also leave the action set empty and report the unavailable evidence. When a limit is unmet, the planner offers the next eligible remediation tier. Apply and historical verify measure the result against the same threshold. A change in online CPU count during the execution windows leaves the load-ratio verdict unknown.
 
