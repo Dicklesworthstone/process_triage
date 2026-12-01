@@ -47259,16 +47259,16 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
             {
                 return observe_live_postcondition(action);
             }
-            let restoration = match &reversal_journal {
-                Ok(journal) => journal.observe_restoration(action),
+            let recorded = match &reversal_journal {
+                Ok(journal) => journal.observe_recorded_postcondition(action),
                 Err(error) => {
                     return ActionPostcondition::RestorationUnverified {
                         reason: format!("cannot bind restoration evidence: {error}"),
                     };
                 }
             };
-            match restoration {
-                Ok(Some(observation)) => ActionPostcondition::Restored { observation },
+            match recorded {
+                Ok(Some(observation)) => observation,
                 Ok(None) => observe_live_postcondition(action),
                 Err(error) => ActionPostcondition::RestorationUnverified {
                     reason: error.to_string(),

@@ -1035,6 +1035,20 @@ pub(super) fn verify_cpuset_assignment(
     effective_name: &str,
     requested: &str,
 ) -> Result<(), ActionError> {
+    if cpuset_assignment_matches(directory, effective_name, requested)? {
+        Ok(())
+    } else {
+        Err(ActionError::Failed(format!(
+            "configured or effective CPUs differ from the recorded assignment {requested:?}"
+        )))
+    }
+}
+
+pub(super) fn cpuset_assignment_matches(
+    directory: &Path,
+    effective_name: &str,
+    requested: &str,
+) -> Result<bool, ActionError> {
     let observed = read_cpuset_assignment(&directory.join("cpuset.cpus"))?;
     let effective = read_cpuset_file(&directory.join(effective_name))?;
     if read_cpuset_assignment(&directory.join("cpuset.cpus"))? != observed {
@@ -1043,19 +1057,12 @@ pub(super) fn verify_cpuset_assignment(
         ));
     }
     if requested.is_empty() {
-        if !observed.is_empty() {
-            return Err(ActionError::Failed(
-                "cpuset no longer has the recorded inherited assignment".to_string(),
-            ));
-        }
-        Ok(())
-    } else {
-        verify_cpuset_readback(
-            &CpuSet::parse(requested)?,
-            &CpuSet::parse(&observed)?,
-            &effective,
-        )
+        return Ok(observed.is_empty());
     }
+    let expected = CpuSet::parse(requested)?;
+    Ok(!observed.is_empty()
+        && CpuSet::parse(&observed)? == expected
+        && effective.is_subset_of(&expected))
 }
 
 fn verify_cpuset_readback(

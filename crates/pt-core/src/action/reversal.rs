@@ -854,6 +854,40 @@ impl ReversalJournal {
         &self,
         action: &PlanAction,
     ) -> Result<Option<RestorationObservation>, ActionError> {
+        match self.observe_history(action, false)? {
+            Some(crate::verify::ActionPostcondition::Restored { observation }) => {
+                Ok(Some(observation))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Verify a still-applied cgroup control against the exact leaf and value
+    /// saved by the writer. A completed undo changes the expected state.
+    pub fn observe_recorded_postcondition(
+        &self,
+        action: &PlanAction,
+    ) -> Result<Option<crate::verify::ActionPostcondition>, ActionError> {
+        #[cfg(target_os = "linux")]
+        {
+            self.observe_history(action, true)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.observe_restoration(action).map(|restored| {
+                restored.map(|observation| crate::verify::ActionPostcondition::Restored { observation })
+            })
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn observe_history(
+        &self,
+        action: &PlanAction,
+        include_applied: bool,
+    ) -> Result<Option<crate::verify::ActionPostcondition>, ActionError> {
+        use crate::verify::ActionPostcondition;
+
         if !matches!(
             action.action,
             Action::Freeze
@@ -874,7 +908,36 @@ impl ReversalJournal {
             return Ok(None);
         };
         let records = self.read_records(&directory)?;
-        let Some((record, restored)) = latest_recorded_restoration(&records, action)? else {
+        let Some(record) = latest_action_record(&records, action)? else {
+            return Ok(None);
+        };
+        let Some(restored) = recorded_restoration(record)? else {
+            if include_applied {
+                if let ReversalOperation::CgroupV2 { scope, applied, .. } = &record.operation {
+                    let observed = refuse_newer_control(&records, record)
+                        .and_then(|()| observe_recorded_cgroup(record, scope, applied));
+                    directory.revalidate()?;
+                    let detail = format!(
+                        "Receipt {} records {} = {} in {}",
+                        record.attempt_id,
+                        applied.filename(),
+                        applied.contents().trim_end(),
+                        scope.cgroup_path,
+                    );
+                    return Ok(Some(match observed {
+                        Ok(true) => ActionPostcondition::Satisfied {
+                            detail: format!("{detail}. Verified the recorded setting and scope"),
+                        },
+                        Ok(false) => ActionPostcondition::NotSatisfied {
+                            detail: format!("{detail}. The live controller differs from that setting"),
+                        },
+                        Err(ActionError::IdentityMismatch) => ActionPostcondition::IdentityChanged,
+                        Err(error) => ActionPostcondition::Unavailable {
+                            reason: format!("{detail}. Cannot verify the recorded control: {error}"),
+                        },
+                    }));
+                }
+            }
             return Ok(None);
         };
         let observed_at = chrono::Utc::now();
@@ -901,13 +964,15 @@ impl ReversalJournal {
                 return Err(failed("unsupported recorded restoration"))
             }
         };
-        Ok(Some(RestorationObservation {
-            attempt_id: record.attempt_id.clone(),
-            restore_id: restored.restore_id.clone(),
-            action_id: record.action_id.clone(),
-            original_value,
-            recorded_restored_at: restored.timestamp.clone(),
-            observed_at: observed_at.to_rfc3339(),
+        Ok(Some(ActionPostcondition::Restored {
+            observation: RestorationObservation {
+                attempt_id: record.attempt_id.clone(),
+                restore_id: restored.restore_id.clone(),
+                action_id: record.action_id.clone(),
+                original_value,
+                recorded_restored_at: restored.timestamp.clone(),
+                observed_at: observed_at.to_rfc3339(),
+            },
         }))
     }
 
@@ -2026,10 +2091,10 @@ fn refuse_newer_control(
 }
 
 #[cfg(target_os = "linux")]
-fn latest_recorded_restoration<'a>(
+fn latest_action_record<'a>(
     records: &'a [ReversalRecord],
     action: &PlanAction,
-) -> Result<Option<(&'a ReversalRecord, &'a ReversalOutcome)>, ActionError> {
+) -> Result<Option<&'a ReversalRecord>, ActionError> {
     let mut latest: Option<&ReversalRecord> = None;
     for record in records
         .iter()
@@ -2040,9 +2105,11 @@ fn latest_recorded_restoration<'a>(
             latest = Some(record);
         }
     }
-    let Some(record) = latest else {
-        return Ok(None);
-    };
+    Ok(latest)
+}
+
+#[cfg(target_os = "linux")]
+fn recorded_restoration(record: &ReversalRecord) -> Result<Option<&ReversalOutcome>, ActionError> {
     if matches!(
         record.status,
         ReversalStatus::Prepared | ReversalStatus::Failed
@@ -2067,7 +2134,7 @@ fn latest_recorded_restoration<'a>(
             "latest recorded execution/restoration is not a verified action followed by a completed undo",
         ));
     }
-    Ok(Some((record, restored)))
+    Ok(Some(restored))
 }
 
 #[cfg(target_os = "linux")]
@@ -2757,33 +2824,61 @@ fn observe_restored_control(record: &ReversalRecord) -> Result<(), ActionError> 
     let ReversalOperation::CgroupV2 { scope, before, .. } = &record.operation else {
         return Err(failed("unsupported recorded restoration"));
     };
-    let current_path = super::dispatch::ensure_cgroup_target(&record.target)?;
-    if current_path != scope.cgroup_path {
-        return Err(failed("target moved from its recorded restoration cgroup"));
+    if observe_recorded_cgroup(record, scope, before)? {
+        Ok(())
+    } else {
+        Err(failed("current cgroup control differs from the recorded original"))
     }
-    let directory = PathBuf::from(format!("/sys/fs/cgroup{current_path}"));
-    let handle = open_directory(&directory)?;
-    let pinned = pinned_directory(&handle);
-    let revalidate = || -> Result<(), ActionError> {
+}
+
+#[cfg(target_os = "linux")]
+fn observe_recorded_cgroup(
+    record: &ReversalRecord,
+    scope: &ReversalScope,
+    expected: &ReversalValue,
+) -> Result<bool, ActionError> {
+    let directory = PathBuf::from(format!("/sys/fs/cgroup{}", scope.cgroup_path));
+    let check_membership = || {
         if let Some(plan) = &record.memory_cap {
             super::memory_cap::validate_live_scope(&record.target, plan)?;
         }
         if super::dispatch::ensure_cgroup_target(&record.target)? != scope.cgroup_path {
-            return Err(failed(
-                "target changed cgroup during restoration observation",
-            ));
+            return Err(failed("target moved from its recorded cgroup"));
         }
-        let current = open_directory(&directory)?;
-        if ReversalScope::capture(&scope.cgroup_path, &current)? != *scope
-            || ReversalScope::capture(&scope.cgroup_path, &handle)? != *scope
-        {
+        Ok(())
+    };
+    observe_scoped_control(
+        &directory,
+        scope,
+        expected,
+        check_membership,
+        |handle| ReversalScope::capture(&scope.cgroup_path, handle),
+        |pinned| super::dispatch::ensure_exclusive_cgroup_path(record.target.pid.0, pinned),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn observe_scoped_control(
+    directory: &Path,
+    scope: &ReversalScope,
+    expected: &ReversalValue,
+    check_membership: impl Fn() -> Result<(), ActionError>,
+    capture: impl Fn(&File) -> Result<ReversalScope, ActionError>,
+    check_leaf: impl Fn(&Path) -> Result<(), ActionError>,
+) -> Result<bool, ActionError> {
+    check_membership()?;
+    let handle = open_directory(directory)?;
+    let pinned = pinned_directory(&handle);
+    let revalidate = || {
+        check_membership()?;
+        if capture(&open_directory(directory)?)? != *scope || capture(&handle)? != *scope {
             return Err(failed(
                 "recorded cgroup directory, mount, namespace, or boot changed",
             ));
         }
-        super::dispatch::ensure_exclusive_cgroup_path(record.target.pid.0, &pinned)
+        check_leaf(&pinned)
     };
-    observe_original_control_at(&pinned, before, revalidate)
+    observe_control_at(&pinned, expected, revalidate)
 }
 
 #[cfg(target_os = "linux")]
@@ -3041,51 +3136,37 @@ fn restore_signal_stop_with(
     }
 }
 
-/// Read exact original values twice with scope guards surrounding each sample.
+/// Read exact recorded values twice with scope guards surrounding each sample.
 /// Freezer request and completed state must agree; no waiting or repair occurs.
 #[cfg(target_os = "linux")]
-fn observe_original_control_at(
+fn observe_control_at(
     directory: &Path,
-    original: &ReversalValue,
+    expected: &ReversalValue,
     revalidate: impl Fn() -> Result<(), ActionError>,
-) -> Result<(), ActionError> {
-    original.validate()?;
+) -> Result<bool, ActionError> {
+    expected.validate()?;
     revalidate()?;
     for _ in 0..2 {
-        match original {
+        let matches = match expected {
             ReversalValue::Freeze { requested } => {
                 let state = super::freeze::read_freezer_state(directory)?;
-                if state.requested != *requested || state.frozen != *requested {
-                    return Err(failed(
-                        "original freezer request and completed state are not both present",
-                    ));
-                }
+                state.requested == *requested && state.frozen == *requested
             }
-            ReversalValue::CpuMax { .. } => {
-                if read_control(directory, original)? != *original {
-                    return Err(failed(
-                        "current CPU limit differs from the recorded original",
-                    ));
-                }
+            ReversalValue::CpuMax { .. } | ReversalValue::MemoryHigh { .. } => {
+                read_control(directory, expected)? == *expected
             }
-            ReversalValue::MemoryHigh { .. } => {
-                if read_control(directory, original)? != *original {
-                    return Err(failed(
-                        "current memory.high differs from the recorded original",
-                    ));
-                }
-            }
-            ReversalValue::Cpuset { cpus } => {
-                super::cpuset_quarantine::verify_cpuset_assignment(
-                    directory,
-                    "cpuset.cpus.effective",
-                    cpus,
-                )?;
-            }
-        }
+            ReversalValue::Cpuset { cpus } => super::cpuset_quarantine::cpuset_assignment_matches(
+                directory,
+                "cpuset.cpus.effective",
+                cpus,
+            )?,
+        };
         revalidate()?;
+        if !matches {
+            return Ok(false);
+        }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(target_os = "linux")]
@@ -3313,6 +3394,16 @@ mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     const BOOT: &str = "11111111-2222-4333-8444-555555555555";
+
+    fn latest_recorded_restoration<'a>(
+        records: &'a [ReversalRecord],
+        action: &PlanAction,
+    ) -> Result<Option<&'a ReversalOutcome>, ActionError> {
+        let Some(record) = latest_action_record(records, action)? else {
+            return Ok(None);
+        };
+        recorded_restoration(record)
+    }
 
     fn action(kind: Action) -> PlanAction {
         PlanAction {
@@ -4558,7 +4649,7 @@ mod tests {
                 !restore_control_at(directory.path(), &before, &applied, 0, false, || Ok(()))
                     .unwrap()
             );
-            observe_original_control_at(directory.path(), &before, || Ok(())).unwrap();
+            assert!(observe_control_at(directory.path(), &before, || Ok(())).unwrap());
             assert_eq!(
                 fs::read_to_string(directory.path().join("memory.max")).unwrap(),
                 "250000000\n"
@@ -5673,6 +5764,10 @@ mod tests {
             .observe_restoration(&action(Action::Freeze))
             .unwrap()
             .is_none());
+        assert!(journal
+            .observe_recorded_postcondition(&action(Action::Freeze))
+            .unwrap()
+            .is_none());
         assert!(!journal.directory().exists());
 
         let action = action(Action::Freeze);
@@ -5687,6 +5782,15 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert!(journal.observe_restoration(&action).unwrap().is_none());
+        // The fixture records a foreign boot/scope. This receipt cannot fall
+        // back to observing a potentially unrelated process or cgroup.
+        assert!(matches!(
+            journal.observe_recorded_postcondition(&action).unwrap(),
+            Some(
+                crate::verify::ActionPostcondition::IdentityChanged
+                    | crate::verify::ActionPostcondition::Unavailable { .. }
+            )
+        ));
         assert_eq!(
             fs::read_dir(journal.directory()).unwrap().count(),
             before.len()
@@ -5808,7 +5912,7 @@ mod tests {
             quota_us: -1,
             period_us: 100_000,
         };
-        assert!(observe_original_control_at(directory.path(), &original, || Ok(())).is_err());
+        assert!(observe_control_at(directory.path(), &original, || Ok(())).is_err());
         assert!(!path.exists());
         for (text, matches) in [
             ("max 100000\n", true),
@@ -5818,7 +5922,7 @@ mod tests {
         ] {
             fs::write(&path, text).unwrap();
             assert_eq!(
-                observe_original_control_at(directory.path(), &original, || Ok(())).is_ok(),
+                matches!(observe_control_at(directory.path(), &original, || Ok(())), Ok(true)),
                 matches
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
@@ -5838,7 +5942,7 @@ mod tests {
                     fs::write(directory.path().join("cgroup.freeze"), &request).unwrap();
                     fs::write(directory.path().join("cgroup.events"), &events).unwrap();
                     assert_eq!(
-                        observe_original_control_at(directory.path(), &original, || Ok(())).is_ok(),
+                        observe_control_at(directory.path(), &original, || Ok(())).unwrap(),
                         current_request == requested && completed == requested,
                     );
                     assert_eq!(
@@ -5865,14 +5969,14 @@ mod tests {
             quota_us: -1,
             period_us: 100_000,
         };
-        let result = observe_original_control_at(directory.path(), &original, || {
+        let result = observe_control_at(directory.path(), &original, || {
             checks.set(checks.get() + 1);
             if checks.get() == 2 {
                 fs::write(&path, "25000 100000").unwrap();
             }
             Ok(())
         });
-        assert!(result.is_err());
+        assert!(!result.unwrap());
         assert_eq!(fs::read_to_string(&path).unwrap(), "25000 100000");
 
         let leaf = directory.path().join("leaf");
@@ -5882,7 +5986,7 @@ mod tests {
         let handle = open_directory(&leaf).unwrap();
         let expected = handle.metadata().unwrap();
         let checks = Cell::new(0);
-        let result = observe_original_control_at(&pinned_directory(&handle), &original, || {
+        let result = observe_control_at(&pinned_directory(&handle), &original, || {
             checks.set(checks.get() + 1);
             if checks.get() == 2 {
                 fs::rename(&leaf, &moved).unwrap();
@@ -5905,6 +6009,68 @@ mod tests {
             fs::read_to_string(leaf.join("cpu.max")).unwrap(),
             "25000 100000"
         );
+    }
+
+    #[test]
+    fn applied_cpu_limit_requires_the_recorded_leaf_and_exact_controller_value() {
+        let fixture = tempfile::tempdir().unwrap();
+        let leaf = fixture.path().join("leaf");
+        let sibling = fixture.path().join("sibling");
+        for directory in [&leaf, &sibling] {
+            fs::create_dir(directory).unwrap();
+            fs::write(directory.join("cpu.max"), "25000 100000\n").unwrap();
+        }
+        let applied = ReversalValue::CpuMax {
+            quota_us: 25_000,
+            period_us: 100_000,
+        };
+        let ReversalOperation::CgroupV2 { scope, .. } = freeze_operation() else {
+            unreachable!()
+        };
+        // Use the fixture directories' real device/inode and pinning semantics.
+        // Boot, namespace, and mount fields represent a single observer.
+        let capture = |file: &File| {
+            let metadata = file.metadata().unwrap();
+            Ok(ReversalScope {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+                ..scope.clone()
+            })
+        };
+        let recorded = capture(&open_directory(&leaf).unwrap()).unwrap();
+        let observe = |directory: &Path| {
+            observe_scoped_control(directory, &recorded, &applied, || Ok(()), capture, |_| Ok(()))
+        };
+        assert!(observe(&leaf).unwrap());
+        assert!(observe(&sibling).is_err());
+        fs::write(leaf.join("cpu.max"), "10000 100000\n").unwrap();
+        assert!(!observe(&leaf).unwrap());
+        fs::write(leaf.join("cpu.max"), "malformed\n").unwrap();
+        assert!(observe(&leaf).is_err());
+        fs::write(leaf.join("cpu.max"), "25000 100000\n").unwrap();
+        let checks = Cell::new(0);
+        let result = observe_scoped_control(
+            &leaf,
+            &recorded,
+            &applied,
+            || {
+                checks.set(checks.get() + 1);
+                if checks.get() == 3 {
+                    fs::rename(&leaf, fixture.path().join("original")).unwrap();
+                    fs::rename(&sibling, &leaf).unwrap();
+                }
+                Ok(())
+            },
+            capture,
+            |_| Ok(()),
+        );
+        assert!(result.is_err());
+        for directory in [&leaf, &fixture.path().join("original")] {
+            assert_eq!(
+                fs::read_to_string(directory.join("cpu.max")).unwrap(),
+                "25000 100000\n"
+            );
+        }
     }
 
     #[test]
@@ -6513,7 +6679,7 @@ mod tests {
                 !restore_control_at(directory.path(), &before, &applied, 0, false, || Ok(()))
                     .unwrap()
             );
-            assert!(observe_original_control_at(directory.path(), &before, || Ok(())).is_ok());
+            assert!(observe_control_at(directory.path(), &before, || Ok(())).unwrap());
             assert_eq!(fs::read_to_string(&sibling).unwrap(), "16-19\n");
         }
     }
@@ -6549,7 +6715,10 @@ mod tests {
                     .is_err(),
                 "accepted {current:?}/{available:?}"
             );
-            assert!(observe_original_control_at(directory.path(), &before, || Ok(())).is_err());
+            assert!(!matches!(
+                observe_control_at(directory.path(), &before, || Ok(())),
+                Ok(true)
+            ));
             assert_eq!(fs::read_to_string(&requested).unwrap(), current);
             assert_eq!(fs::read_to_string(&effective).unwrap(), available);
         }
