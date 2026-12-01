@@ -875,6 +875,8 @@ mod tests {
                 user_ticks: Some(10),
                 system_ticks: Some(2),
                 rss_bytes: Some(rss),
+                storage_io: None,
+                storage_io_unavailable: None,
                 unavailable: Vec::new(),
             }];
             ResourceObservationWindow {

@@ -95,8 +95,36 @@ pub struct ProcessResourceObservation {
     /// Resident footprint, including shared pages. This is not private memory
     /// and must not be described as reclaimable or freed memory.
     pub rss_bytes: Option<u64>,
+    /// Storage accounting from the identity-pinned `/proc/PID/io` read.
+    /// Older artifacts and permission-limited observers may lack these fields
+    /// without invalidating the independently collected CPU/RSS evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_io: Option<ProcessStorageIoCounters>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_io_unavailable: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unavailable: Vec<Unavailable>,
+}
+
+/// Linux process storage accounting, including children this process has
+/// waited for. Writes are charged when pages become dirty, not when a device
+/// completes them. Cancellation is reported separately: it may exceed this
+/// process's writes and must not be subtracted into a purported device rate.
+/// See <https://www.kernel.org/doc/html/latest/filesystems/proc.html>
+/// and <https://man7.org/linux/man-pages/man5/proc_pid_io.5.html>.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessStorageIoCounters {
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub cancelled_write_bytes: u64,
+}
+
+impl ProcessStorageIoCounters {
+    fn follows(self, earlier: Self) -> bool {
+        self.read_bytes >= earlier.read_bytes
+            && self.write_bytes >= earlier.write_bytes
+            && self.cancelled_write_bytes >= earlier.cancelled_write_bytes
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,6 +202,14 @@ pub struct ProcessResourceWindowSummary {
     /// 100% means all observed online logical CPUs, not one core.
     pub cpu_host_percent: Option<f64>,
     pub rss_bytes: Option<u64>,
+    /// Per-process storage-accounting rates over the same identity-checked
+    /// read brackets as CPU, independent of host CPU capacity and USER_HZ.
+    #[serde(default)]
+    pub storage_read_bytes_per_second: Option<f64>,
+    #[serde(default)]
+    pub storage_write_bytes_per_second: Option<f64>,
+    #[serde(default)]
+    pub cancelled_write_bytes_per_second: Option<f64>,
     pub unavailable: Vec<Unavailable>,
 }
 
@@ -191,6 +227,16 @@ pub struct ProcessResourceDelta {
     pub cpu_cores: ObservedMetricDelta,
     pub cpu_host_percent: ObservedMetricDelta,
     pub rss_bytes: ObservedMetricDelta,
+    /// These counters include I/O charged to children the target has waited
+    /// for; they are not a sum of the currently live process tree or a device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_io_scope: Option<String>,
+    #[serde(default)]
+    pub storage_read_bytes_per_second: ObservedMetricDelta,
+    #[serde(default)]
+    pub storage_write_bytes_per_second: ObservedMetricDelta,
+    #[serde(default)]
+    pub cancelled_write_bytes_per_second: ObservedMetricDelta,
     pub unavailable: Vec<Unavailable>,
 }
 
@@ -473,12 +519,50 @@ impl ResourceProcDirectory {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn parse_process_storage_io(content: &str) -> Result<ProcessStorageIoCounters, String> {
+    let mut counters = [None; 3];
+    for line in content.lines().filter(|line| !line.trim().is_empty()) {
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| "malformed process I/O counter row".to_string())?;
+        let index = match name.trim() {
+            "read_bytes" => 0,
+            "write_bytes" => 1,
+            "cancelled_write_bytes" => 2,
+            _ => continue,
+        };
+        let value = value.trim();
+        if counters[index].is_some()
+            || value.is_empty()
+            || !value.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err(format!("duplicate or invalid process {} counter", name.trim()));
+        }
+        counters[index] = Some(
+            value
+                .parse::<u64>()
+                .map_err(|_| format!("process {} counter overflows u64", name.trim()))?,
+        );
+    }
+    match counters {
+        [Some(read_bytes), Some(write_bytes), Some(cancelled_write_bytes)] => {
+            Ok(ProcessStorageIoCounters {
+                read_bytes,
+                write_bytes,
+                cancelled_write_bytes,
+            })
+        }
+        _ => Err("process read_bytes, write_bytes and cancelled_write_bytes are all required".into()),
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn read_process_resources(
     target: &ProcessIdentity,
     boot_id: &str,
     page_size: u64,
-) -> Result<ProcessCounters, String> {
+) -> Result<(ProcessCounters, Result<ProcessStorageIoCounters, String>), String> {
     if !target_belongs_to_boot(target, boot_id) {
         return Err("selected process lacks a full identity from the observed boot".into());
     }
@@ -487,6 +571,11 @@ fn read_process_resources(
     require_process_leader(&before_status, target.pid.0)?;
     let before_uids = parse_process_uids(&before_status)?;
     let counters = parse_process_counters(&directory.read("stat")?, target.pid.0, page_size)?;
+    // I/O permissions can differ from stat/status. Keep its failure separate,
+    // but accept either sensor only after the same final identity/UID checks.
+    let storage_io = directory
+        .read("io")
+        .and_then(|content| parse_process_storage_io(&content));
     let after_status = directory.read("status")?;
     require_process_leader(&after_status, target.pid.0)?;
     let after_uids = parse_process_uids(&after_status)?;
@@ -502,7 +591,7 @@ fn read_process_resources(
     if after.user_ticks < counters.user_ticks || after.system_ticks < counters.system_ticks {
         return Err("selected process CPU counters decreased during observation".into());
     }
-    Ok(counters)
+    Ok((counters, storage_io))
 }
 
 fn capture_process_resources(
@@ -516,6 +605,8 @@ fn capture_process_resources(
         user_ticks: None,
         system_ticks: None,
         rss_bytes: None,
+        storage_io: None,
+        storage_io_unavailable: None,
         unavailable: Vec::new(),
     };
     #[cfg(target_os = "linux")]
@@ -532,10 +623,14 @@ fn capture_process_resources(
             .ok_or_else(|| "process boot identity or page size is unavailable".to_string())
             .and_then(|(boot, page_size)| read_process_resources(target, boot, page_size));
         match result {
-            Ok(counters) => {
+            Ok((counters, storage_io)) => {
                 sample.user_ticks = Some(counters.user_ticks);
                 sample.system_ticks = Some(counters.system_ticks);
                 sample.rss_bytes = Some(counters.rss_bytes);
+                match storage_io {
+                    Ok(counters) => sample.storage_io = Some(counters),
+                    Err(reason) => sample.storage_io_unavailable = Some(reason),
+                }
             }
             Err(reason) => unavailable(&mut sample.unavailable, "process_counters", reason),
         }
@@ -1001,6 +1096,46 @@ fn deduplicate_unavailable(errors: &mut Vec<Unavailable>) {
     errors.retain(|error| seen.insert((error.source.clone(), error.reason.clone())));
 }
 
+fn summarize_process_storage_io(
+    observations: &[&ProcessResourceObservation],
+    seconds: f64,
+    summary: &mut ProcessResourceWindowSummary,
+) {
+    let mut counters = Vec::with_capacity(observations.len());
+    for observation in observations {
+        match (observation.storage_io, &observation.storage_io_unavailable) {
+            (Some(io), None) => counters.push(io),
+            (_, reason) => unavailable(
+                &mut summary.unavailable,
+                "process_storage_io",
+                reason.as_deref().unwrap_or(
+                    "identity-checked process I/O counters are missing from an observation",
+                ),
+            ),
+        }
+    }
+    if counters.len() != observations.len() {
+        deduplicate_unavailable(&mut summary.unavailable);
+        return;
+    }
+    if counters.windows(2).any(|pair| !pair[1].follows(pair[0])) {
+        unavailable(
+            &mut summary.unavailable,
+            "process_storage_io",
+            "process storage I/O counters decreased within the observation window",
+        );
+        return;
+    }
+    let first = counters.first().unwrap();
+    let last = counters.last().unwrap();
+    summary.storage_read_bytes_per_second =
+        Some((last.read_bytes - first.read_bytes) as f64 / seconds);
+    summary.storage_write_bytes_per_second =
+        Some((last.write_bytes - first.write_bytes) as f64 / seconds);
+    summary.cancelled_write_bytes_per_second =
+        Some((last.cancelled_write_bytes - first.cancelled_write_bytes) as f64 / seconds);
+}
+
 fn summarize_process_window(
     window: &ResourceObservationWindow,
     target: &ProcessIdentity,
@@ -1104,6 +1239,11 @@ fn summarize_process_window(
             "process_cpu",
             "a point observation cannot establish a process CPU rate",
         );
+        unavailable(
+            &mut summary.unavailable,
+            "process_storage_io",
+            "a point observation cannot establish process storage I/O rates",
+        );
         return summary;
     }
     let first_start = first.monotonic_start_ns.unwrap();
@@ -1125,6 +1265,7 @@ fn summarize_process_window(
     summary.observed_duration_ms = Some(midpoint_ns / 1_000_000.0);
     summary.minimum_duration_ms = Some(minimum_ns as f64 / 1_000_000.0);
     summary.maximum_duration_ms = Some(maximum_ns as f64 / 1_000_000.0);
+    summarize_process_storage_io(&observations, midpoint_ns / 1_000_000_000.0, &mut summary);
     let cpus = valid.first.pressure.cpus;
     let hz = valid
         .first
@@ -1236,6 +1377,54 @@ fn process_resource_deltas(
                 comparable,
                 &mut errors,
             );
+            // A reset in the action gap is still a reset, even when each
+            // window's own endpoints happen to increase.
+            let boundary_io = artifact
+                .before
+                .samples
+                .last()
+                .and_then(|sample| sample.processes.iter().find(|p| p.target.matches(target)))
+                .and_then(|process| process.storage_io)
+                .zip(
+                    artifact
+                        .after
+                        .samples
+                        .first()
+                        .and_then(|sample| {
+                            sample.processes.iter().find(|p| p.target.matches(target))
+                        })
+                        .and_then(|process| process.storage_io),
+                );
+            let io_continuous = boundary_io.is_some_and(|(before, after)| after.follows(before));
+            if boundary_io.is_some() && !io_continuous {
+                unavailable(
+                    &mut errors,
+                    "process_storage_io",
+                    "process storage I/O counters decreased between the before and after windows",
+                );
+            }
+            let io_comparable = comparable && io_continuous;
+            let storage_read_bytes_per_second = metric_delta(
+                "storage_read_bytes_per_second",
+                before.storage_read_bytes_per_second,
+                after.storage_read_bytes_per_second,
+                io_comparable,
+                &mut errors,
+            );
+            let storage_write_bytes_per_second = metric_delta(
+                "storage_write_bytes_per_second",
+                before.storage_write_bytes_per_second,
+                after.storage_write_bytes_per_second,
+                io_comparable,
+                &mut errors,
+            );
+            let cancelled_write_bytes_per_second = metric_delta(
+                "cancelled_write_bytes_per_second",
+                before.cancelled_write_bytes_per_second,
+                after.cancelled_write_bytes_per_second,
+                io_comparable,
+                &mut errors,
+            );
             for (label, window) in [("before", &before), ("after", &after)] {
                 errors.extend(window.unavailable.iter().map(|error| Unavailable {
                     source: format!("{label}.{}", error.source),
@@ -1254,6 +1443,10 @@ fn process_resource_deltas(
                 cpu_cores,
                 cpu_host_percent,
                 rss_bytes,
+                storage_io_scope: Some("process_and_waited_children".into()),
+                storage_read_bytes_per_second,
+                storage_write_bytes_per_second,
+                cancelled_write_bytes_per_second,
                 unavailable: errors,
             }
         })
@@ -1911,6 +2104,12 @@ mod tests {
             user_ticks: Some(user_ticks),
             system_ticks: Some(0),
             rss_bytes: Some(rss_bytes),
+            storage_io: Some(ProcessStorageIoCounters {
+                read_bytes: 0,
+                write_bytes: 0,
+                cancelled_write_bytes: 0,
+            }),
+            storage_io_unavailable: None,
             unavailable: Vec::new(),
         }
     }
@@ -1999,6 +2198,11 @@ mod tests {
         last.monotonic_end_ns = Some(2_600_000_000);
         last.processes = vec![process_sample(&target, 2050, 200, 2_097_152)];
         last.processes[0].monotonic_end_ns = Some(2_060_000_000);
+        last.processes[0].storage_io = Some(ProcessStorageIoCounters {
+            read_bytes: 8192,
+            write_bytes: 16384,
+            cancelled_write_bytes: 32768,
+        });
         let measured = window(vec![first, last]);
         assert_eq!(measured.requested_duration_ms, 1400);
         let summary = summarize_process_window(&measured, &target);
@@ -2009,6 +2213,9 @@ mod tests {
         assert_eq!(summary.cpu_cores, Some(1.0));
         assert_eq!(summary.cpu_host_percent, Some(50.0));
         assert_eq!(summary.rss_bytes, Some(2_097_152));
+        assert_eq!(summary.storage_read_bytes_per_second, Some(8192.0));
+        assert_eq!(summary.storage_write_bytes_per_second, Some(16384.0));
+        assert_eq!(summary.cancelled_write_bytes_per_second, Some(32768.0));
         assert!(summary.unavailable.is_empty());
     }
 
@@ -2058,7 +2265,104 @@ mod tests {
             assert_eq!(summary.cpu_cores, None, "{bad}");
             assert_eq!(summary.cpu_host_percent, None, "{bad}");
             assert_eq!(summary.rss_bytes, None, "{bad}");
+            assert_eq!(summary.storage_read_bytes_per_second, None, "{bad}");
+            assert_eq!(summary.storage_write_bytes_per_second, None, "{bad}");
+            assert_eq!(summary.cancelled_write_bytes_per_second, None, "{bad}");
             assert!(!summary.unavailable.is_empty(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn process_storage_parser_requires_each_counter_without_fabricating_zeros() {
+        let valid = "rchar: 100\nwchar: 200\nread_bytes: 4096\nwrite_bytes: 8192\ncancelled_write_bytes: 16384\n";
+        assert_eq!(
+            parse_process_storage_io(valid).unwrap(),
+            ProcessStorageIoCounters {
+                read_bytes: 4096,
+                write_bytes: 8192,
+                cancelled_write_bytes: 16384,
+            }
+        );
+        for invalid in [
+            valid.replace("read_bytes: 4096\n", ""),
+            valid.replace("write_bytes: 8192\n", ""),
+            valid.replace("cancelled_write_bytes: 16384\n", ""),
+            format!("{valid}read_bytes: 4096\n"),
+            valid.replace("4096", "-1"),
+            valid.replace("4096", "+1"),
+            valid.replace("4096", "18446744073709551616"),
+            valid.replace("write_bytes:", "write_bytes"),
+            String::new(),
+        ] {
+            assert!(parse_process_storage_io(&invalid).is_err(), "{invalid}");
+        }
+        let maximum = valid.replace("4096", &u64::MAX.to_string());
+        assert_eq!(
+            parse_process_storage_io(&maximum).unwrap().read_bytes,
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn process_storage_rates_keep_counter_precision_and_cancellation_separate() {
+        let target = ProcessIdentity::new(42, StartId::from_linux(BOOT, 10, 42), 1000);
+        let mut measured = process_window(&target);
+        for (index, sample) in measured.samples.iter_mut().enumerate() {
+            sample.processes[0].storage_io = Some(ProcessStorageIoCounters {
+                read_bytes: u64::MAX - 2048 + index as u64 * 1024,
+                write_bytes: index as u64 * 2048,
+                cancelled_write_bytes: index as u64 * 4096,
+            });
+        }
+        let summary = summarize_process_window(&measured, &target);
+        assert!(summary.complete);
+        // Subtract integer counters before floating-point conversion; these
+        // small read deltas would otherwise vanish near the u64 limit.
+        assert_eq!(summary.storage_read_bytes_per_second, Some(2048.0));
+        assert_eq!(summary.storage_write_bytes_per_second, Some(4096.0));
+        assert_eq!(summary.cancelled_write_bytes_per_second, Some(8192.0));
+        assert!(summary.unavailable.is_empty());
+    }
+
+    #[test]
+    fn missing_denied_or_regressed_storage_io_does_not_erase_cpu_or_rss() {
+        let target = ProcessIdentity::new(42, StartId::from_linux(BOOT, 10, 42), 1000);
+        for bad in ["missing", "denied", "read_reset", "write_reset", "cancel_reset"] {
+            let mut measured = process_window(&target);
+            for (index, sample) in measured.samples.iter_mut().enumerate() {
+                let count = 100 + index as u64 * 100;
+                sample.processes[0].storage_io = Some(ProcessStorageIoCounters {
+                    read_bytes: count,
+                    write_bytes: count,
+                    cancelled_write_bytes: count,
+                });
+            }
+            let middle = &mut measured.samples[1].processes[0];
+            match bad {
+                "missing" => middle.storage_io = None,
+                "denied" => {
+                    middle.storage_io = None;
+                    middle.storage_io_unavailable = Some("permission denied reading io".into());
+                }
+                "read_reset" => middle.storage_io.as_mut().unwrap().read_bytes = 99,
+                "write_reset" => middle.storage_io.as_mut().unwrap().write_bytes = 99,
+                "cancel_reset" => middle.storage_io.as_mut().unwrap().cancelled_write_bytes = 99,
+                _ => unreachable!(),
+            }
+            let summary = summarize_process_window(&measured, &target);
+            assert!(summary.complete, "{bad}");
+            assert_eq!(summary.cpu_cores, Some(1.0), "{bad}");
+            assert_eq!(summary.rss_bytes, Some(2_097_152), "{bad}");
+            assert_eq!(summary.storage_read_bytes_per_second, None, "{bad}");
+            assert_eq!(summary.storage_write_bytes_per_second, None, "{bad}");
+            assert_eq!(summary.cancelled_write_bytes_per_second, None, "{bad}");
+            assert!(
+                summary
+                    .unavailable
+                    .iter()
+                    .any(|error| error.source == "process_storage_io"),
+                "{bad}"
+            );
         }
     }
 
@@ -2086,6 +2390,8 @@ mod tests {
             assert_eq!(summary.cpu_cores, None, "{bad}");
             assert_eq!(summary.cpu_host_percent, None, "{bad}");
             assert_eq!(summary.rss_bytes, Some(2_097_152), "{bad}");
+            assert_eq!(summary.storage_read_bytes_per_second, Some(0.0), "{bad}");
+            assert_eq!(summary.storage_write_bytes_per_second, Some(0.0), "{bad}");
             assert!(!summary.unavailable.is_empty(), "{bad}");
         }
     }
@@ -2567,11 +2873,169 @@ mod tests {
         assert_eq!(row.cpu_cores.before, None);
         assert_eq!(row.cpu_cores.after, None);
         assert_eq!(row.cpu_cores.delta, None);
+        assert_eq!(row.storage_read_bytes_per_second, ObservedMetricDelta::default());
+        assert_eq!(row.storage_write_bytes_per_second, ObservedMetricDelta::default());
+        assert_eq!(row.cancelled_write_bytes_per_second, ObservedMetricDelta::default());
         assert_eq!(row.rss_bytes.delta, Some(-1_048_576.0));
         assert!(row
             .unavailable
             .iter()
             .any(|error| error.reason.contains("point observation")));
+    }
+
+    #[test]
+    fn replay_measures_storage_change_for_the_executed_incarnation() {
+        let (mut artifact, plan, saved, current) = artifact_fixture();
+        attach_process_evidence(&mut artifact);
+        for (index, sample) in artifact.before.samples.iter_mut().enumerate() {
+            sample.processes[0].storage_io = Some(ProcessStorageIoCounters {
+                read_bytes: index as u64 * 8192,
+                write_bytes: index as u64 * 16384,
+                cancelled_write_bytes: index as u64 * 32768,
+            });
+        }
+        for (index, sample) in artifact.after.samples.iter_mut().enumerate() {
+            sample.pressure.cpus = 4;
+            sample.processes[0].storage_io = Some(ProcessStorageIoCounters {
+                read_bytes: 10_000 + index as u64 * 1024,
+                write_bytes: 20_000 + index as u64 * 2048,
+                cancelled_write_bytes: 40_000 + index as u64 * 4096,
+            });
+        }
+        let restored: ResourceObservationArtifact =
+            serde_json::from_slice(&serde_json::to_vec(&artifact).unwrap()).unwrap();
+        let report = replay_resource_artifact(
+            &restored,
+            &plan,
+            &artifact.plan_sha256,
+            &saved,
+            &current,
+            None,
+        )
+        .unwrap();
+        assert!(!report.cpu_capacity_comparable);
+        let row = &report.processes[0];
+        assert_eq!(row.target, plan.actions[0].target);
+        assert_eq!(row.action_ids, ["renice-42"]);
+        assert_eq!(row.storage_io_scope.as_deref(), Some("process_and_waited_children"));
+        assert_eq!(
+            row.storage_read_bytes_per_second,
+            ObservedMetricDelta {
+                before: Some(8192.0),
+                after: Some(1024.0),
+                delta: Some(-7168.0),
+            }
+        );
+        assert_eq!(row.storage_write_bytes_per_second.delta, Some(-14336.0));
+        assert_eq!(row.cancelled_write_bytes_per_second.delta, Some(-28672.0));
+        assert_eq!(
+            row.attribution,
+            "combined_action_window_observation_not_per_action_efficacy"
+        );
+
+        let mut reset = artifact.clone();
+        for sample in &mut reset.after.samples {
+            sample.processes[0].storage_io.as_mut().unwrap().read_bytes -= 10_000;
+        }
+        let reset_report = replay_resource_artifact(
+            &reset,
+            &plan,
+            &reset.plan_sha256,
+            &saved,
+            &current,
+            None,
+        )
+        .unwrap();
+        let reset_row = &reset_report.processes[0];
+        assert_eq!(reset_row.storage_read_bytes_per_second.before, Some(8192.0));
+        assert_eq!(reset_row.storage_read_bytes_per_second.after, Some(1024.0));
+        assert_eq!(reset_row.storage_read_bytes_per_second.delta, None);
+        assert_eq!(reset_row.storage_write_bytes_per_second.delta, None);
+        assert_eq!(reset_row.rss_bytes.delta, Some(-1_048_576.0));
+        assert!(reset_row
+            .unavailable
+            .iter()
+            .any(|error| error.reason.contains("between the before and after windows")));
+
+        // An exited process is still unknown, never measured zero I/O.
+        for sample in &mut artifact.after.samples {
+            sample.processes.clear();
+        }
+        let missing = replay_resource_artifact(
+            &artifact,
+            &plan,
+            &artifact.plan_sha256,
+            &saved,
+            &current,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            missing.processes[0].storage_read_bytes_per_second,
+            ObservedMetricDelta {
+                before: Some(8192.0),
+                after: None,
+                delta: None,
+            }
+        );
+    }
+
+    #[test]
+    fn historical_process_artifacts_keep_cpu_rss_without_inventing_storage_rates() {
+        let (mut artifact, plan, saved, current) = artifact_fixture();
+        attach_process_evidence(&mut artifact);
+        let mut serialized = serde_json::to_value(&artifact).unwrap();
+        for phase in ["before", "after"] {
+            for sample in serialized[phase]["samples"].as_array_mut().unwrap() {
+                for process in sample["processes"].as_array_mut().unwrap() {
+                    process.as_object_mut().unwrap().remove("storage_io");
+                    process.as_object_mut().unwrap().remove("storage_io_unavailable");
+                }
+            }
+        }
+        let old: ResourceObservationArtifact = serde_json::from_value(serialized).unwrap();
+        let report =
+            replay_resource_artifact(&old, &plan, &old.plan_sha256, &saved, &current, None)
+                .unwrap();
+        let row = &report.processes[0];
+        assert!(row.comparable);
+        assert_eq!(row.cpu_cores.delta, Some(-0.75));
+        assert_eq!(row.rss_bytes.delta, Some(-1_048_576.0));
+        assert_eq!(
+            row.storage_read_bytes_per_second,
+            ObservedMetricDelta::default()
+        );
+        assert_eq!(
+            row.storage_write_bytes_per_second,
+            ObservedMetricDelta::default()
+        );
+        assert_eq!(
+            row.cancelled_write_bytes_per_second,
+            ObservedMetricDelta::default()
+        );
+        assert!(row.unavailable.iter().any(|error| {
+            error.source == "before.process_storage_io" && error.reason.contains("missing")
+        }));
+
+        // Saved reports from before the sensor was added also deserialize.
+        let mut old_report = serde_json::to_value(row).unwrap();
+        old_report.as_object_mut().unwrap().remove("storage_io_scope");
+        for name in [
+            "storage_read_bytes_per_second",
+            "storage_write_bytes_per_second",
+            "cancelled_write_bytes_per_second",
+        ] {
+            old_report.as_object_mut().unwrap().remove(name);
+            for phase in ["before_window", "after_window"] {
+                old_report[phase].as_object_mut().unwrap().remove(name);
+            }
+        }
+        let decoded: ProcessResourceDelta = serde_json::from_value(old_report).unwrap();
+        assert_eq!(decoded.cpu_cores.delta, Some(-0.75));
+        assert_eq!(
+            decoded.storage_read_bytes_per_second,
+            ObservedMetricDelta::default()
+        );
     }
 
     #[test]
@@ -2925,7 +3389,16 @@ mod tests {
         assert!(summary.complete, "{:?}", summary.unavailable);
         assert!(summary.cpu_cores.is_some(), "{:?}", summary.unavailable);
         assert!(summary.rss_bytes.is_some());
+        assert!(
+            summary.storage_read_bytes_per_second.is_some(),
+            "{:?}",
+            summary.unavailable
+        );
+        assert!(summary.storage_write_bytes_per_second.is_some());
+        assert!(summary.cancelled_write_bytes_per_second.is_some());
         for sample in &observed.samples {
+            assert!(sample.processes[0].storage_io.is_some());
+            assert!(sample.processes[0].storage_io_unavailable.is_none());
             assert_eq!(sample.processes[0].target, target);
             assert!(sample.processes[0].monotonic_start_ns >= sample.monotonic_start_ns);
             assert!(sample.processes[0].monotonic_end_ns <= sample.monotonic_end_ns);
@@ -2938,6 +3411,7 @@ mod tests {
             let failed = capture_resource_observation_for_targets(&[invalid]);
             assert_eq!(failed.processes[0].user_ticks, None);
             assert_eq!(failed.processes[0].rss_bytes, None);
+            assert_eq!(failed.processes[0].storage_io, None);
             assert!(!failed.processes[0].unavailable.is_empty());
         }
         child.0.kill().unwrap();
@@ -2945,6 +3419,7 @@ mod tests {
         let gone = capture_resource_observation_for_targets(std::slice::from_ref(&target));
         assert_eq!(gone.processes[0].rss_bytes, None);
         assert_eq!(gone.processes[0].user_ticks, None);
+        assert_eq!(gone.processes[0].storage_io, None);
         assert!(!gone.processes[0].unavailable.is_empty());
     }
 }
