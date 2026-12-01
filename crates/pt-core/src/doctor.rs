@@ -136,12 +136,23 @@ pub struct FdHolder {
     pub fds: u32,
 }
 
+/// Process leaders observed in uninterruptible sleep at a named kernel wait point.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BlockedWaitChannel {
+    pub channel: String,
+    pub processes: u32,
+    pub sample_pids: Vec<u32>,
+}
+
 /// What the process table says about host health.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ProcTable {
     pub zombie_parents: Vec<ZombieParent>,
     pub zombies: u32,
     pub dstate: u32,
+    pub dstate_wait_channels: Vec<BlockedWaitChannel>,
+    pub dstate_wait_unavailable: u32,
+    pub dstate_other_waits: u32,
     pub oomd_running: bool,
     /// Largest descriptor holders among the processes whose fd table is readable.
     pub top_fd_holders: Vec<FdHolder>,
@@ -881,12 +892,33 @@ fn parse_stat(text: &str) -> Option<(u32, String, char, u32, u64)> {
     Some((pid, comm, state, ppid, start))
 }
 
+/// Read the wait symbol from procfs and bind it to the blocked incarnation
+/// observed in stat. A hidden symbol, exit, PID reuse or resumed task leaves
+/// the original D-state observation valid, with no attributable wait point.
+fn blocked_wait_channel(proc_dir: &Path, pid: u32, start: u64) -> Option<String> {
+    let raw = std::fs::read_to_string(proc_dir.join("wchan")).ok()?;
+    let channel = raw.trim();
+    if channel.is_empty()
+        || channel == "0"
+        || channel.len() > 128
+        || !channel
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.'))
+    {
+        return None;
+    }
+    let stat = std::fs::read_to_string(proc_dir.join("stat")).ok()?;
+    let (confirmed_pid, _, state, _, confirmed_start) = parse_stat(&stat)?;
+    (confirmed_pid == pid && confirmed_start == start && state == 'D').then(|| channel.to_owned())
+}
+
 fn read_proc_table(root: &Path, clk_tck: u64) -> ProcTable {
     let uptime = read_text(root, "proc/uptime")
         .and_then(|t| t.split_whitespace().next()?.parse::<f64>().ok());
     let mut table = ProcTable::default();
     let mut comms: BTreeMap<u32, (String, u64)> = BTreeMap::new();
     let mut zombies: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut waits: BTreeMap<String, (u32, Vec<u32>)> = BTreeMap::new();
     let mut fd_counts: Vec<FdHolder> = Vec::new();
     let mut by_inode: BTreeMap<(u64, u64), DeletedOpenFile> = BTreeMap::new();
     #[cfg(target_os = "linux")]
@@ -926,7 +958,18 @@ fn read_proc_table(root: &Path, clk_tck: u64) -> ProcTable {
                 table.zombies += 1;
                 *zombies.entry(ppid).or_default() += 1;
             }
-            'D' => table.dstate += 1,
+            'D' => {
+                table.dstate += 1;
+                if let Some(channel) = blocked_wait_channel(&entry.path(), pid, start) {
+                    let (count, sample) = waits.entry(channel).or_default();
+                    *count += 1;
+                    if sample.len() < 3 {
+                        sample.push(pid);
+                    }
+                } else {
+                    table.dstate_wait_unavailable += 1;
+                }
+            }
             _ => {}
         }
         if comm == "systemd-oomd" {
@@ -959,6 +1002,18 @@ fn read_proc_table(root: &Path, clk_tck: u64) -> ProcTable {
         }
         comms.insert(pid, (comm, start));
     }
+    let mut wait_channels: Vec<_> = waits
+        .into_iter()
+        .map(|(channel, (processes, sample_pids))| BlockedWaitChannel {
+            channel,
+            processes,
+            sample_pids,
+        })
+        .collect();
+    wait_channels.sort_by(|a, b| b.processes.cmp(&a.processes).then(a.channel.cmp(&b.channel)));
+    table.dstate_other_waits = wait_channels.iter().skip(5).map(|wait| wait.processes).sum();
+    wait_channels.truncate(5);
+    table.dstate_wait_channels = wait_channels;
     let mut deleted: Vec<_> = by_inode.into_values().collect();
     table.deleted_open_bytes = deleted.iter().map(|d| d.bytes).sum();
     table.deleted_open_logical_bytes = deleted.iter().map(|d| d.logical_bytes).sum();
@@ -1509,6 +1564,13 @@ fn check_procs(f: &HostFacts, out: &mut Vec<Finding>) {
         );
     }
     if p.dstate > 0 {
+        let mut summary = format!("{} processes in uninterruptible sleep (D state)", p.dstate);
+        if let Some(top) = p.dstate_wait_channels.first() {
+            summary.push_str(&format!(
+                "; {} at {} (sample PIDs {:?})",
+                top.processes, top.channel, top.sample_pids
+            ));
+        }
         out.push(
             finding(
                 "procs.dstate",
@@ -1517,10 +1579,16 @@ fn check_procs(f: &HostFacts, out: &mut Vec<Finding>) {
                 } else {
                     Level::Info
                 },
-                format!("{} processes in uninterruptible sleep (D state)", p.dstate),
+                summary,
             )
-            .observed(json!({"dstate": p.dstate}))
-            .rationale("Many D-state tasks mean storage or a filesystem is stalling; they cannot be killed until the I/O completes."),
+            .observed(json!({
+                "dstate": p.dstate,
+                "wait_channels": p.dstate_wait_channels,
+                "other_wait_processes": p.dstate_other_waits,
+                "wait_channel_unavailable": p.dstate_wait_unavailable,
+            }))
+            .recommended("Inspect repeated wait points and the kernel logs if the stall persists")
+            .rationale("The kernel wait symbol identifies where a sampled process is sleeping. Several processes waiting at the same point can help localize a stall. A single observation cannot establish its duration or cause."),
         );
     }
 }
@@ -2042,6 +2110,44 @@ mod tests {
             .proc(1, "systemd", 'S', 0)
             .proc(400, "bash", 'S', 1);
         root
+    }
+
+    #[test]
+    fn blocked_processes_are_attributed_only_to_verified_wait_points() {
+        let root = healthy();
+        for pid in 500..513 {
+            root.proc(pid, "blocked", 'D', 1);
+        }
+        for pid in 500..504 {
+            root.write(&format!("proc/{pid}/wchan"), "fuse_request_wait_answer\n");
+        }
+        root.write("proc/504/wchan", "io_schedule")
+            .write("proc/505/wchan", "0")
+            .write("proc/506/wchan", "-")
+            .write("proc/507/wchan", "wait_a")
+            .write("proc/508/wchan", "wait_b")
+            .write("proc/510/wchan", "wait_c")
+            .write("proc/511/wchan", "wait_d")
+            .write("proc/512/wchan", "wait_e");
+        let report = root.report();
+        let finding = find(&report, "procs.dstate").unwrap();
+        assert_eq!(finding.level, Level::Warn);
+        assert_eq!(finding.observed["dstate"], 13);
+        assert_eq!(finding.observed["other_wait_processes"], 2);
+        assert_eq!(
+            finding.observed["wait_channels"].as_array().unwrap().len(),
+            5
+        );
+        assert_eq!(finding.observed["wait_channel_unavailable"], 3);
+        assert_eq!(finding.observed["wait_channels"][0]["processes"], 4);
+        assert_eq!(
+            finding.observed["wait_channels"][0]["sample_pids"],
+            json!([500, 501, 502])
+        );
+        assert!(finding.summary.contains("fuse_request_wait_answer"));
+        assert!(blocked_wait_channel(&root.path().join("proc/500"), 500, u64::MAX).is_none());
+        root.proc(500, "blocked", 'S', 1);
+        assert!(blocked_wait_channel(&root.path().join("proc/500"), 500, 1000).is_none());
     }
 
     #[test]
