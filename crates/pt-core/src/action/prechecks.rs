@@ -1452,19 +1452,21 @@ pub struct DescriptorSafetyEvidence {
 
 impl DescriptorSafetyEvidence {
     fn hard_file_refusal(&self, check: PreCheck) -> Option<PreCheckResult> {
+        self.critical_write_reason()
+            .map(|reason| PreCheckResult::Blocked { check, reason })
+    }
+
+    pub(super) fn critical_write_reason(&self) -> Option<String> {
         let file = self
             .critical_writes
             .iter()
             .find(|file| file.strength == crate::collect::DetectionStrength::Hard)?;
-        Some(PreCheckResult::Blocked {
-            check,
-            reason: format!(
-                "process has critical file '{}' (rule: {}): {}",
-                file.path,
-                file.rule_id,
-                file.remediation_hint(),
-            ),
-        })
+        Some(format!(
+            "process has critical file '{}' (rule: {}): {}",
+            file.path,
+            file.rule_id,
+            file.remediation_hint(),
+        ))
     }
 }
 

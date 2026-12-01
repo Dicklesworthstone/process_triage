@@ -1327,6 +1327,24 @@ impl SignalActionRunner {
             }
             return Err(error);
         }
+        // A TERM handler can start a database or Git transaction without
+        // changing argv or birth identity. Require fresh evidence for the
+        // mandatory critical-file gate before interrupting that cleanup.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let refusal = match super::prechecks::descriptor_safety_evidence(&action.target) {
+                Ok(evidence) => evidence.critical_write_reason(),
+                Err(error) => Some(error),
+            };
+            if let Some(reason) = refusal {
+                if SignalExpectation::Exited.satisfied(observe_signal_target(&action.target)?)? {
+                    return Ok(false);
+                }
+                return Err(ActionError::Failed(format!(
+                    "refusing SIGKILL after SIGTERM: {reason}"
+                )));
+            }
+        }
         if let Some(expected) = &outcome.term_command_sha256 {
             let current = capture_term_command_sha256(&action.target);
             if !current.as_ref().is_ok_and(|current| current == expected) {
@@ -3631,6 +3649,34 @@ mod tests {
             assert!(outcome.sigterm_delivered && outcome.sigcont_delivered);
             assert!(!outcome.sigkill_delivered);
             assert!(outcome.term_exit_observed_ms.is_none());
+        }
+
+        #[test]
+        fn forced_kill_preserves_a_transaction_started_by_the_term_handler() {
+            let dir = tempfile::tempdir().unwrap();
+            let git = dir.path().join(".git");
+            std::fs::create_dir(&git).unwrap();
+            let lock = git.join("index.lock");
+            let (mut child, mut action) = stopped_signal_child(
+                r#"trap 'exec 9>"$1"' TERM
+kill -STOP "$$"
+while :; do read -r line || :; done"#,
+                &lock,
+                false,
+            );
+            action.timeouts.term_grace_ms = Some(1_000);
+            action.timeouts.execute_ms = 10_000;
+            assert!(!lock.exists());
+            let runner = SignalActionRunner::with_defaults();
+            let error = runner.execute(&action).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("refusing SIGKILL"), "{message}");
+            assert!(message.contains("index.lock"), "{message}");
+            assert!(lock.exists());
+            assert!(child.0.try_wait().unwrap().is_none());
+            let outcome = runner.take_signal_outcome().unwrap();
+            assert!(outcome.sigterm_delivered && outcome.sigcont_delivered);
+            assert!(!outcome.sigkill_delivered);
         }
 
         #[test]
