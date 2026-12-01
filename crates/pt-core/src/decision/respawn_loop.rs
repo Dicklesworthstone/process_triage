@@ -373,6 +373,10 @@ struct DurableRespawnEvent {
     executed_at: DateTime<Utc>,
     observed_at: DateTime<Utc>,
     respawn_delay_secs: f64,
+    /// Another execution claimed the same killed or replacement incarnation.
+    /// Retain the conflict across expiry and compaction of the other record.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    disputed: bool,
     #[serde(
         default,
         deserialize_with = "optional_supervisor_observation",
@@ -394,6 +398,12 @@ where
 }
 
 impl DurableRespawnEvent {
+    fn same_replacement_edge(&self, other: &Self) -> bool {
+        self.identity_key == other.identity_key
+            && self.target.start_id == other.target.start_id
+            && self.replacement.start_id == other.replacement.start_id
+    }
+
     fn tracker_event(&self) -> RespawnEvent {
         let kill_ts = epoch_seconds(self.executed_at);
         RespawnEvent {
@@ -468,6 +478,58 @@ impl Default for RespawnHistoryFile {
     }
 }
 
+impl RespawnHistoryFile {
+    /// Separate target and replacement maps allow genuine chains A→B→C.
+    /// A→B plus A→C, or A→C plus B→C, cannot establish two distinct
+    /// replacements. Old histories can already contain either conflict.
+    fn mark_disputed_births(&mut self) {
+        fn claim<'a>(
+            owners: &mut HashMap<&'a str, Option<(&'a str, &'a str)>>,
+            birth: &'a str,
+            counterpart: &'a str,
+            lineage: &'a str,
+            disputed: bool,
+        ) {
+            let evidence = (!disputed).then_some((counterpart, lineage));
+            let owner = owners.entry(birth).or_insert(evidence);
+            if *owner != evidence {
+                *owner = None;
+            }
+        }
+        let mut targets = HashMap::new();
+        let mut replacements = HashMap::new();
+        for event in &self.events {
+            let target = event.target.start_id.0.as_str();
+            let replacement = event.replacement.start_id.0.as_str();
+            claim(
+                &mut targets,
+                target,
+                replacement,
+                &event.identity_key,
+                event.disputed,
+            );
+            claim(
+                &mut replacements,
+                replacement,
+                target,
+                &event.identity_key,
+                event.disputed,
+            );
+        }
+        let disputed: Vec<bool> = self
+            .events
+            .iter()
+            .map(|event| {
+                targets[event.target.start_id.0.as_str()].is_none()
+                    || replacements[event.replacement.start_id.0.as_str()].is_none()
+            })
+            .collect();
+        for (event, disputed) in self.events.iter_mut().zip(disputed) {
+            event.disputed |= disputed;
+        }
+    }
+}
+
 /// One read of the shared history, indexed for a whole process census. Loading
 /// this snapshot does not write files or acquire an execution lock.
 #[derive(Debug, Clone, Default)]
@@ -480,7 +542,7 @@ pub struct RespawnHistorySnapshot {
 impl RespawnHistorySnapshot {
     fn from_history(history: RespawnHistoryFile) -> Self {
         let mut snapshot = Self::default();
-        for event in history.events {
+        for event in history.events.into_iter().filter(|e| !e.disputed) {
             snapshot
                 .events
                 .entry(event.identity_key.clone())
@@ -759,24 +821,32 @@ impl RespawnHistoryStore {
         let _lock = HistoryLock::acquire(&self.path)?;
         let mut history = self.read_history()?;
         self.prune_history(&mut history, observed_at)?;
-        let already_recorded = history
+        let key = event.identity_key.clone();
+        let inserted = if let Some(saved) = history
             .events
             .iter()
-            .any(|saved| saved.attempt_id == event.attempt_id);
-        let key = event.identity_key.clone();
-        let attempt_id = event.attempt_id.clone();
-        if !already_recorded {
+            .find(|saved| saved.same_replacement_edge(&event))
+        {
+            if saved.disputed {
+                return Ok(None);
+            }
+            false
+        } else {
+            let replacement = event.replacement.start_id.clone();
+            let target = event.target.start_id.clone();
             history.events.push(event);
             self.prune_history(&mut history, observed_at)?;
-        }
-        let inserted = !already_recorded
-            && history
-                .events
-                .iter()
-                .any(|saved| saved.attempt_id == attempt_id);
-        if inserted {
             self.write_history(&history)?;
-        }
+            if !history.events.iter().any(|saved| {
+                saved.target.start_id == target
+                    && saved.replacement.start_id == replacement
+                    && saved.identity_key == key
+                    && !saved.disputed
+            }) {
+                return Ok(None);
+            }
+            true
+        };
         let snapshot = RespawnHistorySnapshot::from_history(history);
         Ok(snapshot
             .summarize(&key, observed_at, None, supervisor.as_ref())
@@ -842,6 +912,7 @@ impl RespawnHistoryStore {
         now: DateTime<Utc>,
     ) -> Result<(), RespawnHistoryError> {
         history.events.retain(|event| event.is_current(now));
+        history.mark_disputed_births();
         history.events.sort_by(|left, right| {
             (right.executed_at, right.observed_at, &right.attempt_id).cmp(&(
                 left.executed_at,
@@ -849,13 +920,20 @@ impl RespawnHistoryStore {
                 &left.attempt_id,
             ))
         });
-        let mut attempts = HashSet::new();
+        let mut edges = HashSet::new();
         let mut counts: HashMap<String, usize> = HashMap::new();
         let mut retained = Vec::new();
         // Leave space for the schema envelope and array punctuation.
         let mut total_bytes = 128usize;
         for event in history.events.drain(..) {
-            if retained.len() >= MAX_HISTORY_EVENTS || !attempts.insert(event.attempt_id.clone()) {
+            if retained.len() >= MAX_HISTORY_EVENTS {
+                break;
+            }
+            if !edges.insert((
+                event.target.start_id.clone(),
+                event.replacement.start_id.clone(),
+                event.identity_key.clone(),
+            )) {
                 continue;
             }
             let count = counts.entry(event.identity_key.clone()).or_default();
@@ -940,6 +1018,7 @@ fn verified_respawn_event(
         executed_at,
         observed_at,
         respawn_delay_secs: delay,
+        disputed: false,
         supervisor: None,
     };
     (event.valid() && event.is_current(observed_at)).then_some(event)
@@ -1874,6 +1953,77 @@ mod tests {
         }
 
         #[test]
+        fn cross_session_replays_and_conflicting_births_never_form_a_loop() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = RespawnHistoryStore::from_data_dir(dir.path());
+            let (a, first, _, _) = fixture(0);
+            let (b, second, current, observed) = fixture(1);
+            let ingest = |action, execution, session| {
+                store
+                    .ingest_verified_respawn_with(
+                        action,
+                        execution,
+                        &current,
+                        session,
+                        observed,
+                        |_| None,
+                    )
+                    .unwrap()
+            };
+            // Both successful kill attempts occurred before this single birth.
+            let original = ingest(&a, &first, "first-session").unwrap();
+            assert!(original.inserted);
+            let same = ingest(&a, &first, "copied-session").unwrap();
+            assert!(!same.inserted);
+            assert_eq!(same.summary.detection.loop_count, 1);
+            assert!(ingest(&b, &second, "different-kill").is_none());
+            assert!(ingest(&a, &first, "first-session").is_none());
+            assert_eq!(store.load(observed).unwrap().event_count(), 0);
+            // The first attempt expires ahead of the second. The remaining
+            // disputed record cannot become a confirmed respawn by itself.
+            assert_eq!(store.load(at(4601)).unwrap().event_count(), 0);
+            let historical = store.read_history().unwrap();
+            assert_eq!(historical.events.len(), 2);
+            assert!(historical.events.iter().all(|event| event.disputed));
+
+            let (c, third, next, next_time) = fixture(2);
+            let fresh = store
+                .ingest_verified_respawn_with(&c, &third, &next, "independent", next_time, |_| None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(fresh.summary.detection.loop_count, 1);
+            assert!(!fresh.summary.detection.is_loop);
+        }
+
+        #[test]
+        fn later_verify_of_one_attempt_with_a_different_birth_disputes_both_edges() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = RespawnHistoryStore::from_data_dir(dir.path());
+            let (action, execution, current, observed) = fixture(0);
+            let ingest = |census: &[ProcessRecord], observed| {
+                store
+                    .ingest_verified_respawn_with(
+                        &action,
+                        &execution,
+                        census,
+                        "same-session",
+                        observed,
+                        |_| None,
+                    )
+                    .unwrap()
+            };
+            assert!(ingest(&current, observed).unwrap().inserted);
+            let (_, _, later, later_time) = fixture(1);
+            assert!(ingest(&later, later_time).is_none());
+            let history = store.read_history().unwrap();
+            assert_eq!(history.events.len(), 2);
+            assert_eq!(history.events[0].attempt_id, history.events[1].attempt_id);
+            assert!(history.events.iter().all(|event| event.disputed));
+            assert_eq!(store.load(later_time).unwrap().event_count(), 0);
+            assert!(ingest(&current, later_time).is_none());
+        }
+
+        #[test]
         fn next_plan_requires_the_same_owner_command_and_parent_incarnation() {
             let dir = tempfile::tempdir().unwrap();
             let store = RespawnHistoryStore::from_data_dir(dir.path());
@@ -2132,20 +2282,15 @@ mod tests {
             assert_eq!(store.load(at(4601)).unwrap().event_count(), 0);
             assert_eq!(store.load(at(999)).unwrap().event_count(), 0);
 
-            let base =
-                verified_respawn_event(&action, &execution, &current, "first", observed).unwrap();
             let mut history = RespawnHistoryFile::default();
             for index in 0..MAX_EVENTS_PER_IDENTITY + 3 {
-                let mut event = base.clone();
-                event.session_id = format!("session-{index}");
-                event.attempt_id = attempt_key(
-                    &event.session_id,
-                    &event.action_id,
-                    event.executed_at,
-                    &event.target,
+                let (action, execution, current, observed) = fixture(index as u32);
+                history.events.push(
+                    verified_respawn_event(&action, &execution, &current, "capacity", observed)
+                        .unwrap(),
                 );
-                history.events.push(event);
             }
+            let (_, _, current, observed) = fixture(MAX_EVENTS_PER_IDENTITY as u32 + 2);
             store.prune_history(&mut history, observed).unwrap();
             assert_eq!(history.events.len(), MAX_EVENTS_PER_IDENTITY);
             store.write_history(&history).unwrap();
