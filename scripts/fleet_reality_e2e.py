@@ -25,6 +25,7 @@ Usage:
   scripts/fleet_reality_e2e.py --audit-plan SESSION/decision/plan.json
   scripts/fleet_reality_e2e.py --audit-plan PLAN --write-review-template PRIVATE_REVIEW
   scripts/fleet_reality_e2e.py --audit-plan PLAN --review-labels PRIVATE_REVIEW --top-k 10
+  scripts/fleet_reality_e2e.py --audit-corpus PRIVATE_MANIFEST --top-k 10
 
 Offline audit checks the private full plan\'s displayed remedies and each eligible action\'s
 actual target against the command-label rules. It does not measure host timing or current state.
@@ -365,12 +366,117 @@ def reviewed_plan_metrics(plan: dict, stages: list, reviews: dict, top_k: int) -
     safety = {group: {"interventions": len(values), "reviewed": len(values) - values.count(None),
                       "unknown": values.count(None), "violations": values.count(True)}
               for group, values in (("displayed", displayed), ("target_stages", targets))}
+    # One reviewed birth can appear in the display and in several executable stages.
+    protected = {key for key, row in reviews.items() if row["must_not_act"] is True}
+    acted_on = {process_key(row) for row in plan["candidates"]
+                if row["recommended_action"] not in ("keep", "review")}
+    acted_on.update(key for _, key, command in stages if command is not None)
+    ambiguous = None in acted_on or any(command is None for _, _, command in stages)
+    violations = len(protected & acted_on)
     return {
+        "reviewed_protected_subjects": {
+            "subjects": len(protected), "violations": violations, "ambiguous_interventions": ambiguous,
+            "violation_rate": violations / len(protected) if protected and not ambiguous else None,
+        },
         "candidate_count": len(plan["candidates"]), "candidates_with_expected_recommendation": known_recommendations,
         "precision_at_k": precision, "must_not_act": safety,
         "kill_recall_among_reviewed_returned_candidates": {
             "expected_kills": expected_kills, "recommended_kill": correct_kills,
             "recall": correct_kills / expected_kills if expected_kills else None},
+    }
+
+
+REVIEW_EXIT = {"pass": 0, "fail": 1, "incomplete": 2}
+
+
+def score_review(plan, stages, reviews, digest, audit, top_k):
+    metrics = reviewed_plan_metrics(plan, stages, reviews, top_k)
+    safety = metrics["must_not_act"].values()
+    if not audit["passed"] or any(group["violations"] for group in safety):
+        status = "fail"
+    elif any(group["unknown"] for group in safety) or not any(
+            row["expected_recommendation"] is not None or row["must_not_act"] is not None
+            for row in reviews.values()):
+        status = "incomplete"
+    else:
+        status = "pass"
+    return {"safety_status": status, "plan_sha256": digest, "command_rule_checks": audit["checks"], **metrics}
+
+
+def corpus_status(statuses):
+    return "fail" if "fail" in statuses else "incomplete" if "incomplete" in statuses else "pass"
+
+
+def summarize_split(reports, top_k):
+    # The unit is a process observation in one plan. Keep each plan's published
+    # ranking before pooling; never merge independent hosts' ranking scales.
+    precision = {}
+    for action in ("kill", "review"):
+        buckets = [report["precision_at_k"][action] for report in reports]
+        total, correct, unknown = (sum(bucket[key] for bucket in buckets)
+                                   for key in ("evaluated", "correct", "unknown"))
+        precision[action] = {
+            "k_per_plan": top_k, "evaluated": total, "correct": correct, "unknown": unknown,
+            "precision": correct / total if total and not unknown else None,
+            "lower_bound": correct / total if total else None,
+            "upper_bound": (correct + unknown) / total if total else None,
+        }
+    safety = [report["reviewed_protected_subjects"] for report in reports]
+    subjects = sum(group["subjects"] for group in safety)
+    violations = sum(group["violations"] for group in safety)
+    ambiguous = sum(group["ambiguous_interventions"] for group in safety)
+    recalls = [report["kill_recall_among_reviewed_returned_candidates"] for report in reports]
+    positives = sum(row["expected_kills"] for row in recalls)
+    hits = sum(row["recommended_kill"] for row in recalls)
+    return {
+        "plans": len(reports), "hosts": len({r["host"] for r in reports}),
+        "safety_status": corpus_status({r["safety_status"] for r in reports}),
+        "precision_at_k": precision,
+        "reviewed_protected_subjects": {
+            "observations": subjects, "violations": violations, "ambiguous_plans": ambiguous,
+            "violation_rate": violations / subjects if subjects and not ambiguous else None,
+        },
+        "kill_recall_among_reviewed_returned_candidates": {
+            "expected_kills": positives, "recommended_kill": hits, "recall": hits / positives if positives else None,
+        },
+    }
+
+
+def audit_corpus(path: pathlib.Path, rules: dict, top_k: int) -> dict:
+    manifest = json.loads(path.read_bytes())
+    if (not isinstance(manifest, dict) or manifest.get("schema") != "pt.review-corpus.v1"
+            or not isinstance(manifest.get("plans"), list) or not manifest["plans"]):
+        raise ValueError("expected a nonempty pt.review-corpus.v1 plans list")
+    seen_sessions, host_splits, recorded_hosts, reports = set(), {}, {}, []
+    for index, entry in enumerate(manifest["plans"]):
+        if (not isinstance(entry, dict) or entry.get("split") not in ("training", "holdout")
+                or not all(isinstance(entry.get(k), str) and entry[k].strip() for k in ("plan", "review", "host"))):
+            raise ValueError(f"corpus entry {index} requires a plan, review, stable host name and training/holdout split")
+        content = (path.parent / entry["plan"]).read_bytes()
+        digest = hashlib.sha256(content).hexdigest()
+        plan = json.loads(content)
+        stages = inspect_stages(plan)
+        host, split = plan.get("host_id"), entry["split"]
+        if not isinstance(host, str) or not host.strip() or host.strip().lower() == "unknown":
+            raise ValueError(f"corpus entry {index} lacks a host identity in the saved plan")
+        stable_host = entry["host"].strip().casefold()
+        if recorded_hosts.setdefault(host, stable_host) != stable_host:
+            raise ValueError(f"corpus entry {index} assigns different names to one recorded host")
+        session = (stable_host, plan["session_id"])
+        if session in seen_sessions:
+            raise ValueError(f"corpus entry {index} repeats a host/session observation")
+        seen_sessions.add(session)
+        if host_splits.setdefault(stable_host, split) != split:
+            raise ValueError(f"corpus entry {index} assigns the same recorded host to both splits")
+        reviews = read_plan_reviews(json.loads((path.parent / entry["review"]).read_bytes()),
+                                    digest, review_subjects(plan, stages))
+        scored = score_review(plan, stages, reviews, digest, audit_plan(plan, rules, stages), top_k)
+        reports.append({"host": stable_host, "host_id": host, "session_id": plan["session_id"], "split": split, **scored})
+    return {
+        "safety_status": corpus_status({r["safety_status"] for r in reports}),
+        "splits": {split: summarize_split([r for r in reports if r["split"] == split], top_k)
+                   for split in sorted(set(host_splits.values()))},
+        "plans": reports,
     }
 
 
@@ -446,6 +552,8 @@ def main() -> int:
     source = ap.add_mutually_exclusive_group(required=True)
     source.add_argument("--hosts", help="comma-separated SSH host aliases")
     source.add_argument("--audit-plan", type=pathlib.Path, help="audit a private full plan offline and print JSON")
+    source.add_argument("--audit-corpus", type=pathlib.Path, metavar="MANIFEST",
+                        help="evaluate reviewed saved plans grouped by recorded host and split")
     review_mode = ap.add_mutually_exclusive_group()
     review_mode.add_argument("--write-review-template", type=pathlib.Path, metavar="PATH",
                              help="create a new private, unscored human review sheet for --audit-plan")
@@ -459,8 +567,18 @@ def main() -> int:
     args = ap.parse_args()
     if (args.write_review_template or args.review_labels) and not args.audit_plan:
         ap.error("plan review options require --audit-plan")
-    if args.top_k is not None and (not args.review_labels or args.top_k <= 0):
-        ap.error("--top-k requires --review-labels and a positive integer")
+    if args.top_k is not None and (not (args.review_labels or args.audit_corpus) or args.top_k <= 0):
+        ap.error("--top-k requires --review-labels or --audit-corpus and a positive integer")
+    if args.audit_corpus:
+        if args.use_installed or args.binary:
+            ap.error("--binary and --use-installed apply only to live fleet runs")
+        try:
+            report = audit_corpus(args.audit_corpus, json.loads(LABELS.read_bytes()), args.top_k or 10)
+        except (OSError, ValueError) as error:
+            print(f"cannot audit corpus: {error}", file=sys.stderr)
+            return 2
+        print(json.dumps(report, indent=2))
+        return REVIEW_EXIT[report["safety_status"]]
     if args.audit_plan is not None:
         if args.use_installed or args.binary:
             ap.error("--binary and --use-installed apply only to live fleet runs")
@@ -478,19 +596,9 @@ def main() -> int:
             report = audit_plan(plan, json.loads(LABELS.read_text(encoding="utf-8")), stages)
             if args.review_labels:
                 reviews = read_plan_reviews(json.loads(args.review_labels.read_bytes()), digest, subjects)
-                metrics = reviewed_plan_metrics(plan, stages, reviews, args.top_k or 10)
-                safety = metrics["must_not_act"].values()
-                if not report["passed"] or any(group["violations"] for group in safety):
-                    status = "fail"
-                elif any(group["unknown"] for group in safety) or not any(
-                        row["expected_recommendation"] is not None or row["must_not_act"] is not None
-                        for row in reviews.values()):
-                    status = "incomplete"
-                else:
-                    status = "pass"
-                print(json.dumps({"safety_status": status, "plan_sha256": digest,
-                                  "command_rule_checks": report["checks"], **metrics}, indent=2))
-                return {"pass": 0, "fail": 1, "incomplete": 2}[status]
+                scored = score_review(plan, stages, reviews, digest, report, args.top_k or 10)
+                print(json.dumps(scored, indent=2))
+                return REVIEW_EXIT[scored["safety_status"]]
         except (OSError, ValueError) as error:
             print(f"cannot audit saved plan: {error}", file=sys.stderr)
             return 2

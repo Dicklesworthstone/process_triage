@@ -235,5 +235,92 @@ class IndependentPlanReview(unittest.TestCase):
         self.assertEqual(report["safety_status"], "fail")
 
 
+class ReviewedFleetCorpus(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name)
+        self.manifest = self.directory / "corpus.json"
+        self.entries = []
+
+    def add(self, name, host, split, doc, annotations):
+        doc.update(host_id=host, session_id=name)
+        path = self.directory / (name + ".json")
+        path.write_text(json.dumps(doc))
+        review = self.directory / (name + "-review.json")
+        result = subprocess.run([sys.executable, str(SCRIPT), "--audit-plan", str(path),
+                                 "--write-review-template", str(review)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        labels = json.loads(review.read_bytes())
+        for pid, expected, protected in annotations:
+            IndependentPlanReview.label(labels, pid, expected, protected)
+        review.write_text(json.dumps(labels))
+        self.entries.append({"host": host, "split": split, "plan": path.name, "review": review.name})
+
+    def evaluate(self):
+        self.manifest.write_text(json.dumps({"schema": "pt.review-corpus.v1", "plans": self.entries}))
+        return subprocess.run([sys.executable, str(SCRIPT), "--audit-corpus", str(self.manifest),
+                               "--top-k", "1"], capture_output=True, text=True, cwd=self.directory.parent)
+
+    def test_pools_within_split_and_counts_protected_birth_once_per_observation(self):
+        self.add("one", "host-a", "holdout",
+                 plan([candidate(40, "private-target", "kill"), candidate(41, "safe", "review")],
+                      [stage(40, "pause", "pause40"), stage(40, "kill", "kill40")]),
+                 [(40, "keep", True), (41, "keep", True)])
+        self.add("two", "host-a", "holdout",
+                 plan([candidate(40, "ordinary", "kill"), candidate(42, "ordinary", "kill")], []),
+                 [(40, None, False), (42, "kill", False)])
+        self.add("three", "host-b", "training", plan([candidate(40, "gone", "kill")], []),
+                 [(40, "kill", False)])
+        result = self.evaluate()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn("private-target", result.stdout)
+        report = json.loads(result.stdout)
+        held = report["splits"]["holdout"]
+        self.assertEqual((held["plans"], held["hosts"], held["safety_status"]), (2, 1, "fail"))
+        self.assertEqual(held["reviewed_protected_subjects"], {
+            "observations": 2, "violations": 1, "ambiguous_plans": 0, "violation_rate": 0.5})
+        self.assertEqual(held["precision_at_k"]["kill"], {
+            "k_per_plan": 1, "evaluated": 2, "correct": 0, "unknown": 1, "precision": None,
+            "lower_bound": 0, "upper_bound": 0.5})
+        self.assertEqual(held["kill_recall_among_reviewed_returned_candidates"]["recall"], 1)
+        self.assertEqual(report["splits"]["training"]["precision_at_k"]["kill"]["precision"], 1)
+
+    def test_host_split_overlap_repeated_session_and_misbound_review_refuse_report(self):
+        for name in ("one", "two"):
+            self.add(name, "machine", "holdout", plan([candidate(42, "private", "kill")], []),
+                     [(42, "kill", False)])
+        self.assertEqual(self.evaluate().returncode, 0)
+        original = copy.deepcopy(self.entries)
+        for change in ("split", "alias", "repeat", "review"):
+            with self.subTest(change=change):
+                self.entries = copy.deepcopy(original)
+                if change == "split":
+                    self.entries[1]["split"] = "training"
+                elif change == "alias":
+                    self.entries[1].update(host="alias", split="training")
+                elif change == "repeat":
+                    self.entries.append(self.entries[0])
+                else:
+                    self.entries[1]["review"] = self.entries[0]["review"]
+                result = self.evaluate()
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_absent_labels_and_unresolved_target_cannot_produce_clean_rate(self):
+        self.add("one", "machine", "holdout", plan([candidate(42, "private")], []), [])
+        result = self.evaluate()
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(json.loads(result.stdout)["safety_status"], "incomplete")
+        self.add("two", "machine", "holdout",
+                 plan([candidate(42, "private")], [stage(43, "kill", "missing-target")]),
+                 [(42, "keep", True)])
+        result = self.evaluate()
+        self.assertEqual(result.returncode, 1)
+        safety = json.loads(result.stdout)["splits"]["holdout"]["reviewed_protected_subjects"]
+        self.assertIsNone(safety["violation_rate"])
+        self.assertEqual(safety["ambiguous_plans"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

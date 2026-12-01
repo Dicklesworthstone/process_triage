@@ -237,6 +237,42 @@ of the observed interventions and passing safety gates. Ranking metrics carry
 their own coverage. This audit measures one historical decision artifact. Measuring
 changed-code behavior on identical inputs still requires full decision replay.
 
+### Evaluate multiple reviewed plans by host
+
+Use a private manifest to compare the saved decisions for training and held-out hosts.
+Each entry points to a full saved plan and its independently completed review sheet.
+Paths are relative to the manifest's directory. Give each physical host a consistent
+name across runs, including after a hostname or recorded ID changes.
+
+```json
+{
+  "schema": "pt.review-corpus.v1",
+  "plans": [
+    {"host": "dev-a", "split": "training", "plan": "a/plan.json", "review": "a/review.json"},
+    {"host": "worker-b", "split": "holdout", "plan": "b/plan.json", "review": "b/review.json"}
+  ]
+}
+```
+
+```bash
+python3 scripts/fleet_reality_e2e.py --audit-corpus /private/corpus.json --top-k 10
+```
+
+The audit checks every plan digest against its review, rejects repeated host/session
+observations, and requires each declared host to belong to one split. A recorded host
+ID must map to a consistent declared name. These checks rely on the supplied host
+mapping and split declarations. Record training lineage separately.
+
+Per-split precision pools counts from each plan's own top K for each recommendation.
+Unknown labels produce bounds. The protected-subject violation rate counts each
+reviewed protected process birth once per plan, even when several action stages
+target it. The denominator includes reviewed protected subjects shown as keep or
+review. An unresolved intervention identity or target command makes the point
+estimate unavailable. The rate measures the reviewed subjects present in the saved
+decisions. Recall likewise covers returned, labeled candidates. The report includes
+per-plan coverage and safety status, and uses the single-plan safety exit codes.
+Aggregate output omits commands, reviewer names and rationales.
+
 ## Provenance Fixtures
 
 Canonical provenance fixtures now live in the `pt-core` fixture domain:
