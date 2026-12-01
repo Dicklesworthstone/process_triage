@@ -40,7 +40,7 @@ use pt_core::events::{
 use pt_core::exit_codes::ExitCode;
 use pt_core::fleet::apply::{
     bind_fleet_execution, execute_fleet_apply_journaled, prepare_fleet_apply, validate_apply_binding,
-    ApplyBindingReceipt, FleetApplyConfig, FleetApplyEvent, HostApplyStatus,
+    ApplyBindingReceipt, FleetApplyConfig, FleetApplyEvent,
 };
 use pt_core::fleet::discovery::{
     FleetDiscoveryConfig, InventoryProvider, ProviderRegistry, SshConfigInventoryProvider,
@@ -18105,11 +18105,7 @@ fn run_agent_fleet_apply(global: &GlobalOpts, args: &AgentFleetApplyArgs) -> Exi
                 .get_or_insert_with(|| error.to_string());
         }
     }
-    let failed = report.hosts.iter().any(|host| host.status.is_failure());
-    let unknown = report
-        .hosts
-        .iter()
-        .any(|host| host.status == HostApplyStatus::Unknown);
+    let (execution_status, execution_exit) = report.execution_outcome();
     let attempted_hosts = report.hosts.iter().filter(|host| host.attempted).count();
     let successful_actions: usize = report
         .hosts
@@ -18126,21 +18122,7 @@ fn run_agent_fleet_apply(global: &GlobalOpts, args: &AgentFleetApplyArgs) -> Exi
         .iter()
         .map(|host| host.kill_signals_delivered)
         .sum();
-    let status = if !executing {
-        "preview"
-    } else if unknown {
-        "unknown"
-    } else if failed && (successful_actions > 0 || already_completed_actions > 0) {
-        "partial"
-    } else if failed {
-        "blocked"
-    } else if successful_actions > 0 {
-        "applied"
-    } else if already_completed_actions > 0 {
-        "already_applied"
-    } else {
-        "no_actions"
-    };
+    let status = if executing { execution_status } else { "preview" };
     let response = serde_json::json!({
         "schema_version": SCHEMA_VERSION,
         "fleet_session_id": fleet.fleet_session_id,
@@ -18212,11 +18194,8 @@ fn run_agent_fleet_apply(global: &GlobalOpts, args: &AgentFleetApplyArgs) -> Exi
     }
     if report.persistence_error.is_some() {
         ExitCode::IoError
-    } else if failed && (successful_actions > 0 || already_completed_actions > 0 || unknown) {
-        ExitCode::PartialFail
-    } else if failed {
-        ExitCode::PolicyBlocked
     } else if !executing
+        && execution_exit == ExitCode::Clean
         && prepared.iter().any(|host| {
             host.request
                 .as_ref()
@@ -18224,10 +18203,8 @@ fn run_agent_fleet_apply(global: &GlobalOpts, args: &AgentFleetApplyArgs) -> Exi
         })
     {
         ExitCode::PlanReady
-    } else if successful_actions > 0 {
-        ExitCode::ActionsOk
     } else {
-        ExitCode::Clean
+        execution_exit
     }
 }
 

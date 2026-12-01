@@ -717,6 +717,32 @@ pub struct FleetApplyReport {
     pub persistence_error: Option<String>,
 }
 
+impl FleetApplyReport {
+    /// Fold the validated per-host dispositions, including irreversible effects
+    /// reported by a host whose action did not reach a successful postcondition.
+    pub fn execution_outcome(&self) -> (&'static str, crate::exit_codes::ExitCode) {
+        use crate::exit_codes::ExitCode;
+        let has = |status| self.hosts.iter().any(|host| host.status == status);
+        if has(HostApplyStatus::Unknown) {
+            return ("unknown", ExitCode::PartialFail);
+        }
+        let applied = has(HostApplyStatus::Applied);
+        let historical = has(HostApplyStatus::AlreadyApplied);
+        let blocked = has(HostApplyStatus::Blocked) || has(HostApplyStatus::NotStarted);
+        if has(HostApplyStatus::Partial) || (blocked && (applied || historical)) {
+            ("partial", ExitCode::PartialFail)
+        } else if blocked {
+            ("blocked", ExitCode::PolicyBlocked)
+        } else if applied {
+            ("applied", ExitCode::ActionsOk)
+        } else if historical {
+            ("already_applied", ExitCode::Clean)
+        } else {
+            ("no_actions", ExitCode::Clean)
+        }
+    }
+}
+
 pub fn remote_apply_args(
     request: &HostApplyRequest,
     transport: &SshScanConfig,
@@ -992,6 +1018,10 @@ fn interpret_remote_result(prepared: &PreparedHostApply, output: ToolOutput) -> 
         }
         let success = outcome["status"].as_str() == Some("success");
         let signaled = outcome["kill_signal_delivered"].as_bool() == Some(true);
+        if signaled && action.action != Action::Kill {
+            result.error = Some("remote receipt reports a kill signal for a non-kill action".into());
+            return result;
+        }
         if success || signaled {
             let identity: Option<ProcessIdentity> =
                 serde_json::from_value(outcome["target"].clone()).ok();
@@ -1003,7 +1033,7 @@ fn interpret_remote_result(prepared: &PreparedHostApply, output: ToolOutput) -> 
             }
         }
         successes += usize::from(success);
-        delivered += usize::from(signaled && action.action == Action::Kill);
+        delivered += usize::from(signaled);
         refused += usize::from(matches!(
             outcome["status"].as_str(),
             Some(
@@ -2959,6 +2989,32 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("omitted 1 approved action outcome"));
+    }
+
+    #[test]
+    fn delivered_term_without_confirmed_completion_is_partial_at_fleet_level() {
+        use crate::exit_codes::ExitCode;
+        let fleet = retained_fleet(vec![("alpha", remote_document("alpha", &[(101, 0.999)]))]);
+        let mut prepared = prepare_fleet_apply(&fleet).unwrap();
+        for (remedy, expected) in [
+            (Action::Kill, ("partial", ExitCode::PartialFail)),
+            (Action::Pause, ("unknown", ExitCode::PartialFail)),
+        ] {
+            let request = prepared[0].request.as_mut().unwrap();
+            request.actions[0].action = remedy;
+            let mut output = result_output(request, "failed", 3);
+            let mut response: Value = serde_json::from_slice(&output.stdout).unwrap();
+            response["outcomes"][0]["kill_signal_delivered"] = serde_json::json!(true);
+            output.stdout = serde_json::to_vec(&response).unwrap();
+            let host = interpret_remote_result(&prepared[0], output);
+            assert_eq!(host.successful_actions, 0);
+            assert_eq!(host.kill_signals_delivered, usize::from(remedy == Action::Kill));
+            let report = FleetApplyReport {
+                hosts: vec![host],
+                persistence_error: None,
+            };
+            assert_eq!(report.execution_outcome(), expected);
+        }
     }
 
     #[test]
