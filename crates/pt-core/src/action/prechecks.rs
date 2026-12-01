@@ -3327,7 +3327,11 @@ impl LivePreCheckProvider {
         Some((write_count > self.config.max_open_write_fds, write_count))
     }
 
-    fn check_current_file_safety(&self, pid: u32) -> PreCheckResult {
+    fn check_file_and_io_gates(
+        &self,
+        pid: u32,
+        completed_io_window: Option<Duration>,
+    ) -> PreCheckResult {
         let unavailable = |error: &str| PreCheckResult::Blocked {
             check: PreCheck::CheckDataLossGate,
             reason: format!(
@@ -3400,6 +3404,15 @@ impl LivePreCheckProvider {
                         reason: error,
                     };
                 }
+            }
+        }
+
+        // A complete descriptor and lock census can take seconds. Refresh the
+        // endpoint of the already completed I/O window before allowing action.
+        if let Some(window) = completed_io_window {
+            let result = recent_io_precheck(self.has_recent_io(pid, window), window);
+            if !result.is_passed() {
+                return result;
             }
         }
 
@@ -4031,29 +4044,30 @@ impl PreCheckProvider for LivePreCheckProvider {
     fn check_data_loss(&self, pid: u32) -> PreCheckResult {
         trace!(pid, "checking data loss risk");
         let window = Duration::from_secs(self.config.block_if_recent_io_seconds);
-        if !window.is_zero() {
+        let required_window = (!window.is_zero()).then_some(window);
+        if let Some(window) = required_window {
             let primed = self
                 .recent_io
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .contains_key(&pid);
-            // Refuse an existing writer immediately when the alternative is
-            // waiting a full observation window (60 seconds by default).
             if !primed {
-                let files = self.check_current_file_safety(pid);
+                // Refuse an existing writer immediately when the alternative
+                // is waiting a full observation window (60 seconds by default).
+                let files = self.check_file_and_io_gates(pid, None);
                 if !files.is_passed() {
                     return files;
                 }
-            }
-            let result = recent_io_precheck(self.has_recent_io(pid, window), window);
-            if !result.is_passed() {
-                return result;
+                let result = recent_io_precheck(self.has_recent_io(pid, window), window);
+                if !result.is_passed() {
+                    return result;
+                }
             }
         }
         // Opening a writer, taking a lock, or unlinking a working directory
         // need not increment this target's write counters. Inspect those live
         // facts after any observation wait, including when I/O remained idle.
-        self.check_current_file_safety(pid)
+        self.check_file_and_io_gates(pid, required_window)
     }
 
     fn check_supervisor(&self, pid: u32) -> PreCheckResult {
