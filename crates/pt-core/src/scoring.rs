@@ -384,8 +384,12 @@ impl ScoringObservations {
 pub struct PipeLivenessHop {
     pub writer: pt_common::ProcessIdentity,
     pub writer_fd: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_worker_tid: Option<u32>,
     pub reader: pt_common::ProcessIdentity,
     pub reader_fd: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader_worker_tid: Option<u32>,
     pub inode: u64,
 }
 
@@ -408,7 +412,8 @@ pub struct PipeLivenessEvidence {
 }
 
 const PIPE_LIVENESS_MAX_HOPS: usize = 32;
-const PIPE_LIVENESS_SCOPE: &str = "linux_procfs_leader_pipe_peers";
+const PIPE_LIVENESS_SCOPE: &str = "linux_procfs_task_pipe_peers";
+const LEGACY_PIPE_LIVENESS_SCOPE: &str = "linux_procfs_leader_pipe_peers";
 
 fn pipe_identity_parts(identity: &pt_common::ProcessIdentity) -> Option<(&str, u64)> {
     if identity.quality != pt_common::IdentityQuality::Full || identity.pid.0 == 0 {
@@ -515,11 +520,18 @@ impl PipeLivenessEvidence {
         let Some((boot, _)) = pipe_identity_parts(&self.identity) else {
             return false;
         };
-        if self.scope != PIPE_LIVENESS_SCOPE {
+        if self.scope != PIPE_LIVENESS_SCOPE && self.scope != LEGACY_PIPE_LIVENESS_SCOPE {
             return false;
         }
+        let valid_worker = |tid: Option<u32>, pid: u32| {
+            tid.is_none_or(|tid| {
+                self.scope == PIPE_LIVENESS_SCOPE && tid > 0 && tid <= i32::MAX as u32 && tid != pid
+            })
+        };
         let valid_hop = |hop: &PipeLivenessHop| {
             hop.inode > 0
+                && valid_worker(hop.writer_worker_tid, hop.writer.pid.0)
+                && valid_worker(hop.reader_worker_tid, hop.reader.pid.0)
                 && hop.writer.pid != hop.reader.pid
                 && pipe_identity_parts(&hop.writer).is_some_and(|parts| parts.0 == boot)
                 && pipe_identity_parts(&hop.reader).is_some_and(|parts| parts.0 == boot)
@@ -551,6 +563,7 @@ impl PipeLivenessEvidence {
         for hop in &self.path {
             if !valid_hop(hop)
                 || hop.writer != *previous
+                || hop.writer_worker_tid.is_some()
                 || !matches!(hop.writer_fd, 1 | 2)
                 || !seen.insert(hop.reader.pid.0)
             {
@@ -1451,8 +1464,10 @@ impl Scorer {
             Some(PipeLivenessHop {
                 writer: verified_identity(writer)?,
                 writer_fd: peer.local_fd,
+                writer_worker_tid: peer.local_worker_tid,
                 reader: verified_identity(&peer.identity)?,
                 reader_fd: peer.peer_fd,
+                reader_worker_tid: peer.peer_worker_tid,
                 inode: peer.inode,
             })
         };
@@ -1499,8 +1514,10 @@ impl Scorer {
                     Some(PipeLivenessHop {
                         writer: verified_identity(&peer.identity)?,
                         writer_fd: peer.peer_fd,
+                        writer_worker_tid: peer.peer_worker_tid,
                         reader: verified_identity(key)?,
                         reader_fd: peer.local_fd,
+                        reader_worker_tid: peer.local_worker_tid,
                         inode: peer.inode,
                     })
                 })
@@ -5130,8 +5147,10 @@ int main(int argc, char **argv) {
         let hop = PipeLivenessHop {
             writer: pipe_record_identity(producer).unwrap(),
             writer_fd: 1,
+            writer_worker_tid: None,
             reader: pipe_record_identity(consumer).unwrap(),
             reader_fd: 0,
+            reader_worker_tid: None,
             inode: 9001,
         };
         let mut activity = sampled_idle(consumer);
@@ -5223,6 +5242,26 @@ int main(int argc, char **argv) {
             .insert(producer.pid.0, pipe_evidence_fixture(&producer, &consumer));
         measured.collect_activity(&[], Duration::from_millis(500));
         assert!(measured.pipe_liveness_for(&producer).is_none());
+    }
+
+    #[test]
+    fn pipe_replay_preserves_leader_recordings_and_requires_leader_stdout_for_new_paths() {
+        let producer = record(6101, "producer", "producer", FOUR_DAYS);
+        let consumer = record(6102, "consumer", "consumer", FOUR_DAYS);
+        let mut pipes = pipe_evidence_fixture(&producer, &consumer);
+        pipes.scope = LEGACY_PIPE_LIVENESS_SCOPE.into();
+        let saved = serde_json::to_value(&pipes).unwrap();
+        assert!(saved["path"][0].get("reader_worker_tid").is_none());
+        let mut pipes: PipeLivenessEvidence = serde_json::from_value(saved).unwrap();
+        assert!(pipes.preserves_active_consumer());
+        pipes.path[0].reader_worker_tid = Some(6202);
+        pipes.readers[0] = pipes.path[0].clone();
+        assert!(!pipes.preserves_active_consumer());
+        pipes.scope = PIPE_LIVENESS_SCOPE.into();
+        assert!(pipes.preserves_active_consumer());
+        pipes.path[0].writer_worker_tid = Some(6201);
+        pipes.readers[0] = pipes.path[0].clone();
+        assert!(!pipes.preserves_active_consumer());
     }
 
     #[test]
@@ -5356,24 +5395,30 @@ int main(int argc, char **argv) {
                 fd: 1,
                 inode,
                 access: PipeAccess::Write,
+                worker_tid: None,
             });
             writer.readers.push(PipePeer {
                 identity: pair[1],
                 local_fd: 1,
                 peer_fd: 0,
                 inode,
+                local_worker_tid: None,
+                peer_worker_tid: None,
             });
             let reader = snapshot.processes.get_mut(&pair[1].pid).unwrap();
             reader.endpoints.push(PipeEndpoint {
                 fd: 0,
                 inode,
                 access: PipeAccess::Read,
+                worker_tid: None,
             });
             reader.writers.push(PipePeer {
                 identity: pair[0],
                 local_fd: 0,
                 peer_fd: 1,
                 inode,
+                local_worker_tid: None,
+                peer_worker_tid: None,
             });
         }
         let mut activity = sampled_idle(&population[2]);

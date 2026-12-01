@@ -52592,8 +52592,10 @@ mod pipe_consumer_safety_tests {
         let hop = PipeLivenessHop {
             writer: process_identity_from_record(producer),
             writer_fd: 1,
+            writer_worker_tid: None,
             reader: process_identity_from_record(consumer),
             reader_fd: 0,
+            reader_worker_tid: None,
             inode: 9001,
         };
         let activity = ProcessActivity {

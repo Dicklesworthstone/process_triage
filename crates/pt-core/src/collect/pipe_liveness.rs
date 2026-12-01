@@ -1,8 +1,8 @@
 //! Bounded, identity-bound anonymous-pipe endpoint observations.
 //!
 //! This is positive evidence about the supplied process inventory, not a proof
-//! that every pipe holder was observed. Only leader descriptor tables are read;
-//! threads with unshared tables, other PID namespaces, new processes and races
+//! that every pipe holder was observed. Worker tasks can have separate descriptor tables;
+//! other PID namespaces, new tasks, collection limits and races
 //! can hide additional endpoints. Reads across processes are sequential: they
 //! establish observed holders, not simultaneous ownership or actual pipe traffic.
 //! Even a complete observation cannot establish abandonment from a missing
@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
-pub const PIPE_CENSUS_SCOPE: &str = "supplied_inventory_leader_descriptor_tables";
+pub const PIPE_CENSUS_SCOPE: &str = "supplied_inventory_task_descriptor_tables";
 
 /// The boot identity is shared by the snapshot and must also match the caller's
 /// recorded StartId. uid is the effective UID, matching the quick-scan inventory.
@@ -55,6 +55,8 @@ pub struct PipeEndpoint {
     pub fd: u32,
     pub inode: u64,
     pub access: PipeAccess,
+    /// None identifies the leader. Shared observations prefer its table.
+    pub worker_tid: Option<u32>,
 }
 
 /// One directionally matched endpoint belonging to another exact process.
@@ -65,6 +67,8 @@ pub struct PipePeer {
     pub local_fd: u32,
     pub peer_fd: u32,
     pub inode: u64,
+    pub local_worker_tid: Option<u32>,
+    pub peer_worker_tid: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -102,13 +106,15 @@ impl ProcessPipeLiveness {
     }
 
     pub fn stdin_writers(&self) -> impl Iterator<Item = &PipePeer> {
-        self.writers.iter().filter(|peer| peer.local_fd == 0)
+        self.writers
+            .iter()
+            .filter(|peer| peer.local_worker_tid.is_none() && peer.local_fd == 0)
     }
 
     pub fn output_readers(&self) -> impl Iterator<Item = &PipePeer> {
         self.readers
             .iter()
-            .filter(|peer| matches!(peer.local_fd, 1 | 2))
+            .filter(|peer| peer.local_worker_tid.is_none() && matches!(peer.local_fd, 1 | 2))
     }
 }
 
@@ -494,13 +500,19 @@ mod linux {
             expected: PipeProcessIdentity,
             budget: &Budget,
         ) -> Result<(), &'static str> {
+            if self.read_identity(budget)? != expected {
+                return Err("pipe_process_identity_changed");
+            }
+            Ok(())
+        }
+
+        fn read_identity(&self, budget: &Budget) -> Result<PipeProcessIdentity, &'static str> {
             self.check_path(budget)?;
             let stat = bounded_read(&self.path("stat"), MAX_PROCESS_FIELD, budget)?;
             let status = bounded_read(&self.path("status"), MAX_PROCESS_FIELD, budget)?;
-            if parse_identity(&stat, &status)? != expected {
-                return Err("pipe_process_identity_changed");
-            }
-            self.check_path(budget)
+            let identity = parse_identity(&stat, &status)?;
+            self.check_path(budget)?;
+            Ok(identity)
         }
     }
 
@@ -651,29 +663,72 @@ mod linux {
             return Err("pipe_descriptor_changed");
         }
         Ok(access.map(|access| ObservedEndpoint {
-            endpoint: PipeEndpoint { fd, inode, access },
+            endpoint: PipeEndpoint {
+                fd,
+                inode,
+                access,
+                worker_tid: None,
+            },
             flags,
         }))
     }
 
-    struct PendingProcess {
+    struct PendingTable {
+        identity: PipeProcessIdentity,
         directory: DirectoryIdentity,
         endpoints: Vec<ObservedEndpoint>,
     }
 
-    fn observe_process(
-        root: &Path,
+    struct PendingProcess {
+        leader: PendingTable,
+        worker_ids: Option<BTreeSet<u32>>,
+        workers: Vec<PendingTable>,
+    }
+
+    // Bound enumeration even if every task has an empty descriptor table.
+    fn worker_ids(
+        process: &PinnedProcess,
+        pid: u32,
+        budget: &Budget,
+    ) -> Result<BTreeSet<u32>, &'static str> {
+        let mut tids = BTreeSet::new();
+        let entries = fs::read_dir(process.path("task")).map_err(|_| "pipe_tasks_unavailable")?;
+        for (index, entry) in entries.enumerate() {
+            budget.check()?;
+            if index >= 256 {
+                return Err("pipe_task_limit");
+            }
+            let name = entry.map_err(|_| "pipe_tasks_unavailable")?.file_name();
+            let tid = name
+                .to_str()
+                .and_then(|name| unsigned::<u32>(name).ok())
+                .filter(|&tid| {
+                    tid > 0 && tid <= i32::MAX as u32 && name == tid.to_string().as_str()
+                })
+                .ok_or("pipe_invalid_task")?;
+            if !tids.insert(tid) {
+                return Err("pipe_invalid_task");
+            }
+        }
+        if !tids.remove(&pid) {
+            return Err("pipe_leader_task_unavailable");
+        }
+        Ok(tids)
+    }
+
+    fn observe_table(
+        process: &PinnedProcess,
+        identity: PipeProcessIdentity,
         output: &mut ProcessPipeLiveness,
         limits: &PipeCollectionLimits,
         budget: &mut Budget,
-    ) -> Result<PendingProcess, &'static str> {
-        let process = PinnedProcess::open(root, output.identity.pid, budget)?;
-        process.validate(output.identity, budget)?;
+        visited: &mut usize,
+    ) -> Result<PendingTable, &'static str> {
         let entries =
             fs::read_dir(process.path("fd")).map_err(|_| "pipe_descriptor_table_unavailable")?;
         let mut endpoints = Vec::new();
-        for (visited, entry) in entries.enumerate() {
-            if visited >= limits.max_descriptors_per_process {
+        for entry in entries {
+            if *visited >= limits.max_descriptors_per_process {
                 output.incomplete("pipe_process_descriptor_limit");
                 break;
             }
@@ -681,6 +736,7 @@ mod linux {
                 output.incomplete(reason);
                 break;
             }
+            *visited += 1;
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(_) => {
@@ -696,7 +752,7 @@ mod linux {
                     continue;
                 }
             };
-            match read_endpoint(&process, fd, budget) {
+            match read_endpoint(process, fd, budget) {
                 Ok(Some(endpoint)) => match budget.reserve_final() {
                     Ok(()) => endpoints.push(endpoint),
                     Err(reason) => {
@@ -708,15 +764,127 @@ mod linux {
                 Err(reason) => output.incomplete(reason),
             }
         }
-        if let Err(reason) = process.validate(output.identity, budget) {
-            budget.release(endpoints.len());
-            return Err(reason);
+        // The caller brackets the entire group with leader identity checks.
+        // A worker also needs its own task incarnation to remain stable.
+        if identity.pid != output.identity.pid {
+            if let Err(reason) = process.validate(identity, budget) {
+                budget.release(endpoints.len());
+                return Err(reason);
+            }
         }
         endpoints.sort_unstable_by_key(|observed| observed.endpoint.fd);
-        Ok(PendingProcess {
+        Ok(PendingTable {
+            identity,
             directory: process.identity,
             endpoints,
         })
+    }
+
+    fn observe_process(
+        root: &Path,
+        output: &mut ProcessPipeLiveness,
+        limits: &PipeCollectionLimits,
+        budget: &mut Budget,
+    ) -> Result<PendingProcess, &'static str> {
+        let process = PinnedProcess::open(root, output.identity.pid, budget)?;
+        process.validate(output.identity, budget)?;
+        let mut visited = 0;
+        let leader = observe_table(
+            &process,
+            output.identity,
+            output,
+            limits,
+            budget,
+            &mut visited,
+        )
+        .unwrap_or_else(|reason| {
+            output.incomplete(reason);
+            PendingTable {
+                identity: output.identity,
+                directory: process.identity,
+                endpoints: Vec::new(),
+            }
+        });
+        let worker_ids = worker_ids(&process, output.identity.pid, budget)
+            .map_err(|reason| output.incomplete(reason))
+            .ok();
+        let mut workers = Vec::new();
+        for &tid in worker_ids.iter().flatten() {
+            if visited >= limits.max_descriptors_per_process {
+                output.incomplete("pipe_process_descriptor_limit");
+                break;
+            }
+            if budget.descriptors.saturating_add(budget.reserved_final) >= budget.max_descriptors {
+                output.incomplete("pipe_total_descriptor_limit");
+                break;
+            }
+            let observed = (|| {
+                let task = PinnedProcess::open(&process.path("task"), tid, budget)?;
+                let identity = task.read_identity(budget)?;
+                if identity.pid != tid || identity.uid != output.identity.uid {
+                    return Err("pipe_worker_identity_changed");
+                }
+                observe_table(&task, identity, output, limits, budget, &mut visited)
+            })();
+            match observed {
+                Ok(worker) => workers.push(worker),
+                Err(reason) => output.incomplete(reason),
+            }
+        }
+        if let Err(reason) = process.validate(output.identity, budget) {
+            budget.release(
+                leader.endpoints.len() + workers.iter().map(|w| w.endpoints.len()).sum::<usize>(),
+            );
+            return Err(reason);
+        }
+        Ok(PendingProcess {
+            leader,
+            worker_ids,
+            workers,
+        })
+    }
+
+    fn verify_table(
+        process: &PinnedProcess,
+        table: PendingTable,
+        output: &mut ProcessPipeLiveness,
+        budget: &mut Budget,
+        endpoints: &mut Vec<PipeEndpoint>,
+    ) {
+        if process.identity != table.directory {
+            budget.release(table.endpoints.len());
+            output.incomplete("pipe_process_directory_changed");
+            return;
+        }
+        let worker_tid = (table.identity.pid != output.identity.pid).then_some(table.identity.pid);
+        if worker_tid.is_some() {
+            if let Err(reason) = process.validate(table.identity, budget) {
+                budget.release(table.endpoints.len());
+                output.incomplete(reason);
+                return;
+            }
+        }
+        let start = endpoints.len();
+        for expected in table.endpoints {
+            if let Err(reason) = budget.final_visit() {
+                output.incomplete(reason);
+                continue;
+            }
+            match read_endpoint(process, expected.endpoint.fd, budget) {
+                Ok(Some(mut observed)) if observed == expected => {
+                    observed.endpoint.worker_tid = worker_tid;
+                    endpoints.push(observed.endpoint);
+                }
+                Ok(_) => output.incomplete("pipe_descriptor_changed"),
+                Err(reason) => output.incomplete(reason),
+            }
+        }
+        if worker_tid.is_some() {
+            if let Err(reason) = process.validate(table.identity, budget) {
+                endpoints.truncate(start);
+                output.incomplete(reason);
+            }
+        }
     }
 
     fn verify_process(
@@ -727,7 +895,7 @@ mod linux {
     ) {
         let process =
             match PinnedProcess::open(root, output.identity.pid, budget).and_then(|process| {
-                if process.identity != pending.directory {
+                if process.identity != pending.leader.directory {
                     return Err("pipe_process_directory_changed");
                 }
                 process.validate(output.identity, budget)?;
@@ -735,25 +903,43 @@ mod linux {
             }) {
                 Ok(process) => process,
                 Err(reason) => {
-                    budget.release(pending.endpoints.len());
+                    budget.release(
+                        pending.leader.endpoints.len()
+                            + pending
+                                .workers
+                                .iter()
+                                .map(|w| w.endpoints.len())
+                                .sum::<usize>(),
+                    );
                     output.incomplete(reason);
                     return;
                 }
             };
         let mut endpoints = Vec::new();
-        for expected in pending.endpoints {
-            if let Err(reason) = budget.final_visit() {
-                output.incomplete(reason);
-                continue;
+        verify_table(&process, pending.leader, output, budget, &mut endpoints);
+        for worker in pending.workers {
+            match PinnedProcess::open(&process.path("task"), worker.identity.pid, budget) {
+                Ok(task) => verify_table(&task, worker, output, budget, &mut endpoints),
+                Err(reason) => {
+                    budget.release(worker.endpoints.len());
+                    output.incomplete(reason);
+                }
             }
-            match read_endpoint(&process, expected.endpoint.fd, budget) {
-                Ok(Some(observed)) if observed == expected => endpoints.push(observed.endpoint),
-                Ok(_) => output.incomplete("pipe_descriptor_changed"),
+        }
+        if let Some(ids) = pending.worker_ids {
+            match worker_ids(&process, output.identity.pid, budget) {
+                Ok(current) if current == ids => {}
+                Ok(_) => output.incomplete("pipe_task_census_changed"),
                 Err(reason) => output.incomplete(reason),
             }
         }
         match process.validate(output.identity, budget) {
             Ok(()) => {
+                // CLONE_FILES is the usual case: an inherited endpoint is one
+                // process-level observation even if many tasks expose it. Keep a
+                // leader observation first, then the lowest verified worker TID.
+                endpoints.sort_unstable();
+                endpoints.dedup_by_key(|ep| (ep.fd, ep.inode, ep.access));
                 output.identity_verified = true;
                 output.endpoints = endpoints;
             }
@@ -842,6 +1028,8 @@ mod linux {
                             local_fd: output.fd,
                             peer_fd: input.fd,
                             inode,
+                            local_worker_tid: output.worker_tid,
+                            peer_worker_tid: input.worker_tid,
                         });
                     }
                     if let Some(process) = snapshot.processes.get_mut(&reader.pid) {
@@ -850,6 +1038,8 @@ mod linux {
                             local_fd: input.fd,
                             peer_fd: output.fd,
                             inode,
+                            local_worker_tid: input.worker_tid,
+                            peer_worker_tid: output.worker_tid,
                         });
                     }
                 }
@@ -951,24 +1141,30 @@ mod tests {
                 fd: local_fd,
                 inode,
                 access: PipeAccess::Write,
+                worker_tid: None,
             });
             writer.readers.push(PipePeer {
                 identity: identity(consumer),
                 local_fd,
                 peer_fd,
                 inode,
+                local_worker_tid: None,
+                peer_worker_tid: None,
             });
             let reader = snapshot.processes.get_mut(&consumer).unwrap();
             reader.endpoints.push(PipeEndpoint {
                 fd: peer_fd,
                 inode,
                 access: PipeAccess::Read,
+                worker_tid: None,
             });
             reader.writers.push(PipePeer {
                 identity: identity(producer),
                 local_fd: peer_fd,
                 peer_fd: local_fd,
                 inode,
+                local_worker_tid: None,
+                peer_worker_tid: None,
             });
         }
         snapshot
@@ -1133,6 +1329,7 @@ mod tests {
                 let directory = self.root.join(process.pid.to_string());
                 fs::create_dir_all(directory.join("fd")).unwrap();
                 fs::create_dir_all(directory.join("fdinfo")).unwrap();
+                fs::create_dir_all(directory.join("task").join(process.pid.to_string())).unwrap();
                 self.state(process, "S");
             }
 
@@ -1165,6 +1362,21 @@ mod tests {
 
             fn link_only(&self, pid: u32, fd: u32, target: &str) {
                 symlink(target, self.root.join(format!("{pid}/fd/{fd}"))).unwrap();
+            }
+
+            fn worker(&self, pid: u32, tid: u32, shared: bool) -> PathBuf {
+                let task = self.root.join(format!("{pid}/task/{tid}"));
+                fs::create_dir_all(&task).unwrap();
+                fs::write(task.join("stat"), stat_text(identity(tid), "S")).unwrap();
+                fs::write(task.join("status"), "Uid:\t1000\t1000\t1000\t1000\n").unwrap();
+                for name in ["fd", "fdinfo"] {
+                    if shared {
+                        symlink(format!("../../{name}"), task.join(name)).unwrap();
+                    } else {
+                        fs::create_dir(task.join(name)).unwrap();
+                    }
+                }
+                task
             }
 
             fn pair() -> Self {
@@ -1224,6 +1436,70 @@ mod tests {
             let paths = snapshot.active_downstream_paths(&BTreeSet::from([identity(3)]), 32);
             assert_eq!(paths[&identity(1)].len(), 2, "fd 3 is not stdout/stderr");
             assert_eq!(paths[&identity(2)][0].local_fd, 2);
+        }
+
+        #[test]
+        fn private_worker_pipe_peers_and_shared_tables_keep_their_actual_scope() {
+            let fixture = Fixture::pair();
+            fixture.worker(1, 11, true);
+            let writer = fixture.worker(1, 12, false);
+            let reader = fixture.worker(2, 21, false);
+            // The worker has its own FD 1. It is a real holder, but it cannot
+            // establish that the process leader writes stdout to this pipe.
+            symlink("pipe:[60]", writer.join("fd/1")).unwrap();
+            fs::write(writer.join("fdinfo/1"), "flags:\t1\nino:\t60\n").unwrap();
+            symlink("pipe:[60]", reader.join("fd/0")).unwrap();
+            fs::write(reader.join("fdinfo/0"), "flags:\t0\nino:\t60\n").unwrap();
+            symlink("pipe:[50]", reader.join("fd/8")).unwrap();
+            fs::write(reader.join("fdinfo/8"), "flags:\t0\nino:\t50\n").unwrap();
+            let snapshot = fixture.collect(&[identity(1), identity(2)]);
+            assert!(snapshot.complete, "{snapshot:?}");
+            let producer = &snapshot.processes[&1];
+            assert_eq!(producer.endpoints.len(), 2);
+            assert_eq!(producer.readers.len(), 3);
+            assert_eq!(producer.output_readers().count(), 2);
+            assert!(producer
+                .output_readers()
+                .any(|p| { p.peer_worker_tid == Some(21) && p.peer_fd == 8 && p.inode == 50 }));
+            assert!(producer.readers.iter().any(|p| {
+                p.local_worker_tid == Some(12) && p.peer_worker_tid == Some(21) && p.inode == 60
+            }));
+            assert_eq!(snapshot.processes[&2].stdin_writers().count(), 1);
+            let paths = snapshot.active_downstream_paths(&BTreeSet::from([identity(2)]), 2);
+            assert_eq!(paths[&identity(1)][0].inode, 50);
+        }
+
+        #[test]
+        fn worker_only_reader_protects_producer_and_reused_table_cannot_supply_proof() {
+            let fixture = Fixture::new();
+            fixture.process(identity(1));
+            fixture.process(identity(2));
+            fixture.endpoint(1, 1, 70, 1);
+            let reader = fixture.worker(2, 21, false);
+            let add_reader = |task: &Path| {
+                symlink("pipe:[70]", task.join("fd/8")).unwrap();
+                fs::write(task.join("fdinfo/8"), "flags:\t0\nino:\t70\n").unwrap();
+            };
+            add_reader(&reader);
+            let before = fixture.collect(&[identity(1), identity(2)]);
+            let active = BTreeSet::from([identity(2)]);
+            assert!(before.complete);
+            assert_eq!(
+                before.active_downstream_paths(&active, 2)[&identity(1)][0].peer_worker_tid,
+                Some(21)
+            );
+            let after = linux::collect_from(
+                &fixture.root,
+                &[identity(1), identity(2)],
+                &test_limits(),
+                || {
+                    fs::rename(&reader, fixture.root.join("old-task")).unwrap();
+                    add_reader(&fixture.worker(2, 21, false));
+                },
+            );
+            assert!(!after.complete);
+            assert!(after.processes[&2].endpoints.is_empty());
+            assert!(after.active_downstream_paths(&active, 2).is_empty());
         }
 
         #[test]
