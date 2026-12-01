@@ -4577,7 +4577,24 @@ fn action_file_policy_facts(
 
 struct PlanningProtection<'a> {
     filter: &'a ProtectedFilter,
+    by_pid: HashMap<u32, &'a ProcessRecord>,
+    invoker_chain: std::cell::OnceCell<HashSet<u32>>,
     population: &'a [ProcessRecord],
+}
+
+impl<'a> PlanningProtection<'a> {
+    fn new(filter: &'a ProtectedFilter, population: &'a [ProcessRecord]) -> Self {
+        Self {
+            filter,
+            population,
+            by_pid: population.iter().map(|p| (p.pid.0, p)).collect(),
+            invoker_chain: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn parent_of(&self, process: &ProcessRecord) -> Option<&'a ProcessRecord> {
+        self.by_pid.get(&process.ppid.0).copied()
+    }
 }
 
 fn planned_zombie_parent_refusal(
@@ -4596,27 +4613,23 @@ fn planned_zombie_parent_refusal(
         return Some(format!("parent is protected by {}", protection.pattern));
     }
     if protection.filter.builtin_enabled() {
-        if pt_core::collect::protected::invoker_chain_pids(protection.population)
+        if protection
+            .invoker_chain
+            .get_or_init(|| pt_core::collect::protected::invoker_chain_pids(protection.population))
             .contains(&parent.pid.0)
         {
             return Some("parent is protected by builtin.invoker_chain".to_string());
         }
-        let by_pid: std::collections::HashMap<_, _> = protection
-            .population
-            .iter()
-            .map(|process| (process.pid.0, process))
-            .collect();
-        if let Some(reason) = pt_core::collect::protected::prompt_helper_refusal(
-            parent,
-            by_pid.get(&parent.ppid.0).copied(),
-        ) {
+        if let Some(reason) =
+            pt_core::collect::protected::prompt_helper_refusal(parent, protection.parent_of(parent))
+        {
             return Some(format!(
                 "parent is protected by {}: {reason}",
                 pt_core::collect::protected::PROMPT_HELPER_RULE
             ));
         }
         if let Some((pid, comm)) =
-            pt_core::collect::protected::service_ancestor(parent.pid.0, &by_pid)
+            pt_core::collect::protected::service_ancestor(parent.pid.0, &protection.by_pid)
         {
             return Some(format!(
                 "parent is protected by builtin.service_child (ancestor {pid}: {comm})"
@@ -9566,6 +9579,7 @@ fn build_tui_rows(
         .map_err(|error| format!("policy enforcer: {error}"))?;
     let protected_filter = ProtectedFilter::from_guardrails(&policy.guardrails)
         .map_err(|error| format!("protected filter: {error}"))?;
+    let protection = PlanningProtection::new(&protected_filter, population);
     let mut rows = Vec::new();
     let mut plan_candidates = HashMap::new();
     let mut goal_candidates: HashMap<u32, serde_json::Value> = HashMap::new();
@@ -9630,9 +9644,10 @@ fn build_tui_rows(
             .signature
             .as_ref()
             .map(|matched| format!("{:?}", matched.signature.category));
+        let parent = protection.parent_of(proc);
         let mut advice = candidate_recommendation(
             proc,
-            population.iter().find(|parent| parent.pid == proc.ppid),
+            parent,
             &score,
             &decision_outcome,
             &decision_policy,
@@ -9730,7 +9745,6 @@ fn build_tui_rows(
         );
 
         let identity = process_identity_from_record(proc);
-        let parent = population.iter().find(|parent| parent.pid == proc.ppid);
         let mut blocked_reasons = Vec::new();
         let mut recommendation = advice.action;
         let mut rationale = advice.rationale;
@@ -9740,10 +9754,7 @@ fn build_tui_rows(
                 .and_then(|parent| {
                     planned_zombie_parent_refusal(
                         parent,
-                        &PlanningProtection {
-                            filter: &protected_filter,
-                            population,
-                        },
+                        &protection,
                         &enforcer,
                         &decision_policy,
                         &scorer.signatures,
@@ -30163,10 +30174,7 @@ mod process_tree_safety_tests {
             }
             let refusal = super::planned_zombie_parent_refusal(
                 &parent,
-                &super::PlanningProtection {
-                    filter: &filter,
-                    population: std::slice::from_ref(&parent),
-                },
+                &super::PlanningProtection::new(&filter, std::slice::from_ref(&parent)),
                 &enforcer,
                 &policy,
                 &signatures,
@@ -30214,10 +30222,7 @@ mod process_tree_safety_tests {
                 assert_eq!(target.has_locked_files, enabled.then_some(true));
                 let refusal = super::planned_zombie_parent_refusal(
                     &base_parent,
-                    &super::PlanningProtection {
-                        filter: &filter,
-                        population: std::slice::from_ref(&base_parent),
-                    },
+                    &super::PlanningProtection::new(&filter, std::slice::from_ref(&base_parent)),
                     &enforcer,
                     &policy,
                     &signatures,
@@ -30277,10 +30282,7 @@ mod process_tree_safety_tests {
             };
             let refusal = super::planned_zombie_parent_refusal(
                 &parent,
-                &super::PlanningProtection {
-                    filter: &filter,
-                    population: &population,
-                },
+                &super::PlanningProtection::new(&filter, &population),
                 &enforcer,
                 &policy,
                 &signatures,
@@ -35512,6 +35514,7 @@ fn run_agent_snapshot(global: &GlobalOpts, args: &AgentSnapshotArgs) -> ExitCode
         let mut recommendations = Vec::new();
         let mut action_inputs = HashMap::new();
         let mut supervision = pt_core::supervision::SupervisionDetector::for_scan();
+        let protection = PlanningProtection::new(&protected_filter, &scan_result.processes);
         for proc in plan_eligible {
             let Some(score) = scorer.score(proc, scorer.snapshot_evidence(proc)) else {
                 completion.record_inference_error(proc.pid.0, "Process scoring unavailable");
@@ -35544,10 +35547,7 @@ fn run_agent_snapshot(global: &GlobalOpts, args: &AgentSnapshotArgs) -> ExitCode
                 }));
             }
             let decision_outcome = inputs.decision;
-            let parent = scan_result
-                .processes
-                .iter()
-                .find(|parent| parent.pid == proc.ppid);
+            let parent = protection.parent_of(proc);
             let mut advice = candidate_recommendation(
                 proc,
                 parent,
@@ -35561,10 +35561,7 @@ fn run_agent_snapshot(global: &GlobalOpts, args: &AgentSnapshotArgs) -> ExitCode
                 let refusal = match parent {
                     Some(parent) => planned_zombie_parent_refusal(
                         parent,
-                        &PlanningProtection {
-                            filter: &protected_filter,
-                            population: &scan_result.processes,
-                        },
+                        &protection,
                         &enforcer,
                         &decision_policy,
                         &scorer.signatures,
@@ -39762,8 +39759,8 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
     }
     // Zombies are routed to their parent, so the plan names it and says whether
     // it is protected.
-    let processes_by_pid: HashMap<u32, &ProcessRecord> =
-        scan_result.processes.iter().map(|p| (p.pid.0, p)).collect();
+    let protection = PlanningProtection::new(&protected_filter, &scan_result.processes);
+    let processes_by_pid = &protection.by_pid;
     let protected_rule_by_pid: HashMap<u32, &str> = filter_result
         .filtered
         .iter()
@@ -40075,12 +40072,10 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             continue;
         }
 
+        let parent = protection.parent_of(proc);
         let mut advice = candidate_recommendation(
             proc,
-            scan_result
-                .processes
-                .iter()
-                .find(|parent| parent.pid == proc.ppid),
+            parent,
             &score,
             &decision_outcome,
             &decision_policy,
@@ -40188,7 +40183,6 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             None
         };
 
-        let parent = processes_by_pid.get(&proc.ppid.0).copied();
         let source_supervisor = supervisor_info_for_plan_identity(
             &process_identity_from_record(proc),
             &mut supervision,
@@ -40532,10 +40526,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             parent.and_then(|parent| {
                 planned_zombie_parent_refusal(
                     parent,
-                    &PlanningProtection {
-                        filter: &protected_filter,
-                        population: &scan_result.processes,
-                    },
+                    &protection,
                     &enforcer,
                     &decision_policy,
                     &scorer.signatures,
@@ -40860,7 +40851,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         eprintln!("agent plan: final action selection violates the FDR policy");
         return ExitCode::PolicyBlocked;
     }
-    describe_saved_zombie_routes(&mut candidates, &action_plan, &processes_by_pid);
+    describe_saved_zombie_routes(&mut candidates, &action_plan, processes_by_pid);
     let returned_pids: HashSet<u32> = candidates
         .iter()
         .filter_map(|candidate| {
@@ -51595,6 +51586,7 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
         // A watch iteration is a new scan; do not retain negative IPC evidence
         // across refreshes.
         let mut supervision = pt_core::supervision::SupervisionDetector::for_scan();
+        let protection = PlanningProtection::new(&protected_filter, &scan_result.processes);
         for proc in eligible {
             if let Some(error) = &decision_refresh_error {
                 unavailable.insert(
@@ -51608,10 +51600,7 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
                 &scorer,
                 &decision_policy,
                 &enforcer,
-                &PlanningProtection {
-                    filter: &protected_filter,
-                    population: &scan_result.processes,
-                },
+                &protection,
                 global.robot,
                 &mut supervision,
                 &pressure,
@@ -51729,10 +51718,7 @@ fn evaluate_watch_candidate(
     )
     .map_err(|error| WatchCandidateUnavailable::decision(proc, "pressure_decision", error))?;
     let decision_outcome = inputs.decision;
-    let parent = protection
-        .population
-        .iter()
-        .find(|parent| parent.pid == proc.ppid);
+    let parent = protection.parent_of(proc);
     let mut advice = candidate_recommendation(
         proc,
         parent,
