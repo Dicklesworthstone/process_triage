@@ -19759,18 +19759,38 @@ fn confirmed_tui_tree_refusal(
     execution_tree_refusal(action.target.pid.0, processes, agent_rule)
 }
 
+/// Propagate each live child's refusal up the chain of destructive targets.
+/// Once a parent is marked, its own ancestors have already been considered.
+/// This takes one pass over the census plus at most one visit per marked PID.
+fn blocking_live_children(
+    kill_set: &HashSet<u32>,
+    processes: &[ProcessRecord],
+    by_pid: &HashMap<u32, &ProcessRecord>,
+) -> HashMap<u32, u32> {
+    let mut blocked_by = HashMap::new();
+    for outside in processes.iter().filter(|p| !kill_set.contains(&p.pid.0)) {
+        let mut child = outside;
+        while !child.state.is_zombie() && kill_set.contains(&child.ppid.0) {
+            let std::collections::hash_map::Entry::Vacant(entry) = blocked_by.entry(child.ppid.0)
+            else {
+                break;
+            };
+            entry.insert(child.pid.0);
+            let Some(parent) = by_pid.get(&child.ppid.0) else {
+                break;
+            };
+            child = parent;
+        }
+    }
+    blocked_by
+}
+
 fn apply_process_tree_safety(
     candidates: &mut [&mut serde_json::Value],
     processes: &[ProcessRecord],
     agent_rule: bool,
 ) -> usize {
     let by_pid: HashMap<u32, &ProcessRecord> = processes.iter().map(|p| (p.pid.0, p)).collect();
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for p in processes {
-        if !p.state.is_zombie() {
-            children.entry(p.ppid.0).or_default().push(p.pid.0);
-        }
-    }
     let pid_of = |c: &serde_json::Value| c.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
     let is_kill = |c: &serde_json::Value| {
         c.get("recommended_action").and_then(|v| v.as_str()) == Some("kill")
@@ -19832,35 +19852,19 @@ fn apply_process_tree_safety(
             }
         }
     }
-    loop {
-        let mut changed = false;
-        for c in candidates.iter_mut() {
-            if !is_kill(c) {
-                continue;
-            }
-            let pid = pid_of(c);
-            let live_child = children
-                .get(&pid)
-                .and_then(|kids| kids.iter().find(|k| !kill_set.contains(k)).copied());
-            if let Some(child) = live_child {
-                let child_cmd = by_pid.get(&child).map(|r| r.comm.as_str()).unwrap_or("?");
-                downgrade(
-                    c,
-                    format!(
-                        "Kill downgraded to review: has live child {child} ({child_cmd}) that is \
-                         not being killed; killing this process would take it down too"
-                    ),
-                    "live_child",
-                );
-            } else {
-                continue;
-            }
-            kill_set.remove(&pid);
+    let blocked_by = blocking_live_children(&kill_set, processes, &by_pid);
+    for c in candidates.iter_mut().filter(|c| is_kill(c)) {
+        if let Some(child) = blocked_by.get(&pid_of(c)) {
+            let child_cmd = by_pid.get(child).map(|r| r.comm.as_str()).unwrap_or("?");
+            downgrade(
+                c,
+                format!(
+                    "Kill downgraded to review: has live child {child} ({child_cmd}) that is \
+                     not being killed; killing this process would take it down too"
+                ),
+                "live_child",
+            );
             downgraded += 1;
-            changed = true;
-        }
-        if !changed {
-            break;
         }
     }
     downgraded
@@ -33280,6 +33284,39 @@ mod process_tree_safety_tests {
         let refusal = super::execution_tree_refusal(240, &processes, true).unwrap();
         assert!(refusal.contains("session 100;"));
         assert!(super::execution_tree_refusal(500, &processes, true).is_none());
+    }
+
+    #[test]
+    fn live_child_refusals_reach_every_ancestor_independently_of_candidate_order() {
+        let mut processes: Vec<_> = (10..=2058)
+            .map(|pid| rec(pid, pid - 1, "wrapper", ProcessState::Sleeping))
+            .collect();
+        // A zombie with a live child is refused, but does not block its own parent.
+        processes[1024].state = ProcessState::Zombie;
+        for reverse in [false, true] {
+            let mut candidates: Vec<_> = (10..2058).map(cand).collect();
+            if reverse {
+                candidates.reverse();
+            }
+            let changed = apply_process_tree_safety(
+                &mut candidates.iter_mut().collect::<Vec<_>>(),
+                &processes,
+                false,
+            );
+            assert_eq!(changed, 1024);
+            for candidate in candidates {
+                let pid = candidate["pid"].as_u64().unwrap();
+                if pid < 1034 {
+                    assert_eq!(candidate["recommended_action"], "kill");
+                } else {
+                    assert_eq!(candidate["tree_safety"]["rule"], "live_child");
+                    assert!(candidate["action_rationale"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("child {} (wrapper)", pid + 1)));
+                }
+            }
+        }
     }
 
     #[test]
