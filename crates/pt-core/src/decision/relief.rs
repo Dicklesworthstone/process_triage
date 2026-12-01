@@ -325,7 +325,11 @@ pub fn select_relief_plan_with_swap_target(
             "Only the least disruptive eligible tier is selected; later tiers and budget leftovers require a fresh assessment and plan, never automatic escalation.",
             "Pressure never grants destructive eligibility: a selected kill must already be the evidence-only decision and an executable direct plan action.",
             "Observed attribution covers the exact process, not its parent, agent, cgroup peers, or uniquely reclaimable memory.",
-            "Within a tier, remedies are ranked by modeled relief divided by one plus expected loss, with deterministic identity tie-breaks.",
+            if goal == ReliefGoal::Swap {
+                "Swap remedies are ranked by observed process swap bytes divided by one plus expected loss."
+            } else {
+                "Within a tier, remedies are ranked by modeled relief divided by one plus expected loss, with deterministic identity tie-breaks."
+            },
             "Remedy ranking is informational; the saved executable plan retains its child-before-parent and staged-action order.",
             "Recheck the selected process tree, identity, policy, and live safety evidence before execution, then measure the result before replanning.",
         ],

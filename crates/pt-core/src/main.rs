@@ -9372,10 +9372,11 @@ fn sync_tui_recommendations(
     }
 }
 
-/// Rank the next eligible pressure remedies before a display limit can hide them.
+/// Rank eligible pressure remedies before display or kill limits can exclude them.
 /// The preview only orders rows. The retained rows still go through the normal
 /// tree, FDR, kill-budget, routing and exact-selection checks before execution.
-fn pressure_display_ranks(
+#[allow(clippy::too_many_arguments)]
+fn pressure_goal_ranks(
     session_id: &SessionId,
     policy: &pt_core::config::Policy,
     scope: ReliefGoal,
@@ -9383,8 +9384,10 @@ fn pressure_display_ranks(
     action_inputs: &HashMap<u32, DecisionCandidate>,
     population: &[ProcessRecord],
     display_limit: usize,
+    robot: bool,
 ) -> HashMap<u32, usize> {
-    if display_limit == 0 || candidates.len() <= display_limit {
+    let kill_limit = planned_kill_limit(policy, robot);
+    if display_limit == 0 || candidates.len() <= display_limit.min(kill_limit).max(1) {
         return HashMap::new();
     }
     let mut preview = candidates.to_vec();
@@ -9440,20 +9443,21 @@ fn finalize_tui_goal_selection(
         .filter_map(|row| goal_candidates.get(&row.pid).cloned())
         .collect();
     if let Some(scope) = goal.relief_scope() {
-        if max_candidates > 0 && candidates.len() > max_candidates {
-            let inputs = plan_candidates
-                .iter()
-                .map(|(&pid, input)| (pid, input.decision_candidate()))
-                .collect();
-            let ranks = pressure_display_ranks(
-                session_id,
-                policy,
-                scope,
-                &candidates,
-                &inputs,
-                population,
-                max_candidates,
-            );
+        let inputs = plan_candidates
+            .iter()
+            .map(|(&pid, input)| (pid, input.decision_candidate()))
+            .collect();
+        let ranks = pressure_goal_ranks(
+            session_id,
+            policy,
+            scope,
+            &candidates,
+            &inputs,
+            population,
+            max_candidates,
+            false,
+        );
+        if !ranks.is_empty() {
             rows.sort_by_key(|row| ranks.get(&row.pid).copied().unwrap_or(usize::MAX));
         }
     } else if let Ok(preliminary) = build_goal_plan_from_candidates(
@@ -28069,6 +28073,69 @@ mod process_tree_safety_tests {
         }
 
         #[test]
+        fn swap_goal_allocates_the_kill_budget_before_all_visible_rows_are_finalized() {
+            let remedies = [
+                (100, Action::Kill, [0.0, 20.0, 0.0]),
+                (200, Action::Kill, [0.0, 1.0, 0.0]),
+            ];
+            let (evidence, _) = crate::executable_goal_tests::relief_fixture(&remedies);
+            let processes = remedies.map(|(pid, _, _)| (pid, 1, 1024, ProcessState::Sleeping));
+            let mut fixture = Fixture::new(&processes);
+            for ((pid, _, _), observed) in remedies.iter().zip(&evidence) {
+                let candidate = fixture.candidates.get_mut(pid).unwrap();
+                candidate["state"] = serde_json::json!("S");
+                candidate["pressure_decision"] = observed["pressure_decision"].clone();
+                candidate["swap_footprint"] = serde_json::json!({
+                    "source": "proc_status_vmswap", "identity": fixture.inputs[pid].identity,
+                    "bytes": if *pid == 200 { 4096 } else { 0 },
+                });
+            }
+            let resources = GoalResourceSnapshot {
+                pressure_baseline: Some((ReliefGoal::Swap, 4096.0)),
+                ..Default::default()
+            };
+            // The agent's robot budget can bind even when the normal run and display limits fit.
+            fixture.policy.guardrails.max_kills_per_run = 10;
+            fixture.policy.robot_mode.max_kills = 1;
+            let candidates: Vec<_> = fixture
+                .rows
+                .iter()
+                .map(|row| fixture.candidates[&row.pid].clone())
+                .collect();
+            let inputs = fixture
+                .inputs
+                .iter()
+                .map(|(&pid, input)| (pid, input.decision_candidate()))
+                .collect();
+            let ranks = pressure_goal_ranks(
+                &fixture.session,
+                &fixture.policy,
+                ReliefGoal::Swap,
+                &candidates,
+                &inputs,
+                &fixture.population,
+                10,
+                true,
+            );
+            assert_eq!(ranks.get(&200), Some(&0));
+            assert!(!ranks.contains_key(&100));
+
+            fixture.policy.guardrails.max_kills_per_run = 1;
+            let output = fixture
+                .optimize_with_limit("swap <= 0B", 0.0, &resources, 10)
+                .unwrap();
+            assert_eq!(output.selected_pids, [200]);
+            assert_eq!(fixture.rows.len(), 2);
+            assert!(fixture
+                .rows
+                .iter()
+                .all(|row| row.selected == (row.pid == 200)));
+            let plan = fixture.executable(&output.selected_pids);
+            assert_eq!(plan.actions.len(), 1);
+            assert_eq!(plan.actions[0].target, fixture.inputs[&200].identity);
+        }
+
+        #[test]
         fn goal_ranking_precedes_tui_candidate_limit() {
             let mut fixture = Fixture::new(&[
                 (100, 1, 4096, ProcessState::Sleeping),
@@ -40807,7 +40874,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             Ok(goal) => {
                 goal_resources.pressure_baseline = pressure.goal_pressure_baseline(&goal);
                 if let Some(scope) = goal.relief_scope() {
-                    let ranks = pressure_display_ranks(
+                    let ranks = pressure_goal_ranks(
                         &session_id,
                         &decision_policy,
                         scope,
@@ -40815,6 +40882,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
                         &action_inputs,
                         &scan_result.processes,
                         args.max_candidates as usize,
+                        global.robot,
                     );
                     if !ranks.is_empty() {
                         candidates.sort_by_key(|candidate| {
