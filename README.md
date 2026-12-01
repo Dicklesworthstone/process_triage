@@ -413,6 +413,23 @@ pt shadow report -f md            # ASCII calibration report
 pt shadow stop                    # Stop observer
 ```
 
+### Audit a plan against protected processes
+
+Record a private copy of the final plan and its process census in the same invocation. The capture includes the actions that survived routing, goal selection, and policy checks.
+
+```bash
+pt agent plan --record-replay plan-capture.json
+pt replay label-template --snapshot plan-capture.json --output review.json --host-id workstation
+```
+
+In `review.json`, add `"must_not_act": true` to each process that must be protected and fill in its `reviewer`, RFC 3339 `reviewed_at`, and `rationale`. The abandonment `verdict` can stay null. Then run the offline audit.
+
+```bash
+pt replay audit-plan --snapshot plan-capture.json --labels review.json --format json
+```
+
+A violation identifies the actionable step, its actual target incarnation, and the originating zombie PID for a routed step. Exit 4 reports a violation. Exit 3 reports incomplete scan or decision coverage when no violation was found. Exit 0 means the recorded plan passed for the marked identities. An empty protection review or mismatched capture is rejected. Capture and review files contain private command lines.
+
 ### 5. Fit and Evaluate Reviewed Captures
 
 `pt replay refit --method score-grid` connects independent review to a bounded,

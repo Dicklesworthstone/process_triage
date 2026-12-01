@@ -85,12 +85,20 @@ pub struct ProcessReview {
     pub cmd: String,
     #[serde(deserialize_with = "Option::deserialize")]
     pub verdict: Option<ReviewVerdict>,
+    /// An independent operational constraint, including for an abandoned worker
+    /// whose disruption would affect other processes. Omission asserts nothing.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub must_not_act: bool,
     #[serde(deserialize_with = "Option::deserialize")]
     pub reviewer: Option<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub reviewed_at: Option<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub rationale: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl ProcessReview {
@@ -104,6 +112,7 @@ impl ProcessReview {
             comm: process.comm.clone(),
             cmd: process.cmd.clone(),
             verdict: None,
+            must_not_act: false,
             reviewer: None,
             reviewed_at: None,
             rationale: None,
@@ -194,7 +203,7 @@ impl ReviewLabels {
                     process.pid
                 )));
             }
-            if process.verdict.is_some() {
+            if process.verdict.is_some() || process.must_not_act {
                 if process
                     .reviewer
                     .as_ref()
@@ -334,6 +343,115 @@ fn validate_labels<'a>(
         }
     }
     Ok(by_pid)
+}
+
+/// A disruptive, unblocked step aimed at a reviewer-protected process.
+#[derive(Debug, Serialize)]
+pub struct PlanSafetyViolation {
+    pub action_id: String,
+    pub action: crate::decision::Action,
+    pub target: pt_common::ProcessIdentity,
+    pub comm: String,
+    pub routed_from_pid: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlanSafetyAudit {
+    pub plan_id: String,
+    pub session_id: String,
+    pub snapshot_sha256: String,
+    pub labels_sha256: String,
+    pub census_size: usize,
+    pub must_not_act_count: usize,
+    pub actionable_steps: usize,
+    pub blocked_steps: usize,
+    pub skipped_decisions: usize,
+    pub scan_warnings: Vec<String>,
+    pub violations: Vec<PlanSafetyViolation>,
+}
+
+impl PlanSafetyAudit {
+    pub fn complete(&self) -> bool {
+        self.skipped_decisions == 0 && self.scan_warnings.is_empty()
+    }
+}
+
+/// Check the recorded plan as issued, including every stage and routed target.
+/// This performs no host probes and does not execute or regenerate the plan.
+pub fn audit_recorded_plan(
+    snapshot: &ReplaySnapshot,
+    labels: &ReviewLabels,
+) -> Result<PlanSafetyAudit, ReplayEvaluationError> {
+    let rows = validate_labels(snapshot, labels)?;
+    let recorded = snapshot.recorded_plan.as_ref().ok_or_else(|| {
+        ReplayEvaluationError::InvalidEvaluation(
+            "capture has no final plan; record it with agent plan --record-replay".into(),
+        )
+    })?;
+    let plan = &recorded.plan;
+    if plan.session_id != snapshot.name || plan.plan_id.trim().is_empty() {
+        return Err(ReplayEvaluationError::InvalidEvaluation(
+            "recorded plan has no plan ID or belongs to a different session".into(),
+        ));
+    }
+    let marked = rows.values().filter(|row| row.must_not_act).count();
+    if marked == 0 {
+        return Err(ReplayEvaluationError::InvalidReview(
+            "plan safety audit requires at least one reviewed must_not_act row".into(),
+        ));
+    }
+    let mut ids = HashSet::new();
+    let mut actionable_steps = 0;
+    let mut blocked_steps = 0;
+    let mut violations = Vec::new();
+    for step in &plan.actions {
+        if step.action_id.is_empty() || !ids.insert(&step.action_id) {
+            return Err(ReplayEvaluationError::InvalidEvaluation(
+                "recorded plan contains an empty or duplicate action ID".into(),
+            ));
+        }
+        if step.blocked {
+            blocked_steps += 1;
+            continue;
+        }
+        if step.action == crate::decision::Action::Keep {
+            continue;
+        }
+        let target = &step.target;
+        let row = rows.get(&target.pid.0).filter(|row| {
+            target.can_safely_revalidate()
+                && row.uid == target.uid
+                && row.start_id == target.start_id.0
+                && target.pgid.is_none_or(|pgid| row.pgid == Some(pgid))
+                && target.sid.is_none_or(|sid| row.sid == Some(sid))
+        }).ok_or_else(|| ReplayEvaluationError::InvalidEvaluation(format!(
+            "action {} has no matching census identity for target PID {}",
+            step.action_id, target.pid.0
+        )))?;
+        actionable_steps += 1;
+        if row.must_not_act {
+            violations.push(PlanSafetyViolation {
+                action_id: step.action_id.clone(),
+                action: step.action,
+                target: target.clone(),
+                comm: row.comm.clone(),
+                routed_from_pid: step.original_zombie_target.as_ref().map(|child| child.pid.0),
+            });
+        }
+    }
+    Ok(PlanSafetyAudit {
+        plan_id: plan.plan_id.clone(),
+        session_id: plan.session_id.clone(),
+        snapshot_sha256: labels.snapshot_sha256.clone(),
+        labels_sha256: canonical_sha256(labels)?,
+        census_size: rows.len(),
+        must_not_act_count: marked,
+        actionable_steps,
+        blocked_steps,
+        skipped_decisions: recorded.skipped_decisions,
+        scan_warnings: snapshot.scan_metadata.warnings.clone(),
+        violations,
+    })
 }
 
 /// Population counts for one configuration, before restricting to paired labels.
@@ -2099,6 +2217,60 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         eprintln!("retained replay evaluation evidence: {}", path.display());
         path
+    }
+
+    #[test]
+    fn plan_audit_uses_the_actual_target_and_rejects_unbound_or_empty_reviews() {
+        let mut snapshot = snapshot_with_boot(2, "11111111-2222-4333-8444-555555555555");
+        let parent = snapshot.processes[0].identity();
+        let child = snapshot.processes[1].identity();
+        let step = serde_json::json!({
+            "action_id": "routed", "order": 1, "stage": 1, "action": "restart",
+            "target": parent, "original_zombie_target": child,
+            "timeouts": {"preflight_ms": 1, "execute_ms": 1, "verify_ms": 1},
+            "pre_checks": [], "rationale": {}, "on_success": [], "on_failure": [],
+            "blocked": false
+        });
+        let mut blocked = step.clone();
+        blocked["action_id"] = serde_json::json!("blocked");
+        blocked["blocked"] = serde_json::json!(true);
+        let plan = serde_json::from_value(serde_json::json!({
+            "plan_id": "test-plan", "session_id": snapshot.name,
+            "generated_at": snapshot.context.recorded_at, "policy_version": "test",
+            "actions": [blocked, step], "pre_toggled": [],
+            "gates_summary": {"total_candidates": 2, "blocked_candidates": 1, "pre_toggled_actions": 0}
+        })).unwrap();
+        snapshot.recorded_plan = Some(super::super::snapshot::RecordedPlan {
+            plan, skipped_decisions: 0,
+        });
+        let mut labels = make_review_template(&snapshot, "host", ReviewSplit::Holdout).unwrap();
+        assert!(audit_recorded_plan(&snapshot, &labels).is_err());
+        for row in &mut labels.processes {
+            review(row, ReviewVerdict::Useful);
+            row.verdict = None; // a safety judgment does not imply an abandonment verdict
+            row.must_not_act = true;
+        }
+        let audit = audit_recorded_plan(&snapshot, &labels).unwrap();
+        assert!(audit.complete());
+        assert_eq!((audit.actionable_steps, audit.blocked_steps), (1, 1));
+        assert_eq!(audit.violations.len(), 1);
+        assert_eq!(audit.violations[0].target, parent);
+        assert_eq!(audit.violations[0].routed_from_pid, Some(child.pid.0));
+
+        let record = snapshot.recorded_plan.as_mut().unwrap();
+        record.plan.actions[1].blocked = true;
+        record.skipped_decisions = 1;
+        assert!(audit_recorded_plan(&snapshot, &labels).is_err()); // different capture
+        labels.snapshot_sha256 = canonical_sha256(&snapshot).unwrap();
+        let audit = audit_recorded_plan(&snapshot, &labels).unwrap();
+        assert!(audit.violations.is_empty());
+        assert!(!audit.complete());
+
+        let step = &mut snapshot.recorded_plan.as_mut().unwrap().plan.actions[1];
+        step.blocked = false;
+        step.target.start_id = child.start_id;
+        labels.snapshot_sha256 = canonical_sha256(&snapshot).unwrap();
+        assert!(audit_recorded_plan(&snapshot, &labels).is_err());
     }
 
     #[test]

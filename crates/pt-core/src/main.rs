@@ -567,6 +567,13 @@ enum ReplayCommands {
         #[arg(long, default_value = "holdout", value_parser = ["training", "holdout"])]
         split: String,
     },
+    /// Check a recorded final plan against independently reviewed must_not_act identities
+    AuditPlan {
+        #[arg(long, value_name = "PATH")]
+        snapshot: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        labels: PathBuf,
+    },
     /// Compare an incumbent and the current --config using the same reviewed capture
     Evaluate {
         #[arg(long, value_name = "PATH")]
@@ -10436,6 +10443,7 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
 
     let snapshot_path = match &args.command {
         ReplayCommands::LabelTemplate { snapshot, .. }
+        | ReplayCommands::AuditPlan { snapshot, .. }
         | ReplayCommands::Evaluate { snapshot, .. }
         | ReplayCommands::Refit { snapshot, .. } => snapshot,
     };
@@ -10595,6 +10603,38 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
                 }),
                 summary,
             )
+        }
+        ReplayCommands::AuditPlan { labels, .. } => {
+            let audit = match read_review_labels(labels).and_then(|labels| {
+                pt_core::replay::evaluation::audit_recorded_plan(&snapshot, &labels)
+            }) {
+                Ok(report) => report,
+                Err(error) => return replay_evaluation_error(error),
+            };
+            let (status, exit) = if !audit.violations.is_empty() {
+                ("violation", ExitCode::PolicyBlocked)
+            } else if !audit.complete() {
+                ("incomplete", ExitCode::PartialFail)
+            } else {
+                ("passed", ExitCode::Clean)
+            };
+            let mut summary = format!(
+                "Plan {}: {status}. Checked {} actionable steps against {} must_not_act identities. {} blocked steps, {} skipped decisions, {} scan warnings.",
+                audit.plan_id, audit.actionable_steps, audit.must_not_act_count, audit.blocked_steps,
+                audit.skipped_decisions, audit.scan_warnings.len(),
+            );
+            for finding in &audit.violations {
+                summary.push_str(&format!("\n{}: {} targets PID {} ({:?}, start {}).",
+                    finding.action_id, finding.action.as_str(), finding.target.pid.0,
+                    finding.comm, finding.target.start_id.0));
+            }
+            let emitted = output_replay_result(global, serde_json::json!({
+                "command": "replay audit-plan",
+                "schema_version": SCHEMA_VERSION,
+                "status": status,
+                "audit": audit,
+            }), &summary);
+            return if emitted == ExitCode::Clean { exit } else { emitted };
         }
         ReplayCommands::Evaluate {
             labels,
