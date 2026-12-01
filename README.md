@@ -635,7 +635,8 @@ All of these apply in `pt agent apply` (robot mode is off by default: `robot_mod
 | Gate | Default | Purpose |
 |------|---------|---------|
 | `robot_mode.min_posterior` | 0.95 | P(abandoned or zombie) for kill/restart, 1 − P(useful) for other actions |
-| `robot_mode.max_blast_radius_mb` | 4096 | Per-action RSS limit (`--max-total-blast-radius` for the run) |
+| `robot_mode.max_blast_radius_mb` | 4096 | Per-action RSS limit in MiB |
+| `robot_mode.max_total_blast_radius_mb` | unset | Cumulative RSS budget in MiB per apply run. A smaller `--max-total-blast-radius` tightens it. |
 | `robot_mode.max_kills` | 5 | Per-run kill limit |
 | `robot_mode.require_human_for_supervised` | true | Processes under an agent/IDE/CI need a human (fails closed if unknown) |
 | protection rules | on | Built-in + `guardrails.protected_*`, re-checked live before each action |

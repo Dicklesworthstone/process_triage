@@ -738,6 +738,7 @@ fn test_robot_constraints_per_candidate_blast_radius() {
         min_posterior: 0.95,
         min_confidence: None,
         max_blast_radius_mb: 1024.0, // 1GB limit
+        max_total_blast_radius_mb: None,
         max_kills: 10,
         require_known_signature: false,
         require_policy_snapshot: None,
@@ -781,6 +782,7 @@ fn test_robot_constraints_accumulated_blast_radius() {
         min_posterior: 0.90,
         min_confidence: None,
         max_blast_radius_mb: 500.0, // Per-candidate limit
+        max_total_blast_radius_mb: None,
         max_kills: 100,
         require_known_signature: false,
         require_policy_snapshot: None,
@@ -832,6 +834,7 @@ fn test_robot_constraints_metrics_tracking() {
         min_posterior: 0.90,
         min_confidence: None,
         max_blast_radius_mb: 1000.0,
+        max_total_blast_radius_mb: None,
         max_kills: 5,
         require_known_signature: false,
         require_policy_snapshot: None,
@@ -1042,6 +1045,7 @@ fn test_logging_constraint_metrics() {
         min_posterior: 0.95,
         min_confidence: None,
         max_blast_radius_mb: 1000.0,
+        max_total_blast_radius_mb: None,
         max_kills: 10,
         require_known_signature: false,
         require_policy_snapshot: None,

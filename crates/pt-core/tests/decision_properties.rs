@@ -1324,6 +1324,7 @@ fn test_robot_mode() -> RobotMode {
         min_posterior: 0.95,
         min_confidence: None,
         max_blast_radius_mb: 1024.0,
+        max_total_blast_radius_mb: None,
         max_kills: 10,
         require_known_signature: false,
         require_policy_snapshot: None,

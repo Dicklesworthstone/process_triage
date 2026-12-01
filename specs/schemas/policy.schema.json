@@ -203,6 +203,7 @@
         "min_posterior": { "type": "number", "minimum": 0, "maximum": 1 },
         "min_confidence": { "type": "string", "enum": ["low", "medium", "high"] },
         "max_blast_radius_mb": { "type": "number", "minimum": 0 },
+        "max_total_blast_radius_mb": { "type": "number", "minimum": 0 },
         "max_kills": { "type": "integer", "minimum": 0 },
         "require_known_signature": { "type": "boolean" },
         "require_policy_snapshot": { "type": "boolean" },

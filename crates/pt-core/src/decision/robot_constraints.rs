@@ -122,7 +122,7 @@ impl RuntimeRobotConstraints {
             enabled: robot_mode.enabled,
             min_posterior: robot_mode.min_posterior,
             max_blast_radius_mb: robot_mode.max_blast_radius_mb,
-            max_total_blast_radius_mb: None, // Not in base policy, must be set via CLI
+            max_total_blast_radius_mb: robot_mode.max_total_blast_radius_mb,
             max_kills: robot_mode.max_kills,
             require_known_signature: robot_mode.require_known_signature,
             require_policy_snapshot: robot_mode.require_policy_snapshot.unwrap_or(false),
@@ -180,12 +180,11 @@ impl RuntimeRobotConstraints {
 
     /// Set max total blast radius (accumulated) from CLI.
     pub fn with_max_total_blast_radius_mb(mut self, value: Option<f64>) -> Self {
-        if let Some(value) = value {
-            self.max_total_blast_radius_mb = Some(
-                self.max_total_blast_radius_mb
-                    .map(|current| current.min(value))
-                    .unwrap_or(value),
-            );
+        if let Some(value) = value.filter(|value| {
+            self.max_total_blast_radius_mb
+                .is_none_or(|current| *value < current)
+        }) {
+            self.max_total_blast_radius_mb = Some(value);
             if let Some(ref mut sources) = self.sources {
                 sources.max_total_blast_radius_mb = ConstraintSource::CliOverride;
             }
@@ -564,24 +563,34 @@ impl ConstraintChecker {
             }
         }
 
-        // Check accumulated blast radius
-        if let (Some(max_total), Some(memory_mb)) = (
-            self.constraints.max_total_blast_radius_mb,
-            candidate.memory_mb,
-        ) {
-            let current_mb =
-                self.accumulated_blast_bytes.load(Ordering::Acquire) as f64 / (1024.0 * 1024.0);
-            let projected = current_mb + memory_mb;
-
-            if projected > max_total {
+        // A missing, negative or nonfinite RSS cannot establish that the
+        // cumulative ceiling admits this candidate.
+        if let Some(limit) = self.constraints.max_total_blast_radius_mb {
+            let excess = match candidate.memory_mb {
+                Some(memory) if memory.is_finite() && memory >= 0.0 => {
+                    let used = self.accumulated_blast_bytes.load(Ordering::Acquire) as f64
+                        / (1024.0 * 1024.0);
+                    let projected = used + memory;
+                    (projected > limit).then(|| {
+                        (
+                            format!(
+                                "Would exceed total blast radius limit: {used:.1}MB + {memory:.1}MB = {projected:.1}MB > {limit:.1}MB"
+                            ),
+                            format!("{projected:.1}MB projected"),
+                        )
+                    })
+                }
+                _ => Some((
+                    "A measured RSS is required by the total blast radius budget".to_string(),
+                    "missing or invalid RSS".to_string(),
+                )),
+            };
+            if let Some((message, actual)) = excess {
                 violations.push(ConstraintViolation {
                     constraint: ConstraintKind::MaxTotalBlastRadius,
-                    message: format!(
-                        "Would exceed total blast radius limit: {:.1}MB + {:.1}MB = {:.1}MB > {:.1}MB",
-                        current_mb, memory_mb, projected, max_total
-                    ),
-                    threshold: format!("{:.1}MB total", max_total),
-                    actual: format!("{:.1}MB projected", projected),
+                    message,
+                    threshold: format!("{limit:.1}MB total"),
+                    actual,
                     source: self
                         .constraints
                         .sources
@@ -589,7 +598,7 @@ impl ConstraintChecker {
                         .map(|s| s.max_total_blast_radius_mb)
                         .unwrap_or_default(),
                     remediation: Some(
-                        "Increase max_total_blast_radius_mb or prioritize smaller processes"
+                        "Provide current RSS and keep the run within its cumulative budget"
                             .to_string(),
                     ),
                 });
@@ -879,6 +888,7 @@ mod tests {
             min_posterior: 0.95,
             min_confidence: None,
             max_blast_radius_mb: 1024.0,
+            max_total_blast_radius_mb: None,
             max_kills: 5,
             require_known_signature: false,
             require_policy_snapshot: None,
@@ -1254,6 +1264,42 @@ mod tests {
             .violations
             .iter()
             .any(|v| v.constraint == ConstraintKind::MaxKills));
+    }
+
+    #[test]
+    fn policy_total_budget_requires_current_rss_and_only_tighter_overrides() {
+        let mut policy = test_robot_mode();
+        policy.max_total_blast_radius_mb = Some(128.0);
+        for (cli, expected, source) in [
+            (None, 128.0, ConstraintSource::Policy),
+            (Some(256.0), 128.0, ConstraintSource::Policy),
+            (Some(64.0), 64.0, ConstraintSource::CliOverride),
+        ] {
+            let constraints =
+                RuntimeRobotConstraints::from_policy(&policy).with_max_total_blast_radius_mb(cli);
+            assert_eq!(constraints.max_total_blast_radius_mb, Some(expected));
+            let checker = ConstraintChecker::new(constraints);
+            checker.record_action(32 * 1024 * 1024, true);
+            let candidate = RobotCandidate::new().with_posterior(0.99);
+            assert!(checker
+                .check_candidate(&candidate.clone().with_memory_mb(expected - 32.0))
+                .allowed);
+            for memory in [
+                None,
+                Some(-1.0),
+                Some(f64::NAN),
+                Some(f64::INFINITY),
+                Some(expected),
+            ] {
+                let mut candidate = candidate.clone();
+                candidate.memory_mb = memory;
+                let result = checker.check_candidate(&candidate);
+                assert!(result.violations.iter().any(|violation| {
+                    violation.constraint == ConstraintKind::MaxTotalBlastRadius
+                        && violation.source == source
+                }));
+            }
+        }
     }
 
     #[test]

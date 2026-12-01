@@ -199,6 +199,17 @@ pub fn validate_policy(policy: &crate::policy::Policy) -> ValidationResult<()> {
         }
     }
 
+    if policy
+        .robot_mode
+        .max_total_blast_radius_mb
+        .is_some_and(|limit| !limit.is_finite() || limit < 0.0)
+    {
+        return Err(ValidationError::InvalidValue {
+            field: "robot_mode.max_total_blast_radius_mb".to_string(),
+            message: "Must be finite and non-negative".to_string(),
+        });
+    }
+
     // Validate robot mode settings
     if policy.robot_mode.min_posterior < 0.0 || policy.robot_mode.min_posterior > 1.0 {
         return Err(ValidationError::InvalidValue {
@@ -889,6 +900,19 @@ mod tests {
             }
             let err = validate_policy(&policy).expect_err("empty pattern accepted");
             assert!(err.to_string().contains("pattern"), "{err}");
+        }
+    }
+
+    #[test]
+    fn robot_policy_accepts_optional_cumulative_rss_ceiling() {
+        let default = crate::policy::Policy::default();
+        let mut json = serde_json::to_value(default).unwrap();
+        assert!(json["robot_mode"].get("max_total_blast_radius_mb").is_none());
+        for limit in [0.0, 64.5, -1.0] {
+            json["robot_mode"]["max_total_blast_radius_mb"] = serde_json::json!(limit);
+            let policy: crate::policy::Policy = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(policy.robot_mode.max_total_blast_radius_mb, Some(limit));
+            assert_eq!(validate_policy(&policy).is_ok(), limit >= 0.0);
         }
     }
 

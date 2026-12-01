@@ -497,6 +497,10 @@ pub struct RobotMode {
     /// Maximum blast radius in MB
     pub max_blast_radius_mb: f64,
 
+    /// Cumulative RSS budget in MiB for one robot apply run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_blast_radius_mb: Option<f64>,
+
     /// Maximum kills allowed in robot mode
     pub max_kills: u32,
 
@@ -525,6 +529,14 @@ impl RobotMode {
                 self.min_posterior
             )));
         }
+        if self
+            .max_total_blast_radius_mb
+            .is_some_and(|limit| !limit.is_finite() || limit < 0.0)
+        {
+            return Err(Error::InvalidPolicy(
+                "robot_mode.max_total_blast_radius_mb must be finite and non-negative".to_string(),
+            ));
+        }
         if self.max_blast_radius_mb < 0.0 {
             return Err(Error::InvalidPolicy(format!(
                 "robot_mode.max_blast_radius_mb must be non-negative (got {})",
@@ -542,6 +554,7 @@ impl Default for RobotMode {
             min_posterior: 0.99,
             min_confidence: Some(ConfidenceLevel::High),
             max_blast_radius_mb: 4096.0,
+            max_total_blast_radius_mb: None,
             max_kills: 5,
             require_known_signature: false,
             require_policy_snapshot: Some(true),

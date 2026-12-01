@@ -6490,7 +6490,6 @@ fn agent_apply_total_blast_radius_budget_refuses_kills_past_the_cap() {
     let policy_path = config_dir.path().join("policy.json");
     let mut policy: Policy = serde_json::from_slice(&fs::read(&policy_path).unwrap()).unwrap();
     policy.data_loss_gates.block_if_recent_io_seconds = Some(1);
-    fs::write(&policy_path, serde_json::to_vec_pretty(&policy).unwrap()).unwrap();
     let victims = std::array::from_fn::<_, 3, _>(|_| {
         ForeignTarget::spawn(
             "python3 -c 'import time; memory=bytearray(b\"x\"*(16*1024*1024)); time.sleep(600)'",
@@ -6524,6 +6523,8 @@ fn agent_apply_total_blast_radius_budget_refuses_kills_past_the_cap() {
     };
     let budget_mb =
         (resident_bytes[0] + resident_bytes[1] + resident_bytes[2] / 2) as f64 / (1024.0 * 1024.0);
+    policy.robot_mode.max_total_blast_radius_mb = Some(budget_mb);
+    fs::write(&policy_path, serde_json::to_vec_pretty(&policy).unwrap()).unwrap();
     let mut actions = Vec::new();
     let mut targets = Vec::new();
     for (i, victim) in victims.iter().enumerate() {
@@ -6542,7 +6543,7 @@ fn agent_apply_total_blast_radius_budget_refuses_kills_past_the_cap() {
         config_dir.path(),
         &s,
         &targets.join(","),
-        &["--max-total-blast-radius", &budget_mb.to_string()],
+        &["--max-total-blast-radius", &(budget_mb * 2.0).to_string()],
     );
     let outcomes = json["outcomes"].as_array().expect("outcomes");
     let statuses: Vec<(u64, &str)> = outcomes
@@ -6583,7 +6584,9 @@ fn agent_apply_total_blast_radius_budget_refuses_kills_past_the_cap() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|violation| { violation["constraint"] == "max_total_blast_radius" }));
+        .any(|violation| {
+            violation["constraint"] == "max_total_blast_radius" && violation["source"] == "policy"
+        }));
     let survivor = victims
         .iter()
         .find(|v| u64::from(v.pid) == refused[0])

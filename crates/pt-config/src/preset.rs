@@ -231,6 +231,7 @@ fn developer_preset() -> Policy {
             min_posterior: 0.90, // Lower threshold
             min_confidence: Some(ConfidenceLevel::Medium),
             max_blast_radius_mb: 8192.0, // Higher limit
+            max_total_blast_radius_mb: None,
             max_kills: 15,
             require_known_signature: false,
             require_policy_snapshot: None,
@@ -436,6 +437,7 @@ fn server_preset() -> Policy {
             min_posterior: 0.99, // Very high confidence required
             min_confidence: Some(ConfidenceLevel::High),
             max_blast_radius_mb: 2048.0, // Conservative
+            max_total_blast_radius_mb: None,
             max_kills: 3,
             require_known_signature: true, // Only kill known patterns
             require_policy_snapshot: Some(true),
@@ -611,6 +613,7 @@ fn ci_preset() -> Policy {
             min_posterior: 0.95,
             min_confidence: Some(ConfidenceLevel::High),
             max_blast_radius_mb: 4096.0,
+            max_total_blast_radius_mb: None,
             max_kills: 10,
             require_known_signature: false,
             require_policy_snapshot: None,
@@ -873,6 +876,7 @@ fn paranoid_preset() -> Policy {
             min_posterior: 0.999, // Extremely high confidence required
             min_confidence: Some(ConfidenceLevel::High),
             max_blast_radius_mb: 512.0, // Very conservative
+            max_total_blast_radius_mb: None,
             max_kills: 1,               // Only one at a time
             require_known_signature: true,
             require_policy_snapshot: Some(true),

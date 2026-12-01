@@ -416,6 +416,10 @@ pub struct RobotMode {
     pub min_confidence: Option<ConfidenceLevel>,
 
     pub max_blast_radius_mb: f64,
+
+    /// Cumulative RSS budget in MiB for one robot apply run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_blast_radius_mb: Option<f64>,
     pub max_kills: u32,
     pub require_known_signature: bool,
 
@@ -690,6 +694,7 @@ impl Default for RobotMode {
             min_posterior: 0.95,
             min_confidence: None,
             max_blast_radius_mb: 4096.0,
+            max_total_blast_radius_mb: None,
             max_kills: 5,
             require_known_signature: false,
             require_policy_snapshot: None,
