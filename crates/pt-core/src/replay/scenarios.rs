@@ -116,6 +116,7 @@ fn build_scenario(
         },
         processes,
         deep_signals,
+        recorded_plan: None,
         scoring_context: None,
     }
 }

@@ -7421,11 +7421,14 @@ mod live_agent_verify {
         let verified: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(output.status.code(), Some(3), "{verified}");
         assert_eq!(verified["action_outcomes"][0]["outcome"], "respawned");
+        let replay_path = log_dir.join("review-spawner.replay.json");
         let output = run_step(
             &log_dir,
             "review_spawner_above_candidate_threshold",
-            &["--format", "json", "agent", "plan", "--pids", &parent_pid.to_string(),
-              "--min-posterior", "1", "--brief"],
+            &[
+                "--format", "json", "agent", "plan", "--pids", &parent_pid.to_string(),
+                "--min-posterior", "1", "--brief", "--record-replay", replay_path.to_str().unwrap(),
+            ],
             &data_dir,
             &config_dir,
             None,
@@ -7448,6 +7451,11 @@ mod live_agent_verify {
         assert_eq!(reviews[0]["detection"]["loop_count"], 2);
         let saved: Plan = serde_json::from_slice(&bytes).unwrap();
         assert!(saved.actions.is_empty(), "reviewing a spawner authorized an action");
+        let capture = pt_core::replay::load_snapshot(&replay_path).unwrap();
+        assert!(capture.processes.iter().any(|row| row.pid.0 == parent_pid));
+        let recorded = capture.recorded_plan.unwrap();
+        assert_eq!(recorded.skipped_decisions, 0);
+        assert_eq!(serde_json::to_value(recorded.plan).unwrap(), serde_json::to_value(saved).unwrap());
 
         let (_orphan, original_orphan) = orphan(
             "sleep 1000 </dev/null >/dev/null 2>&1 & child=$!; printf '%s %s\\n' \"$$\" \"$child\"",

@@ -1306,6 +1306,10 @@ struct AgentWatchArgs {
 
 #[derive(Args, Debug)]
 struct AgentPlanArgs {
+    /// Write a new private replay file containing this census and its final action plan
+    #[arg(long, value_name = "PATH")]
+    record_replay: Option<PathBuf>,
+
     /// Resume existing session
     #[arg(long)]
     session: Option<String>,
@@ -41257,7 +41261,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             }));
         plan_output["recent_io_baselines"] = serde_json::to_value(baselines).unwrap();
     }
-    if let serde_json::Value::Object(fields) = serde_json::to_value(action_plan).unwrap() {
+    if let serde_json::Value::Object(fields) = serde_json::to_value(&action_plan).unwrap() {
         plan_output.as_object_mut().unwrap().extend(fields);
     }
     plan_output["policy_snapshot"] = serde_json::to_value(&decision_policy).unwrap();
@@ -41367,6 +41371,22 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         return ExitCode::IoError;
     }
     drop(publication_lock);
+
+    if let Some(path) = &args.record_replay {
+        let capture = pt_core::replay::record_snapshot(&scan_result, Some(&session_id.0))
+            .and_then(|mut snapshot| {
+                snapshot.recorded_plan = Some(pt_core::replay::snapshot::RecordedPlan {
+                    plan: action_plan,
+                    skipped_decisions: decision_skipped.len(),
+                });
+                snapshot.save_new_private(path)
+            });
+        if let Err(error) = capture {
+            eprintln!("agent plan: saved plan at {}. Could not write replay capture {}: {error}",
+                plan_path.display(), path.display());
+            return ExitCode::IoError;
+        }
+    }
 
     if let Some(ref e) = emitter {
         e.emit(

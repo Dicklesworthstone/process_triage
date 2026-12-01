@@ -73,10 +73,21 @@ pub struct ReplaySnapshot {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub deep_signals: HashMap<u32, DeepSignalRecord>,
 
+    /// Final decision from the same census, when recorded by agent plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_plan: Option<RecordedPlan>,
+
     /// Explicit observations for shared scoring. Older inventory-only snapshots
     /// remain loadable, but cannot be used by `replay_scores`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scoring_context: Option<ReplayScoringContext>,
+}
+
+/// Plan after candidate filtering, goal selection, routing, and the final FDR gate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordedPlan {
+    pub plan: crate::plan::Plan,
+    pub skipped_decisions: usize,
 }
 
 /// Observations captured for one process, including explicitly unavailable data.
@@ -271,6 +282,7 @@ pub fn record_snapshot(
         },
         processes: scan.processes.clone(),
         deep_signals: HashMap::new(),
+        recorded_plan: None,
         scoring_context: None,
     })
 }
@@ -740,6 +752,7 @@ impl ReplaySnapshot {
         // derived context can retain paths and service names. Never preserve a
         // partially anonymized context that could be mistaken for faithful replay.
         self.scoring_context = None;
+        self.recorded_plan = None;
 
         // Hash hostname
         if let Some(ref h) = self.context.hostname_hash {
