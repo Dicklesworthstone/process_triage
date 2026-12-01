@@ -1608,6 +1608,16 @@ fn check_deleted_open(f: &HostFacts, out: &mut Vec<Finding>) {
     );
 }
 
+fn filesystem_pressure_level(available: u64, total: u64) -> Option<Level> {
+    if u128::from(available) * 100 <= u128::from(total) * 5 {
+        Some(Level::Crit)
+    } else if u128::from(available) * 100 <= u128::from(total) * 10 {
+        Some(Level::Warn)
+    } else {
+        None
+    }
+}
+
 fn check_disk_space(f: &HostFacts, out: &mut Vec<Finding>) {
     if let Some(error) = &f.disk_error {
         out.push(
@@ -1627,15 +1637,34 @@ fn check_disk_space(f: &HostFacts, out: &mut Vec<Finding>) {
         if mount.validate_capacity().is_err() {
             continue;
         }
+        if let Some(inodes) = mount.inodes.filter(|counts| counts.is_valid()) {
+            if let Some(level) = filesystem_pressure_level(inodes.available, inodes.total) {
+                let available_percent = 100.0 * inodes.available as f64 / inodes.total as f64;
+                out.push(
+                    finding(
+                        "disk.filesystem_inodes",
+                        level,
+                        format!(
+                            "{}: {} of {} inodes available ({available_percent:.1}%)",
+                            mount.mount_point.escape_debug(), inodes.available, inodes.total
+                        ),
+                    )
+                    .observed(json!({
+                        "mount": mount,
+                        "available_inode_percent": available_percent,
+                    }))
+                    .recommended("Inspect directories with large numbers of small files on this filesystem")
+                    .rationale("Creating a file requires an available inode. Creation can fail with ENOSPC even while free data blocks remain."),
+                );
+            }
+        }
         let Some((total, available)) = mount.total_bytes.zip(mount.available_bytes) else {
             continue;
         };
         let available_percent = 100.0 * available as f64 / total as f64;
         let allocated = mount.deleted_allocated_bytes.unwrap_or(0);
-        let level = if u128::from(available) * 100 <= u128::from(total) * 5 {
-            Level::Crit
-        } else if u128::from(available) * 100 <= u128::from(total) * 10 {
-            Level::Warn
+        let level = if let Some(level) = filesystem_pressure_level(available, total) {
+            level
         } else if allocated > 0 {
             Level::Info
         } else {
@@ -2090,6 +2119,50 @@ mod tests {
             assert_eq!(finding.observed["mount"]["identity"]["mount_id"], id);
             assert!(finding.commands.is_empty());
         }
+    }
+
+    #[test]
+    fn inode_pressure_identifies_full_file_tables_even_when_bytes_are_plentiful() {
+        use crate::collect::disk::InodeCapacity;
+        let mut mounts: Vec<_> = (1..=7).map(|id| disk_mount(id, 800)).collect();
+        for (mount, (total, free, available)) in mounts.iter_mut().zip([
+            (100, 50, 0),
+            (100, 5, 5),
+            (100, 10, 10),
+            (100, 11, 11),
+            (0, 0, 0),
+            (100, 5, 9),
+            (u64::MAX, 20, 0),
+        ]) {
+            mount.inodes = Some(InodeCapacity {
+                total,
+                free,
+                available,
+            });
+        }
+        let mut facts = HostFacts {
+            disk: Some(DiskResourceSnapshot {
+                mounts,
+                complete: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut findings = Vec::new();
+        check_disk_space(&facts, &mut findings);
+        assert_eq!(findings.len(), 3);
+        for (index, level) in [Level::Crit, Level::Crit, Level::Warn].iter().enumerate() {
+            let finding = &findings[index];
+            assert_eq!(finding.id, "disk.filesystem_inodes");
+            assert_eq!(finding.level, *level);
+            assert_eq!(finding.observed["mount"]["identity"]["mount_id"], index + 1);
+        }
+        let mut legacy = serde_json::to_value(&facts.disk.as_ref().unwrap().mounts[0]).unwrap();
+        legacy.as_object_mut().unwrap().remove("inodes");
+        facts.disk.as_mut().unwrap().mounts = vec![serde_json::from_value(legacy).unwrap()];
+        findings.clear();
+        check_disk_space(&facts, &mut findings);
+        assert!(findings.is_empty());
     }
 
     #[test]

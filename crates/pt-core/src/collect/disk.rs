@@ -71,6 +71,38 @@ impl DiskMountIdentity {
     }
 }
 
+/// Filesystem-reported inode counts. These can be unavailable on filesystems
+/// without a reported inode pool, even when byte capacity is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InodeCapacity {
+    pub total: u64,
+    pub free: u64,
+    pub available: u64,
+}
+
+impl InodeCapacity {
+    pub fn is_valid(&self) -> bool {
+        self.total > 0
+            && self.total < u64::MAX
+            && self.available <= self.free
+            && self.free <= self.total
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::useless_conversion)] // fsfilcnt_t width depends on the Linux ABI.
+    fn from_statvfs(status: &libc::statvfs) -> Option<Self> {
+        if status.f_files == libc::fsfilcnt_t::MAX {
+            return None;
+        }
+        let counts = Self {
+            total: status.f_files.into(),
+            free: status.f_ffree.into(),
+            available: status.f_favail.into(),
+        };
+        counts.is_valid().then_some(counts)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskMountObservation {
     pub identity: DiskMountIdentity,
@@ -79,6 +111,8 @@ pub struct DiskMountObservation {
     pub total_bytes: Option<u64>,
     pub free_bytes: Option<u64>,
     pub available_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inodes: Option<InodeCapacity>,
     pub error: Option<String>,
     /// Observed allocation, counted once per inode. Not promised recovery.
     #[serde(default)]
@@ -411,6 +445,7 @@ mod linux {
             total_bytes: Some(bytes(status.f_blocks)?),
             free_bytes: Some(bytes(status.f_bfree)?),
             available_bytes: Some(bytes(status.f_bavail)?),
+            inodes: InodeCapacity::from_statvfs(&status),
             ..Default::default()
         };
         observed
@@ -1696,6 +1731,28 @@ mod linux {
                 .into_iter()
                 .find(|directory| resolve_mount(directory.to_str()).is_ok())
                 .expect("a local persistent filesystem is required for disk collection tests")
+        }
+
+        #[test]
+        fn inode_counts_preserve_reserved_capacity_and_unknown_tables() {
+            // SAFETY: statvfs contains only numeric fields and reserved bytes.
+            let mut status: libc::statvfs = unsafe { std::mem::zeroed() };
+            assert_eq!(InodeCapacity::from_statvfs(&status), None);
+            status.f_files = 100;
+            status.f_ffree = 20;
+            assert_eq!(
+                InodeCapacity::from_statvfs(&status),
+                Some(InodeCapacity {
+                    total: 100,
+                    free: 20,
+                    available: 0
+                })
+            );
+            status.f_favail = 21;
+            assert_eq!(InodeCapacity::from_statvfs(&status), None);
+            status.f_files = libc::fsfilcnt_t::MAX;
+            status.f_favail = 0;
+            assert_eq!(InodeCapacity::from_statvfs(&status), None);
         }
 
         #[test]
