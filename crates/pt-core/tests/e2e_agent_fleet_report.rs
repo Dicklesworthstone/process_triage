@@ -535,7 +535,15 @@ fn fleet_status_recovers_dispatch_boundaries_and_signal_only_outcomes() {
             let output = pt_core_fast()
                 .env("PROCESS_TRIAGE_DATA", dir.path())
                 .env("PATH", &path)
-                .args(["--format", "json", "agent", "fleet", command, "--session", &session_id])
+                .args([
+                    "--format",
+                    "json",
+                    "agent",
+                    "fleet",
+                    command,
+                    "--session",
+                    &session_id,
+                ])
                 .args(extra)
                 .assert()
                 .code(code)
@@ -560,7 +568,11 @@ fn fleet_status_recovers_dispatch_boundaries_and_signal_only_outcomes() {
                 "kill_signal_delivered": true
             }]
         });
-        fs::write(dir.path().join("ssh.json"), serde_json::to_vec(&response).unwrap()).unwrap();
+        fs::write(
+            dir.path().join("ssh.json"),
+            serde_json::to_vec(&response).unwrap(),
+        )
+        .unwrap();
         let result = run("apply", &["--confirm"], 3);
         assert_eq!(result["status"], "partial");
         assert_eq!(result["summary"]["kill_signals_delivered"], 1);
@@ -568,9 +580,18 @@ fn fleet_status_recovers_dispatch_boundaries_and_signal_only_outcomes() {
         let receipt = result["receipt_path"].as_str().unwrap();
         let journal = fs::read_to_string(receipt).unwrap();
         let rows: Vec<_> = journal.lines().collect();
-        let events: Vec<Value> = rows.iter().map(|row| serde_json::from_str(row).unwrap()).collect();
-        let names: Vec<_> = events.iter().map(|event| event["event"].as_str().unwrap()).collect();
-        assert_eq!(names, ["intent", "batch_admitted", "host_result", "finished"]);
+        let events: Vec<Value> = rows
+            .iter()
+            .map(|row| serde_json::from_str(row).unwrap())
+            .collect();
+        let names: Vec<_> = events
+            .iter()
+            .map(|event| event["event"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            ["intent", "batch_admitted", "host_result", "finished"]
+        );
         assert_eq!(events[1]["hosts"], serde_json::json!(["fixture.invalid"]));
 
         // Replay only durable prefixes, as left by an interrupted coordinator.
@@ -668,6 +689,77 @@ fn remote_apply_checks_host_and_document_before_resume_or_no_actions() {
                 expected_host
             );
             assert!(response["outcomes"].as_array().unwrap().is_empty());
+        }
+    });
+}
+
+#[test]
+fn remote_verify_refuses_changed_bindings_before_reading_execution_evidence() {
+    with_temp_data_dir(|data_dir| {
+        let config_dir = TempDir::new().unwrap();
+        let session_id = SessionId::new();
+        let store = SessionStore::from_env().unwrap();
+        let handle = store
+            .create(&SessionManifest::new(
+                &session_id,
+                None,
+                SessionMode::RobotPlan,
+                None,
+            ))
+            .unwrap();
+        let host_id = pt_core::logging::get_host_id();
+        let document = executable_document(&host_id, &session_id.0, &[]);
+        let digest = plan_document_sha256(&document).unwrap();
+        fs::create_dir_all(handle.dir.join("decision")).unwrap();
+        fs::write(
+            handle.dir.join("decision/plan.json"),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(handle.dir.join("action")).unwrap();
+        let outcomes_path = handle.dir.join("action/outcomes.jsonl");
+        fs::write(&outcomes_path, "invalid saved outcome\n").unwrap();
+
+        for (expected_host, expected_digest) in [
+            ("wrong-host", digest.as_str()),
+            (
+                host_id.as_str(),
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            ),
+        ] {
+            let output = pt_core_fast()
+                .env("PROCESS_TRIAGE_DATA", data_dir.path())
+                .env("PT_CONFIG_DIR", config_dir.path())
+                .args([
+                    "--format",
+                    "json",
+                    "agent",
+                    "verify",
+                    "--session",
+                    &session_id.0,
+                    "--expected-host-id",
+                    expected_host,
+                    "--expected-plan-sha256",
+                    expected_digest,
+                ])
+                .assert()
+                .code(4)
+                .get_output()
+                .stdout
+                .clone();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(response["error"], "fleet_binding_mismatch");
+            assert_eq!(response["command"], "agent verify");
+            assert_eq!(
+                response["expected_verification_binding"]["host_id"],
+                expected_host
+            );
+            assert!(response["action_outcomes"].as_array().unwrap().is_empty());
+            assert!(!handle.dir.join("action/verifications.json").exists());
+            assert_eq!(
+                fs::read_to_string(&outcomes_path).unwrap(),
+                "invalid saved outcome\n"
+            );
         }
     });
 }

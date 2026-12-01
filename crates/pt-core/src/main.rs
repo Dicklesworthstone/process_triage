@@ -1621,6 +1621,14 @@ struct AgentVerifyArgs {
     /// Check if killed processes have respawned
     #[arg(long)]
     check_respawn: bool,
+
+    /// Verify only on the host retained by the fleet coordinator
+    #[arg(long, requires = "expected_plan_sha256")]
+    expected_host_id: Option<String>,
+
+    /// Require the complete saved plan to match the fleet's canonical digest
+    #[arg(long, requires = "expected_host_id")]
+    expected_plan_sha256: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47526,6 +47534,37 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
             return ExitCode::InternalError;
         }
     };
+    // Bind the observation while holding the same lock as apply and undo. A
+    // session name alone does not prove that SSH reached the approved machine
+    // or that its plan was not replaced after the coordinator retained it.
+    let current_host_id = pt_core::logging::get_host_id();
+    let verification_binding = match validate_apply_binding(
+        &saved_document,
+        args.expected_host_id.as_deref(),
+        args.expected_plan_sha256.as_deref(),
+        &current_host_id,
+    ) {
+        Ok(binding) => binding,
+        Err(error) => {
+            eprintln!("agent verify: {error}");
+            let result = serde_json::json!({
+                "schema_version": SCHEMA_VERSION,
+                "command": "agent verify",
+                "session_id": sid.0,
+                "status": "blocked",
+                "error": "fleet_binding_mismatch",
+                "reason": error,
+                "expected_verification_binding": {
+                    "host_id": args.expected_host_id,
+                    "session_id": sid.0,
+                    "plan_sha256": args.expected_plan_sha256,
+                },
+                "action_outcomes": [],
+            });
+            println!("{}", format_structured_output(global, result));
+            return ExitCode::PolicyBlocked;
+        }
+    };
     let (resource_predictions, resource_prediction_error) =
         match saved_resource_predictions(&saved_document, &plan) {
             Ok(predictions) => (predictions, None),
@@ -47791,6 +47830,11 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
         .filter(|outcome| outcome.outcome == VerifyOutcome::RestorationUnverified)
         .count();
     let mut verification_output = serde_json::to_value(&report).unwrap_or_default();
+    verification_output["command"] = serde_json::json!("agent verify");
+    verification_output["pt_version"] = serde_json::json!(env!("CARGO_PKG_VERSION"));
+    verification_output["host_id"] = serde_json::json!(&current_host_id);
+    verification_output["generated_at"] = serde_json::json!(completed_at.to_rfc3339());
+    verification_output["verification_binding"] = serde_json::json!(&verification_binding);
     verification_output["restoration_summary"] = serde_json::json!({
         "confirmed_restored": restored_count,
         "restoration_unverified": restoration_unverified_count,
