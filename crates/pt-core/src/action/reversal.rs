@@ -112,6 +112,49 @@ pub struct FreezeRecoveryReport {
     pub next_session: Option<String>,
 }
 
+/// Read-only state of a retained automatic recovery lease. A due lease is
+/// discoverable authority, not proof that its live target still passes undo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryLeaseState {
+    Waiting,
+    Due,
+    RetryBackoff,
+    Restored,
+    PreviousBoot,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryLeaseInspection {
+    pub session_id: String,
+    pub action_id: String,
+    pub attempt_id: String,
+    pub action: Action,
+    pub target: ProcessIdentity,
+    pub execution_status: ReversalStatus,
+    pub state: RecoveryLeaseState,
+    pub created_boottime_ms: u64,
+    pub expires_boottime_ms: u64,
+    pub recovery_attempts: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_recovery_boottime_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// A bounded inventory never calls an undo writer, consumes recovery attempts,
+/// updates a continuation cursor, or creates an absent session directory.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RecoveryInspectionReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_boot_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_boottime_ms: Option<u64>,
+    pub leases: Vec<RecoveryLeaseInspection>,
+    pub scan: FreezeRecoveryReport,
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
 struct FreezeRecoveryClock {
@@ -1419,6 +1462,137 @@ pub fn recover_expired_freezes(
     ))
 }
 
+/// Restore one forward-only page of due controls for an explicitly confirmed
+/// command. Unlike the daemon's circular scheduler, following next_session
+/// eventually reaches the end. The caller must hold the execution-policy lock
+/// and must not use this entry point in dry-run, shadow or inspection modes.
+#[cfg(target_os = "linux")]
+pub fn recover_expired_controls_page(
+    sessions_root: &Path,
+    after_session: Option<&str>,
+) -> Result<FreezeRecoveryReport, ActionError> {
+    if fs::symlink_metadata(sessions_root)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(FreezeRecoveryReport::default());
+    }
+    let clock = FreezeRecoveryClock::read()?;
+    let mut restore = |journal: &ReversalJournal,
+                       action: &PlanAction,
+                       attempt_id: &str,
+                       clock: &FreezeRecoveryClock,
+                       deadline: Instant| {
+        journal.restore_before(action, Some(attempt_id), Some((clock, deadline)))
+    };
+    scan_recovery_leases_with(
+        sessions_root,
+        after_session,
+        &clock,
+        &FreezeRecoveryLimits::default(),
+        false,
+        Some(&mut restore),
+        None,
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn recover_expired_controls_page(
+    _sessions_root: &Path,
+    _after_session: Option<&str>,
+) -> Result<FreezeRecoveryReport, ActionError> {
+    Err(failed("automatic control recovery is supported only on Linux"))
+}
+
+/// Inspect retained leases without changing process controls or receipt bytes.
+/// Legacy receipts without a lease are counted by the scan, but never acquire
+/// automatic recovery authority. Invalid journals remain explicit scan errors.
+#[cfg(target_os = "linux")]
+pub fn inspect_recovery_leases(
+    sessions_root: &Path,
+    after_session: Option<&str>,
+) -> Result<RecoveryInspectionReport, ActionError> {
+    if fs::symlink_metadata(sessions_root)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(RecoveryInspectionReport::default());
+    }
+    inspect_recovery_leases_with(
+        sessions_root,
+        after_session,
+        &FreezeRecoveryClock::read()?,
+        &FreezeRecoveryLimits::default(),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn inspect_recovery_leases(
+    _sessions_root: &Path,
+    _after_session: Option<&str>,
+) -> Result<RecoveryInspectionReport, ActionError> {
+    Err(failed("automatic control recovery is supported only on Linux"))
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_recovery_leases_with(
+    sessions_root: &Path,
+    after_session: Option<&str>,
+    clock: &FreezeRecoveryClock,
+    limits: &FreezeRecoveryLimits,
+) -> Result<RecoveryInspectionReport, ActionError> {
+    let mut report = RecoveryInspectionReport {
+        observed_boot_id: Some(clock.boot_id.clone()),
+        observed_boottime_ms: Some(clock.boottime_ms),
+        ..RecoveryInspectionReport::default()
+    };
+    report.scan = scan_recovery_leases_with(
+        sessions_root,
+        after_session,
+        clock,
+        limits,
+        false,
+        None,
+        Some(&mut report.leases),
+    )?;
+    Ok(report)
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_lease(
+    record: &ReversalRecord,
+    clock: &FreezeRecoveryClock,
+    due: &Result<bool, ActionError>,
+) -> Option<RecoveryLeaseInspection> {
+    let lease = record.freeze_lease.as_ref()?;
+    let state = if !record.has_unresolved_control() {
+        RecoveryLeaseState::Restored
+    } else if record.target.start_id.0.split(':').next() != Some(clock.boot_id.as_str()) {
+        RecoveryLeaseState::PreviousBoot
+    } else {
+        match due {
+            Ok(true) => RecoveryLeaseState::Due,
+            Ok(false) if clock.boottime_ms < lease.expires_boottime_ms => {
+                RecoveryLeaseState::Waiting
+            }
+            Ok(false) => RecoveryLeaseState::RetryBackoff,
+            Err(_) => RecoveryLeaseState::Blocked,
+        }
+    };
+    Some(RecoveryLeaseInspection {
+        session_id: record.session_id.clone(),
+        action_id: record.action_id.clone(),
+        attempt_id: record.attempt_id.clone(),
+        action: record.action,
+        target: record.target.clone(),
+        execution_status: record.status,
+        state,
+        created_boottime_ms: lease.created_boottime_ms,
+        expires_boottime_ms: lease.expires_boottime_ms,
+        recovery_attempts: lease.recovery_attempts,
+        last_recovery_boottime_ms: lease.last_recovery_boottime_ms,
+        reason: due.as_ref().err().map(ToString::to_string),
+    })
+}
+
 #[cfg(target_os = "linux")]
 struct FreezeRecoveryLimits {
     session_entries: usize,
@@ -1469,6 +1643,40 @@ fn recover_expired_freezes_with(
         &FreezeRecoveryClock,
         Instant,
     ) -> Result<ReversalOutcome, ActionError>,
+) -> Result<FreezeRecoveryReport, ActionError> {
+    scan_recovery_leases_with(
+        sessions_root,
+        after_session,
+        clock,
+        limits,
+        true,
+        Some(&mut restore),
+        None,
+    )
+}
+
+#[cfg(target_os = "linux")]
+type RecoveryEffect<'a> = dyn FnMut(
+        &ReversalJournal,
+        &PlanAction,
+        &str,
+        &FreezeRecoveryClock,
+        Instant,
+    ) -> Result<ReversalOutcome, ActionError>
+    + 'a;
+
+/// The inventory and recovery modes share directory pinning, complete receipt
+/// validation and all discovery budgets. Only the explicit effect callback can
+/// reach a writer; inspection never constructs a mutating journal.
+#[cfg(target_os = "linux")]
+fn scan_recovery_leases_with(
+    sessions_root: &Path,
+    after_session: Option<&str>,
+    clock: &FreezeRecoveryClock,
+    limits: &FreezeRecoveryLimits,
+    wrap_sessions: bool,
+    mut restore: Option<&mut RecoveryEffect<'_>>,
+    mut inspection: Option<&mut Vec<RecoveryLeaseInspection>>,
 ) -> Result<FreezeRecoveryReport, ActionError> {
     let deadline = Instant::now()
         .checked_add(limits.wall)
@@ -1524,17 +1732,22 @@ fn recover_expired_freezes_with(
     let start = after_session
         .map(|cursor| names.partition_point(|name| name.as_str() <= cursor))
         .unwrap_or(0);
-    for name in names.iter().skip(start).chain(names.iter().take(start)) {
+    let wrap_to = if wrap_sessions { start } else { 0 };
+    for name in names.iter().skip(start).chain(names.iter().take(wrap_to)) {
         if report.sessions_inspected >= limits.sessions
             || report.receipts_inspected >= limits.receipts
-            || report.outcomes.len() >= limits.actions
+            || (restore.is_some() && report.outcomes.len() >= limits.actions)
             || check_recovery_deadline(Some(deadline)).is_err()
         {
             report.budget_exhausted = true;
             return Ok(report);
         }
         report.sessions_inspected += 1;
-        report.next_session = Some(name.clone());
+        // The background scheduler rotates even after a partial session. An
+        // explicit forward page must retry that session until it completes.
+        if wrap_sessions {
+            report.next_session = Some(name.clone());
+        }
         let session_path = pinned_directory(&root).join(name);
         let opened: Result<_, ActionError> = (|| {
             check_recovery_directory(sessions_root, &root)?;
@@ -1557,9 +1770,13 @@ fn recover_expired_freezes_with(
         })();
         let (session, action_directory, directory) = match opened {
             Ok(Some(opened)) => opened,
-            Ok(None) => continue,
+            Ok(None) => {
+                report.next_session = Some(name.clone());
+                continue;
+            }
             Err(error) => {
                 report.errors.push(format!("{name}: {error}"));
+                report.next_session = Some(name.clone());
                 continue;
             }
         };
@@ -1578,6 +1795,7 @@ fn recover_expired_freezes_with(
             }
             Err(error) => {
                 report.errors.push(format!("{name}: {error}"));
+                report.next_session = Some(name.clone());
                 continue;
             }
         };
@@ -1589,11 +1807,18 @@ fn recover_expired_freezes_with(
             report.errors.push(format!(
                 "{name}: mixed canonical-plan hashes in one undo journal; automatic thaw refused"
             ));
+            report.next_session = Some(name.clone());
             continue;
         }
         let mut due = Vec::new();
         for record in &records {
-            match freeze_lease_due(record, clock) {
+            let eligibility = freeze_lease_due(record, clock);
+            if let Some(inspection) = inspection.as_deref_mut() {
+                if let Some(lease) = inspect_lease(record, clock, &eligibility) {
+                    inspection.push(lease);
+                }
+            }
+            match eligibility {
                 Ok(true) => due.push(record),
                 Ok(false) => {}
                 Err(error) => report
@@ -1612,12 +1837,15 @@ fn recover_expired_freezes_with(
                 target: record.target.clone(),
                 expires_boottime_ms: lease.expires_boottime_ms,
             });
-            if report.outcomes.len() >= limits.actions
+            if (restore.is_some() && report.outcomes.len() >= limits.actions)
                 || check_recovery_deadline(Some(deadline)).is_err()
             {
                 report.budget_exhausted = true;
                 return Ok(report);
             }
+            let Some(restore_control) = restore.as_deref_mut() else {
+                continue;
+            };
             let result = (|| {
                 check_recovery_directory(sessions_root, &root)?;
                 check_recovery_directory(&session_path, &session)?;
@@ -1639,7 +1867,7 @@ fn recover_expired_freezes_with(
                 // itself. Ownership checks must inspect this same physical
                 // session collection even if its pathname is replaced.
                 journal.sessions_root = pinned_directory(&root).join(".");
-                restore(
+                restore_control(
                     &journal,
                     &lease.approved_action,
                     &record.attempt_id,
@@ -1659,6 +1887,7 @@ fn recover_expired_freezes_with(
                 error,
             });
         }
+        report.next_session = Some(name.clone());
     }
     report.next_session = None;
     Ok(report)
@@ -4854,6 +5083,282 @@ mod tests {
     }
 
     #[test]
+    fn recovery_inventory_lists_all_leased_controls_without_writing_or_consuming_attempts() {
+        let directory = tempfile::tempdir().unwrap();
+        let sessions = directory.path().join("sessions");
+        let freeze = journal_in_sessions(&sessions, "pt-20261108-120000-aaaa");
+        let (_, frozen) = leased_freeze(&freeze, 123, ReversalStatus::Verified);
+        let pause = journal_in_sessions(&sessions, "pt-20261108-120000-bbbb");
+        let (_, paused) = leased_pause(&pause);
+        let memory = journal_in_sessions(&sessions, "pt-20261108-120000-cccc");
+        let (_, capped) = leased_memory_cap(&memory, None, ReversalStatus::Failed);
+        let legacy = journal_in_sessions(&sessions, "pt-20261108-120000-dddd");
+        let (_, mut legacy_record) = leased_freeze(&legacy, 124, ReversalStatus::Verified);
+        legacy_record.freeze_lease = None;
+        let legacy_directory = JournalDirectory::open(legacy.directory(), false)
+            .unwrap()
+            .unwrap();
+        legacy.write_record(&legacy_directory, &legacy_record, false).unwrap();
+        let paths = [
+            freeze.directory().join(format!("{}.json", frozen.attempt_id)),
+            pause.directory().join(format!("{}.json", paused.attempt_id)),
+            memory.directory().join(format!("{}.json", capped.attempt_id)),
+            legacy.directory().join(format!("{}.json", legacy_record.attempt_id)),
+        ];
+        let before: Vec<_> = paths.iter().map(|path| fs::read(path).unwrap()).collect();
+        let expires = frozen.freeze_lease.as_ref().unwrap().expires_boottime_ms;
+        let limits = FreezeRecoveryLimits {
+            // Inspection has no execution budget to spend.
+            actions: 0,
+            ..FreezeRecoveryLimits::default()
+        };
+        let waiting = inspect_recovery_leases_with(
+            &sessions, None, &freeze_clock(expires - 1), &limits,
+        )
+        .unwrap();
+        assert_eq!(waiting.leases.len(), 3);
+        assert!(waiting.leases.iter().all(|lease| lease.state == RecoveryLeaseState::Waiting));
+        assert!(waiting.scan.candidates.is_empty());
+        assert!(waiting.scan.outcomes.is_empty());
+        assert!(!waiting.scan.budget_exhausted);
+        assert_eq!(waiting.scan.receipts_inspected, 4);
+
+        let due = inspect_recovery_leases_with(&sessions, None, &freeze_clock(expires), &limits)
+            .unwrap();
+        assert_eq!(due.leases.len(), 3);
+        assert_eq!(due.scan.candidates.len(), 3);
+        assert!(due.scan.outcomes.is_empty());
+        assert!(due.scan.errors.is_empty());
+        assert!(due.leases.iter().all(|lease| {
+            lease.state == RecoveryLeaseState::Due
+                && lease.recovery_attempts == 0
+                && lease.last_recovery_boottime_ms.is_none()
+        }));
+        assert_eq!(
+            due.leases.iter().map(|lease| lease.action).collect::<Vec<_>>(),
+            vec![Action::Freeze, Action::Pause, Action::CapMemory]
+        );
+        let after: Vec<_> = paths.iter().map(|path| fs::read(path).unwrap()).collect();
+        assert_eq!(before, after, "inspection must retain exact receipt bytes");
+        assert!(!sessions.parent().unwrap().join("freeze_recovery_cursor.json").exists());
+    }
+
+    #[test]
+    fn recovery_inventory_distinguishes_restored_backoff_prior_boot_and_blocked_leases() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = journal(directory.path());
+        let (action, original) = leased_freeze(&journal, 123, ReversalStatus::Verified);
+        let expired = freeze_clock(original.freeze_lease.as_ref().unwrap().expires_boottime_ms);
+        let outcome = journal
+            .restore_before_with(
+                &action,
+                Some(&original.attempt_id),
+                Some((&expired, Instant::now() + Duration::from_secs(2))),
+                |_, _| Err(failed("fixture target is unavailable")),
+            )
+            .unwrap();
+        assert_eq!(outcome.status, RestorationStatus::Failed);
+        let before = fs::read(journal.directory().join(format!("{}.json", original.attempt_id)))
+            .unwrap();
+        let report = inspect_recovery_leases_with(
+            &journal.sessions_root, None, &expired, &FreezeRecoveryLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(report.leases[0].state, RecoveryLeaseState::RetryBackoff);
+        assert_eq!(report.leases[0].recovery_attempts, 1);
+        assert!(report.scan.outcomes.is_empty());
+
+        let mut record = journal.inspect(&action).unwrap().remove(0);
+        let mut rebooted = expired.clone();
+        rebooted.boot_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into();
+        assert_eq!(
+            inspect_lease(&record, &rebooted, &freeze_lease_due(&record, &rebooted))
+                .unwrap().state,
+            RecoveryLeaseState::PreviousBoot
+        );
+        let mut other_namespace = expired.clone();
+        other_namespace.time_namespace_inode += 1;
+        let blocked = inspect_lease(
+            &record, &other_namespace, &freeze_lease_due(&record, &other_namespace),
+        )
+        .unwrap();
+        assert_eq!(blocked.state, RecoveryLeaseState::Blocked);
+        assert!(blocked.reason.unwrap().contains("time namespace"));
+        record.restorations.push(restored_outcome(&record));
+        assert_eq!(
+            inspect_lease(&record, &expired, &freeze_lease_due(&record, &expired))
+                .unwrap().state,
+            RecoveryLeaseState::Restored
+        );
+        assert_eq!(
+            before,
+            fs::read(journal.directory().join(format!("{}.json", original.attempt_id))).unwrap()
+        );
+    }
+
+    #[test]
+    fn recovery_inventory_bounds_pages_reports_corruption_and_creates_nothing_when_absent() {
+        let directory = tempfile::tempdir().unwrap();
+        let sessions = directory.path().join("sessions");
+        let empty = inspect_recovery_leases(&sessions, None).unwrap();
+        assert!(empty.leases.is_empty());
+        assert!(!sessions.exists());
+        for (name, pid) in [("first", 123), ("second", 124), ("third", 125)] {
+            let journal = journal_in_sessions(&sessions, name);
+            leased_freeze(&journal, pid, ReversalStatus::Verified);
+        }
+        let clock = freeze_clock(1000 + DEFAULT_FREEZE_TTL_SECS * 1000);
+        let limits = FreezeRecoveryLimits {
+            sessions: 1,
+            ..FreezeRecoveryLimits::default()
+        };
+        let first = inspect_recovery_leases_with(&sessions, None, &clock, &limits).unwrap();
+        assert_eq!(first.leases[0].session_id, "first");
+        assert!(first.scan.budget_exhausted);
+        assert_eq!(first.scan.next_session.as_deref(), Some("first"));
+        let second = inspect_recovery_leases_with(
+            &sessions, first.scan.next_session.as_deref(), &clock, &limits,
+        )
+        .unwrap();
+        assert_eq!(second.leases[0].session_id, "second");
+        assert!(second.scan.outcomes.is_empty());
+        let third = inspect_recovery_leases_with(
+            &sessions, second.scan.next_session.as_deref(), &clock, &limits,
+        )
+        .unwrap();
+        assert_eq!(third.leases[0].session_id, "third");
+        assert!(!third.scan.budget_exhausted);
+        assert!(third.scan.next_session.is_none());
+        let end = inspect_recovery_leases_with(&sessions, Some("third"), &clock, &limits).unwrap();
+        assert!(end.leases.is_empty());
+        assert!(end.scan.next_session.is_none());
+        assert!(!end.scan.budget_exhausted);
+        let damaged = journal_in_sessions(&sessions, "third");
+        let path = fs::read_dir(damaged.directory()).unwrap().next().unwrap().unwrap().path();
+        fs::write(&path, b"corrupt retained receipt").unwrap();
+        let corrupt = inspect_recovery_leases_with(
+            &sessions, second.scan.next_session.as_deref(), &clock, &limits,
+        )
+        .unwrap();
+        assert!(corrupt.leases.is_empty());
+        assert!(!corrupt.scan.errors.is_empty());
+        assert_eq!(fs::read(&path).unwrap(), b"corrupt retained receipt".to_vec());
+        assert!(corrupt.scan.outcomes.is_empty());
+    }
+
+    #[test]
+    fn recovery_pages_retry_a_partially_restored_session_without_skipping_controls() {
+        for with_previous_session in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let sessions = directory.path().join("sessions");
+            if with_previous_session {
+                // A session without a journal is still a completed scan entry.
+                journal_in_sessions(&sessions, "a-completed");
+            }
+            let journal = journal_in_sessions(&sessions, "b-pending");
+            leased_freeze(&journal, 123, ReversalStatus::Verified);
+            leased_freeze(&journal, 124, ReversalStatus::Verified);
+            let clock = freeze_clock(1000 + DEFAULT_FREEZE_TTL_SECS * 1000);
+            let limits = FreezeRecoveryLimits {
+                actions: 1,
+                ..FreezeRecoveryLimits::default()
+            };
+            let mut restore = |journal: &ReversalJournal,
+                               action: &PlanAction,
+                               attempt_id: &str,
+                               clock: &FreezeRecoveryClock,
+                               deadline: Instant| {
+                // Persist truthful failed attempts/backoff without pretending
+                // that this filesystem fixture restored a kernel control.
+                journal.restore_before_with(
+                    action,
+                    Some(attempt_id),
+                    Some((clock, deadline)),
+                    |_, _| Err(failed("fixture target is unavailable")),
+                )
+            };
+            let first = scan_recovery_leases_with(
+                &sessions, None, &clock, &limits, false, Some(&mut restore), None,
+            )
+            .unwrap();
+            assert!(first.budget_exhausted);
+            assert_eq!(
+                first.next_session.as_deref(),
+                with_previous_session.then_some("a-completed")
+            );
+            assert_eq!(first.outcomes.len(), 1);
+            assert_eq!(
+                first.outcomes[0].outcome.as_ref().unwrap().status,
+                RestorationStatus::Failed
+            );
+            let second = scan_recovery_leases_with(
+                &sessions,
+                first.next_session.as_deref(),
+                &clock,
+                &limits,
+                false,
+                Some(&mut restore),
+                None,
+            )
+            .unwrap();
+            assert!(!second.budget_exhausted);
+            assert!(second.next_session.is_none());
+            assert_eq!(second.outcomes.len(), 1);
+            assert_ne!(first.outcomes[0].attempt_id, second.outcomes[0].attempt_id);
+            let inventory = inspect_recovery_leases_with(
+                &sessions, None, &clock, &FreezeRecoveryLimits::default(),
+            )
+            .unwrap();
+            assert_eq!(inventory.leases.len(), 2);
+            assert!(inventory.leases.iter().all(|lease| {
+                lease.state == RecoveryLeaseState::RetryBackoff
+                    && lease.recovery_attempts == 1
+            }));
+        }
+    }
+
+    #[test]
+    fn recovery_inventory_retains_cursor_before_a_partially_read_session() {
+        for with_previous_session in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let sessions = directory.path().join("sessions");
+            if with_previous_session {
+                journal_in_sessions(&sessions, "a-completed");
+            }
+            let journal = journal_in_sessions(&sessions, "b-pending");
+            leased_freeze(&journal, 123, ReversalStatus::Verified);
+            leased_freeze(&journal, 124, ReversalStatus::Verified);
+            let clock = freeze_clock(1000 + DEFAULT_FREEZE_TTL_SECS * 1000);
+            let limited = FreezeRecoveryLimits {
+                receipts: 1,
+                ..FreezeRecoveryLimits::default()
+            };
+            let partial = inspect_recovery_leases_with(
+                &sessions, None, &clock, &limited,
+            )
+            .unwrap();
+            assert!(partial.scan.budget_exhausted);
+            assert_eq!(
+                partial.scan.next_session.as_deref(),
+                with_previous_session.then_some("a-completed")
+            );
+            assert!(partial.leases.is_empty());
+            assert!(partial.scan.outcomes.is_empty());
+            let complete = inspect_recovery_leases_with(
+                &sessions,
+                partial.scan.next_session.as_deref(),
+                &clock,
+                &FreezeRecoveryLimits::default(),
+            )
+            .unwrap();
+            assert_eq!(complete.leases.len(), 2);
+            assert!(complete.leases.iter().all(|lease| lease.recovery_attempts == 0));
+            assert!(!complete.scan.budget_exhausted);
+            assert!(complete.scan.next_session.is_none());
+        }
+    }
+
+    #[test]
     fn memory_high_receipts_bind_the_exact_reviewed_limit_and_scope() {
         let temp = tempfile::tempdir().unwrap();
         let journal = journal(temp.path());
@@ -5139,6 +5644,21 @@ mod tests {
         let record = journal.inspect(&action).unwrap().remove(0);
         assert_eq!(record.status, ReversalStatus::Verified);
         let clock = expired_live_pause_clock(&record);
+        let inventory = inspect_recovery_leases_with(
+            &journal.sessions_root,
+            None,
+            &clock,
+            &FreezeRecoveryLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(inventory.leases[0].state, RecoveryLeaseState::Due);
+        assert!(inventory.scan.outcomes.is_empty());
+        assert!(journal.inspect(&action).unwrap()[0].restorations.is_empty());
+        assert_eq!(
+            super::super::signal::signal_state(&action.target).unwrap(),
+            'T',
+            "inspecting an expired lease must not resume the owned child"
+        );
         let mut early = clock.clone();
         early.boottime_ms -= 1;
         let report = recover_expired_freezes_with(

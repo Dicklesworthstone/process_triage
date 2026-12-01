@@ -905,6 +905,9 @@ enum AgentCommands {
     /// Inspect or restore the recorded state of a reversible cgroup action
     Undo(AgentUndoArgs),
 
+    /// Inspect retained recovery leases or explicitly restore expired controls
+    Recover(AgentRecoverArgs),
+
     /// Verify action outcomes
     Verify(AgentVerifyArgs),
 
@@ -17346,6 +17349,7 @@ fn run_agent(global: &GlobalOpts, args: &AgentArgs) -> ExitCode {
         AgentCommands::Explain(args) => run_agent_explain(global, args),
         AgentCommands::Apply(args) => run_agent_apply(global, args),
         AgentCommands::Undo(args) => run_agent_undo(global, args),
+        AgentCommands::Recover(args) => run_agent_recover(global, args),
         AgentCommands::Verify(args) => run_agent_verify(global, args),
         AgentCommands::Diff(args) => run_agent_diff(global, args),
         AgentCommands::Sessions(args) => run_agent_sessions(global, args),
@@ -48685,6 +48689,237 @@ fn run_diff(global: &GlobalOpts, args: &DiffArgs) -> ExitCode {
 fn agent_undo_execution_requested(global: &GlobalOpts, args: &AgentUndoArgs) -> bool {
     args.confirm && !global.dry_run && !global.shadow
 }
+
+#[derive(clap::Args, Debug)]
+struct AgentRecoverArgs {
+    /// Run one bounded recovery pass; without this flag only inspect retained leases
+    #[arg(long, alias = "execute")]
+    confirm: bool,
+
+    /// Continue after a session named by the previous pass's next_session cursor
+    #[arg(long, value_parser = parse_recovery_cursor)]
+    after_session: Option<String>,
+}
+
+fn parse_recovery_cursor(value: &str) -> Result<String, String> {
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err("recovery cursor must be a session name, not a path".into());
+    }
+    Ok(value.to_string())
+}
+
+fn agent_recover_execution_requested(global: &GlobalOpts, args: &AgentRecoverArgs) -> bool {
+    args.confirm && !global.dry_run && !global.shadow
+}
+
+/// Inspect every supported lease in a bounded page, or explicitly attempt the
+/// already authorized expired controls. No plan or new target selection is made.
+fn run_agent_recover(global: &GlobalOpts, args: &AgentRecoverArgs) -> ExitCode {
+    use pt_core::action::reversal::{
+        inspect_recovery_leases, recover_expired_controls_page, RecoveryLeaseState, RestorationStatus,
+    };
+
+    let execute = agent_recover_execution_requested(global, args);
+    let emit = |value: serde_json::Value| {
+        if !matches!(global.format, OutputFormat::Exitcode) {
+            println!("{}", format_structured_output(global, value));
+        }
+    };
+    let unavailable = |kind: &str, reason: String, code: ExitCode| {
+        eprintln!("agent recover: {reason}");
+        emit(serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "command": "agent recover",
+            "mode": if execute { "recover" } else { "inspect" },
+            "status": "unavailable",
+            "error": kind,
+            "reason": reason,
+        }));
+        code
+    };
+    let _lock = if execute {
+        match acquire_global_lock(global, "agent recover") {
+            Ok(lock) => lock,
+            Err(code) => return code,
+        }
+    } else {
+        None
+    };
+    let store = match SessionStore::from_env() {
+        Ok(store) => store,
+        Err(error) => {
+            return unavailable("session_store", error.to_string(), ExitCode::IoError);
+        }
+    };
+    let sessions_root = store.sessions_root();
+    // The execution-policy lock is mandatory even when the optional global
+    // command lock was skipped. Inspection invokes no action or receipt writer.
+    let _execution_lock = if execute {
+        let Some(data_dir) = sessions_root.parent() else {
+            return unavailable(
+                "session_root",
+                "session root has no data directory".into(),
+                ExitCode::IoError,
+            );
+        };
+        match GlobalLock::try_acquire(&data_dir.join(".execution-policy-lock")) {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => {
+                return unavailable(
+                    "execution_lock_busy",
+                    "another command is executing or restoring actions".into(),
+                    ExitCode::LockError,
+                );
+            }
+            Err(error) => {
+                return unavailable("execution_lock", error.to_string(), ExitCode::IoError);
+            }
+        }
+    } else {
+        None
+    };
+
+    if execute {
+        let report = match recover_expired_controls_page(sessions_root, args.after_session.as_deref()) {
+            Ok(report) => report,
+            Err(error) => {
+                return unavailable("recovery_unavailable", error.to_string(), ExitCode::IoError);
+            }
+        };
+        let incomplete = report.budget_exhausted
+            || !report.errors.is_empty()
+            || report.outcomes.iter().any(|result| {
+                result.error.is_some()
+                    || result
+                        .outcome
+                        .as_ref()
+                        .is_none_or(|outcome| outcome.status != RestorationStatus::Restored)
+            });
+        let restored = report
+            .outcomes
+            .iter()
+            .filter(|result| {
+                result
+                    .outcome
+                    .as_ref()
+                    .is_some_and(|outcome| outcome.status == RestorationStatus::Restored)
+            })
+            .count();
+        let status = if incomplete {
+            "partial"
+        } else if report.outcomes.is_empty() {
+            "no_due_actions"
+        } else {
+            "recovered"
+        };
+        let next_session = report.next_session.clone();
+        let result = serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "command": "agent recover",
+            "mode": "recover",
+            "status": status,
+            "restored": restored,
+            "next_session": next_session,
+            "recovery": report,
+        });
+        emit(result);
+        if incomplete {
+            ExitCode::PartialFail
+        } else if restored > 0 {
+            ExitCode::ActionsOk
+        } else {
+            ExitCode::Clean
+        }
+    } else {
+        let report = match inspect_recovery_leases(sessions_root, args.after_session.as_deref()) {
+            Ok(report) => report,
+            Err(error) => {
+                return unavailable("inspection_unavailable", error.to_string(), ExitCode::IoError);
+            }
+        };
+        let incomplete = report.scan.budget_exhausted || !report.scan.errors.is_empty();
+        let due = report
+            .leases
+            .iter()
+            .filter(|lease| lease.state == RecoveryLeaseState::Due)
+            .count();
+        let next_session = report.scan.next_session.clone();
+        let result = serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "command": "agent recover",
+            "mode": "inspect",
+            "status": if incomplete { "partial" } else { "inspected" },
+            "execution_disabled": global.dry_run || global.shadow,
+            "due": due,
+            "next_session": next_session,
+            "inventory": report,
+        });
+        emit(result);
+        if incomplete {
+            ExitCode::PartialFail
+        } else {
+            ExitCode::Clean
+        }
+    }
+}
+
+#[cfg(test)]
+mod agent_recover_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn recovery_requires_explicit_confirmation_and_never_executes_in_dry_run_or_shadow() {
+        for (flags, expected) in [
+            (vec![], false),
+            (vec!["--robot"], false),
+            (vec!["--confirm"], true),
+            (vec!["--execute"], true),
+            (vec!["--confirm", "--dry-run"], false),
+            (vec!["--execute", "--shadow"], false),
+        ] {
+            let mut argv = vec!["pt-core", "agent", "recover"];
+            argv.extend(flags);
+            let cli = Cli::try_parse_from(argv).expect("recover arguments");
+            let Some(Commands::Agent(agent)) = &cli.command else {
+                panic!("expected agent")
+            };
+            let AgentCommands::Recover(args) = &agent.command else {
+                panic!("expected recover")
+            };
+            assert_eq!(agent_recover_execution_requested(&cli.global, args), expected);
+            assert!(args.after_session.is_none());
+        }
+    }
+
+    #[test]
+    fn recovery_cursor_is_a_bounded_session_name_and_never_a_filesystem_path() {
+        let cli = Cli::try_parse_from([
+            "pt-core", "agent", "recover", "--after-session", "pt-20261108-120000-abcd",
+        ])
+        .unwrap();
+        let Some(Commands::Agent(agent)) = &cli.command else {
+            panic!("expected agent")
+        };
+        let AgentCommands::Recover(args) = &agent.command else {
+            panic!("expected recover")
+        };
+        assert_eq!(args.after_session.as_deref(), Some("pt-20261108-120000-abcd"));
+        for cursor in ["", ".", "../session", "/tmp/session", "session name", "session\nname"] {
+            assert!(Cli::try_parse_from([
+                "pt-core", "agent", "recover", "--after-session", cursor,
+            ])
+            .is_err());
+        }
+        assert!(parse_recovery_cursor(&"a".repeat(129)).is_err());
+    }
+}
+
 
 fn parse_undo_action(
     content: &str,

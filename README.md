@@ -2474,6 +2474,38 @@ Plans with retained receipts keep their original bytes. To plan again, create
 a new session by omitting `agent plan --session`; replacing the old plan would
 invalidate the evidence needed for undo and verification.
 
+**Inspect or recover controls across sessions.** You can inspect durable recovery
+leases without planning another cleanup or starting the daemon:
+
+```bash
+pt --format json agent recover
+pt --format json agent recover --confirm
+```
+
+The first command only reads the retained receipts. Its inventory distinguishes
+waiting, due, retry-backoff, restored, previous-boot and blocked leases, with
+their original action and process identity, deadlines and attempt counts.
+A due lease still has to pass the live identity, isolation and ownership checks
+before restoration. Older receipts without a lease remain eligible only for
+explicit `agent undo`; inspection does not invent a deadline for them.
+
+`--confirm` (or `--execute`) runs one bounded recovery pass for due controls,
+holding the same execution-policy lock as apply and undo. It does not select or
+execute new remediation actions. Successful, refused and interrupted restorations
+retain the ordinary durable receipts. `--dry-run` and `--shadow` force inspection
+even with confirmation, and `--robot` alone grants no restoration authority.
+
+Each pass reports whether its discovery or execution budget was exhausted.
+When `budget_exhausted` is true, supply the returned `next_session` as
+`--after-session <session>` to continue; if no cursor is returned, retry without
+`--after-session`. A partly processed session is retried so remaining controls
+cannot be skipped. A complete page with no cursor marks the end of the scan.
+Oversized or unreadable journals remain explicit incomplete results; use the
+retained session and action IDs for targeted `agent undo` if needed. This command
+does not change the daemon/apply continuation cursor. A partial pass, unreadable
+journal or refused restoration returns a partial-failure status and preserves
+the diagnostics for review.
+
 **Expiring freezes, pauses and memory caps.** A new journaled Linux `Freeze` records a fixed
 30-minute lease before changing `cgroup.freeze` from `0` to `1`. A new journaled
 Linux `Pause` records the same lease before sending SIGSTOP to a previously
