@@ -273,23 +273,42 @@ fn is_coordination_marker(path: &str, critical: Option<&CriticalFile>) -> bool {
 
 #[cfg(target_os = "linux")]
 fn read_pidfile_pid(owner_pid: u32, open_file: &OpenFile, runner: &ToolRunner) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::{fs, path::Path};
 
-    // Follow the observed descriptor, not its displayed path in our namespace.
-    // A pathname may have been replaced or may name another mount's inode.
     let descriptor = format!("/proc/{owner_pid}/fd/{}", open_file.fd);
     let expected = Path::new(&open_file.path);
-    if fs::read_link(&descriptor).as_deref().ok() != Some(expected) {
+    // O_PATH pins the kernel object without opening its device or FIFO for I/O.
+    // Checking the file type on the target's FD and reopening that number later
+    // would allow a close/reuse race to redirect the read into a different file.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
+        .open(&descriptor)
+        .ok()?;
+    let pinned = format!("/proc/{}/fd/{}", std::process::id(), held.as_raw_fd());
+    if fs::read_link(&pinned).as_deref().ok() != Some(expected) {
         return None;
     }
-    // No shell interprets the path. The helper, not the scanning thread, opens
-    // and reads it: FIFOs, devices, FUSE and remote filesystems can block there.
-    // ToolRunner bounds output and caller latency even if killing/reaping the
-    // helper must wait for uninterruptible I/O. Missing `head` stays unknown.
-    let limit = (MAX_PIDFILE_BYTES + 1).to_string();
-    let output = runner
-        .run_tool("head", &["-c", &limit, "--", &descriptor], None)
-        .ok()?;
+    // Both metadata and content may block on a remote mount. Check the pinned
+    // inode in the bounded worker and revalidate the live descriptor before
+    // accepting its bytes. The shell program is constant; all arguments are
+    // generated procfs descriptor numbers or the byte limit.
+    let spec = super::tool_runner::ToolSpec::new(
+        "sh",
+        vec![
+            "-c".into(),
+            r#"[ -f "$1" ] && [ "$1" -ef "$2" ] && head -c "$3" -- "$1" && [ "$1" -ef "$2" ]"#
+                .into(),
+            "pt-pidfile".into(),
+            pinned,
+            descriptor.clone(),
+            (MAX_PIDFILE_BYTES + 1).to_string(),
+        ],
+    )
+    .with_process_group();
+    let output = runner.run(&spec).ok()?;
     if !output.success() || !output.stderr.is_empty() || output.stdout.len() > MAX_PIDFILE_BYTES {
         return None;
     }
@@ -480,6 +499,7 @@ mod tests {
     #[test]
     fn live_fifo_named_pidfile_is_bounded_and_keeps_unknown_evidence() {
         use std::ffi::CString;
+        use std::io::{Read, Write};
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::OpenOptionsExt;
         use std::process::{Command, Stdio};
@@ -499,16 +519,20 @@ mod tests {
         let path_c = CString::new(path.as_os_str().as_bytes()).unwrap();
         // SAFETY: the fixture owns this new path and supplies a valid C string.
         assert_eq!(unsafe { libc::mkfifo(path_c.as_ptr(), 0o600) }, 0);
-        let fifo = fs::OpenOptions::new()
+        let mut fifo = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(&path)
             .unwrap();
+        // A read-only scan must leave every byte for the intended consumer.
+        // A timeout alone is insufficient: head consumes buffered bytes first.
+        let payload = b"queued work for another process\n";
+        fifo.write_all(payload).unwrap();
         let mut holder = OwnedChild(Some(
             Command::new("sleep")
                 .arg("30")
-                .stdin(Stdio::from(fifo))
+                .stdin(Stdio::from(fifo.try_clone().unwrap()))
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
@@ -519,6 +543,9 @@ mod tests {
         let started = Instant::now();
         let evidence = collect_local_resource_evidence(pid, Some(&descriptors));
         assert!(started.elapsed() < Duration::from_secs(2));
+        let mut remaining = vec![0; payload.len()];
+        fifo.read_exact(&mut remaining).unwrap();
+        assert_eq!(&remaining, payload);
         let pidfile = evidence
             .iter()
             .find(|item| item.kind == ResourceKind::Pidfile)
