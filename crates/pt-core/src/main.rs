@@ -27149,6 +27149,49 @@ mod process_tree_safety_tests {
     }
 
     #[test]
+    fn unplannable_child_cannot_authorize_parent_or_consume_an_independent_kill_slot() {
+        let (population, original, mut inputs) =
+            fdr_fixture(&[(100, 1, 0.001), (200, 100, 0.001), (300, 1, 0.001)]);
+        inputs.get_mut(&200).unwrap().blocked_reasons = vec!["child action unavailable".into()];
+        for enabled in [false, true] {
+            for limit in [1, 3] {
+                for order in [super::CandidateOrder::Ranked, super::CandidateOrder::Census] {
+                    let mut policy = pt_core::config::Policy::default();
+                    policy.fdr_control.enabled = enabled;
+                    policy.guardrails.max_kills_per_run = limit;
+                    let mut rows = original.clone();
+                    super::finalize_candidate_safety(
+                        &mut rows,
+                        &inputs,
+                        &population,
+                        &policy,
+                        false,
+                        order,
+                    );
+                    assert_eq!(rows[0]["recommended_action"], "review");
+                    assert_eq!(rows[0]["tree_safety"]["rule"], "live_child");
+                    assert_eq!(rows[1]["recommended_action"], "review");
+                    assert_eq!(
+                        rows[1]["execution_plan"]["reason"],
+                        "child action unavailable"
+                    );
+                    assert_eq!(rows[2]["recommended_action"], "kill");
+                    assert!(rows.iter().all(|row| row.get("plan_action_ids").is_none()));
+                    let plan = build_agent_action_plan(
+                        &pt_common::SessionId::new(),
+                        &policy,
+                        &rows,
+                        &inputs,
+                        "now".into(),
+                    );
+                    assert_eq!(plan.actions.len(), 1);
+                    assert_eq!(plan.actions[0].target.pid.0, 300);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fdr_planning_reconciles_child_refusals_before_actions_and_goals() {
         let policy = pt_core::config::Policy::default();
         let (population, mut candidates, inputs) =
@@ -38764,6 +38807,9 @@ fn apply_candidate_fdr_gate(
         action_inputs,
         chrono::Utc::now().to_rfc3339(),
     );
+    // An omitted remedy consumes no risk or kill budget. Its subject remains
+    // live when the later tree pass decides whether a parent can be killed.
+    reconcile_candidate_actions(candidates, action_inputs, &plan, false);
     let report = pt_core::decision::apply_plan_fdr_gate(&mut plan, policy);
     let decisions: HashMap<_, _> = report
         .decisions
@@ -38964,6 +39010,15 @@ fn reconcile_agent_action_candidates(
     action_inputs: &HashMap<u32, DecisionCandidate>,
     plan: &Plan,
 ) {
+    reconcile_candidate_actions(candidates, action_inputs, plan, true);
+}
+
+fn reconcile_candidate_actions(
+    candidates: &mut [serde_json::Value],
+    action_inputs: &HashMap<u32, DecisionCandidate>,
+    plan: &Plan,
+    publish_action_ids: bool,
+) {
     let mut actions_by_identity: HashMap<ProcessIdentity, Vec<&pt_core::plan::PlanAction>> =
         HashMap::new();
     for action in &plan.actions {
@@ -39024,11 +39079,13 @@ fn reconcile_agent_action_candidates(
             .as_str()
             .unwrap()
             .to_ascii_uppercase());
-        candidate["action_target"] = serde_json::to_value(&final_action.target).unwrap();
-        candidate["plan_action_ids"] = serde_json::json!(actions
-            .iter()
-            .map(|action| &action.action_id)
-            .collect::<Vec<_>>());
+        if publish_action_ids {
+            candidate["action_target"] = serde_json::to_value(&final_action.target).unwrap();
+            candidate["plan_action_ids"] = serde_json::json!(actions
+                .iter()
+                .map(|action| &action.action_id)
+                .collect::<Vec<_>>());
+        }
     }
 }
 
