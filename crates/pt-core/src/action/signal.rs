@@ -1106,10 +1106,13 @@ impl SignalActionRunner {
         }
 
         #[cfg(target_os = "linux")]
-        if !use_group {
-            if let Some(pidfd) = self.pinned_pidfd(action)? {
-                deadline.remaining()?;
-                return pidfd.send(libc::SIGSTOP);
+        {
+            Self::check_signal_infrastructure(action)?;
+            if !use_group {
+                if let Some(pidfd) = self.pinned_pidfd(action)? {
+                    deadline.remaining()?;
+                    return pidfd.send(libc::SIGSTOP);
+                }
             }
         }
         // Bind a fallback signal to every recorded identity field, including
@@ -1178,6 +1181,9 @@ impl SignalActionRunner {
     ) -> Result<(), ActionError> {
         let ready = (|| {
             deadline.remaining()?;
+            if !was_stopped {
+                Self::check_signal_infrastructure(action)?;
+            }
             let state = signal_state(&action.target)?;
             if !matches!(state, 'R' | 'S' | 'D' | 'I' | 'T') || (state == 'T') != was_stopped {
                 return Err(ActionError::Failed(
@@ -1224,6 +1230,44 @@ impl SignalActionRunner {
         }
     }
 
+    /// A pidfd and a command fingerprint can both remain valid while a process
+    /// opens the FUSE device or acquires a protected transport peer. Reuse the
+    /// live infrastructure check before a disruptive signal. Callers recheck
+    /// the planned identity and execution deadline after this bounded inspection.
+    #[cfg(target_os = "linux")]
+    fn check_signal_infrastructure(action: &PlanAction) -> Result<(), ActionError> {
+        let pid = action.target.pid.0;
+        let observe = || {
+            crate::collect::proc_parsers::read_required_proc_stat(pid).map_err(|error| {
+                ActionError::Failed(format!(
+                    "signal target infrastructure evidence unavailable: {error}"
+                ))
+            })
+        };
+        let stat = observe()?;
+        match super::prechecks::fuse_target_precheck(
+            pid,
+            &stat.comm,
+            crate::collect::protected::holds_fuse_device(pid),
+            action.action,
+        ) {
+            super::prechecks::PreCheckResult::Passed => {
+                // The SFTP fallback uses comm. A clear answer for the old name
+                // cannot qualify a newly named transport after a slow peer walk.
+                let current = observe()?;
+                if current.starttime != stat.starttime || current.comm != stat.comm {
+                    return Err(ActionError::Failed(
+                        "signal target changed during infrastructure inspection".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+            super::prechecks::PreCheckResult::Blocked { reason, .. } => {
+                Err(ActionError::Failed(reason))
+            }
+        }
+    }
+
     /// Bind cleanup timing and learning evidence at the last command check
     /// before TERM. An exec keeps PID birth identity but changes argv authority.
     #[cfg(unix)]
@@ -1233,6 +1277,8 @@ impl SignalActionRunner {
         use_group: bool,
         outcome: &mut SignalExecutionOutcome,
     ) -> Result<(), ActionError> {
+        #[cfg(target_os = "linux")]
+        Self::check_signal_infrastructure(action)?;
         if use_group {
             if action.timeouts.term_grace_command_sha256.is_some() {
                 return Err(ActionError::Failed(
@@ -1271,6 +1317,15 @@ impl SignalActionRunner {
     ) -> Result<bool, ActionError> {
         if SignalExpectation::Exited.satisfied(observe_signal_target(&action.target)?)? {
             return Ok(false);
+        }
+        #[cfg(target_os = "linux")]
+        if let Err(error) = Self::check_signal_infrastructure(action) {
+            // The process can exit during inspection. Its disappearance still
+            // completes TERM without requiring SIGKILL or crediting escalation.
+            if SignalExpectation::Exited.satisfied(observe_signal_target(&action.target)?)? {
+                return Ok(false);
+            }
+            return Err(error);
         }
         if let Some(expected) = &outcome.term_command_sha256 {
             let current = capture_term_command_sha256(&action.target);
@@ -3530,6 +3585,52 @@ mod tests {
                 child.0.wait().expect("reap the owned child");
                 assert!(!runner.prepare_kill_escalation(&action, &outcome).unwrap());
             }
+        }
+
+        #[test]
+        fn signal_delivery_rechecks_transport_protection_before_stop_term_and_escalation() {
+            // Both sh and ssh consume the -c operand. The remaining argv in
+            // stopped_signal_child names a host and a literal sftp-server
+            // command. Change just comm in the TERM handler, keeping the full
+            // argv, uid, process birth, session and endpoints unchanged.
+            let server = std::path::Path::new("/usr/lib/openssh/sftp-server");
+            let runner = SignalActionRunner::with_defaults();
+            let (mut protected, mut action) = stopped_signal_child(
+                "printf ssh >/proc/self/comm; kill -STOP \"$$\"; read -r finish",
+                server,
+                false,
+            );
+            for kind in [Action::Pause, Action::Kill] {
+                action.action = kind;
+                let error = runner.execute(&action).unwrap_err();
+                assert!(
+                    error.to_string().contains("builtin.sftp_transport"),
+                    "{error}"
+                );
+                assert!(!runner.take_kill_signal_delivered());
+                assert_eq!(runner.get_process_state(protected.0.id()), Some('T'));
+                assert!(protected.0.try_wait().unwrap().is_none());
+            }
+
+            let (mut changing, mut action) = stopped_signal_child(
+                "trap 'printf ssh >/proc/self/comm' TERM; kill -STOP \"$$\"; while :; do read -r line || :; done",
+                server,
+                false,
+            );
+            let argv = capture_term_command_sha256(&action.target).unwrap();
+            action.timeouts.term_grace_ms = Some(1_000);
+            action.timeouts.execute_ms = 5_000;
+            let error = runner.execute(&action).unwrap_err();
+            assert!(
+                error.to_string().contains("builtin.sftp_transport"),
+                "{error}"
+            );
+            assert_eq!(capture_term_command_sha256(&action.target).unwrap(), argv);
+            assert!(changing.0.try_wait().unwrap().is_none());
+            let outcome = runner.take_signal_outcome().unwrap();
+            assert!(outcome.sigterm_delivered && outcome.sigcont_delivered);
+            assert!(!outcome.sigkill_delivered);
+            assert!(outcome.term_exit_observed_ms.is_none());
         }
 
         #[test]
