@@ -764,6 +764,115 @@ fn remote_verify_refuses_changed_bindings_before_reading_execution_evidence() {
     });
 }
 
+
+#[cfg(unix)]
+#[test]
+fn fleet_verify_observes_only_approved_actions_and_preserves_apply_history() {
+    use std::os::unix::fs::PermissionsExt;
+
+    with_temp_data_dir(|dir| {
+        let session_id = create_bound_fleet_fixture();
+        let store = SessionStore::from_env().unwrap();
+        let handle = store.open(&SessionId::parse(&session_id).unwrap()).unwrap();
+        let fleet: pt_core::session::fleet::FleetSession =
+            serde_json::from_slice(&fs::read(handle.dir.join("fleet.json")).unwrap()).unwrap();
+        let prepared = pt_core::fleet::apply::prepare_fleet_apply(&fleet).unwrap();
+        let request = prepared[0].request.as_ref().unwrap();
+        assert_eq!(request.actions.len(), 1);
+        let action = &request.actions[0];
+        let mut remote = serde_json::json!({
+            "schema_version": pt_common::SCHEMA_VERSION,
+            "command": "agent verify",
+            "pt_version": env!("CARGO_PKG_VERSION"),
+            "session_id": request.binding.session_id,
+            "host_id": request.binding.host_id,
+            "verification_binding": request.binding,
+            "verification": {
+                "requested_at": "2026-11-05T12:00:00Z",
+                "completed_at": "2026-11-05T12:00:02Z",
+                "overall_status": "success",
+            },
+            "action_outcomes": [{
+                "action_id": action.action_id,
+                "target": {
+                    "pid": action.target.pid.0,
+                    "start_id": action.target.start_id.0,
+                    "uid": action.target.uid,
+                },
+                "action": "kill",
+                "outcome": "confirmed_dead",
+                "verified": true,
+            }],
+        });
+        let ssh = dir.path().join("ssh");
+        fs::write(&ssh,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\n/bin/cat \"$0.json\"\nexit \"$(/bin/cat \"$0.code\")\"\n"
+        ).unwrap();
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(dir.path().join("ssh.code"), "0\n").unwrap();
+        let path = env::join_paths(
+            std::iter::once(dir.path().to_path_buf())
+                .chain(env::split_paths(&env::var_os("PATH").unwrap_or_default())),
+        ).unwrap();
+
+        // Preserve an incomplete intent exactly; verification may add an
+        // observation but cannot manufacture a historical host-result receipt.
+        let receipt = handle.dir.join("fleet-apply-interrupted.jsonl");
+        let receipt_bytes = b"{\"event\":\"intent\",\"status\":\"pending\"}\n";
+        fs::write(&receipt, receipt_bytes).unwrap();
+        let run = |code: i32| {
+            let output = pt_core_fast()
+                .env("PROCESS_TRIAGE_DATA", dir.path())
+                .env("PATH", &path)
+                .args([
+                    "--format", "json", "agent", "fleet", "verify", "--session",
+                    &session_id, "--parallel", "2", "--check-respawn",
+                ])
+                .assert()
+                .code(code)
+                .get_output()
+                .stdout
+                .clone();
+            serde_json::from_slice::<Value>(&output).unwrap()
+        };
+        fs::write(dir.path().join("ssh.json"), serde_json::to_vec(&remote).unwrap()).unwrap();
+        let verified = run(0);
+        assert_eq!(verified["command"], "agent fleet verify");
+        assert_eq!(verified["status"], "verified");
+        assert_eq!(verified["read_only"], true);
+        assert_eq!(verified["automatic_retry"], false);
+        assert_eq!(verified["report"]["verified_hosts"], 1);
+        assert_eq!(verified["report"]["hosts"][0]["actions"][0]["target"]["pid"], 1001);
+        let saved: Value = serde_json::from_slice(
+            &fs::read(verified["report_path"].as_str().unwrap()).unwrap(),
+        ).unwrap();
+        assert_eq!(saved, verified);
+        let args = fs::read_to_string(dir.path().join("ssh.args")).unwrap();
+        assert!(args.contains("verify") && args.contains("--expected-plan-sha256"));
+        assert!(args.contains("StrictHostKeyChecking=yes"));
+        assert!(!args.contains("--yes") && !args.contains("--resume"));
+        assert_eq!(fs::read(&receipt).unwrap(), receipt_bytes);
+
+        remote["action_outcomes"] = serde_json::json!([]);
+        fs::write(dir.path().join("ssh.json"), serde_json::to_vec(&remote).unwrap()).unwrap();
+        let missing = run(3);
+        assert_eq!(missing["status"], "incomplete");
+        assert_eq!(
+            missing["report"]["hosts"][0]["actions"][0]["status"],
+            "missing_execution_evidence"
+        );
+        assert_ne!(missing["report_path"], verified["report_path"]);
+        assert_eq!(fs::read(&receipt).unwrap(), receipt_bytes);
+
+        remote["verification_binding"]["host_id"] = serde_json::json!("wrong-machine");
+        fs::write(dir.path().join("ssh.json"), serde_json::to_vec(&remote).unwrap()).unwrap();
+        let wrong = run(3);
+        assert_eq!(wrong["report"]["unavailable_hosts"], 1);
+        assert!(wrong["report"]["hosts"][0]["actions"].as_array().unwrap().is_empty());
+        assert_eq!(fs::read(&receipt).unwrap(), receipt_bytes);
+    });
+}
+
 /// The documented `--session` spelling works for fleet commands.
 #[test]
 fn fleet_status_accepts_documented_session_flag() {

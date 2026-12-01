@@ -1553,6 +1553,34 @@ Confirmed apply passes only exact approved `pid:start_id` targets, with their re
 
 Before any dispatch, a durable `fleet-apply-<attempt>.jsonl` receipt records the exact intended requests. The coordinator syncs a batch admission record before opening SSH and journals each host’s response as soon as it arrives. After interruption, `agent fleet status` shows hosts in later, unadmitted batches as `not_started`. An admitted host without a result stays `unknown`. These states describe the journal at the time of the read. A running coordinator can still admit later batches. Older journals lack admission records, so their missing results stay `unknown` as well. Per-host responses distinguish applied, blocked, partial, unknown and not-started outcomes, with confirmed action and signal counts. A timeout, lost connection or incomplete response means **unknown remote completion**; stopping the local SSH client does not prove that remote work stopped. Later batches stop on remote failure unless `--continue-on-error` is supplied; receipt-write failure always stops later batches. No command is retried automatically. Inspect the saved remote session and local receipt before deliberately retrying an unknown result. The JSON intent and result describe the per-target risk check as `subset_safe_bayes_expected_fdr`. Its ceiling applies to the mean **recorded model risk** of any execution subset; it does not establish calibration, a frequentist guarantee, observed false-discovery rates, or which unknown remote actions completed.
 
+
+After an interrupted connection, collect fresh evidence without dispatching an
+action:
+
+```bash
+pt-core --format json agent fleet verify --session pt-YYYYMMDD-HHMMSS-xxxx \
+  --parallel 4 --timeout 120 --wait 10 --check-respawn
+```
+
+Fleet verification revalidates the retained approval and runs only the remote
+`agent verify` observer. Each host must acknowledge the original machine, session
+and complete plan digest while holding its execution lock. Approved actions are
+reported individually as `verified`, `unverified` or `missing_execution_evidence`.
+A successful response with no recorded actions does not verify an approved
+target. Changed plans, mismatched identities, truncated responses, SSH failures
+and incompatible remote versions remain unavailable; other hosts are still
+checked. The command returns exit 3 if any approved host is incomplete or
+unavailable, and exit 0 when all approved actions are verified (or no actions
+were approved). It requires a remote version supporting the verification binding
+flags and the previously observed SSH host key.
+
+Each run saves a separate `fleet-verify-<id>.json` observation. Historical apply
+receipts remain unchanged: a fresh verified postcondition does not determine
+which coordinator attempt completed an action. Missing evidence or an
+interrupted remote execution does not establish permission to retry. Verification
+never applies, resumes or undoes a remedy, and does not aggregate host-wide
+resource changes as relief caused by the selected actions.
+
 Cross-host dependency coordination remains incomplete: the Chandy-Lamport consistent-snapshot coordinator exists as a library but is not wired into fleet planning. These execution checks preserve host-local safety and the exact pooled approval; they do not establish that stopping processes on different hosts is jointly safe.
 
 ---

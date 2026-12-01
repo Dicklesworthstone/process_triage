@@ -51,6 +51,7 @@ use pt_core::fleet::inventory::{
     select_ssh_hosts, FleetInventory, HostRecord, INVENTORY_SCHEMA_VERSION,
 };
 use pt_core::fleet::ssh_scan::{scan_result_to_host_input, ssh_scan_fleet, SshScanConfig};
+use pt_core::fleet::verify::{verify_fleet, FleetVerifyConfig};
 #[cfg(feature = "ui")]
 use pt_core::inference::galaxy_brain::{
     render as render_galaxy_brain, GalaxyBrainConfig, MathMode, Verbosity,
@@ -1007,6 +1008,8 @@ enum AgentFleetCommands {
     Report(AgentFleetReportArgs),
     /// Show fleet session status
     Status(AgentFleetStatusArgs),
+    /// Observe approved actions on each retained host without dispatching or retrying them
+    Verify(AgentFleetVerifyArgs),
     /// Transfer learning data (priors + signatures) between hosts
     Transfer(AgentFleetTransferArgs),
 }
@@ -1161,6 +1164,29 @@ struct AgentFleetStatusArgs {
     /// Fleet session ID (also accepted as --session)
     #[arg(long, alias = "session")]
     fleet_session: String,
+}
+
+#[derive(Args, Debug)]
+struct AgentFleetVerifyArgs {
+    /// Fleet session ID (also accepted as --session)
+    #[arg(long, alias = "session")]
+    fleet_session: String,
+
+    /// Max concurrent read-only host connections
+    #[arg(long, default_value = "4", value_parser = clap::value_parser!(u32).range(1..=32))]
+    parallel: u32,
+
+    /// Per-host observation and SSH timeout (seconds)
+    #[arg(long, default_value = "120", value_parser = clap::value_parser!(u64).range(1..=3600))]
+    timeout: u64,
+
+    /// Wait for termination; with --check-respawn, observe after the full window
+    #[arg(long, default_value = "0", value_parser = clap::value_parser!(u64).range(0..=3599))]
+    wait: u64,
+
+    /// Check for replacements of successfully executed kill targets
+    #[arg(long)]
+    check_respawn: bool,
 }
 
 #[derive(Args, Debug)]
@@ -17350,6 +17376,7 @@ fn run_agent_fleet(global: &GlobalOpts, args: &AgentFleetArgs) -> ExitCode {
         AgentFleetCommands::Apply(args) => run_agent_fleet_apply(global, args),
         AgentFleetCommands::Report(args) => run_agent_fleet_report(global, args),
         AgentFleetCommands::Status(args) => run_agent_fleet_status(global, args),
+        AgentFleetCommands::Verify(args) => run_agent_fleet_verify(global, args),
         AgentFleetCommands::Transfer(args) => run_agent_fleet_transfer(global, args),
     }
 }
@@ -18817,6 +18844,105 @@ fn run_agent_fleet_report(global: &GlobalOpts, args: &AgentFleetReportArgs) -> E
     }
 
     ExitCode::Clean
+}
+
+fn run_agent_fleet_verify(global: &GlobalOpts, args: &AgentFleetVerifyArgs) -> ExitCode {
+    let _lock = match acquire_global_lock(global, "agent fleet verify") {
+        Ok(lock) => lock,
+        Err(code) => return code,
+    };
+    let (fleet, session_dir) = match load_fleet_session(&args.fleet_session) {
+        Ok(fleet) => fleet,
+        Err(error) => return output_agent_error(global, "fleet verify", &error),
+    };
+    // Re-derive the selected actions from retained evidence, rather than trusting
+    // caller-supplied PIDs or an incomplete apply receipt.
+    let prepared = match prepare_fleet_apply(&fleet) {
+        Ok(prepared) => prepared,
+        Err(error) => return output_agent_error(global, "fleet verify", &error),
+    };
+    let Some(execution) = fleet.execution.as_ref() else {
+        return output_agent_error(global, "fleet verify", "retained execution binding is missing");
+    };
+    let config = FleetVerifyConfig {
+        parallel: args.parallel as usize,
+        timeout_secs: args.timeout,
+        wait_secs: args.wait,
+        check_respawn: args.check_respawn,
+    };
+    let report = match verify_fleet(&prepared, &execution.transport, &config) {
+        Ok(report) => report,
+        Err(error) => return output_agent_error(global, "fleet verify", &error),
+    };
+    let verification_id = uuid::Uuid::new_v4().to_string();
+    let report_path = session_dir.join(format!("fleet-verify-{verification_id}.json"));
+    let status = if !report.complete() {
+        "incomplete"
+    } else if report.verified_hosts > 0 {
+        "verified"
+    } else {
+        "no_actions"
+    };
+    let mut response = serde_json::json!({
+        "schema_version": SCHEMA_VERSION,
+        "command": "agent fleet verify",
+        "fleet_session_id": fleet.fleet_session_id,
+        "verification_id": verification_id,
+        "generated_at": chrono::Utc::now().to_rfc3339(),
+        "status": status,
+        "read_only": true,
+        "automatic_retry": false,
+        "report_path": report_path.display().to_string(),
+        "limits": config,
+        "scope": "approved_actions_in_retained_fleet_plan",
+        "history_note": "Fresh observations and remote execution evidence do not rewrite historical apply receipts or identify which coordinator attempt completed an action. Missing execution evidence remains unresolved; verification never authorizes a retry.",
+        "report": report,
+    });
+    // Save a separate observation, preserving the evidence of lost SSH replies.
+    let persistence_error = pt_core::session::write_json_pretty(&report_path, &response)
+        .err()
+        .map(|error| error.to_string());
+    if let Some(error) = &persistence_error {
+        eprintln!("fleet verify: cannot save observation: {error}");
+        response["persistence_error"] = serde_json::json!(error);
+    }
+    match global.format {
+        OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon => {
+            println!("{}", format_structured_output(global, response));
+        }
+        OutputFormat::Exitcode => {}
+        _ => {
+            println!("# Fleet Verification: {}", fleet.fleet_session_id);
+            println!(
+                "{} verified hosts, {} incomplete, {} unavailable, {} without approved actions",
+                report.verified_hosts, report.incomplete_hosts,
+                report.unavailable_hosts, report.no_action_hosts,
+            );
+            for host in &report.hosts {
+                println!("  {}: {:?}", host.host, host.status);
+                if let Some(error) = &host.error {
+                    println!("    {error}");
+                }
+                for action in &host.actions {
+                    println!(
+                        "    {} {} (PID {}): {:?}",
+                        action.action.as_str(), action.action_id, action.target.pid.0, action.status,
+                    );
+                }
+            }
+            println!("No actions were dispatched or retried. Historical apply receipts are unchanged.");
+            if persistence_error.is_none() {
+                println!("Observation: {}", report_path.display());
+            }
+        }
+    }
+    if persistence_error.is_some() {
+        ExitCode::IoError
+    } else if report.complete() {
+        ExitCode::Clean
+    } else {
+        ExitCode::PartialFail
+    }
 }
 
 fn run_agent_fleet_status(global: &GlobalOpts, args: &AgentFleetStatusArgs) -> ExitCode {

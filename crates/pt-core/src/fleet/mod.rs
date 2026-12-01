@@ -7,3 +7,4 @@ pub mod inventory;
 pub mod receipts;
 pub mod ssh_scan;
 pub mod transfer;
+pub mod verify;
