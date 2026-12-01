@@ -1507,7 +1507,10 @@ fn execution_birth_order(
     executed: &SavedActionOutcome,
     executed_at: DateTime<Utc>,
 ) -> Result<Option<std::cmp::Ordering>, &'static str> {
-    if let Some(clock) = &executed.execution_clock {
+    use crate::decision::respawn_loop::{replacement_delay, RespawnLoopConfig};
+    use std::cmp::Ordering;
+
+    let order = if let Some(clock) = &executed.execution_clock {
         let mut parts = process.start_id.0.split(':');
         let boot = parts.next().unwrap_or_default();
         let ticks = parts.next().and_then(|part| part.parse::<u64>().ok());
@@ -1523,14 +1526,31 @@ fn execution_birth_order(
         }
         // A valid different boot positively excludes this execution. An
         // unreadable identity or birth cannot establish that exclusion.
-        return Ok((boot == clock.boot_id).then(|| ticks.cmp(&clock.ticks)));
+        if boot != clock.boot_id {
+            return Ok(None);
+        }
+        ticks.cmp(&clock.ticks)
+    } else if process.start_time_unix > 0 {
+        process.start_time_unix.cmp(&executed_at.timestamp())
+    } else {
+        return Err("the matching child's start time is unavailable");
+    };
+    if order == Ordering::Greater {
+        let limit = RespawnLoopConfig::default().max_respawn_delay_secs;
+        let delay = replacement_delay(executed, process)
+            .ok_or("the matching child's delay from execution cannot be measured")?;
+        if delay > limit {
+            return Ok(None);
+        }
+        // A whole-second birth is the lower bound of its one-second bin.
+        // When that bin straddles the deadline we cannot establish a prompt
+        // replacement. A surviving sibling started hours later is excluded
+        // regardless of when the operator returns to verify the action.
+        if executed.execution_clock.is_none() && delay + 1.0 > limit {
+            return Err("the matching child's coarse birth time overlaps the respawn deadline");
+        }
     }
-    // The remaining platforms expose whole seconds. Equality is ambiguous;
-    // require a strictly later second instead of treating a preexisting peer as
-    // a respawn. Linux's boot-tick path above handles later births in one second.
-    (process.start_time_unix > 0)
-        .then(|| Some(process.start_time_unix.cmp(&executed_at.timestamp())))
-        .ok_or("the matching child's start time is unavailable")
+    Ok(Some(order))
 }
 
 fn validate_execution_timestamps(
@@ -3372,6 +3392,60 @@ mod tests {
                 )
                 .is_err(),
                 "{field}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_births_in_the_kills_window_can_claim_a_replacement() {
+        let first = make_action(123, Action::Kill);
+        let second = make_action(124, Action::Kill);
+        let (first_execution, parent) = execution_with_parent(&first);
+        let (mut later, _) = execution_with_parent(&second);
+        // SAFETY: sysconf reads the host's CLK_TCK configuration.
+        let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).unwrap();
+        assert!(hz > 0);
+        let cutoff = first_execution.execution_clock.as_ref().unwrap().ticks + 30 * hz;
+        later.execution_clock.as_mut().unwrap().ticks = cutoff;
+        later.executed_at = Some(DateTime::from_timestamp(40, 0).unwrap());
+        let mut child = make_proc(456, 1000, "node app --port 3000", 40, ProcessState::Running);
+        child.start_id = StartId(format!("boot:{cutoff}:456"));
+        let mut census = [child, parent];
+        assert_eq!(
+            observe_respawn(&first, &first_execution, &census).detected(),
+            Some(true)
+        );
+        census[0].start_id = StartId(format!("boot:{}:456", cutoff + 1));
+        let observations =
+            observe_respawn_batch(&[(&first, &first_execution), (&second, &later)], &census);
+        assert_eq!(observations[0].detected(), Some(false));
+        assert_eq!(observations[1].detected(), Some(true));
+    }
+
+    #[test]
+    fn coarse_births_that_overlap_the_deadline_remain_unknown() {
+        let action = make_action(123, Action::Kill);
+        let (mut saved, parent) = execution_with_parent(&action);
+        saved.execution_clock = None;
+        saved.executed_at = Some(DateTime::from_timestamp(10, 500_000_000).unwrap());
+        for (birth, expected) in [
+            (39, Some(true)),
+            (40, None),
+            (41, Some(false)),
+            (3600, Some(false)),
+        ] {
+            let child = make_proc(
+                456,
+                1000,
+                "node app --port 3000",
+                birth,
+                ProcessState::Running,
+            );
+            assert_eq!(
+                observe_respawn(&action, &saved, &[child, parent.clone()]).detected(),
+                expected,
+                "birth {birth}"
             );
         }
     }

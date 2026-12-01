@@ -1024,7 +1024,10 @@ fn verified_respawn_event(
     (event.valid() && event.is_current(observed_at)).then_some(event)
 }
 
-fn replacement_delay(execution: &SavedActionOutcome, replacement: &ProcessRecord) -> Option<f64> {
+pub(crate) fn replacement_delay(
+    execution: &SavedActionOutcome,
+    replacement: &ProcessRecord,
+) -> Option<f64> {
     if let Some(clock) = &execution.execution_clock {
         let (boot, ticks) = start_parts(&replacement.start_id.0, replacement.pid.0)?;
         if boot != clock.boot_id {
@@ -1045,7 +1048,11 @@ fn replacement_delay(execution: &SavedActionOutcome, replacement: &ProcessRecord
             return None;
         }
     }
-    Some(replacement.start_time_unix as f64 - epoch_seconds(execution.executed_at?))
+    let at = execution.executed_at?;
+    Some(
+        replacement.start_time_unix.checked_sub(at.timestamp())? as f64
+            - f64::from(at.timestamp_subsec_nanos()) / 1_000_000_000.0,
+    )
 }
 
 fn epoch_seconds(at: DateTime<Utc>) -> f64 {
