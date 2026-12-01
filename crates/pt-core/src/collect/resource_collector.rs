@@ -52,18 +52,21 @@ pub(crate) fn collect_local_resource_evidence_with_runner(
     };
 
     #[cfg(target_os = "linux")]
-    let probe_paths = super::protected::holds_fuse_device(owner_pid) == Some(false);
+    let probe_paths = || super::protected::holds_fuse_device(owner_pid) == Some(false);
     #[cfg(not(target_os = "linux"))]
-    let probe_paths = true;
+    let probe_paths = || true;
     collect_resource_evidence_with_path_probes(owner_pid, fd_info, probe_paths, runner)
 }
 
 fn collect_resource_evidence_with_path_probes(
     owner_pid: u32,
     fd_info: &FdInfo,
-    probe_paths: bool,
+    probe_paths: impl FnOnce() -> bool,
     runner: &ToolRunner,
 ) -> Vec<RawResourceEvidence> {
+    // Inspecting a process for FUSE may traverse every thread's FD table.
+    // Only an observed coordination marker uses that answer.
+    let probe_paths = std::cell::LazyCell::new(probe_paths);
     let observed_at = chrono::Utc::now().to_rfc3339();
     let critical_by_path: HashMap<&str, &CriticalFile> = fd_info
         .critical_writes
@@ -78,7 +81,7 @@ fn collect_resource_evidence_with_path_probes(
             open_file,
             critical_by_path.get(open_file.path.as_str()).copied(),
             &observed_at,
-            probe_paths,
+            || *probe_paths,
             runner,
         ) else {
             continue;
@@ -98,7 +101,7 @@ fn open_file_to_resource(
     open_file: &OpenFile,
     critical: Option<&CriticalFile>,
     observed_at: &str,
-    probe_paths: bool,
+    probe_paths: impl FnOnce() -> bool,
     runner: &ToolRunner,
 ) -> Option<RawResourceEvidence> {
     if open_file.fd_type == super::proc_parsers::FdType::Device
@@ -116,7 +119,7 @@ fn open_file_to_resource(
             owner_pid,
             open_file,
             observed_at,
-            probe_paths,
+            probe_paths(),
             runner,
         ));
     }
@@ -127,7 +130,7 @@ fn open_file_to_resource(
             open_file,
             observed_at,
             critical,
-            probe_paths,
+            probe_paths(),
         ));
     }
 
@@ -370,7 +373,7 @@ mod tests {
         let evidence = collect_resource_evidence_with_path_probes(
             4242,
             &fd_info,
-            true,
+            || true,
             &resource_probe_runner(),
         );
         assert_eq!(evidence.len(), 1);
@@ -398,7 +401,7 @@ mod tests {
         let evidence = collect_resource_evidence_with_path_probes(
             pid,
             &fd_info,
-            true,
+            || true,
             &resource_probe_runner(),
         );
         assert_eq!(evidence.len(), 1);
@@ -431,7 +434,7 @@ mod tests {
         let evidence = collect_resource_evidence_with_path_probes(
             pid,
             &fd_info,
-            true,
+            || true,
             &resource_probe_runner(),
         );
         assert_eq!(evidence.len(), 1);
@@ -572,7 +575,7 @@ mod tests {
         let evidence = collect_resource_evidence_with_path_probes(
             4242,
             &fd_info,
-            true,
+            || true,
             &resource_probe_runner(),
         );
         assert_eq!(evidence.len(), 1);
@@ -594,7 +597,7 @@ mod tests {
         let evidence = collect_resource_evidence_with_path_probes(
             4242,
             &fd_info,
-            true,
+            || panic!("ordinary files do not require a FUSE census"),
             &resource_probe_runner(),
         );
         assert!(evidence.is_empty());
@@ -611,7 +614,7 @@ mod tests {
         assert!(collect_resource_evidence_with_path_probes(
             42,
             &info,
-            false,
+            || panic!("device paths do not require a coordination-marker probe"),
             &resource_probe_runner()
         )
         .is_empty());

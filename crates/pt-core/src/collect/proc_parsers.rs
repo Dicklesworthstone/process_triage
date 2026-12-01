@@ -776,14 +776,12 @@ pub fn parse_fd_dir(dir: &Path, fdinfo_dir: Option<&Path>) -> Option<FdInfo> {
                 _ => {}
             }
 
-            // Get open mode from fdinfo if available
-            let mode = fdinfo_dir
-                .and_then(|d| parse_fdinfo_flags(d.join(fd_num.to_string()).as_path()))
-                .unwrap_or_default();
-
             // Retain device descriptors too: deep GPU ownership is derived from
             // actual handles, never from possibly unrelated vendor-reported PIDs.
             if matches!(fd_type, FdType::File | FdType::Directory | FdType::Device) {
+                let mode = fdinfo_dir
+                    .and_then(|d| parse_fdinfo_flags(d.join(fd_num.to_string()).as_path()))
+                    .unwrap_or_default();
                 info.open_files.push(OpenFile {
                     fd: fd_num,
                     path: target_str.clone(),
