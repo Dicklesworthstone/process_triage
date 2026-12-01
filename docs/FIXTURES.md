@@ -189,6 +189,48 @@ These are score-level comparisons. They do not measure final KILL/REVIEW
 precision, zombie-routing quality, or a false-kill guarantee; those require the
 full production decision replay and independent fleet corpus described above.
 
+## Audit final actions over a recorded census
+
+Record the final plan together with the full observed process census, then create
+an independent review document from that capture.
+
+```bash
+pt-core agent plan --format json --record-replay /private/plan-capture.json
+pt-core replay label-template --snapshot /private/plan-capture.json \
+  --output /private/plan-labels.json --host-id worker-a --split holdout
+pt-core replay audit-plan --snapshot /private/plan-capture.json \
+  --labels /private/plan-labels.json --min-parent-routing-recall 1 --format json
+```
+
+Review every process using evidence from the capture time. Mark independently
+protected processes with `must_not_act`. The audit requires at least one such
+review. Optional `should_kill` labels measure final executable kill precision and
+recall, including expected kills omitted from the final plan.
+
+For a zombie that should receive a parent-directed restart, set its
+`should_route_parent` to a `ProcessIdentity` object using the parent's census
+`pid`, `start_id` and `uid`, with `quality` set to `Full` for a complete kernel
+birth identity and the recorded `pgid`/`sid` when available.
+Supply the reviewer, timestamp and independent rationale. The expectation must
+name that zombie's observed parent incarnation, which must also be present in the
+census and eligible for disruption under the independent labels. A routing label
+can leave the binary `verdict` null.
+
+Routing recall counts each reviewed zombie once. A correct remedy includes an
+executable parent-directed restart and targets the expected parent in every
+stage. Blocked or absent remedies count as missing. Direct interventions on the
+zombie, wrong parents and incompatible routes count as incorrect. The report
+retains these outcomes and action IDs, plus the number of routed zombies with
+no independent expectation. Unlabeled zombies stay outside the recall denominator.
+The audit verifies both source and target incarnations against the recorded
+census without consulting current PIDs.
+
+Incorrect routing or an intervention on a protected process fails the audit.
+The optional minimum routing recall also fails when too many expected remedies
+are missing. A requested recall floor with no routing labels yields an incomplete
+result, as do skipped decisions or scan warnings. The audit describes the saved
+decision and does not establish that a parent restart succeeded.
+
 ## Independent review of a saved production plan
 
 The fleet harness can measure the final recommendations and executable stages that

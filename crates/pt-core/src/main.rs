@@ -567,7 +567,7 @@ enum ReplayCommands {
         #[arg(long, default_value = "holdout", value_parser = ["training", "holdout"])]
         split: String,
     },
-    /// Check a recorded final plan against independently reviewed must_not_act identities
+    /// Audit recorded final actions and zombie routing against independent reviews
     AuditPlan {
         #[arg(long, value_name = "PATH")]
         snapshot: PathBuf,
@@ -576,6 +576,9 @@ enum ReplayCommands {
         /// Required fraction of reviewed should_kill identities selected for a final kill
         #[arg(long, value_parser = parse_probability)]
         min_kill_recall: Option<f64>,
+        /// Required fraction of reviewed zombies with a correct parent-directed restart
+        #[arg(long, value_parser = parse_probability)]
+        min_parent_routing_recall: Option<f64>,
     },
     /// Compare an incumbent and the current --config using the same reviewed capture
     Evaluate {
@@ -10634,23 +10637,28 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
                 summary,
             )
         }
-        ReplayCommands::AuditPlan { labels, min_kill_recall, .. } => {
+        ReplayCommands::AuditPlan { labels, min_kill_recall, min_parent_routing_recall, .. } => {
             let audit = match read_review_labels(labels).and_then(|labels| {
                 pt_core::replay::evaluation::audit_recorded_plan(&snapshot, &labels)
             }) {
                 Ok(report) => report,
                 Err(error) => return replay_evaluation_error(error),
             };
-            let (status, exit) = if !audit.violations.is_empty() {
+            let (status, exit) = if !audit.violations.is_empty() || audit.parent_routing.incorrectly_routed > 0 {
                 ("violation", ExitCode::PolicyBlocked)
             } else if !audit.complete()
                 || (min_kill_recall.is_some() && audit.planned_kills.reviewed_recall.is_none())
+                || (min_parent_routing_recall.is_some() && audit.parent_routing.reviewed_recall.is_none())
             {
                 ("incomplete", ExitCode::PartialFail)
             } else if min_kill_recall.zip(audit.planned_kills.reviewed_recall)
                 .is_some_and(|(floor, recall)| recall < floor)
             {
                 ("below_kill_recall", ExitCode::GoalUnreachable)
+            } else if min_parent_routing_recall.zip(audit.parent_routing.reviewed_recall)
+                .is_some_and(|(floor, recall)| recall < floor)
+            {
+                ("below_parent_routing_recall", ExitCode::GoalUnreachable)
             } else {
                 ("passed", ExitCode::Clean)
             };
@@ -10665,6 +10673,12 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
                 metrics.selected_expected, metrics.reviewed_expected, metrics.selected_identities,
                 metrics.selected_unwanted, metrics.selected_unreviewed,
             ));
+            let routing = &audit.parent_routing;
+            summary.push_str(&format!(
+                "\nCorrectly routed {} of {} reviewed zombies. {} expected parent remedies are missing or blocked, {} have incorrect routing, and {} routed zombies have no independent routing expectation.",
+                routing.correctly_routed, routing.reviewed_expected, routing.missing,
+                routing.incorrectly_routed, routing.unreviewed_routed,
+            ));
             for finding in &audit.violations {
                 summary.push_str(&format!("\n{}: {} targets PID {} ({:?}, start {}).",
                     finding.action_id, finding.action.as_str(), finding.target.pid.0,
@@ -10673,6 +10687,7 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
             let emitted = output_replay_result(global, serde_json::json!({
                 "command": "replay audit-plan",
                 "min_kill_recall": min_kill_recall,
+                "min_parent_routing_recall": min_parent_routing_recall,
                 "schema_version": SCHEMA_VERSION,
                 "status": status,
                 "audit": audit,
