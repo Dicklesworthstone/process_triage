@@ -1363,6 +1363,17 @@ impl DecisionStore {
         cmdline: &str,
         verdict: Verdict,
     ) -> Result<(), DecisionStoreError> {
+        self.record_process_for_host(identity, comm, cmdline, verdict, crate::logging::host_identity())
+    }
+
+    fn record_process_for_host(
+        &mut self,
+        identity: &pt_common::ProcessIdentity,
+        comm: &str,
+        cmdline: &str,
+        verdict: Verdict,
+        host: &crate::logging::HostIdentity,
+    ) -> Result<(), DecisionStoreError> {
         Self::validate_review_identity(identity)?;
         let keys = Self::pattern_keys(comm, cmdline);
         if keys.is_empty() {
@@ -1370,7 +1381,10 @@ impl DecisionStore {
         }
         let mut digest = Sha256::new();
         digest.update(b"pt-process-review-v1\0");
-        let host = crate::logging::get_host_id();
+        // An ephemeral logging ID changes between CLI invocations. The
+        // verified boot ID in start_id still scopes this process birth.
+        // Known hosts retain the exact digest used by existing stores.
+        let host = host.durable_scope().unwrap_or_default();
         digest.update((host.len() as u64).to_le_bytes());
         digest.update(host.as_bytes());
         digest.update(identity.pid.0.to_le_bytes());
@@ -2295,6 +2309,23 @@ mod tests {
         assert!(
             (o.abandoned.unwrap() + o.zombie.unwrap() - learned.abandonment_prior).abs() < 1e-9
         );
+    }
+
+    #[test]
+    fn ephemeral_log_host_ids_do_not_split_one_verified_process_vote() {
+        use crate::logging::HostIdentity;
+        let directory = tempfile::tempdir().unwrap();
+        let target = pt_common::ProcessIdentity::new(14, pt_common::StartId::from_linux("boot", 300, 14), 1000);
+        for run_id in ["host-run-a", "host-run-b"] {
+            let mut store = DecisionStore::load(directory.path()).unwrap();
+            store.record_process_for_host(&target, "sleep", "sleep 120", Verdict::Kill,
+                &HostIdentity::ProcessLocal(run_id.to_owned())).unwrap();
+            store.save().unwrap();
+        }
+        let store = DecisionStore::load(directory.path()).unwrap();
+        let key = DecisionStore::pattern_keys("sleep", "sleep 120").remove(0);
+        assert_eq!(store.entries[&key].kill, 1);
+        assert_eq!(read_entries(&store.path).unwrap().reviews.votes.len(), 1);
     }
 
     #[test]

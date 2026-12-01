@@ -45,7 +45,27 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{fmt, EnvFilter};
 
 static REDACTOR: OnceLock<RedactionEngine> = OnceLock::new();
-static HOST_ID: OnceLock<String> = OnceLock::new();
+static HOST_ID: OnceLock<HostIdentity> = OnceLock::new();
+
+pub(crate) enum HostIdentity {
+    Stable(String),
+    ProcessLocal(String),
+}
+
+impl HostIdentity {
+    fn value(&self) -> &str {
+        match self {
+            Self::Stable(value) | Self::ProcessLocal(value) => value,
+        }
+    }
+
+    pub(crate) fn durable_scope(&self) -> Option<&str> {
+        match self {
+            Self::Stable(value) => Some(value),
+            Self::ProcessLocal(_) => None,
+        }
+    }
+}
 
 /// Get the global redaction engine.
 ///
@@ -170,19 +190,22 @@ pub fn generate_run_id() -> String {
 /// unique machine. If every source is unavailable, a process-local random ID
 /// avoids conflating unrelated unknown hosts while remaining stable within a run.
 pub fn get_host_id() -> String {
-    HOST_ID
-        .get_or_init(|| {
-            let machine_id = std::fs::read_to_string("/etc/machine-id").ok();
-            let hostname = native_hostname();
-            let environment_hostname = std::env::var("HOSTNAME").ok();
-            host_id_from_sources(
-                machine_id.as_deref(),
-                hostname.as_deref(),
-                environment_hostname.as_deref(),
-            )
-            .unwrap_or_else(|| format!("host-{}", uuid::Uuid::new_v4().simple()))
-        })
-        .clone()
+    host_identity().value().to_owned()
+}
+
+pub(crate) fn host_identity() -> &'static HostIdentity {
+    HOST_ID.get_or_init(|| {
+        let machine_id = std::fs::read_to_string("/etc/machine-id").ok();
+        let hostname = native_hostname();
+        let environment_hostname = std::env::var("HOSTNAME").ok();
+        host_id_from_sources(
+            machine_id.as_deref(),
+            hostname.as_deref(),
+            environment_hostname.as_deref(),
+        )
+        .map(HostIdentity::Stable)
+        .unwrap_or_else(|| HostIdentity::ProcessLocal(format!("host-{}", uuid::Uuid::new_v4().simple())))
+    })
 }
 
 fn host_id_from_sources(
