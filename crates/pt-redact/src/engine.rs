@@ -578,7 +578,9 @@ fn is_public_export_string(field: &str, value: &str) -> bool {
             value,
             "cpu_contention"
                 | "io_bound"
+                | "io_full_stall"
                 | "memory_exhaustion"
+                | "memory_full_stall"
                 | "cache_bloat"
                 | "swap_thrash"
                 | "swap_paradox"
@@ -847,6 +849,30 @@ mod tests {
             "AKIAIOSFODNN7EXAMPLE",
         ] {
             assert!(!text.contains(canary), "export leaked {canary}");
+        }
+    }
+
+    #[test]
+    fn full_stall_regimes_remain_interpretable_in_safe_exports() {
+        let engine = test_engine();
+        let input = serde_json::json!({
+            "system_state": {
+                "assessment": {
+                    "regimes": [
+                        {"kind": "io_full_stall", "severity": "crit"},
+                        {"kind": "memory_full_stall", "severity": "warn"},
+                        {"kind": "private-customer-kind", "severity": "warn"}
+                    ]
+                }
+            }
+        });
+        for profile in [crate::ExportProfile::Safe, crate::ExportProfile::Forensic] {
+            let output = engine.redact_json_for_export(&input, profile);
+            let regimes = &output["system_state"]["assessment"]["regimes"];
+            assert_eq!(regimes[0], input["system_state"]["assessment"]["regimes"][0]);
+            assert_eq!(regimes[1], input["system_state"]["assessment"]["regimes"][1]);
+            assert!(regimes[2]["kind"].as_str().unwrap().starts_with("[HASH:"));
+            assert!(!output.to_string().contains("private-customer-kind"));
         }
     }
 

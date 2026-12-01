@@ -36,7 +36,11 @@ pub enum Severity {
 pub enum RegimeKind {
     CpuContention,
     IoBound,
+    /// All non-idle tasks stalled on I/O together, independently of some-stall pressure.
+    IoFullStall,
     MemoryExhaustion,
+    /// All non-idle tasks stalled on memory together.
+    MemoryFullStall,
     CacheBloat,
     SwapThrash,
     SwapParadox,
@@ -85,6 +89,11 @@ pub struct PressureThresholds {
     pub cpu_psi: Band,
     pub io_psi: Band,
     pub memory_psi: Band,
+    /// PSI `full`: all non-idle tasks stalled simultaneously, percent.
+    /// These stricter thresholds apply independently of the some-stall bands.
+    /// Host CPU full is undefined and deliberately has no threshold.
+    pub io_full_psi: Band,
+    pub memory_full_psi: Band,
     /// 1-minute load average / CPU count.
     pub load_ratio: Band,
     /// Below this CPU stall (percent) high load is not CPU contention.
@@ -120,6 +129,16 @@ impl Default for PressureThresholds {
             memory_psi: Band {
                 warn: 5.0,
                 crit: 20.0,
+            },
+            // Losing all useful work for 1%/5% of the interval deserves a
+            // warning/critical review even below the some-stall thresholds.
+            io_full_psi: Band {
+                warn: 1.0,
+                crit: 5.0,
+            },
+            memory_full_psi: Band {
+                warn: 1.0,
+                crit: 5.0,
             },
             load_ratio: Band {
                 warn: 1.5,
@@ -219,6 +238,27 @@ fn psi_stall_percent(
         }
         Some(_) => None,
         None => Some(some.avg10),
+    }
+}
+
+/// Full stalls require their own sensor. A missing or reset exact full counter
+/// cannot be replaced with `some` or a rolling average when a window is selected.
+/// Kernel semantics: <https://docs.kernel.org/accounting/psi.html>.
+fn psi_full_stall_percent(
+    resource: Option<crate::collect::pressure::PsiResource>,
+    window: Option<&PressureWindow>,
+    window_full: Option<f64>,
+) -> Option<f64> {
+    let full = resource?.full?;
+    if !full.is_valid() {
+        return None;
+    }
+    match window {
+        Some(window) if valid_window_interval(window) => window_full
+            .filter(|fraction| fraction.is_finite() && (0.0..=1.0).contains(fraction))
+            .map(|fraction| fraction * 100.0),
+        Some(_) => None,
+        None => Some(full.avg10),
     }
 }
 
@@ -336,6 +376,25 @@ pub fn assess(
         );
     }
 
+    // Full stalls are independent episodes. Otherwise losing the full sensor
+    // could incorrectly clear a full-stall incident using a quiet some reading.
+    if let Some(io_full) =
+        psi_full_stall_percent(snapshot.io, window, window.and_then(|w| w.io?.full))
+    {
+        severity.io = severity.io.max(t.io_full_psi.scale(io_full));
+        push(
+            &mut regimes,
+            RegimeKind::IoFullStall,
+            t.io_full_psi.severity(io_full),
+            snapshot.io.and_then(|r| r.full).is_some_and(|line| {
+                line.avg60 >= t.io_full_psi.warn
+            }),
+            format!(
+                "I/O full stall: all non-idle tasks waited on I/O together {io_full:.1}% of the time; no useful work could progress during those intervals"
+            ),
+        );
+    }
+
     // Memory: stall, read against how much RAM is actually available.
     let mem_used = snapshot.meminfo.and_then(|m| m.used_fraction());
     let memory = stall(
@@ -398,6 +457,23 @@ pub fn assess(
             false,
             format!(
                 "macOS kernel reports {label} memory pressure (kern.memorystatus_vm_pressure_level); available RAM and PSI stall percentages are unavailable"
+            ),
+        );
+    }
+
+    if let Some(memory_full) =
+        psi_full_stall_percent(snapshot.memory, window, window.and_then(|w| w.memory?.full))
+    {
+        severity.memory = severity.memory.max(t.memory_full_psi.scale(memory_full));
+        push(
+            &mut regimes,
+            RegimeKind::MemoryFullStall,
+            t.memory_full_psi.severity(memory_full),
+            snapshot.memory.and_then(|r| r.full).is_some_and(|line| {
+                line.avg60 >= t.memory_full_psi.warn
+            }),
+            format!(
+                "Memory full stall: all non-idle tasks waited on memory together {memory_full:.1}% of the time; reclaim or allocation stalls stopped useful work"
             ),
         );
     }
@@ -559,6 +635,15 @@ pub fn regime_evidence_available(
         RegimeKind::IoBound => {
             psi_stall_percent(snapshot.io, window, window.and_then(|w| w.io?.some)).is_some()
         }
+        RegimeKind::IoFullStall => {
+            psi_full_stall_percent(snapshot.io, window, window.and_then(|w| w.io?.full)).is_some()
+        }
+        RegimeKind::MemoryFullStall => psi_full_stall_percent(
+            snapshot.memory,
+            window,
+            window.and_then(|w| w.memory?.full),
+        )
+        .is_some(),
         RegimeKind::MemoryExhaustion => {
             // PSI proves memory stalls even when available-RAM accounting is
             // absent. The latter refines the diagnosis into cache bloat; it is
@@ -751,6 +836,164 @@ mod tests {
         assert_eq!(a.worst, Severity::Ok, "{:?}", a.regimes);
         assert!(a.regimes.is_empty());
         assert_eq!(a.severity, ResourceSeverity::default());
+    }
+
+    fn psi_with_full(some: f64, full: f64, total_us: u64) -> Option<PsiResource> {
+        let line = |average| PsiLine {
+            avg10: average,
+            avg60: average,
+            avg300: average,
+            total_us,
+        };
+        Some(PsiResource {
+            some: Some(line(some)),
+            full: Some(line(full)),
+        })
+    }
+
+    #[test]
+    fn full_stalls_raise_resource_pressure_below_some_thresholds_but_exclude_cpu_full() {
+        let mut snap = snapshot(8, 0.0);
+        snap.cpu = psi_with_full(0.0, 90.0, 0);
+        snap.io = psi_with_full(4.0, 2.0, 0);
+        snap.memory = psi_with_full(4.0, 2.0, 0);
+        let t = PressureThresholds::default();
+        let a = assess(&snap, None, None, &t);
+        assert_eq!(a.worst, Severity::Warn);
+        assert_eq!(kinds(&a), vec![RegimeKind::IoFullStall, RegimeKind::MemoryFullStall]);
+        assert_eq!(a.severity.cpu, 0.0, "host CPU full is undefined");
+        assert_eq!(a.severity.io, 0.25);
+        assert_eq!(a.severity.memory, 0.25);
+        assert!(a.regimes.iter().all(|regime| regime.sustained));
+        assert!(a.regimes.iter().all(|regime| regime.explanation.contains("all non-idle")));
+        assert_eq!(a.io_some, Some(4.0));
+        assert_eq!(a.memory_some, Some(4.0));
+
+        snap.io = psi_with_full(6.0, 5.0, 0);
+        snap.memory = psi_with_full(6.0, 5.0, 0);
+        let a = assess(&snap, None, None, &t);
+        assert_eq!(a.worst, Severity::Crit);
+        assert_eq!(a.severity.io, 1.0);
+        assert_eq!(a.severity.memory, 1.0);
+        for kind in [RegimeKind::IoFullStall, RegimeKind::MemoryFullStall] {
+            assert_eq!(
+                a.regimes.iter().find(|regime| regime.kind == kind).unwrap().severity,
+                Severity::Crit
+            );
+        }
+    }
+
+    #[test]
+    fn valid_full_stalls_do_not_require_some_or_meminfo_and_missing_full_is_unknown() {
+        let mut snap = snapshot(8, 0.0);
+        snap.io = psi_with_full(0.0, 6.0, 0);
+        snap.memory = snap.io;
+        snap.io.as_mut().unwrap().some = None;
+        snap.memory.as_mut().unwrap().some = None;
+        snap.meminfo = None;
+        let t = PressureThresholds::default();
+        let a = assess(&snap, None, None, &t);
+        assert_eq!(a.worst, Severity::Crit);
+        assert_eq!(kinds(&a), vec![RegimeKind::IoFullStall, RegimeKind::MemoryFullStall]);
+        assert_eq!(a.io_some, None);
+        assert_eq!(a.memory_some, None);
+        for kind in [RegimeKind::IoFullStall, RegimeKind::MemoryFullStall] {
+            assert!(regime_evidence_available(kind, &snap, None, None, false, false));
+        }
+
+        snap.io = psi(20.0, 20.0);
+        snap.memory = psi(30.0, 30.0);
+        let a = assess(&snap, None, None, &t);
+        assert!(kinds(&a).contains(&RegimeKind::IoBound));
+        assert!(kinds(&a).contains(&RegimeKind::MemoryExhaustion));
+        for kind in [RegimeKind::IoFullStall, RegimeKind::MemoryFullStall] {
+            assert!(!kinds(&a).contains(&kind));
+            assert!(!regime_evidence_available(kind, &snap, None, None, false, false));
+        }
+    }
+
+    #[test]
+    fn full_stall_windows_reject_resets_missing_and_invalid_measurements_without_clearing() {
+        let t = PressureThresholds::default();
+        let mut before = snapshot(8, 0.0);
+        before.io = psi_with_full(0.0, 80.0, 100_000);
+        before.io.as_mut().unwrap().some = None;
+        before.memory = before.io;
+        let hot = assess(&before, None, None, &t);
+        assert_eq!(hot.worst, Severity::Crit);
+        for invalid in ["reset", "missing", "invalid_line", "invalid_fraction", "invalid_interval"] {
+            let mut after = before.clone();
+            after.sampled_at_ms = 1000;
+            for resource in [&mut after.io, &mut after.memory] {
+                let full = &mut resource.as_mut().unwrap().full;
+                match invalid {
+                    "reset" => full.as_mut().unwrap().total_us -= 1,
+                    "missing" => *full = None,
+                    "invalid_line" => full.as_mut().unwrap().avg300 = f64::NAN,
+                    _ => {}
+                }
+            }
+            let mut window = crate::collect::pressure::pressure_window(&before, &after).unwrap();
+            if invalid == "invalid_fraction" {
+                window.io.as_mut().unwrap().full = Some(1.1);
+                window.memory.as_mut().unwrap().full = Some(f64::NAN);
+            } else if invalid == "invalid_interval" {
+                window.seconds = 0.0;
+            }
+            let unknown = assess(&after, Some(&window), None, &t);
+            let mut tracker = RegimeTracker::new(1, 1);
+            let active = tracker.update(&hot);
+            assert_eq!(active.len(), 2);
+            let retained = tracker.update_observed(Some(&unknown), |kind| {
+                regime_evidence_available(kind, &after, Some(&window), None, false, false)
+            });
+            assert_eq!(retained, active, "{invalid}");
+            assert_eq!(unknown.severity.io, 0.0, "{invalid}");
+            assert_eq!(unknown.severity.memory, 0.0, "{invalid}");
+        }
+
+        let mut after = before.clone();
+        after.sampled_at_ms = 1000;
+        // The exact zero increment proves recovery even while avg10 still
+        // remembers the preceding full-stall incident.
+        let quiet_window = crate::collect::pressure::pressure_window(&before, &after).unwrap();
+        let quiet = assess(&after, Some(&quiet_window), None, &t);
+        assert!(quiet.regimes.is_empty());
+        let mut tracker = RegimeTracker::new(1, 1);
+        tracker.update(&hot);
+        assert!(tracker.update_observed(Some(&quiet), |kind| {
+            regime_evidence_available(kind, &after, Some(&quiet_window), None, false, false)
+        }).is_empty());
+
+        // Fresh interval totals can also detect full stalls before rolling
+        // averages rise. The some-stall interval remains below its warn band.
+        before.io = psi_with_full(0.0, 0.0, 0);
+        after.io = psi_with_full(0.0, 0.0, 20_000);
+        let window = crate::collect::pressure::pressure_window(&before, &after).unwrap();
+        let measured = assess(&after, Some(&window), None, &t);
+        let io = measured.regimes.iter().find(|r| r.kind == RegimeKind::IoFullStall).unwrap();
+        assert_eq!(io.severity, Severity::Warn);
+        assert!(!io.sustained);
+        assert_eq!(measured.severity.io, 0.25);
+    }
+
+    #[test]
+    fn full_stall_thresholds_default_when_absent_and_honor_explicit_policy() {
+        let mut legacy = serde_json::to_value(PressureThresholds::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("io_full_psi");
+        legacy.as_object_mut().unwrap().remove("memory_full_psi");
+        let restored: PressureThresholds = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored, PressureThresholds::default());
+
+        let custom: PressureThresholds = serde_json::from_value(serde_json::json!({
+            "io_full_psi": {"warn": 3.0, "crit": 10.0},
+            "memory_full_psi": {"warn": 4.0, "crit": 12.0}
+        })).unwrap();
+        let mut snap = snapshot(8, 0.0);
+        snap.io = psi_with_full(4.0, 2.0, 0);
+        snap.memory = snap.io;
+        assert!(assess(&snap, None, None, &custom).regimes.is_empty());
+        assert_eq!(custom.cpu_psi, restored.cpu_psi);
     }
 
     #[test]

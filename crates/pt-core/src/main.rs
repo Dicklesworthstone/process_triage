@@ -3672,7 +3672,9 @@ fn tui_pressure_regime_name(kind: RegimeKind) -> &'static str {
     match kind {
         RegimeKind::CpuContention => "CPU contention",
         RegimeKind::IoBound => "I/O pressure",
+        RegimeKind::IoFullStall => "I/O full stalls",
         RegimeKind::MemoryExhaustion => "Memory exhaustion",
+        RegimeKind::MemoryFullStall => "Memory full stalls",
         RegimeKind::CacheBloat => "Cache pressure",
         RegimeKind::SwapThrash => "Swap thrashing",
         RegimeKind::SwapParadox => "Swap with available RAM",
@@ -24253,8 +24255,9 @@ fn daemon_relief_goal(triggers: &[pt_core::daemon::triggers::FiredTrigger]) -> O
                 };
                 match regime.kind {
                     RegimeKind::CpuContention => cpu = true,
-                    RegimeKind::IoBound => io = true,
+                    RegimeKind::IoBound | RegimeKind::IoFullStall => io = true,
                     RegimeKind::MemoryExhaustion
+                    | RegimeKind::MemoryFullStall
                     | RegimeKind::CacheBloat
                     | RegimeKind::SwapThrash
                     | RegimeKind::SwapParadox
@@ -25205,7 +25208,9 @@ mod daemon_pressure_tests {
         for (kind, expected) in [
             (RegimeKind::CpuContention, Some(ReliefGoal::Cpu)),
             (RegimeKind::IoBound, Some(ReliefGoal::Io)),
+            (RegimeKind::IoFullStall, Some(ReliefGoal::Io)),
             (RegimeKind::MemoryExhaustion, Some(ReliefGoal::Memory)),
+            (RegimeKind::MemoryFullStall, Some(ReliefGoal::Memory)),
             (RegimeKind::CacheBloat, Some(ReliefGoal::Memory)),
             (RegimeKind::SwapThrash, Some(ReliefGoal::Memory)),
             (RegimeKind::SwapParadox, Some(ReliefGoal::Memory)),
@@ -25258,7 +25263,9 @@ mod daemon_pressure_tests {
         for (kind, expected) in [
             (RegimeKind::CpuContention, ReliefGoal::Cpu),
             (RegimeKind::IoBound, ReliefGoal::Io),
+            (RegimeKind::IoFullStall, ReliefGoal::Io),
             (RegimeKind::MemoryExhaustion, ReliefGoal::All),
+            (RegimeKind::MemoryFullStall, ReliefGoal::All),
         ] {
             let triggers = [
                 scalar_trigger(TriggerKind::SustainedLoad),

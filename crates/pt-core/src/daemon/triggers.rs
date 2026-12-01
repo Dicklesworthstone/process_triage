@@ -94,6 +94,8 @@ impl PressureRegimeConfig {
             t.cpu_psi,
             t.io_psi,
             t.memory_psi,
+            t.io_full_psi,
+            t.memory_full_psi,
             t.load_ratio,
             t.swap_pages_per_s,
             t.swap_used,
@@ -106,9 +108,15 @@ impl PressureRegimeConfig {
                 && band.crit.is_finite()
                 && band.warn >= 0.0
                 && band.crit > band.warn
-        }) && [t.cpu_psi.crit, t.io_psi.crit, t.memory_psi.crit]
-            .iter()
-            .all(|value| *value <= 100.0)
+        }) && [
+            t.cpu_psi.crit,
+            t.io_psi.crit,
+            t.memory_psi.crit,
+            t.io_full_psi.crit,
+            t.memory_full_psi.crit,
+        ]
+        .iter()
+        .all(|value| *value <= 100.0)
             && [t.swap_used.crit, t.file_handles.crit]
                 .iter()
                 .all(|value| *value <= 1.0)
@@ -1096,6 +1104,144 @@ mod tests {
                 .is_empty(),
             "a delivered critical episode does not repeat when it improves to warning"
         );
+    }
+
+    #[test]
+    fn full_stall_episodes_require_their_own_sensor_and_survive_missing_or_reset_intervals() {
+        use crate::collect::pressure::{PsiLine, PsiResource};
+
+        for kind in [RegimeKind::IoFullStall, RegimeKind::MemoryFullStall] {
+            let mut config = cfg(2, 0);
+            config.pressure_regimes.exit_after_ticks = 2;
+            let mut state = TriggerState::new(&config);
+            let start = Instant::now();
+            let reading = |tick, average: Option<f64>, total_us| {
+                let mut value = cpu_reading(start, tick, 0.0, 0);
+                let line = |average, total_us| PsiLine {
+                    avg10: average,
+                    avg60: average,
+                    avg300: average,
+                    total_us,
+                };
+                let resource = Some(PsiResource {
+                    // A quiet some sensor cannot establish that a previously
+                    // observed full-stall episode recovered.
+                    some: average.is_none().then(|| line(0.0, 0)),
+                    full: average.map(|average| line(average, total_us)),
+                });
+                let snapshot = value.pressure.as_mut().unwrap();
+                if kind == RegimeKind::IoFullStall {
+                    snapshot.io = resource;
+                } else {
+                    snapshot.memory = resource;
+                }
+                value
+            };
+
+            for (tick, average, total_us) in [
+                (0, Some(6.0), 0),
+                (1, None, 0),
+                (2, Some(6.0), 60_000),
+                (3, Some(6.0), 120_000),
+            ] {
+                assert!(
+                    evaluate_triggers(&config, &mut state, &reading(tick, average, total_us))
+                        .is_empty(),
+                    "{kind:?}/{tick}"
+                );
+            }
+            let fired =
+                evaluate_triggers(&config, &mut state, &reading(4, Some(6.0), 180_000));
+            assert_eq!(fired.len(), 1, "{kind:?}");
+            let cause = fired[0].pressure_regime.as_ref().unwrap();
+            assert_eq!(cause.kind, kind);
+            assert_eq!(cause.severity, Severity::Crit);
+            assert!(cause.explanation.contains("all non-idle"));
+            state.pressure.acknowledge(&fired);
+            assert!(
+                evaluate_triggers(&config, &mut state, &reading(5, Some(6.0), 240_000))
+                    .is_empty()
+            );
+
+            // Persisted delivery and active episodes survive a daemon restart.
+            let encoded = serde_json::to_string(&state).unwrap();
+            state = serde_json::from_str(&encoded).unwrap();
+            state.pressure.interrupt_observations();
+            for (tick, average, total_us) in [
+                (6, None, 0),
+                (7, Some(0.0), 240_000),
+                (8, Some(0.0), 240_000),
+                (9, Some(0.0), 239_000), // Counter reset interrupts recovery.
+                (10, Some(0.0), 239_000),
+            ] {
+                assert!(
+                    evaluate_triggers(&config, &mut state, &reading(tick, average, total_us))
+                        .is_empty(),
+                    "{kind:?}/{tick}"
+                );
+                assert!(state.pressure.active.contains_key(&kind), "{kind:?}/{tick}");
+            }
+            assert!(
+                evaluate_triggers(&config, &mut state, &reading(11, Some(0.0), 239_000))
+                    .is_empty()
+            );
+            assert!(!state.pressure.active.contains_key(&kind));
+            assert!(
+                evaluate_triggers(&config, &mut state, &reading(12, Some(6.0), 299_000))
+                    .is_empty()
+            );
+            let repeated =
+                evaluate_triggers(&config, &mut state, &reading(13, Some(6.0), 359_000));
+            assert_eq!(repeated.len(), 1);
+            assert_eq!(repeated[0].pressure_regime.as_ref().unwrap().kind, kind);
+        }
+    }
+
+    #[test]
+    fn full_stall_policy_rejects_invalid_bands_and_preserves_legacy_configuration() {
+        let mut legacy = serde_json::to_value(TriggerConfig::default()).unwrap();
+        let thresholds = legacy["pressure_regimes"]["thresholds"].as_object_mut().unwrap();
+        thresholds.remove("io_full_psi");
+        thresholds.remove("memory_full_psi");
+        let config: TriggerConfig = serde_json::from_value(legacy).unwrap();
+        assert!(config.pressure_regimes.valid());
+        assert_eq!(config.pressure_regimes.thresholds.io_full_psi.warn, 1.0);
+        assert_eq!(config.pressure_regimes.thresholds.memory_full_psi.crit, 5.0);
+
+        for memory in [false, true] {
+            for (warn, crit) in [
+                (f64::NAN, 5.0),
+                (-1.0, 5.0),
+                (5.0, 5.0),
+                (6.0, 5.0),
+                (1.0, f64::INFINITY),
+                (1.0, 101.0),
+            ] {
+                let mut invalid = config.clone();
+                let thresholds = &mut invalid.pressure_regimes.thresholds;
+                let band = if memory {
+                    &mut thresholds.memory_full_psi
+                } else {
+                    &mut thresholds.io_full_psi
+                };
+                band.warn = warn;
+                band.crit = crit;
+                assert!(!invalid.pressure_regimes.valid(), "{memory}/{warn}/{crit}");
+                let mut state = TriggerState::new(&invalid);
+                assert!(
+                    evaluate_triggers(
+                        &invalid,
+                        &mut state,
+                        &cpu_reading(Instant::now(), 0, 0.0, 0),
+                    )
+                    .is_empty()
+                );
+                assert_eq!(
+                    state.pressure.unavailable_reason.as_deref(),
+                    Some("invalid pressure-regime thresholds")
+                );
+            }
+        }
     }
 
     #[test]
