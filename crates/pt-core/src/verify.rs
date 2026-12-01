@@ -743,6 +743,8 @@ pub struct RespawnDetected {
     pub parent_cmd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_start_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_role: Option<crate::decision::respawn_loop::RespawnSpawnerRole>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1499,6 +1501,7 @@ fn attributed_respawn(replacement: &ProcessRecord, parent: &ProcessRecord) -> Re
         parent_pid: parent.pid.0,
         parent_cmd: Some(parent.cmd.clone()),
         parent_start_id: Some(parent.start_id.0.clone()),
+        parent_role: crate::decision::respawn_loop::RespawnSpawnerRole::from_command(&parent.cmd),
     }
 }
 

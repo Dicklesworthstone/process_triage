@@ -288,6 +288,64 @@ const MAX_HISTORY_EVENTS: usize = 4096;
 const MAX_EVENTS_PER_IDENTITY: usize = 64;
 const MAX_HISTORY_BYTES: usize = 8 * 1024 * 1024;
 
+/// A recognized session or shell occupying the verified parent position.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RespawnSpawnerRole {
+    AgentSession { agent: String },
+    Shell { shell: String },
+}
+
+impl RespawnSpawnerRole {
+    pub(crate) fn from_command(command: &str) -> Option<Self> {
+        let mut arguments = command.split_whitespace();
+        let executable = Path::new(arguments.next()?);
+        let program = executable.file_name()?.to_str()?;
+        let shell = program.strip_prefix('-').unwrap_or(program);
+        if matches!(shell, "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish") {
+            return Some(Self::Shell {
+                shell: shell.to_string(),
+            });
+        }
+        let agent = if matches!(program, "node" | "nodejs" | "bun") {
+            let script = Path::new(arguments.next()?);
+            [
+                ("@openai/codex/bin/codex.js", "codex"),
+                ("@anthropic-ai/claude-code/cli.js", "claude"),
+                ("@google/gemini-cli/dist/index.js", "gemini"),
+                ("@mariozechner/pi-coding-agent/dist/cli.js", "pi"),
+            ]
+            .into_iter()
+            .find_map(|(entry, agent)| script.ends_with(entry).then_some(agent))?
+        } else {
+            // Agent names mentioned in a helper's filename or in its arguments
+            // do not establish that the helper is an agent session.
+            if !matches!(
+                program,
+                "claude" | "codex" | "cod" | "cursor-agent" | "agy" | "gemini" | "aider"
+                    | "opencode" | "goose" | "amp" | "crush" | "qwen" | "droid" | "pi"
+            ) {
+                return None;
+            }
+            crate::collect::protected::agent_kind(program)?
+        };
+        Some(Self::AgentSession {
+            agent: agent.to_string(),
+        })
+    }
+
+    fn guidance(&self) -> String {
+        match self {
+            Self::AgentSession { agent } => format!(
+                "Review the active task in the {agent} session and cancel the job there if it is obsolete."
+            ),
+            Self::Shell { shell } => format!(
+                "Inspect the {shell} session or script for a retry loop before stopping another child."
+            ),
+        }
+    }
+}
+
 /// A current, incarnation-bound explanation for repeated child replacement.
 ///
 /// This is evidence for reviewing the spawner, never permission to kill it or
@@ -299,6 +357,8 @@ pub struct RespawnLoopSummary {
     pub command: String,
     pub parent: ProcessIdentity,
     pub parent_command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_role: Option<RespawnSpawnerRole>,
     pub latest_replacement_pid: u32,
     pub last_observed_at: DateTime<Utc>,
     pub detection: RespawnLoopDetection,
@@ -307,6 +367,25 @@ pub struct RespawnLoopSummary {
     /// observation and its review guidance never authorize a supervisor action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor: Option<SystemdServiceObservation>,
+}
+
+impl RespawnLoopSummary {
+    pub fn matches_review_spawner(&self, process: &ProcessRecord) -> bool {
+        self.detection.is_loop
+            && self.parent_role.is_some()
+            && process.pid.0 > 1
+            && !matches!(
+                process.state,
+                crate::collect::ProcessState::Dead
+                    | crate::collect::ProcessState::Zombie
+                    | crate::collect::ProcessState::Unknown
+            )
+            && process.matches_saved_identity(&self.parent)
+            && process
+                .cmd
+                .split_whitespace()
+                .eq(self.parent_command.split_whitespace())
+    }
 }
 
 /// Result of persisting an observation. Replaying a saved execution returns
@@ -599,6 +678,40 @@ impl RespawnHistorySnapshot {
         self.events.len()
     }
 
+    /// Join verified replacement history to a live launcher, even after its
+    /// replacement child exits. The census index excludes duplicate PIDs.
+    pub fn review_spawners<'a>(
+        &self,
+        now: DateTime<Utc>,
+        lookup: impl Fn(u32) -> Option<&'a ProcessRecord>,
+    ) -> Vec<RespawnLoopSummary> {
+        let mut reviews = Vec::new();
+        for (key, events) in &self.events {
+            let Some(first) = events.first() else { continue };
+            let Some(parent) = lookup(first.parent.pid.0) else {
+                continue;
+            };
+            if !parent.matches_saved_identity(&first.parent) {
+                continue;
+            }
+            if let Some(summary) = self
+                .summarize(key, now, Some(&parent.cmd), None)
+                .filter(|summary| summary.matches_review_spawner(parent))
+            {
+                reviews.push(summary);
+            }
+        }
+        reviews.sort_by(|a, b| {
+            a.parent
+                .pid
+                .0
+                .cmp(&b.parent.pid.0)
+                .then_with(|| b.detection.loop_count.cmp(&a.detection.loop_count))
+                .then_with(|| a.identity_key.cmp(&b.identity_key))
+        });
+        reviews
+    }
+
     pub fn for_process(
         &self,
         process: &ProcessRecord,
@@ -692,10 +805,22 @@ impl RespawnHistorySnapshot {
             return None;
         }
         let parent_command = normalize_command(parent_command.unwrap_or(&latest.parent_command));
+        // exec preserves the parent's PID and birth. Require the same command
+        // throughout this series before directing review to its current job.
+        let parent_role = RespawnSpawnerRole::from_command(&parent_command).filter(|_| {
+            events
+                .iter()
+                .filter(|event| event.is_current(now))
+                .all(|event| event.parent_command == parent_command)
+        });
         let mut review_message = format!(
             "Spawner PID {} ({:?}) has replaced {:?} after {} verified kill(s). Review this spawner and its supervisor before repeating a child kill; no parent action has been authorized.",
             latest.parent.pid.0, parent_command, latest.command, detection.loop_count,
         );
+        if let Some(role) = &parent_role {
+            review_message.push(' ');
+            review_message.push_str(&role.guidance());
+        }
         if let Some(binding) = supervisor {
             // Respawn count alone does not establish that disabling a service
             // is appropriate. Offer a bounded review of stopping it instead.
@@ -717,6 +842,7 @@ impl RespawnHistorySnapshot {
             command: latest.command.clone(),
             parent: latest.parent.clone(),
             parent_command,
+            parent_role,
             latest_replacement_pid: latest.replacement.pid.0,
             last_observed_at: events
                 .iter()
@@ -822,6 +948,7 @@ impl RespawnHistoryStore {
         let mut history = self.read_history()?;
         self.prune_history(&mut history, observed_at)?;
         let key = event.identity_key.clone();
+        let parent_command = event.parent_command.clone();
         let inserted = if let Some(saved) = history
             .events
             .iter()
@@ -849,7 +976,7 @@ impl RespawnHistoryStore {
         };
         let snapshot = RespawnHistorySnapshot::from_history(history);
         Ok(snapshot
-            .summarize(&key, observed_at, None, supervisor.as_ref())
+            .summarize(&key, observed_at, Some(&parent_command), supervisor.as_ref())
             .map(|summary| RecordedRespawn { inserted, summary }))
     }
 
@@ -1579,6 +1706,52 @@ mod tests {
                     target.uid, target.uid,
                 ),
                 invocation_id: format!("{:032x}", attempt + 1),
+            }
+        }
+
+        #[test]
+        fn next_plan_reviews_only_the_live_spawning_shell_or_agent() {
+            for (command, role) in [
+                ("bash respawner.sh", Some(RespawnSpawnerRole::Shell { shell: "bash".into() })),
+                ("/opt/bin/codex exec task", Some(RespawnSpawnerRole::AgentSession { agent: "codex".into() })),
+                ("/usr/bin/node /opt/@anthropic-ai/claude-code/cli.js task", Some(RespawnSpawnerRole::AgentSession { agent: "claude".into() })),
+                ("worker --agent codex", None),
+                ("codex-helper", None),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let store = RespawnHistoryStore::from_data_dir(dir.path());
+                for attempt in 0..2 {
+                    let (action, execution, mut current, now) = fixture(attempt);
+                    current[1].cmd = command.to_string();
+                    store
+                        .ingest_verified_respawn_with(&action, &execution, &current, "test", now, |_| None)
+                        .unwrap()
+                        .unwrap();
+                    let snapshot = RespawnHistorySnapshot::from_history(store.read_history().unwrap());
+                    let parent = &current[1];
+                    // Only the parent survives to the next census.
+                    let reviews = snapshot.review_spawners(now, |pid| (pid == parent.pid.0).then_some(parent));
+                    if attempt == 0 || role.is_none() {
+                        assert!(reviews.is_empty(), "{command}");
+                        continue;
+                    }
+                    assert_eq!(reviews.len(), 1);
+                    assert_eq!(reviews[0].parent_role, role);
+                    assert_eq!(reviews[0].parent, parent.identity());
+                    assert_eq!(reviews[0].command, "sleep 1000");
+                    assert_eq!(reviews[0].detection.loop_count, 2);
+                    assert!(snapshot.review_spawners(now, |_| None).is_empty());
+                    assert!(snapshot.review_spawners(at(8000), |_| Some(parent)).is_empty());
+                    let mut changed = parent.clone();
+                    changed.cmd.push_str(" other-job");
+                    assert!(snapshot.review_spawners(now, |_| Some(&changed)).is_empty());
+                    changed = parent.clone();
+                    changed.start_id = StartId::from_linux("boot", 2 * clock_hz(), parent.pid.0);
+                    assert!(snapshot.review_spawners(now, |_| Some(&changed)).is_empty());
+                    changed = parent.clone();
+                    changed.state = ProcessState::Unknown;
+                    assert!(snapshot.review_spawners(now, |_| Some(&changed)).is_empty());
+                }
             }
         }
 

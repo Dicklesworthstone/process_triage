@@ -117,7 +117,13 @@
             "start_time_unix": { "type": "integer" },
             "parent_pid": { "type": "integer" },
             "parent_cmd": { "type": "string" },
-            "parent_start_id": { "type": "string" }
+            "parent_start_id": { "type": "string" },
+            "parent_role": {
+              "oneOf": [
+                { "type": "object", "required": ["kind", "agent"], "properties": { "kind": { "const": "agent_session" }, "agent": { "type": "string" } } },
+                { "type": "object", "required": ["kind", "shell"], "properties": { "kind": { "const": "shell" }, "shell": { "type": "string" } } }
+              ]
+            }
           }
         }
       }

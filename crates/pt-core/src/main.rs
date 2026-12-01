@@ -30189,6 +30189,51 @@ mod process_tree_safety_tests {
         }
     }
 
+    #[test]
+    fn verified_spawner_is_for_human_review_even_if_the_classifier_prefers_keep() {
+        use pt_core::decision::{decide_action, Action, ActionFeasibility, PolicyEnforcer};
+
+        let parent = rec(u32::MAX - 1, 10, "bash retry.sh", ProcessState::Sleeping);
+        let scorer = pt_core::scoring::Scorer::new(
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        let mut score = scorer.score(&parent, scorer.snapshot_evidence(&parent)).unwrap();
+        let policy = pt_core::config::Policy::default();
+        let enforcer = PolicyEnforcer::new(&policy, None).unwrap();
+        let mut decision = decide_action(
+            &score.posterior.posterior,
+            &policy,
+            &ActionFeasibility::allow_all(),
+        )
+        .unwrap();
+        decision.optimal_action = Action::Keep;
+        let summary = serde_json::from_value(serde_json::json!({
+            "identity_key": "test",
+            "uid": parent.uid,
+            "command": "sleep 1000",
+            "parent": parent.identity(),
+            "parent_command": parent.cmd,
+            "parent_role": {"kind": "shell", "shell": "bash"},
+            "latest_replacement_pid": 321,
+            "last_observed_at": "2026-11-30T12:00:00Z",
+            "detection": {"identity_key": "test", "loop_count": 2, "is_loop": true,
+                "avg_respawn_delay_secs": 0.5, "recommendation": "WarnRespawn",
+                "kill_utility_multiplier": 0.68},
+            "review_message": "Inspect the bash session that relaunched sleep 1000 twice."
+        })).unwrap();
+        score.spawner_reviews.push(summary);
+        for robot in [false, true] {
+            let advice = super::candidate_recommendation(
+                &parent, None, &score, &decision, &policy, &enforcer, robot,
+            );
+            assert_eq!(advice.action, "review");
+            assert!(advice.rationale.contains("relaunched sleep 1000 twice"));
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn planning_and_live_policy_refuse_an_ssh_sftp_transport_pause() {
@@ -35412,6 +35457,7 @@ fn run_agent_snapshot(global: &GlobalOpts, args: &AgentSnapshotArgs) -> ExitCode
                 "action_rationale": advice.rationale,
                 "agent_liveness": advice.agent_liveness,
                 "respawn_history": score.respawn_history,
+                "spawner_reviews": score.spawner_reviews,
                 "work": score.work,
                 "pipe_liveness": score.pipe_liveness,
                 "supervisor_restart": score.supervisor_restart,
@@ -35567,6 +35613,7 @@ fn run_agent_snapshot(global: &GlobalOpts, args: &AgentSnapshotArgs) -> ExitCode
                         "cpu_lifetime_percent": p.cpu_percent,
                         "activity": activity,
                         "respawn_history": scorer.respawn_history_for(p),
+                        "spawner_reviews": scorer.spawner_reviews_for(p),
                         "work": scorer.workload_diagnosis_for(p),
                         "supervisor_restart": scorer.supervisor_restart_for(p),
                         "supervisor_restart_unavailable": scorer.supervisor_restart_unavailable_for(p),
@@ -38651,6 +38698,12 @@ fn candidate_recommendation(
         action = "review";
         rationale = format!("{reason}; {rationale}");
     }
+    if let Some(review) = score.spawner_reviews.first() {
+        // Repeated replacement directs review to the launcher. It never
+        // authorizes an intervention on that parent.
+        action = "review";
+        rationale = format!("{} {rationale}", review.review_message);
+    }
     CandidateRecommendation {
         fuse_refusal,
         session_refusal,
@@ -40080,6 +40133,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             "cpu_host_percent": pressure.cpu_goal_percent(proc, activity.as_ref()),
             "activity": activity,
             "respawn_history": scorer.respawn_history_for(proc),
+            "spawner_reviews": scorer.spawner_reviews_for(proc),
             "work": scorer.workload_diagnosis_for(proc),
             "pipe_liveness": scorer.pipe_liveness_for(proc),
             "supervisor_restart": scorer.supervisor_restart_for(proc),
@@ -40892,10 +40946,22 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             .then(|| not_abandoned.iter().sum::<f64>() / not_abandoned.len() as f64)
     };
 
+    // A healthy or protected spawner can be below the intervention threshold,
+    // and its child can have exited before this scan. Report the verified
+    // history separately; these diagnoses never enter the executable action set.
+    let mut spawner_reviews: Vec<_> = scan_result
+        .processes
+        .iter()
+        .filter(|process| args.pids.is_empty() || args.pids.contains(&process.pid.0))
+        .flat_map(|process| scorer.spawner_reviews_for(process))
+        .collect();
+    spawner_reviews.sort_by_key(|review| review.parent.pid.0);
+
     // Build recommendations section (new structured format)
     let mut recommendations = serde_json::json!({
         "kill_set": kill_candidates,
         "review_set": review_candidates,
+        "spawner_reviews": spawner_reviews,
         "spare_set": spare_candidates,
         "expected_memory_freed_gb": expected_memory_freed_gb.map(|gib| (gib * 100.0).round() / 100.0),
         "expected_memory_basis": "private_clean_plus_private_dirty",
@@ -41339,6 +41405,9 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             for line in workload_summary_lines(&system_state["workloads"]) {
                 println!("{line}");
             }
+            for review in &spawner_reviews {
+                println!("{}", review.review_message);
+            }
             if let Some(text) = goal_summary.as_ref().and_then(pressure_goal_summary_text) {
                 println!("{text}");
             }
@@ -41356,6 +41425,9 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             println!("- Candidates identified: {}", candidates.len());
             println!("- Kill recommendations: {}", kill_candidates.len());
             println!("- Review recommendations: {}", review_candidates.len());
+            for review in &spawner_reviews {
+                println!("- {}", review.review_message);
+            }
             if let Some(text) = goal_summary.as_ref().and_then(pressure_goal_summary_text) {
                 println!("\n{text}");
             }
@@ -41959,6 +42031,7 @@ fn build_process_explanation(
         "cpu_lifetime_percent": proc.cpu_percent,
         "activity": activity,
         "respawn_history": score.respawn_history,
+        "spawner_reviews": score.spawner_reviews,
         "work": score.work,
         "pipe_liveness": score.pipe_liveness,
         "supervisor_restart": score.supervisor_restart,
@@ -51556,6 +51629,7 @@ fn evaluate_watch_candidate(
             "action_target": action_target,
             "activity": score.activity,
             "respawn_history": score.respawn_history,
+            "spawner_reviews": score.spawner_reviews,
             "work": score.work,
             "pipe_liveness": score.pipe_liveness,
             "supervisor_restart": score.supervisor_restart,

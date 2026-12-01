@@ -279,6 +279,8 @@ pub struct ProcessScore<'a> {
     /// Observed kill/respawn history for this command and exact parent incarnation.
     /// This informs action utility and review, never the class posterior.
     pub respawn_history: Option<RespawnLoopSummary>,
+    /// Recurrent child commands launched by this exact shell or agent session.
+    pub spawner_reviews: Vec<RespawnLoopSummary>,
     /// Identity-bound duplicate/competing-work diagnosis. This informs review
     /// and preservation of useful work, never the abandonment posterior.
     pub work: Option<ProcessWorkDiagnosis>,
@@ -327,6 +329,8 @@ pub struct ScoringObservations {
     pub agent_activity: Option<AgentActivityUnit>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub respawn_history: Option<RespawnLoopSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spawner_reviews: Vec<RespawnLoopSummary>,
     /// Older recordings contain no work census. Absence is unknown, not proof
     /// that the process was the only build of its workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -351,6 +355,10 @@ impl ScoringObservations {
             && self.uid == process.uid
             && self.pgid == process.pgid
             && self.sid == process.sid
+            && self
+                .spawner_reviews
+                .iter()
+                .all(|summary| summary.matches_review_spawner(process))
             && self
                 .activity
                 .as_ref()
@@ -593,6 +601,7 @@ pub struct Scorer {
     agent_activity: BTreeMap<u32, AgentActivityUnit>,
     agent_session_window_seconds: u64,
     respawn_history: BTreeMap<u32, (pt_common::StartId, u32, RespawnLoopSummary)>,
+    spawner_reviews: BTreeMap<u32, Vec<RespawnLoopSummary>>,
     work: Option<DuplicateWorkSnapshot>,
     pipe_liveness: BTreeMap<u32, PipeLivenessEvidence>,
     supervisor_restarts: BTreeMap<u32, SupervisorRestartObservation>,
@@ -1072,6 +1081,7 @@ impl Scorer {
             agent_session_window_seconds:
                 crate::config::policy::DEFAULT_AGENT_SESSION_WINDOW_SECONDS,
             respawn_history: BTreeMap::new(),
+            spawner_reviews: BTreeMap::new(),
             work: None,
             pipe_liveness: BTreeMap::new(),
             supervisor_restarts: BTreeMap::new(),
@@ -1278,6 +1288,7 @@ impl Scorer {
         observed_at: chrono::DateTime<chrono::Utc>,
     ) {
         self.respawn_history.clear();
+        self.spawner_reviews.clear();
         let Some(history) = history else {
             return;
         };
@@ -1287,6 +1298,12 @@ impl Scorer {
                 .entry(process.pid.0)
                 .and_modify(|parent| *parent = None)
                 .or_insert(Some(process));
+        }
+        for summary in history.review_spawners(observed_at, |pid| parents.get(&pid).copied().flatten()) {
+            self.spawner_reviews
+                .entry(summary.parent.pid.0)
+                .or_default()
+                .push(summary);
         }
         for process in processes {
             if parents.get(&process.pid.0).copied().flatten().is_none() {
@@ -1319,6 +1336,14 @@ impl Scorer {
                         .eq(process.cmd.split_whitespace())
             })
             .map(|(_, _, summary)| summary)
+    }
+
+    pub fn spawner_reviews_for(&self, process: &ProcessRecord) -> &[RespawnLoopSummary] {
+        self.spawner_reviews
+            .get(&process.pid.0)
+            .filter(|reviews| reviews.iter().all(|summary| summary.matches_review_spawner(process)))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     /// Collect recent CPU and storage-I/O evidence once for the entire batch.
@@ -1863,6 +1888,7 @@ impl Scorer {
             activity: self.activity_for(process),
             agent_activity: self.agent_activity_for(process).cloned(),
             respawn_history: self.respawn_history_for(process).cloned(),
+            spawner_reviews: self.spawner_reviews_for(process).to_vec(),
             work: self.workload_diagnosis_for(process),
             pipe_liveness: self.pipe_liveness_for(process).cloned(),
             supervisor_restart: self.supervisor_restart_for(process).cloned(),
@@ -1929,6 +1955,7 @@ impl Scorer {
             }
         }
         let respawn_history = observations.respawn_history;
+        let spawner_reviews = observations.spawner_reviews;
         let work = observations.work;
         let pipe_liveness = observations.pipe_liveness;
         if let Some(activity) = &activity {
@@ -2225,6 +2252,9 @@ impl Scorer {
             }
         }
 
+        for review in &spawner_reviews {
+            ledger.top_evidence.push(review.review_message.clone());
+        }
         if let Some(diagnosis) = &work {
             if let Some(reason) = &diagnosis.review_reason {
                 ledger.top_evidence.push(reason.clone());
@@ -2265,6 +2295,7 @@ impl Scorer {
             signature_age_weight,
             learned_prior,
             respawn_history,
+            spawner_reviews,
             work,
             pipe_liveness,
             supervisor_restart: observations.supervisor_restart,
@@ -5040,6 +5071,8 @@ int main(int argc, char **argv) {
             .iter()
             .any(|text| text.contains("Spawner PID 4000")));
 
+        assert_eq!(measured.spawner_reviews_for(&parent).len(), 1);
+        assert!(measured.spawner_reviews_for(&current[0]).is_empty());
         let mut changed_command = current[0].clone();
         changed_command.cmd = "sleep 6000".to_string();
         assert!(measured.respawn_history_for(&changed_command).is_none());
@@ -5050,6 +5083,7 @@ int main(int argc, char **argv) {
         ambiguous.push(parent.clone());
         measured.collect_respawn_history(Some(&history), &ambiguous, now);
         assert!(measured.respawn_history_for(&current[0]).is_none());
+        assert!(measured.spawner_reviews_for(&parent).is_empty());
         let mut reused_parent = current.clone();
         reused_parent[1].start_id = StartId::from_linux("test-boot-id", 9999, 4000);
         measured.collect_respawn_history(Some(&history), &reused_parent, now);
@@ -5058,6 +5092,7 @@ int main(int argc, char **argv) {
         assert!(measured.respawn_history_for(&current[0]).is_some());
         measured.collect_respawn_history(None, &current, now);
         assert!(measured.respawn_history_for(&current[0]).is_none());
+        assert!(measured.spawner_reviews_for(&parent).is_empty());
     }
 
     fn sampled_idle(process: &ProcessRecord) -> ProcessActivity {
