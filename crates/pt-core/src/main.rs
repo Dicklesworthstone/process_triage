@@ -39,8 +39,8 @@ use pt_core::events::{
 };
 use pt_core::exit_codes::ExitCode;
 use pt_core::fleet::apply::{
-    bind_fleet_execution, execute_fleet_apply, prepare_fleet_apply, validate_apply_binding,
-    ApplyBindingReceipt, FleetApplyConfig, HostApplyStatus,
+    bind_fleet_execution, execute_fleet_apply_journaled, prepare_fleet_apply, validate_apply_binding,
+    ApplyBindingReceipt, FleetApplyConfig, FleetApplyEvent, HostApplyStatus,
 };
 use pt_core::fleet::discovery::{
     FleetDiscoveryConfig, InventoryProvider, ProviderRegistry, SshConfigInventoryProvider,
@@ -18043,7 +18043,8 @@ fn run_agent_fleet_apply(global: &GlobalOpts, args: &AgentFleetApplyArgs) -> Exi
             "fleet_session_id": fleet.fleet_session_id,
             "created_at": chrono::Utc::now().to_rfc3339(),
             "status": "pending",
-            "completion_without_receipt": "unknown",
+            "batch_admission_version": 1,
+            "completion_without_receipt": "unknown_if_admitted",
             "limits": config,
             "fdr_approval": {
                 "method": "subset_safe_bayes_expected_fdr",
@@ -18069,18 +18070,23 @@ fn run_agent_fleet_apply(global: &GlobalOpts, args: &AgentFleetApplyArgs) -> Exi
         receipt_path = Some(path.display().to_string());
         receipt_file = Some(file);
     }
-    let mut report = execute_fleet_apply(&prepared, &execution.transport, &config, |host| {
+    let mut report = execute_fleet_apply_journaled(&prepared, &execution.transport, &config, |event| {
         if let Some(file) = receipt_file.as_mut() {
-            append_fleet_apply_receipt(
-                file,
-                &serde_json::json!({
+            let entry = match event {
+                FleetApplyEvent::AdmitBatch(hosts) => serde_json::json!({
+                    "event": "batch_admitted",
+                    "attempt_id": attempt_id,
+                    "recorded_at": chrono::Utc::now().to_rfc3339(),
+                    "hosts": hosts,
+                }),
+                FleetApplyEvent::HostResult(host) => serde_json::json!({
                     "event": "host_result",
                     "attempt_id": attempt_id,
                     "recorded_at": chrono::Utc::now().to_rfc3339(),
                     "result": host,
                 }),
-            )
-            .map_err(|error| error.to_string())?;
+            };
+            append_fleet_apply_receipt(file, &entry).map_err(|error| error.to_string())?;
         }
         Ok(())
     });

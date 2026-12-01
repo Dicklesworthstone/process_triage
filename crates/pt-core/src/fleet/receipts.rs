@@ -3,7 +3,7 @@ use super::apply::{ApplyBindingReceipt, HostApplyStatus};
 use crate::decision::Action;
 use pt_common::ProcessIdentity;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
@@ -47,7 +47,13 @@ enum Event {
         attempt_id: String,
         fleet_session_id: String,
         created_at: String,
+        #[serde(default)]
+        batch_admission_version: Option<u32>,
         hosts: Vec<IntentHost>,
+    },
+    BatchAdmitted {
+        attempt_id: String,
+        hosts: Vec<String>,
     },
     HostResult {
         attempt_id: String,
@@ -162,6 +168,8 @@ fn read_attempt(path: &Path, attempt_id: &str, session: &str) -> AttemptStatus {
         hosts: Vec::new(),
         receipt_error: None,
     };
+    let mut tracks_admission = false;
+    let mut admitted = BTreeSet::new();
     let mut expected = BTreeMap::new();
     let mut seen = BTreeMap::new();
     let read = (|| -> Result<(), String> {
@@ -204,11 +212,17 @@ fn read_attempt(path: &Path, attempt_id: &str, session: &str) -> AttemptStatus {
                     attempt_id: id,
                     fleet_session_id,
                     created_at,
+                    batch_admission_version,
                     hosts,
                 } if id == attempt_id
                     && fleet_session_id == session
                     && attempt.created_at.is_none() =>
                 {
+                    tracks_admission = match batch_admission_version {
+                        None => false,
+                        Some(1) => true,
+                        Some(_) => return Err("unknown fleet batch admission version".into()),
+                    };
                     let mut names = BTreeMap::new();
                     for h in hosts {
                         if h.host.is_empty()
@@ -221,6 +235,22 @@ fn read_attempt(path: &Path, attempt_id: &str, session: &str) -> AttemptStatus {
                     expected = names;
                     attempt.created_at = Some(created_at);
                 }
+                Event::BatchAdmitted { attempt_id: id, hosts }
+                    if id == attempt_id && tracks_admission && attempt.created_at.is_some() =>
+                {
+                    if hosts.is_empty() {
+                        return Err("empty fleet batch admission".into());
+                    }
+                    for host in hosts {
+                        if !expected.get(&host).and_then(Option::as_ref)
+                            .is_some_and(|r| !r.targets.is_empty())
+                            || seen.contains_key(&host)
+                            || !admitted.insert(host)
+                        {
+                            return Err("duplicate or unbound fleet batch admission".into());
+                        }
+                    }
+                }
                 Event::HostResult {
                     attempt_id: id,
                     result,
@@ -228,6 +258,7 @@ fn read_attempt(path: &Path, attempt_id: &str, session: &str) -> AttemptStatus {
                     if !expected
                         .get(&result.host)
                         .is_some_and(|r| record_matches(r.as_ref(), &result))
+                        || (tracks_admission && result.attempted && !admitted.contains(&result.host))
                         || seen.contains_key(&result.host)
                     {
                         seen.remove(&result.host);
@@ -247,6 +278,7 @@ fn read_attempt(path: &Path, attempt_id: &str, session: &str) -> AttemptStatus {
                             || seen
                                 .get(&result.host)
                                 .is_some_and(|earlier| earlier != &result)
+                            || (tracks_admission && result.attempted && !admitted.contains(&result.host))
                             || terminal.contains_key(&result.host)
                         {
                             seen.remove(&result.host);
@@ -279,13 +311,20 @@ fn read_attempt(path: &Path, attempt_id: &str, session: &str) -> AttemptStatus {
     }
     for (host, request) in expected {
         let result = seen.get(&host);
+        // Legacy intents predate the admission barrier. A torn or invalid
+        // record also prevents proving that a missing host was never admitted.
+        let never_admitted = tracks_admission && !admitted.contains(&host) && attempt.receipt_error.is_none();
         attempt.hosts.push(HostStatus {
             remote_session_id: request.map(|r| r.binding.session_id),
-            status: result.map_or(HostApplyStatus::Unknown, |r| r.status),
-            attempted: result.map(|r| r.attempted),
-            successful_actions: result.map(|r| r.successful_actions),
-            already_completed_actions: result.map(|r| r.already_completed_actions),
-            kill_signals_delivered: result.map(|r| r.kill_signals_delivered),
+            status: result.map(|r| r.status).unwrap_or(if never_admitted {
+                HostApplyStatus::NotStarted
+            } else {
+                HostApplyStatus::Unknown
+            }),
+            attempted: result.map(|r| r.attempted).or(never_admitted.then_some(false)),
+            successful_actions: result.map(|r| r.successful_actions).or(never_admitted.then_some(0)),
+            already_completed_actions: result.map(|r| r.already_completed_actions).or(never_admitted.then_some(0)),
+            kill_signals_delivered: result.map(|r| r.kill_signals_delivered).or(never_admitted.then_some(0)),
             host,
         });
     }
@@ -441,6 +480,37 @@ mod tests {
         assert_eq!(status.hosts[0].successful_actions, Some(1));
         assert_eq!(status.hosts[1].already_completed_actions, None);
         assert_eq!(status.hosts[1].successful_actions, None);
+    }
+
+    #[test]
+    fn interrupted_versioned_attempt_distinguishes_admission_from_execution() {
+        let mut start = intent();
+        start["batch_admission_version"] = json!(1);
+        let admitted = json!({"event":"batch_admitted","attempt_id":"one","hosts":["a"]});
+        let status = replay(&[start.clone(), admitted.clone()], &[]);
+        assert!(status.receipt_error.is_none());
+        assert_eq!(status.hosts[0].status, HostApplyStatus::Unknown);
+        assert_eq!(status.hosts[0].attempted, None);
+        assert_eq!(status.hosts[1].status, HostApplyStatus::NotStarted);
+        assert_eq!(status.hosts[1].attempted, Some(false));
+        assert_eq!(status.hosts[1].kill_signals_delivered, Some(0));
+
+        let applied = observation("a", "applied", 1, 1);
+        let status = replay(&[start.clone(), admitted, result(&applied)], b"{");
+        assert!(status.receipt_error.is_some());
+        assert_eq!(status.hosts[0].status, HostApplyStatus::Applied);
+        assert_eq!(status.hosts[1].status, HostApplyStatus::Unknown);
+
+        // Neither an isolated result nor a finished summary can claim that
+        // a host executed without a preceding durable admission.
+        let end = json!({"event":"finished","attempt_id":"one","report":{
+            "hosts":[applied,observation("b","applied",1,1)],"persistence_error":null
+        }});
+        for unbound in [result(&applied), end] {
+            let status = replay(&[start.clone(), unbound], &[]);
+            assert!(status.receipt_error.is_some());
+            assert_eq!(status.hosts[0].successful_actions, None);
+        }
     }
 
     #[test]

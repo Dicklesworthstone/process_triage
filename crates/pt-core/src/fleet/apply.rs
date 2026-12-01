@@ -1051,6 +1051,13 @@ fn interpret_remote_result(prepared: &PreparedHostApply, output: ToolOutput) -> 
     result
 }
 
+/// The coordinator must persist admission before contacting these hosts.
+/// A durable admission indicates possible dispatch, never confirmed execution.
+pub enum FleetApplyEvent<'a> {
+    AdmitBatch(&'a [&'a str]),
+    HostResult(&'a HostApplyResult),
+}
+
 /// Execute bounded batches through an injectable transport. Results are kept
 /// in host order; failure stops later batches unless explicitly overridden.
 /// Receipt failure always stops subsequent batches, regardless of that flag.
@@ -1064,6 +1071,23 @@ pub fn execute_fleet_apply_with<E, R>(
 where
     E: Fn(&HostApplyRequest, &[String], Duration) -> Result<ToolOutput, String> + Sync,
     R: FnMut(&HostApplyResult) -> Result<(), String>,
+{
+    execute_fleet_apply_journaled_with(prepared, transport, config, executor, |event| match event {
+        FleetApplyEvent::HostResult(host) => record(host),
+        FleetApplyEvent::AdmitBatch(_) => Ok(()),
+    })
+}
+
+pub fn execute_fleet_apply_journaled_with<E, R>(
+    prepared: &[PreparedHostApply],
+    transport: &SshScanConfig,
+    config: &FleetApplyConfig,
+    executor: E,
+    mut record: R,
+) -> FleetApplyReport
+where
+    E: Fn(&HostApplyRequest, &[String], Duration) -> Result<ToolOutput, String> + Sync,
+    R: FnMut(FleetApplyEvent<'_>) -> Result<(), String>,
 {
     let execute = config.confirmed && !config.dry_run;
     // Validate the complete approved operation before starting any worker.
@@ -1094,6 +1118,19 @@ where
     };
     let mut stopped = false;
     for batch in prepared.chunks(config.parallel.clamp(1, MAX_FLEET_PARALLEL)) {
+        if execute && !stopped && preflight_refusal.is_none() {
+            let hosts: Vec<_> = batch
+                .iter()
+                .filter(|host| host.request.as_ref().is_some_and(|r| !r.targets.is_empty()))
+                .map(|host| host.host.as_str())
+                .collect();
+            if !hosts.is_empty() {
+                if let Err(error) = record(FleetApplyEvent::AdmitBatch(&hosts)) {
+                    report.persistence_error = Some(error);
+                    stopped = true;
+                }
+            }
+        }
         let batch_stopped = stopped;
         let run_host = |host: &PreparedHostApply| {
             if let Some(error) = &preflight_refusal {
@@ -1169,7 +1206,7 @@ where
                     stopped = true;
                 }
                 if report.persistence_error.is_none() {
-                    if let Err(error) = record(&result) {
+                    if let Err(error) = record(FleetApplyEvent::HostResult(&result)) {
                         report.persistence_error = Some(error);
                         stopped = true;
                     }
@@ -1190,9 +1227,21 @@ pub fn execute_fleet_apply(
     prepared: &[PreparedHostApply],
     transport: &SshScanConfig,
     config: &FleetApplyConfig,
-    record: impl FnMut(&HostApplyResult) -> Result<(), String>,
+    mut record: impl FnMut(&HostApplyResult) -> Result<(), String>,
 ) -> FleetApplyReport {
-    execute_fleet_apply_with(
+    execute_fleet_apply_journaled(prepared, transport, config, |event| match event {
+        FleetApplyEvent::HostResult(host) => record(host),
+        FleetApplyEvent::AdmitBatch(_) => Ok(()),
+    })
+}
+
+pub fn execute_fleet_apply_journaled(
+    prepared: &[PreparedHostApply],
+    transport: &SshScanConfig,
+    config: &FleetApplyConfig,
+    record: impl FnMut(FleetApplyEvent<'_>) -> Result<(), String>,
+) -> FleetApplyReport {
+    execute_fleet_apply_journaled_with(
         prepared,
         transport,
         config,
@@ -3040,6 +3089,44 @@ mod tests {
             report.persistence_error.as_deref(),
             Some("receipt disk full")
         );
+    }
+
+    #[test]
+    fn failed_batch_admission_prevents_all_ssh_calls_for_that_batch() {
+        let fleet = retained_fleet(vec![
+            ("alpha", remote_document("alpha", &[(101, 0.999)])),
+            ("beta", remote_document("beta", &[(201, 0.999)])),
+            ("gamma", remote_document("gamma", &[(301, 0.999)])),
+        ]);
+        let prepared = prepare_fleet_apply(&fleet).unwrap();
+        let admitted = Mutex::new(Vec::new());
+        let report = execute_fleet_apply_journaled_with(
+            &prepared,
+            &fleet.execution.as_ref().unwrap().transport,
+            &FleetApplyConfig {
+                parallel: 2,
+                continue_on_error: true,
+                ..config()
+            },
+            |request, _, _| {
+                assert!(admitted.lock().unwrap().contains(&request.host));
+                Ok(result_output(request, "success", 2))
+            },
+            |event| {
+                if let FleetApplyEvent::AdmitBatch(hosts) = event {
+                    if hosts.contains(&"gamma") {
+                        return Err("could not sync admission".into());
+                    }
+                    admitted.lock().unwrap().extend(hosts.iter().map(|s| s.to_string()));
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(report.persistence_error.as_deref(), Some("could not sync admission"));
+        assert_eq!(report.hosts[0].status, HostApplyStatus::Applied);
+        assert_eq!(report.hosts[1].status, HostApplyStatus::Applied);
+        assert_eq!(report.hosts[2].status, HostApplyStatus::NotStarted);
+        assert!(!report.hosts[2].attempted);
     }
 
     #[test]
