@@ -508,10 +508,80 @@ fn fleet_confirmed_cap_refusal_persists_intent_and_zero_attempt_receipts() {
             ["intent", "host_result", "finished"]
         );
         assert_eq!(records[0]["completion_without_receipt"], "unknown");
+        assert_eq!(records[0]["batch_admission_version"], 1);
         assert_eq!(records[0]["fdr_approval"], response["fdr_approval"]);
         assert_eq!(records[0]["hosts"][0]["request"]["targets"][0]["pid"], 1001);
         assert_eq!(records[1]["result"]["status"], "blocked");
         assert_eq!(records[1]["result"]["kill_signals_delivered"], 0);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn fleet_status_recovers_dispatch_boundaries_and_signal_only_outcomes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    with_temp_data_dir(|dir| {
+        let session_id = create_bound_fleet_fixture();
+        let ssh = dir.path().join("ssh");
+        fs::write(&ssh, "#!/bin/sh\n/bin/cat \"$0.json\"\nexit 3\n").unwrap();
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut search = vec![dir.path().to_path_buf()];
+        if let Some(existing) = env::var_os("PATH") {
+            search.extend(env::split_paths(&existing));
+        }
+        let path = env::join_paths(search).unwrap();
+        let run = |command: &str, extra: &[&str], code: i32| -> Value {
+            let output = pt_core_fast()
+                .env("PROCESS_TRIAGE_DATA", dir.path())
+                .env("PATH", &path)
+                .args(["--format", "json", "agent", "fleet", command, "--session", &session_id])
+                .args(extra)
+                .assert()
+                .code(code)
+                .get_output()
+                .stdout
+                .clone();
+            serde_json::from_slice(&output).unwrap()
+        };
+        let preview = run("apply", &[], 1);
+        let host = &preview["hosts"][0];
+        let target = &host["selected_targets"][0];
+        let response = serde_json::json!({
+            "session_id": host["binding"]["session_id"],
+            "execution_binding": host["binding"],
+            "mode": "robot_apply",
+            "outcomes": [{
+                "action_id": "kill-1001",
+                "action": "kill",
+                "pid": target["pid"],
+                "target": target,
+                "status": "failed",
+                "kill_signal_delivered": true
+            }]
+        });
+        fs::write(dir.path().join("ssh.json"), serde_json::to_vec(&response).unwrap()).unwrap();
+        let result = run("apply", &["--confirm"], 3);
+        assert_eq!(result["status"], "partial");
+        assert_eq!(result["summary"]["kill_signals_delivered"], 1);
+        assert_eq!(result["summary"]["successful_actions"], 0);
+        let receipt = result["receipt_path"].as_str().unwrap();
+        let journal = fs::read_to_string(receipt).unwrap();
+        let rows: Vec<_> = journal.lines().collect();
+        let events: Vec<Value> = rows.iter().map(|row| serde_json::from_str(row).unwrap()).collect();
+        let names: Vec<_> = events.iter().map(|event| event["event"].as_str().unwrap()).collect();
+        assert_eq!(names, ["intent", "batch_admitted", "host_result", "finished"]);
+        assert_eq!(events[1]["hosts"], serde_json::json!(["fixture.invalid"]));
+
+        // Replay only durable prefixes, as left by an interrupted coordinator.
+        for (count, expected) in [(1, "not_started"), (2, "unknown"), (3, "partial")] {
+            fs::write(receipt, rows[..count].join("\n") + "\n").unwrap();
+            let status = run("status", &[], 0);
+            let attempt = &status["apply_attempts"][0];
+            assert_eq!(attempt["finished"], false);
+            assert!(attempt["receipt_error"].is_null());
+            assert_eq!(attempt["hosts"][0]["status"], expected);
+        }
     });
 }
 

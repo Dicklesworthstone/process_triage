@@ -18044,7 +18044,7 @@ fn run_agent_fleet_apply(global: &GlobalOpts, args: &AgentFleetApplyArgs) -> Exi
             "created_at": chrono::Utc::now().to_rfc3339(),
             "status": "pending",
             "batch_admission_version": 1,
-            "completion_without_receipt": "unknown_if_admitted",
+            "completion_without_receipt": "unknown",
             "limits": config,
             "fdr_approval": {
                 "method": "subset_safe_bayes_expected_fdr",
@@ -18816,8 +18816,12 @@ fn run_agent_fleet_status(global: &GlobalOpts, args: &AgentFleetStatusArgs) -> E
     let receipt_errors = attempts
         .iter()
         .any(|attempt| attempt.receipt_error.is_some());
+    let unfinished_note = attempts.iter().any(|attempt| !attempt.finished).then_some(
+        "An unfinished coordinator may still dispatch later batches. Host status reflects the records read so far.",
+    );
     let response = serde_json::json!({
         "apply_attempts": attempts,
+        "unfinished_attempt_note": unfinished_note,
         "schema_version": SCHEMA_VERSION,
         "fleet_session_id": fleet.fleet_session_id,
         "generated_at": chrono::Utc::now().to_rfc3339(),
@@ -18868,6 +18872,9 @@ fn run_agent_fleet_status(global: &GlobalOpts, args: &AgentFleetStatusArgs) -> E
             println!("Processes:  {}", fleet.aggregate.total_processes);
             println!("Candidates: {}", fleet.aggregate.total_candidates);
             println!("Recorded apply attempts: {}", attempts.len());
+            if let Some(note) = unfinished_note {
+                println!("{note}");
+            }
             for attempt in &attempts {
                 let state = if attempt.finished {
                     "finished"
