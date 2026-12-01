@@ -1581,7 +1581,46 @@ interrupted remote execution does not establish permission to retry. Verificatio
 never applies, resumes or undoes a remedy, and does not aggregate host-wide
 resource changes as relief caused by the selected actions.
 
-Cross-host dependency coordination remains incomplete: the Chandy-Lamport consistent-snapshot coordinator exists as a library but is not wired into fleet planning. These execution checks preserve host-local safety and the exact pooled approval; they do not establish that stopping processes on different hosts is jointly safe.
+### Observed SSH dependencies
+
+```bash
+pt-core --format json agent fleet plan --hosts dev,worker \
+  --cross-host-dependencies
+
+```
+
+This opt-in mode captures established SSH endpoints on every selected host before
+protection, age and candidate filters. Both ends need an upgraded `pt-core`.
+The coordinator pairs exactly reversed client/server endpoints from distinct
+recorded host identities, with observation timestamps no more than 120 seconds
+apart. Shared descriptors in privilege-separated sshd processes are retained as
+multiple owners of the same connection.
+
+A matched pair protects its SSH owners and their recorded census descendants
+from fleet interventions. The coordinator downgrades affected advice before
+pooling kill decisions, then withholds every action stage for those exact process
+incarnations, including reversible pressure remedies. Confirmed fleet apply
+recomputes this restriction from the retained remote documents and checks the
+saved target selection. A cached report cannot expand execution authority.
+Planning output names both hosts and owner PIDs; JSON and saved fleet status also
+retain the protected process identities and observation coverage.
+
+Linux capture is restricted to the planning process's pinned network namespace.
+It checks the executable and process birth identity, excludes listening sshd
+daemons, and bounds process, socket and descendant visits. Other namespaces,
+unsupported platforms, unavailable observations and collection limits are
+reported. The collector stops admitting processes after its two-second budget;
+an individual procfs observation still uses the existing bounded descriptor and
+table reads. The same evidence can be captured locally with
+`agent plan --capture-ssh-dependencies` using full output.
+
+These are historical positive observations, not a synchronized distributed
+snapshot. Missing, stale, ambiguous, unroutable or unobserved peers remain
+unknown and never increase kill confidence. Protection can withhold an action;
+it does not establish that other cross-host interventions are jointly safe.
+General service dependency coordination and Chandy-Lamport consistent cuts
+remain library-only. Safe exports hash endpoint evidence and are not executable
+fleet plans.
 
 ---
 
@@ -2963,7 +3002,7 @@ cargo run -p pt-core -- run
 - **Linux-first**: `/proc` parsing, cgroup limits, io_uring probes and GPU deep evidence require Linux. macOS deep scans collect native identities, open files, TCP/UDP sockets and launchd domain observations, with bounded collection and explicit partial results as described above. Actions on macOS: kill, pause/resume and renice run (identity is revalidated to the microsecond immediately before each signal; there is no pidfd, so a tiny PID-reuse window remains), while freeze/throttle/quarantine need cgroups and are Linux-only. Session safety (same session, session leader, parent shell, SSH chain), the macOS protection model and the data-loss gate (via `lsof`, failing closed) all apply on macOS.
 - **No Windows native**: Windows support is via WSL2 only.
 - **Uncalibrated posterior**: the posterior is deliberately conservative and not yet calibrated against labeled outcomes, so `kill` recommendations are rare; most candidates come back as `pause` or `review`. Robot mode gates on the posterior only (no conformal gate is applied yet).
-- **Cross-host dependencies**: Fleet planning and confirmed apply preserve host-local safety and the exact pooled selection. They do not yet coordinate service dependencies or establish that stopping processes on different hosts is jointly safe.
+- **Cross-host dependencies**: Opt-in SSH endpoint pairing protects observed session owners and their recorded workloads during fleet planning and apply. Missing peers remain unknown. General service dependency coordination and synchronized distributed snapshots are not implemented.
 - **No automatic retry or rollback**: `pt` reports failed actions and requires a fresh reviewed action to retry. Explicit restart supports only the isolated current-user systemd services described above. A timed-out manager command may still have an outstanding job; inspect the service before retrying. Other supervised workloads remain protected.
 - **Library-only modules**: many advanced models and collectors in the workspace (see [Experimental Library Models](#experimental-library-models)) are tested but not wired into commands yet.
 

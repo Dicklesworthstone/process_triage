@@ -5,8 +5,11 @@
 //! targets to the host's existing `agent apply` safety pipeline. A lost SSH
 //! response is unknown completion; commands are never retried automatically.
 
+use super::dependencies::{
+    assess_scan_dependencies, dependency_aware_host_inputs, FleetDependencyReport,
+};
 use super::ssh_scan::{
-    build_ssh_command_args, parse_remote_plan, scan_result_to_host_input, FleetScanResult,
+    build_ssh_command_args, parse_remote_plan, FleetScanResult,
     HostScanResult, SshScanConfig,
 };
 use crate::collect::tool_runner::ToolOutput;
@@ -28,6 +31,9 @@ pub struct FleetExecutionPlan {
     pub version: u32,
     pub transport: SshScanConfig,
     pub hosts: Vec<FleetHostBinding>,
+    /// Explanatory cache only; approval recomputes from retained host documents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_dependencies: Option<FleetDependencyReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -433,11 +439,23 @@ fn request_from_document(
     })
 }
 
+fn restrict_dependency_request(
+    mut request: HostApplyRequest,
+    dependencies: &FleetDependencyReport,
+) -> HostApplyRequest {
+    // The remote --targets selector chooses every stage for an incarnation.
+    // Withhold the whole target, including reversible pressure remedies.
+    request.targets.retain(|target| !dependencies.protects(&request.host, target));
+    request.actions.retain(|action| !dependencies.protects(&request.host, &action.target));
+    request
+}
+
 pub fn bind_fleet_execution(
     fleet: &FleetSession,
     scan: &FleetScanResult,
     transport: &SshScanConfig,
 ) -> FleetExecutionPlan {
+    let dependencies = assess_scan_dependencies(&scan.results);
     let hosts = fleet
         .hosts
         .iter()
@@ -455,7 +473,7 @@ pub fn bind_fleet_execution(
                     document,
                     &host.selected_kill_pids,
                     fleet.safety_budget.max_fdr,
-                )
+                ).map(|request| restrict_dependency_request(request, &dependencies))
             });
             let request = prepared.as_ref().and_then(|result| result.as_ref().ok());
             FleetHostBinding {
@@ -485,6 +503,8 @@ pub fn bind_fleet_execution(
         version: FLEET_EXECUTION_VERSION,
         transport: transport.clone(),
         hosts,
+        ssh_dependencies: (transport.plan_options.capture_ssh_dependencies
+            || dependencies.has_observations()).then_some(dependencies),
     }
 }
 
@@ -507,7 +527,7 @@ pub fn prepare_fleet_apply(fleet: &FleetSession) -> Result<Vec<PreparedHostApply
         return Err("fleet execution binding version or host set does not match".into());
     }
     let mut endpoints = HashSet::new();
-    let mut reconstructed = Vec::new();
+    let mut observed = Vec::new();
     for (host, binding) in fleet.hosts.iter().zip(&execution.hosts) {
         if host.host_id != binding.host || !endpoints.insert(&binding.host) {
             return Err("fleet host selection changed or contains duplicate endpoints".into());
@@ -546,14 +566,18 @@ pub fn prepare_fleet_apply(fleet: &FleetSession) -> Result<Vec<PreparedHostApply
                 ));
             }
         }
-        reconstructed.push(scan_result_to_host_input(&HostScanResult {
+        observed.push(HostScanResult {
             host: binding.host.clone(),
             success: plan.is_some(),
             plan,
             error: binding.error.clone(),
             duration_ms: 0,
             provenance: None,
-        }));
+        });
+    }
+    let (reconstructed, dependencies) = dependency_aware_host_inputs(&observed);
+    if execution.ssh_dependencies.as_ref().is_some_and(|cached| cached != &dependencies) {
+        return Err("cached SSH dependency report differs from retained host evidence".into());
     }
     let expected = create_fleet_session(
         &fleet.fleet_session_id,
@@ -583,7 +607,7 @@ pub fn prepare_fleet_apply(fleet: &FleetSession) -> Result<Vec<PreparedHostApply
                 document,
                 &host.selected_kill_pids,
                 fleet.safety_budget.max_fdr,
-            )
+            ).map(|request| restrict_dependency_request(request, &dependencies))
         });
         match request {
             Some(Ok(request)) => {
@@ -1484,7 +1508,7 @@ mod tests {
             duration_ms: 1,
             provenance_aggregate: None,
         };
-        let inputs: Vec<_> = scan.results.iter().map(scan_result_to_host_input).collect();
+        let (inputs, _) = dependency_aware_host_inputs(&scan.results);
         let mut fleet = create_fleet_session("pt-20261105-120001-efgh", None, &inputs, max_fdr);
         fleet.execution = Some(bind_fleet_execution(
             &fleet,
@@ -2332,6 +2356,78 @@ mod tests {
         assert_eq!(report.hosts[0].status, HostApplyStatus::Applied);
         assert_eq!(report.hosts[0].successful_actions, 1);
         assert_eq!(report.hosts[0].kill_signals_delivered, 0);
+    }
+
+    #[test]
+    fn paired_ssh_dependencies_survive_persistence_and_filter_every_dispatch_tier() {
+        use crate::fleet::dependencies::{SshConnection, SshDependencySnapshot, SshRole};
+        let boot = "11111111-2222-4333-8444-555555555555";
+        let mut client = remote_relief_document("dev", &[(101, Action::Kill), (102, Action::Kill)]);
+        let mut server = remote_relief_document("worker", &[(201, Action::Renice), (202, Action::Renice)]);
+        let client_owner: ProcessIdentity =
+            serde_json::from_value(client["actions"][0]["target"].clone()).unwrap();
+        let server_child: ProcessIdentity =
+            serde_json::from_value(server["actions"][0]["target"].clone()).unwrap();
+        let server_owner = ProcessIdentity::new(900, StartId::from_linux(boot, 20, 900), 1000);
+        let capture = |process, role, local: &str, remote: &str, descendants| {
+            serde_json::to_value(SshDependencySnapshot {
+                version: 1, observed_at: "2026-12-01T00:00:00Z".into(), complete: true,
+                eligible_processes: 1, inspected_processes: 1,
+                connections: vec![SshConnection {
+                    process, role, local: local.parse().unwrap(), remote: remote.parse().unwrap(),
+                    descendants,
+                }],
+                unavailable: Vec::new(),
+            }).unwrap()
+        };
+        client["ssh_dependencies"] = capture(client_owner, SshRole::SshClient,
+            "192.0.2.10:41000", "192.0.2.20:22", Vec::new());
+        server["ssh_dependencies"] = capture(server_owner, SshRole::SshdSession,
+            "192.0.2.20:22", "192.0.2.10:41000", vec![server_child]);
+        let original_client = client.clone();
+        let original_server = server.clone();
+        let fleet = retained_fleet(vec![("dev", client), ("worker", server)]);
+        assert_eq!(fleet.hosts[0].selected_kill_pids, [102]);
+        let restored: FleetSession =
+            serde_json::from_slice(&serde_json::to_vec(&fleet).unwrap()).unwrap();
+        let prepared = prepare_fleet_apply(&restored).unwrap();
+        let client_request = prepared[0].request.as_ref().unwrap();
+        let server_request = prepared[1].request.as_ref().unwrap();
+        assert_eq!(client_request.targets.iter().map(|target| target.pid.0).collect::<Vec<_>>(), [102]);
+        assert_eq!(server_request.targets.iter().map(|target| target.pid.0).collect::<Vec<_>>(), [202]);
+        assert_eq!(client_request.actions[0].action, Action::Kill);
+        assert_eq!(server_request.actions[0].action, Action::Renice);
+        assert_eq!(client_request.binding.plan_sha256, plan_document_sha256(&original_client).unwrap());
+        assert_eq!(server_request.binding.plan_sha256, plan_document_sha256(&original_server).unwrap());
+        let execution = restored.execution.as_ref().unwrap();
+        assert_eq!(execution.ssh_dependencies.as_ref().unwrap().pairs.len(), 1);
+        let calls = AtomicUsize::new(0);
+        let report = execute_fleet_apply_with(
+            &prepared, &execution.transport, &config(),
+            |request, _, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(request.targets.len(), 1);
+                assert!(matches!(request.targets[0].pid.0, 102 | 202));
+                assert!(request.actions.iter().all(|action| matches!(action.target.pid.0, 102 | 202)));
+                Ok(result_output(request, "success", 2))
+            },
+            |_| Ok(()),
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(report.hosts.iter().all(|host| host.status == HostApplyStatus::Applied));
+
+        // Removing the explanatory cache never removes the safety decision.
+        let mut no_cache = restored.clone();
+        no_cache.execution.as_mut().unwrap().ssh_dependencies = None;
+        let recomputed = prepare_fleet_apply(&no_cache).unwrap();
+        assert_eq!(recomputed[0].request.as_ref().unwrap().targets, client_request.targets);
+        assert_eq!(recomputed[1].request.as_ref().unwrap().targets, server_request.targets);
+        let mut forged_selection = no_cache;
+        forged_selection.hosts[0].selected_kill_pids.push(101);
+        assert!(prepare_fleet_apply(&forged_selection).unwrap_err().contains("pooled-approved selection changed"));
+        let mut forged_cache = restored;
+        forged_cache.execution.as_mut().unwrap().ssh_dependencies.as_mut().unwrap().protected.clear();
+        assert!(prepare_fleet_apply(&forged_cache).unwrap_err().contains("cached SSH dependency report"));
     }
 
     #[test]

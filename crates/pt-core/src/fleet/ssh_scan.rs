@@ -36,6 +36,8 @@ pub struct RemotePlanOptions {
     pub window_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_candidates: Option<u32>,
+    /// Capture identity-bound SSH endpoints for positive cross-host protection.
+    pub capture_ssh_dependencies: bool,
 }
 
 impl RemotePlanOptions {
@@ -63,6 +65,7 @@ impl RemotePlanOptions {
             && self.min_posterior.is_none()
             && self.window_ms.is_none()
             && self.max_candidates.is_none()
+            && !self.capture_ssh_dependencies
     }
 
     fn append_args(&self, command: &mut Vec<String>) {
@@ -81,12 +84,24 @@ impl RemotePlanOptions {
         if let Some(value) = self.max_candidates {
             command.extend(["--max-candidates".to_string(), value.to_string()]);
         }
+        if self.capture_ssh_dependencies {
+            command.push("--capture-ssh-dependencies".into());
+        }
     }
 
     /// Explicit controls require acknowledgment from the host's saved output.
     /// Old hosts may still use their defaults when no override was requested.
     fn validate_response(&self, document: &serde_json::Value) -> Result<(), String> {
         let args = &document["args"];
+        if self.capture_ssh_dependencies {
+            if args["capture_ssh_dependencies"].as_bool() != Some(true) {
+                return Err("remote plan did not acknowledge --capture-ssh-dependencies; inspect or upgrade the remote pt-core".into());
+            }
+            let snapshot: super::dependencies::SshDependencySnapshot =
+                serde_json::from_value(document["ssh_dependencies"].clone())
+                    .map_err(|_| "remote plan has no valid SSH dependency capture")?;
+            snapshot.validate()?;
+        }
         for (name, mismatched) in [
             (
                 "goal",
@@ -1437,6 +1452,7 @@ mod tests {
                 min_posterior: Some(0.0),
                 window_ms: Some(60_000),
                 max_candidates: Some(200),
+                capture_ssh_dependencies: false,
             },
             ..SshScanConfig::default()
         };
@@ -1527,6 +1543,36 @@ mod tests {
     }
 
     #[test]
+    fn dependency_capture_requires_acknowledged_bounded_remote_evidence() {
+        let options = RemotePlanOptions {
+            capture_ssh_dependencies: true,
+            ..RemotePlanOptions::default()
+        };
+        let config = SshScanConfig { plan_options: options.clone(), ..SshScanConfig::default() };
+        let args = build_ssh_args("worker", &config).unwrap();
+        assert!(args.last().unwrap().ends_with("agent plan --capture-ssh-dependencies"));
+        let mut document = serde_json::json!({
+            "args": {"capture_ssh_dependencies": true},
+            "ssh_dependencies": {
+                "version": 1, "observed_at": "2026-12-01T00:00:00Z",
+                "complete": true, "eligible_processes": 0, "inspected_processes": 0,
+                "connections": [], "unavailable": []
+            }
+        });
+        options.validate_response(&document).unwrap();
+        document["args"]["capture_ssh_dependencies"] = serde_json::json!(false);
+        assert!(options.validate_response(&document).is_err());
+        document["args"]["capture_ssh_dependencies"] = serde_json::json!(true);
+        document["ssh_dependencies"]["eligible_processes"] = serde_json::json!(1);
+        assert!(options.validate_response(&document).is_err());
+        document["ssh_dependencies"]["complete"] = serde_json::json!(false);
+        document["ssh_dependencies"]["unavailable"] = serde_json::json!(["permission denied"]);
+        options.validate_response(&document).unwrap();
+        document.as_object_mut().unwrap().remove("ssh_dependencies");
+        assert!(options.validate_response(&document).is_err());
+    }
+
+    #[test]
     fn explicit_remote_controls_require_matching_saved_arguments() {
         let options = RemotePlanOptions {
             goal: Some("free port 43123".into()),
@@ -1534,6 +1580,7 @@ mod tests {
             min_posterior: Some(0.25),
             window_ms: Some(1000),
             max_candidates: Some(40),
+            capture_ssh_dependencies: false,
         };
         let document = serde_json::json!({
             "goal": "free port 43123",

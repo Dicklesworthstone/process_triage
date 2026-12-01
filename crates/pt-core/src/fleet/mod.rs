@@ -1,6 +1,7 @@
 //! Fleet-mode support modules.
 
 pub mod apply;
+pub mod dependencies;
 pub mod discovery;
 pub mod health;
 pub mod inventory;

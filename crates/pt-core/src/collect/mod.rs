@@ -57,6 +57,7 @@ mod quick_scan;
 pub mod resource_collector;
 pub mod responsible_units;
 pub mod shared_resource_graph;
+pub mod ssh_dependencies;
 pub mod systemd;
 #[cfg(target_os = "linux")]
 pub mod tick_delta;

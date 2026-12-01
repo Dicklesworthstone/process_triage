@@ -50,7 +50,7 @@ use pt_core::fleet::health::{inspect_fleet, InspectionKind};
 use pt_core::fleet::inventory::{
     select_ssh_hosts, FleetInventory, HostRecord, INVENTORY_SCHEMA_VERSION,
 };
-use pt_core::fleet::ssh_scan::{scan_result_to_host_input, ssh_scan_fleet, SshScanConfig};
+use pt_core::fleet::ssh_scan::{ssh_scan_fleet, SshScanConfig};
 use pt_core::fleet::verify::{verify_fleet, FleetVerifyConfig};
 #[cfg(feature = "ui")]
 use pt_core::inference::galaxy_brain::{
@@ -77,7 +77,7 @@ use pt_core::session::diff::{
     compute_diff, DeltaKind, DiffConfig, InferenceSummary, LifecycleTransition, ProcessDelta,
     SessionDiff,
 };
-use pt_core::session::fleet::{create_fleet_session, HostInput};
+use pt_core::session::fleet::create_fleet_session;
 use pt_core::session::snapshot_persist::{
     load_recorded_snapshot_pair, persist_inference, persist_inventory, ArtifactEnvelope,
     InferenceArtifact, InventoryArtifact, PersistedInference, PersistedProcess, SkippedDecision,
@@ -1081,6 +1081,10 @@ struct AgentFleetPlanArgs {
     #[arg(long)]
     max_candidates: Option<u32>,
 
+    /// Capture SSH endpoints and protect observed paired sessions and workloads
+    #[arg(long)]
+    cross_host_dependencies: bool,
+
     /// Unsupported: configure priors on each host instead
     #[arg(long)]
     host_profile: Option<String>,
@@ -1348,6 +1352,10 @@ struct AgentWatchArgs {
 
 #[derive(Args, Debug)]
 struct AgentPlanArgs {
+    /// Capture identity-checked SSH endpoints and census descendants for fleet dependency protection
+    #[arg(long, conflicts_with_all = ["minimal", "brief", "narrative"])]
+    capture_ssh_dependencies: bool,
+
     /// Write a new private replay file containing this census and its final action plan
     #[arg(long, value_name = "PATH")]
     record_replay: Option<PathBuf>,
@@ -1454,6 +1462,34 @@ struct AgentPlanArgs {
     /// Narrative output: human-readable prose summary
     #[arg(long, conflicts_with = "brief")]
     narrative: bool,
+}
+
+#[cfg(test)]
+mod ssh_dependency_plan_cli_tests {
+    use super::*;
+
+    #[test]
+    fn ssh_capture_is_explicit_and_requires_full_plan_output() {
+        for capture in [false, true] {
+            let mut argv = vec![
+                "pt-core", "agent", "plan", "--pids", "42", "--min-age", "3600",
+            ];
+            if capture {
+                argv.push("--capture-ssh-dependencies");
+            }
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let Some(Commands::Agent(agent)) = cli.command else { panic!("expected agent"); };
+            let AgentCommands::Plan(args) = agent.command else { panic!("expected plan"); };
+            assert_eq!(args.capture_ssh_dependencies, capture);
+            assert_eq!(args.pids, [42]);
+            assert_eq!(args.min_age, Some(3600));
+        }
+        for compact in ["--minimal", "--brief", "--narrative"] {
+            assert!(Cli::try_parse_from([
+                "pt-core", "agent", "plan", "--capture-ssh-dependencies", compact,
+            ]).is_err());
+        }
+    }
 }
 
 #[derive(Args, Debug)]
@@ -17794,6 +17830,7 @@ fn run_agent_fleet_plan(global: &GlobalOpts, args: &AgentFleetPlanArgs) -> ExitC
         min_posterior: args.min_posterior,
         window_ms: args.window_ms,
         max_candidates: args.max_candidates,
+        capture_ssh_dependencies: args.cross_host_dependencies,
     };
     if let Err(error) = plan_options.validate() {
         return output_agent_error(global, "fleet plan", &error);
@@ -17836,12 +17873,10 @@ fn run_agent_fleet_plan(global: &GlobalOpts, args: &AgentFleetPlanArgs) -> ExitC
         scan_result.successful, scan_result.total_hosts, scan_result.duration_ms,
     );
 
-    // Convert scan results to fleet session inputs
-    let host_inputs: Vec<HostInput> = scan_result
-        .results
-        .iter()
-        .map(scan_result_to_host_input)
-        .collect();
+    // Reconcile positive SSH dependencies before pooling host advice. The
+    // retained remote documents and posterior evidence remain unchanged.
+    let (host_inputs, dependency_report) =
+        pt_core::fleet::dependencies::dependency_aware_host_inputs(&scan_result.results);
 
     let fleet_session_id = SessionId::new();
     let mut fleet_session = create_fleet_session(
@@ -17866,7 +17901,12 @@ fn run_agent_fleet_plan(global: &GlobalOpts, args: &AgentFleetPlanArgs) -> ExitC
             warnings.push(format!("host '{}' skipped {skipped} decisions; scored observations are retained in its saved plan", host.host_id));
         }
     }
-    let incomplete = scan_result.failed != 0 || partial_hosts != 0;
+    let dependency_incomplete = args.cross_host_dependencies
+        && dependency_report.coverage.iter().any(|host| !host.complete);
+    if dependency_incomplete {
+        warnings.push("SSH dependency collection is incomplete; observed pairs remain protected and missing peers remain unknown.".into());
+    }
+    let incomplete = scan_result.failed != 0 || partial_hosts != 0 || dependency_incomplete;
     for r in &scan_result.results {
         if !r.success {
             warnings.push(format!(
@@ -17961,6 +18001,8 @@ fn run_agent_fleet_plan(global: &GlobalOpts, args: &AgentFleetPlanArgs) -> ExitC
             "selected_count": hosts.len(),
         },
         "inventory_source": selection.source,
+        "cross_host_dependencies": (args.cross_host_dependencies
+            || dependency_report.has_observations()).then_some(&dependency_report),
         "fleet_session": fleet_session,
     });
 
@@ -17980,6 +18022,18 @@ fn run_agent_fleet_plan(global: &GlobalOpts, args: &AgentFleetPlanArgs) -> ExitC
                 scan_result.duration_ms,
             );
             println!("Fleet session: {}", fleet_session_id.0);
+            if args.cross_host_dependencies || dependency_report.has_observations() {
+                println!("Observed {} paired SSH connections; {} host process sets protected.",
+                    dependency_report.pairs.len(), dependency_report.protected.len());
+                for pair in &dependency_report.pairs {
+                    let pids = |owners: &[pt_common::ProcessIdentity]| owners.iter()
+                        .map(|owner| owner.pid.0.to_string()).collect::<Vec<_>>().join(",");
+                    println!("  {} PID {} <-> {} PID {}: recorded live SSH endpoints",
+                        pair.client.host, pids(&pair.client.owners),
+                        pair.server.host, pids(&pair.server.owners));
+                }
+                println!("Missing peers remain unknown; observations do not establish a distributed consistent cut.");
+            }
             print_fleet_health_summary(fleet_session.aggregate.health.as_ref());
             for host in &fleet_session.hosts {
                 let health = fleet_host_health_summary(&host.health);
@@ -18982,6 +19036,8 @@ fn run_agent_fleet_status(global: &GlobalOpts, args: &AgentFleetStatusArgs) -> E
         "generated_at": chrono::Utc::now().to_rfc3339(),
         "command": "agent fleet status",
         "session_dir": session_dir.display().to_string(),
+        "ssh_dependencies": fleet.execution.as_ref().and_then(|execution| execution.ssh_dependencies.as_ref()),
+        "ssh_dependency_source": "retained_fleet_plan",
         "created_at": fleet.created_at,
         "label": fleet.label,
         "hosts": fleet.hosts.len(),
@@ -19027,6 +19083,12 @@ fn run_agent_fleet_status(global: &GlobalOpts, args: &AgentFleetStatusArgs) -> E
             println!("Processes:  {}", fleet.aggregate.total_processes);
             println!("Candidates: {}", fleet.aggregate.total_candidates);
             println!("Recorded apply attempts: {}", attempts.len());
+            if let Some(dependencies) = fleet.execution.as_ref().and_then(|execution| execution.ssh_dependencies.as_ref()) {
+                println!(
+                    "Saved SSH dependencies: {} paired connections, {} protected host process sets",
+                    dependencies.pairs.len(), dependencies.protected.len(),
+                );
+            }
             if let Some(note) = unfinished_note {
                 println!("{note}");
             }
@@ -40084,6 +40146,15 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
     };
     let scan_duration_ms = scan_start.elapsed().as_millis() as u64;
     let scan_observed_at_ms = chrono::Utc::now().timestamp_millis();
+    // Transport processes can be protected, young or outside --pids. Their
+    // positive dependency evidence must come from the complete census before
+    // candidate filtering; absence is never evidence that a peer disappeared.
+    let ssh_dependencies = args.capture_ssh_dependencies.then(|| {
+        pt_core::collect::ssh_dependencies::capture_ssh_dependencies(
+            &scan_result.processes,
+            scan_result.metadata.warnings.is_empty(),
+        )
+    });
 
     // Quick scan emits its own progress events via the shared emitter.
 
@@ -41546,6 +41617,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         "command": "agent plan",
         "args": {
             "max_candidates": args.max_candidates,
+            "capture_ssh_dependencies": args.capture_ssh_dependencies,
             "pids": args.pids,
             "min_posterior": args.min_posterior,
             "only": args.only,
@@ -41581,6 +41653,9 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         "recommended": recommended,
         "session_created": created,
     });
+    if let Some(dependencies) = ssh_dependencies {
+        plan_output["ssh_dependencies"] = serde_json::json!(dependencies);
+    }
 
     #[cfg(target_os = "linux")]
     if args.deep || !deep_target_pids.is_empty() {
