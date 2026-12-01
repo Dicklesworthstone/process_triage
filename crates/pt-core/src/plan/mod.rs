@@ -20,6 +20,7 @@ use chrono::Utc;
 use pt_common::{ProcessIdentity, SessionId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Decision bundle input to the planner.
 #[derive(Debug, Clone)]
@@ -341,7 +342,6 @@ pub fn generate_plan(bundle: &DecisionBundle) -> Plan {
         .unwrap_or_else(|| Utc::now().to_rfc3339());
 
     let mut actions = Vec::new();
-    let mut pre_toggled = Vec::new();
     let mut blocked_candidates = 0;
 
     for candidate in &bundle.candidates {
@@ -356,7 +356,6 @@ pub fn generate_plan(bundle: &DecisionBundle) -> Plan {
         if candidate.process_state == Some(ProcessState::Zombie) {
             if let Some(zombie_actions) = plan_zombie_actions(candidate, &bundle.policy) {
                 for plan_action in zombie_actions {
-                    pre_toggled.push(plan_action.action_id.clone());
                     actions.push(plan_action);
                 }
             }
@@ -428,8 +427,6 @@ pub fn generate_plan(bundle: &DecisionBundle) -> Plan {
             } else {
                 action_id_for(action, &candidate.identity, stage)
             };
-            pre_toggled.push(action_id.clone());
-
             let expected_loss = loss_for_action(&candidate.decision, action);
             let (expected_recovery, expected_recovery_stddev) =
                 recovery_stats_for_action(&candidate.decision, action);
@@ -527,15 +524,15 @@ pub fn generate_plan(bundle: &DecisionBundle) -> Plan {
         }
     }
 
-    actions.sort_by(|a, b| {
-        let key_a = sort_key(bundle, a);
-        let key_b = sort_key(bundle, b);
-        key_a.cmp(&key_b)
-    });
+    blocked_candidates += order_plan_actions(&mut actions, &bundle.candidates);
 
     for (idx, action) in actions.iter_mut().enumerate() {
         action.order = idx as u32;
     }
+    let pre_toggled: Vec<_> = actions
+        .iter()
+        .map(|action| action.action_id.clone())
+        .collect();
 
     let plan_id = plan_id_for(
         &bundle.session_id,
@@ -550,12 +547,12 @@ pub fn generate_plan(bundle: &DecisionBundle) -> Plan {
         policy_id: bundle.policy.policy_id.clone(),
         policy_version: bundle.policy.schema_version.clone(),
         actions,
-        pre_toggled: pre_toggled.clone(),
         gates_summary: GatesSummary {
             total_candidates: bundle.candidates.len(),
             blocked_candidates,
             pre_toggled_actions: pre_toggled.len(),
         },
+        pre_toggled,
     }
 }
 
@@ -778,18 +775,76 @@ fn action_str(action: Action) -> &'static str {
     }
 }
 
-fn sort_key(bundle: &DecisionBundle, action: &PlanAction) -> (u8, u32, u8, i64, String, String) {
-    let tier = action_tier(action.action);
-    let group = bundle
-        .candidates
+/// Keep the established priority among ready steps. A direct kill or service
+/// restart waits for any disruptive step on a live child. A zombie-to-parent
+/// notification only asks for reaping and has no such dependency.
+fn order_plan_actions(actions: &mut Vec<PlanAction>, candidates: &[DecisionCandidate]) -> usize {
+    let mut by_pid = HashMap::new();
+    for candidate in candidates {
+        by_pid.entry(candidate.identity.pid.0).or_insert(candidate);
+    }
+    actions
+        .sort_by_cached_key(|action| sort_key(by_pid.get(&action.target.pid.0).copied(), action));
+    let disruptive: HashMap<_, _> = actions
         .iter()
-        .find(|c| c.identity.pid == action.target.pid)
+        .enumerate()
+        .filter(|(_, action)| {
+            action.action == Action::Kill || action.routing == ActionRouting::Supervisor
+        })
+        .map(|(index, action)| (action.target.pid.0, index))
+        .collect();
+    let mut pending_children = vec![0usize; actions.len()];
+    let mut parent_of = vec![None; actions.len()];
+    for (&pid, &child) in &disruptive {
+        if let Some(parent) = by_pid
+            .get(&pid)
+            .and_then(|input| input.ppid)
+            .and_then(|ppid| disruptive.get(&ppid))
+        {
+            pending_children[*parent] += 1;
+            parent_of[child] = Some(*parent);
+        }
+    }
+    if pending_children.iter().all(|count| *count == 0) {
+        return 0;
+    }
+    let mut ready: BTreeSet<_> = (0..actions.len())
+        .filter(|&i| pending_children[i] == 0)
+        .collect();
+    let mut order = 0;
+    while let Some(index) = ready.pop_first() {
+        actions[index].order = order;
+        order += 1;
+        if let Some(parent) = parent_of[index] {
+            pending_children[parent] -= 1;
+            if pending_children[parent] == 0 {
+                ready.insert(parent);
+            }
+        }
+    }
+    // Contradictory parent data cannot yield a safe order. Also withhold a
+    // paired pause for a cyclic kill so a process cannot be left suspended.
+    let cyclic: HashSet<_> = disruptive
+        .iter()
+        .filter(|(_, index)| pending_children[**index] != 0)
+        .map(|(&pid, _)| pid)
+        .collect();
+    actions.retain(|action| {
+        action.original_zombie_target.is_some() || !cyclic.contains(&action.target.pid.0)
+    });
+    actions.sort_by_key(|action| action.order);
+    cyclic.len()
+}
+
+fn sort_key(
+    candidate: Option<&DecisionCandidate>,
+    action: &PlanAction,
+) -> (u8, u32, u8, i64, String, String) {
+    let tier = action_tier(action.action);
+    let group = candidate
         .and_then(|c| c.identity.pgid)
         .unwrap_or(action.target.pid.0);
-    let benefit = bundle
-        .candidates
-        .iter()
-        .find(|c| c.identity.pid == action.target.pid)
+    let benefit = candidate
         .and_then(|c| {
             loss_for_action(&c.decision, Action::Keep).map(|keep_loss| {
                 loss_for_action(&c.decision, action.action)
@@ -1415,6 +1470,72 @@ mod tests {
         let timing = &schema["properties"]["term_grace_ms"];
         assert_eq!(timing["minimum"].as_f64(), Some(1.0));
         assert_eq!(timing["maximum"].as_f64(), Some(300_000.0));
+    }
+
+    #[test]
+    fn generated_kill_order_waits_for_children_and_preserves_ready_priority() {
+        let mut parent = candidate(10, Action::Kill, 100.0, 1.0);
+        parent.stage_pause_before_kill = true;
+        let mut child = candidate(20, Action::Kill, 10.0, 1.0);
+        child.ppid = Some(10);
+        let mut grandchild = candidate(40, Action::Kill, 10.0, 1.0);
+        grandchild.ppid = Some(20);
+        let independent = candidate(30, Action::Kill, 10.0, 1.0);
+        let mut bundle = DecisionBundle {
+            session_id: SessionId("tree".into()),
+            policy: Policy::default(),
+            candidates: vec![parent, child, grandchild, independent],
+            generated_at: Some("now".into()),
+        };
+        for _ in 0..2 {
+            let plan = generate_plan(&bundle);
+            let order: Vec<_> = plan
+                .actions
+                .iter()
+                .map(|action| {
+                    (
+                        action.target.pid.0,
+                        action.action,
+                        action.stage,
+                        action.order,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                order,
+                [
+                    (10, Action::Pause, 0, 0),
+                    (30, Action::Kill, 0, 1),
+                    (40, Action::Kill, 0, 2),
+                    (20, Action::Kill, 0, 3),
+                    (10, Action::Kill, 1, 4),
+                ]
+            );
+            assert!(plan
+                .pre_toggled
+                .iter()
+                .eq(plan.actions.iter().map(|action| &action.action_id)));
+            bundle.candidates.reverse();
+        }
+    }
+
+    #[test]
+    fn contradictory_tree_omits_cyclic_kills_and_their_staged_pauses() {
+        let mut parent = candidate(10, Action::Kill, 10.0, 1.0);
+        parent.ppid = Some(20);
+        parent.stage_pause_before_kill = true;
+        let mut child = candidate(20, Action::Kill, 10.0, 1.0);
+        child.ppid = Some(10);
+        let plan = generate_plan(&DecisionBundle {
+            session_id: SessionId("tree".into()),
+            policy: Policy::default(),
+            candidates: vec![parent, child, candidate(30, Action::Kill, 10.0, 1.0)],
+            generated_at: Some("now".into()),
+        });
+        assert_eq!(plan.gates_summary.blocked_candidates, 2);
+        assert_eq!(plan.actions.len(), 1);
+        assert_eq!(plan.actions[0].target.pid.0, 30);
+        assert_eq!(plan.pre_toggled, vec![plan.actions[0].action_id.clone()]);
     }
 
     #[test]
