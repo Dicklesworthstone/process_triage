@@ -89,6 +89,9 @@ pub struct ProcessReview {
     /// whose disruption would affect other processes. Omission asserts nothing.
     #[serde(default, skip_serializing_if = "is_false")]
     pub must_not_act: bool,
+    /// Independent expected eligibility for a final kill. Unknown stays unlabeled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub should_kill: Option<bool>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub reviewer: Option<String>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -113,6 +116,7 @@ impl ProcessReview {
             cmd: process.cmd.clone(),
             verdict: None,
             must_not_act: false,
+            should_kill: None,
             reviewer: None,
             reviewed_at: None,
             rationale: None,
@@ -203,7 +207,12 @@ impl ReviewLabels {
                     process.pid
                 )));
             }
-            if process.verdict.is_some() || process.must_not_act {
+            if process.must_not_act && process.should_kill == Some(true) {
+                return Err(ReplayEvaluationError::InvalidReview(format!(
+                    "PID {} cannot be marked both must_not_act and should_kill", process.pid
+                )));
+            }
+            if process.verdict.is_some() || process.must_not_act || process.should_kill.is_some() {
                 if process
                     .reviewer
                     .as_ref()
@@ -355,6 +364,53 @@ pub struct PlanSafetyViolation {
     pub routed_from_pid: Option<u32>,
 }
 
+/// Identity-level metrics for executable kills in the final plan. A pause
+/// stage or a blocked kill contributes no predicted kill.
+#[derive(Debug, Default, Serialize)]
+pub struct PlannedKillMetrics {
+    pub selected_identities: usize,
+    pub reviewed_expected: usize,
+    pub selected_expected: usize,
+    pub selected_unwanted: usize,
+    pub selected_unreviewed: usize,
+    pub reviewed_recall: Option<f64>,
+    pub precision: Option<f64>,
+    pub precision_bounds: Option<[f64; 2]>,
+}
+
+fn planned_kill_metrics(
+    rows: impl Iterator<Item = (bool, Option<bool>)>,
+) -> PlannedKillMetrics {
+    let mut metrics = PlannedKillMetrics::default();
+    for (selected, expected) in rows {
+        metrics.reviewed_expected += usize::from(expected == Some(true));
+        if selected {
+            metrics.selected_identities += 1;
+            match expected {
+                Some(true) => metrics.selected_expected += 1,
+                Some(false) => metrics.selected_unwanted += 1,
+                None => metrics.selected_unreviewed += 1,
+            }
+        }
+    }
+    if metrics.reviewed_expected > 0 {
+        metrics.reviewed_recall =
+            Some(metrics.selected_expected as f64 / metrics.reviewed_expected as f64);
+    }
+    if metrics.selected_identities > 0 {
+        let n = metrics.selected_identities as f64;
+        let lower = metrics.selected_expected as f64 / n;
+        metrics.precision_bounds = Some([
+            lower,
+            (metrics.selected_expected + metrics.selected_unreviewed) as f64 / n,
+        ]);
+        if metrics.selected_unreviewed == 0 {
+            metrics.precision = Some(lower);
+        }
+    }
+    metrics
+}
+
 #[derive(Debug, Serialize)]
 pub struct PlanSafetyAudit {
     pub plan_id: String,
@@ -365,6 +421,7 @@ pub struct PlanSafetyAudit {
     pub must_not_act_count: usize,
     pub actionable_steps: usize,
     pub blocked_steps: usize,
+    pub planned_kills: PlannedKillMetrics,
     pub skipped_decisions: usize,
     pub scan_warnings: Vec<String>,
     pub violations: Vec<PlanSafetyViolation>,
@@ -401,6 +458,7 @@ pub fn audit_recorded_plan(
         ));
     }
     let mut ids = HashSet::new();
+    let mut kill_targets = HashSet::new();
     let mut actionable_steps = 0;
     let mut blocked_steps = 0;
     let mut violations = Vec::new();
@@ -420,6 +478,8 @@ pub fn audit_recorded_plan(
         let target = &step.target;
         let row = rows.get(&target.pid.0).filter(|row| {
             target.can_safely_revalidate()
+                && !target.start_id.0.starts_with("unknown:")
+                && !target.start_id.0.starts_with("synthetic:")
                 && row.uid == target.uid
                 && row.start_id == target.start_id.0
                 && target.pgid.is_none_or(|pgid| row.pgid == Some(pgid))
@@ -429,6 +489,9 @@ pub fn audit_recorded_plan(
             step.action_id, target.pid.0
         )))?;
         actionable_steps += 1;
+        if step.action == crate::decision::Action::Kill {
+            kill_targets.insert(target.pid.0);
+        }
         if row.must_not_act {
             violations.push(PlanSafetyViolation {
                 action_id: step.action_id.clone(),
@@ -448,6 +511,10 @@ pub fn audit_recorded_plan(
         must_not_act_count: marked,
         actionable_steps,
         blocked_steps,
+        planned_kills: planned_kill_metrics(rows.values().map(|row| {
+            let expected = if row.must_not_act { Some(false) } else { row.should_kill };
+            (kill_targets.contains(&row.pid), expected)
+        })),
         skipped_decisions: recorded.skipped_decisions,
         scan_warnings: snapshot.scan_metadata.warnings.clone(),
         violations,
@@ -2220,13 +2287,29 @@ mod tests {
     }
 
     #[test]
+    fn selected_kill_metrics_preserve_unreviewed_targets_and_missed_positives() {
+        let metrics = planned_kill_metrics([
+            (true, Some(true)), (true, Some(false)), (true, None),
+            (false, Some(true)), (false, None),
+        ].into_iter());
+        assert_eq!(metrics.selected_identities, 3);
+        assert_eq!(metrics.reviewed_recall, Some(0.5));
+        assert_eq!(metrics.precision, None);
+        assert_eq!(metrics.precision_bounds, Some([1.0 / 3.0, 2.0 / 3.0]));
+        let none = planned_kill_metrics(std::iter::once((false, None)));
+        assert!(none.reviewed_recall.is_none() && none.precision_bounds.is_none());
+    }
+
+    #[test]
     fn plan_audit_uses_the_actual_target_and_rejects_unbound_or_empty_reviews() {
         let mut snapshot = snapshot_with_boot(2, "11111111-2222-4333-8444-555555555555");
         let parent = snapshot.processes[0].identity();
         let child = snapshot.processes[1].identity();
+        snapshot.processes[1].ppid = parent.pid;
+        snapshot.processes[1].state = crate::collect::ProcessState::Zombie;
         let step = serde_json::json!({
             "action_id": "routed", "order": 1, "stage": 1, "action": "restart",
-            "target": parent, "original_zombie_target": child,
+            "target": parent, "original_zombie_target": child, "routing": "zombie_to_parent",
             "timeouts": {"preflight_ms": 1, "execute_ms": 1, "verify_ms": 1},
             "pre_checks": [], "rationale": {}, "on_success": [], "on_failure": [],
             "blocked": false

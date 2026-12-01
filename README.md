@@ -430,6 +430,8 @@ pt replay audit-plan --snapshot plan-capture.json --labels review.json --format 
 
 A violation identifies the actionable step, its actual target incarnation, and the originating zombie PID for a routed step. Exit 4 reports a violation. Exit 3 reports incomplete scan or decision coverage when no violation was found. Exit 0 means the recorded plan passed for the marked identities. An empty protection review or mismatched capture is rejected. Capture and review files contain private command lines.
 
+To measure kill selection, independently label rows with `"should_kill": true` or `false` and the same review provenance. Protected rows count as unwanted kills. The report counts distinct executable kill targets, gives precision bounds when some targets are unreviewed, and measures recall over all reviewed expected kills in the census. Add `--min-kill-recall 0.8` to require at least 80% recall on that capture. Exit 5 reports recall below the threshold. Exit 3 reports insufficient evidence when a threshold was requested and there are no reviewed positives.
+
 ### 5. Fit and Evaluate Reviewed Captures
 
 `pt replay refit --method score-grid` connects independent review to a bounded,

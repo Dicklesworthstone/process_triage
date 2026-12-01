@@ -573,6 +573,9 @@ enum ReplayCommands {
         snapshot: PathBuf,
         #[arg(long, value_name = "PATH")]
         labels: PathBuf,
+        /// Required fraction of reviewed should_kill identities selected for a final kill
+        #[arg(long, value_parser = parse_probability)]
+        min_kill_recall: Option<f64>,
     },
     /// Compare an incumbent and the current --config using the same reviewed capture
     Evaluate {
@@ -10606,7 +10609,7 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
                 summary,
             )
         }
-        ReplayCommands::AuditPlan { labels, .. } => {
+        ReplayCommands::AuditPlan { labels, min_kill_recall, .. } => {
             let audit = match read_review_labels(labels).and_then(|labels| {
                 pt_core::replay::evaluation::audit_recorded_plan(&snapshot, &labels)
             }) {
@@ -10615,8 +10618,14 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
             };
             let (status, exit) = if !audit.violations.is_empty() {
                 ("violation", ExitCode::PolicyBlocked)
-            } else if !audit.complete() {
+            } else if !audit.complete()
+                || (min_kill_recall.is_some() && audit.planned_kills.reviewed_recall.is_none())
+            {
                 ("incomplete", ExitCode::PartialFail)
+            } else if min_kill_recall.zip(audit.planned_kills.reviewed_recall)
+                .is_some_and(|(floor, recall)| recall < floor)
+            {
+                ("below_kill_recall", ExitCode::GoalUnreachable)
             } else {
                 ("passed", ExitCode::Clean)
             };
@@ -10625,6 +10634,12 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
                 audit.plan_id, audit.actionable_steps, audit.must_not_act_count, audit.blocked_steps,
                 audit.skipped_decisions, audit.scan_warnings.len(),
             );
+            let metrics = &audit.planned_kills;
+            summary.push_str(&format!(
+                "\nSelected {} of {} reviewed expected kills. Of {} planned kill targets, {} were reviewed as unwanted and {} were unreviewed.",
+                metrics.selected_expected, metrics.reviewed_expected, metrics.selected_identities,
+                metrics.selected_unwanted, metrics.selected_unreviewed,
+            ));
             for finding in &audit.violations {
                 summary.push_str(&format!("\n{}: {} targets PID {} ({:?}, start {}).",
                     finding.action_id, finding.action.as_str(), finding.target.pid.0,
@@ -10632,6 +10647,7 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
             }
             let emitted = output_replay_result(global, serde_json::json!({
                 "command": "replay audit-plan",
+                "min_kill_recall": min_kill_recall,
                 "schema_version": SCHEMA_VERSION,
                 "status": status,
                 "audit": audit,
