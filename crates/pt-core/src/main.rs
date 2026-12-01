@@ -9332,6 +9332,52 @@ fn sync_tui_recommendations(
     }
 }
 
+/// Rank the next eligible pressure remedies before a display limit can hide them.
+/// The preview only orders rows. The retained rows still go through the normal
+/// tree, FDR, kill-budget, routing and exact-selection checks before execution.
+fn pressure_display_ranks(
+    session_id: &SessionId,
+    policy: &pt_core::config::Policy,
+    scope: ReliefGoal,
+    candidates: &[serde_json::Value],
+    action_inputs: &HashMap<u32, DecisionCandidate>,
+    population: &[ProcessRecord],
+    display_limit: usize,
+) -> HashMap<u32, usize> {
+    if display_limit == 0 || candidates.len() <= display_limit {
+        return HashMap::new();
+    }
+    let mut preview = candidates.to_vec();
+    apply_process_tree_safety(
+        &mut preview.iter_mut().collect::<Vec<_>>(),
+        population,
+        policy.guardrails.builtin_protection,
+    );
+    let mut preview_plan = build_agent_action_plan(
+        session_id,
+        policy,
+        &preview,
+        action_inputs,
+        chrono::Utc::now().to_rfc3339(),
+    );
+    pt_core::decision::apply_plan_fdr_gate(&mut preview_plan, policy);
+    reconcile_agent_action_candidates(&mut preview, action_inputs, &preview_plan);
+    let relief = select_relief_plan(scope, &preview, &preview_plan, None);
+    let alternatives = relief
+        .alternatives
+        .iter()
+        .flat_map(|tier| tier.remedies.iter().map(|remedy| remedy.target.pid.0));
+    relief
+        .selected_pids
+        .iter()
+        .copied()
+        .chain(alternatives)
+        .take(display_limit)
+        .enumerate()
+        .map(|(rank, pid)| (pid, rank))
+        .collect()
+}
+
 /// Use the same budget, routing and exact-selection tree checks as agent plans.
 /// The preliminary ranking only orders budget choices; the executable plan is
 /// the sole basis for the displayed resource forecast and recommended set.
@@ -9353,7 +9399,24 @@ fn finalize_tui_goal_selection(
         .iter()
         .filter_map(|row| goal_candidates.get(&row.pid).cloned())
         .collect();
-    if let Ok(preliminary) = build_goal_plan_from_candidates(
+    if let Some(scope) = goal.relief_scope() {
+        if max_candidates > 0 && candidates.len() > max_candidates {
+            let inputs = plan_candidates
+                .iter()
+                .map(|(&pid, input)| (pid, input.decision_candidate()))
+                .collect();
+            let ranks = pressure_display_ranks(
+                session_id,
+                policy,
+                scope,
+                &candidates,
+                &inputs,
+                population,
+                max_candidates,
+            );
+            rows.sort_by_key(|row| ranks.get(&row.pid).copied().unwrap_or(usize::MAX));
+        }
+    } else if let Ok(preliminary) = build_goal_plan_from_candidates(
         &goal.canonical(),
         goal,
         current_cpu_pct,
@@ -12330,7 +12393,9 @@ mod executable_goal_tests {
         }
     }
 
-    fn relief_fixture(rows: &[(u32, Action, [f64; 3])]) -> (Vec<serde_json::Value>, Plan) {
+    pub(super) fn relief_fixture(
+        rows: &[(u32, Action, [f64; 3])],
+    ) -> (Vec<serde_json::Value>, Plan) {
         let numeric_rows: Vec<_> = rows.iter().map(|(pid, _, _)| (*pid, 1, 0.0)).collect();
         let (mut candidates, mut plan) = fixture(&numeric_rows);
         for ((candidate, entry), (_, action, costs)) in
@@ -27865,6 +27930,40 @@ mod process_tree_safety_tests {
         }
 
         #[test]
+        fn pressure_display_limit_preserves_tiers_scope_and_protection() {
+            let remedies = [
+                (100, Action::Kill, [0.0, 20.0, 0.0]),
+                (200, Action::Kill, [10.0, 0.0, 0.0]),
+                (300, Action::Renice, [1.0, 0.0, 0.0]),
+            ];
+            let (evidence, _) = crate::executable_goal_tests::relief_fixture(&remedies);
+            for (blocked, expected) in [(false, 300), (true, 200)] {
+                let processes = remedies.map(|(pid, _, _)| (pid, 1, 1024, ProcessState::Sleeping));
+                let mut fixture = Fixture::new(&processes);
+                for ((pid, action, _), observed) in remedies.iter().zip(&evidence) {
+                    fixture.inputs.get_mut(pid).unwrap().decision.optimal_action = *action;
+                    let candidate = fixture.candidates.get_mut(pid).unwrap();
+                    candidate["state"] = serde_json::json!("S");
+                    candidate["recommended_action"] = serde_json::json!(action);
+                    candidate["pressure_decision"] = observed["pressure_decision"].clone();
+                }
+                if blocked {
+                    fixture.inputs.get_mut(&300).unwrap().blocked_reasons.push("protected".into());
+                }
+                let output = fixture
+                    .optimize_with_limit("cpu-pressure", 0.0, &Default::default(), 1)
+                    .unwrap();
+                assert_eq!(output.selected_pids, [expected]);
+                assert_eq!(fixture.rows.len(), 1);
+                assert_eq!(fixture.rows[0].pid, expected);
+                assert!(fixture.rows[0].selected);
+                let plan = fixture.executable(&output.selected_pids);
+                assert_eq!(plan.actions.len(), 1);
+                assert_eq!(plan.actions[0].target.pid.0, expected);
+            }
+        }
+
+        #[test]
         fn goal_ranking_precedes_tui_candidate_limit() {
             let mut fixture = Fixture::new(&[
                 (100, 1, 4096, ProcessState::Sleeping),
@@ -40540,7 +40639,26 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         match parse_goal(goal_str) {
             Ok(goal) => {
                 goal_resources.pressure_baseline = pressure.goal_pressure_baseline(&goal);
-                if goal.relief_scope().is_none() {
+                if let Some(scope) = goal.relief_scope() {
+                    let ranks = pressure_display_ranks(
+                        &session_id,
+                        &decision_policy,
+                        scope,
+                        &candidates,
+                        &action_inputs,
+                        &scan_result.processes,
+                        args.max_candidates as usize,
+                    );
+                    if !ranks.is_empty() {
+                        candidates.sort_by_key(|candidate| {
+                            candidate["pid"]
+                                .as_u64()
+                                .and_then(|pid| u32::try_from(pid).ok())
+                                .and_then(|pid| ranks.get(&pid).copied())
+                                .unwrap_or(usize::MAX)
+                        });
+                    }
+                } else {
                     goal_resources = GoalResourceSnapshot::collect(&goal, &scan_result.processes);
                     if !scan_result.metadata.warnings.is_empty() {
                         goal_resources.mark_census_incomplete();

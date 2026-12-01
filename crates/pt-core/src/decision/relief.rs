@@ -171,7 +171,12 @@ pub fn select_relief_plan(
         }
     }
     let mut action_id_counts = BTreeMap::new();
+    let mut actions_by_pid: BTreeMap<u32, Vec<&PlanAction>> = BTreeMap::new();
     for action in &plan.actions {
+        actions_by_pid
+            .entry(action.target.pid.0)
+            .or_default()
+            .push(action);
         *action_id_counts
             .entry(action.action_id.as_str())
             .or_insert(0_usize) += 1;
@@ -180,7 +185,13 @@ pub fn select_relief_plan(
     let mut tiers: BTreeMap<ReliefTier, Vec<ReliefStep>> = BTreeMap::new();
     let mut excluded = Vec::new();
     for candidate in candidates {
-        let result = candidate_step(goal, candidate, plan, &pid_counts, &action_id_counts);
+        let result = candidate_step(
+            goal,
+            candidate,
+            &actions_by_pid,
+            &pid_counts,
+            &action_id_counts,
+        );
         match result {
             Ok(step) => tiers.entry(step.tier).or_default().push(step),
             Err(reason) => excluded.push(ReliefExclusion {
@@ -295,7 +306,7 @@ fn candidate_pid(candidate: &Value) -> Option<u32> {
 fn candidate_step(
     goal: ReliefGoal,
     candidate: &Value,
-    plan: &Plan,
+    actions_by_pid: &BTreeMap<u32, Vec<&PlanAction>>,
     pid_counts: &BTreeMap<u32, usize>,
     action_id_counts: &BTreeMap<&str, usize>,
 ) -> Result<ReliefStep, &'static str> {
@@ -336,14 +347,12 @@ fn candidate_step(
     if candidate["policy_blocked"] == true || candidate["policy"]["allowed"] == false {
         return Err("final_policy_refusal");
     }
-    let target_actions: Vec<_> = plan
-        .actions
-        .iter()
-        .filter(|entry| {
-            entry.target.pid.0 == pid
-                && entry.target.uid == uid
-                && entry.target.start_id.0 == start_id
-        })
+    let target_actions: Vec<_> = actions_by_pid
+        .get(&pid)
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|entry| entry.target.uid == uid && entry.target.start_id.0 == start_id)
         .collect();
     let mut primary_actions = target_actions
         .iter()
