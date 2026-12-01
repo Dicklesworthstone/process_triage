@@ -3352,7 +3352,12 @@ fn record_confirmed_spares(
                  (earlier verdicts may already be retained)"
             )
         })?;
-        updated.record(&reviewed.comm, &reviewed.cmd, Verdict::Spare);
+        updated.record_process(
+            &reviewed.identity,
+            &reviewed.comm,
+            &reviewed.cmd,
+            Verdict::Spare,
+        ).map_err(|error| format!("save spare feedback: {error}"))?;
     }
     updated
         .save()
@@ -3419,7 +3424,15 @@ fn record_confirmed_kills(
             );
             continue;
         }
-        updated.record(&reviewed.comm, &reviewed.cmd, Verdict::Kill);
+        if let Err(error) = updated.record_process(
+            &reviewed.identity,
+            &reviewed.comm,
+            &reviewed.cmd,
+            Verdict::Kill,
+        ) {
+            tracing::warn!(%error, "unable to stage reviewed kill");
+            continue;
+        }
         recorded = true;
     }
     if recorded {
@@ -33491,7 +33504,7 @@ mod tui_learning_tests {
             action_id: id.to_string(),
             target: ProcessIdentity::full(
                 pid,
-                StartId(format!("b:{pid}:1")),
+                StartId(format!("b:1:{pid}")),
                 1000,
                 None,
                 None,
@@ -33648,6 +33661,13 @@ mod tui_learning_tests {
         let observations = collect_shadow_observations(&config.base_dir, None, true).unwrap();
         let engine = ValidationEngine::from_shadow_observations(&observations, 0.5);
         assert_eq!(engine.resolved_records().len(), 1);
+        assert_eq!(
+            store
+                .learned_prior("vim", "vim notes.txt", &Priors::default())
+                .unwrap()
+                .spare,
+            1
+        );
     }
 
     #[test]
@@ -49805,6 +49825,14 @@ fn run_agent_label(global: &GlobalOpts, args: &AgentLabelArgs) -> ExitCode {
             return ExitCode::IoError;
         }
     };
+    let review_identity = recorded_target.as_ref().map(|target| target.identity.clone())
+        .or_else(|| labeled_process.as_ref().map(ProcessRecord::identity));
+    if let Some(identity) = &review_identity {
+        if let Err(error) = store.record_process(identity, &comm, &cmd, verdict) {
+            eprintln!("agent label: {error}");
+            return ExitCode::ArgsError;
+        }
+    }
     let shadow_result = if let Some(target) = recorded_target.as_ref() {
         Some(pt_core::shadow::record_reviewed_verdict(
             &ShadowStorageConfig {
@@ -49835,7 +49863,9 @@ fn run_agent_label(global: &GlobalOpts, args: &AgentLabelArgs) -> ExitCode {
         },
         None => None,
     };
-    store.record(&comm, &cmd, verdict);
+    if review_identity.is_none() {
+        store.record(&comm, &cmd, verdict);
+    }
     if let Err(e) = store.save() {
         eprintln!("agent label: {}", e);
         if shadow_identity.is_some() {
@@ -49866,6 +49896,7 @@ fn run_agent_label(global: &GlobalOpts, args: &AgentLabelArgs) -> ExitCode {
         "verdict": verdict,
         "comm": comm,
         "patterns": DecisionStore::pattern_keys(&comm, &cmd),
+        "learning_scope": if shadow_identity.is_some() { "one_current_verdict_per_process_birth" } else { "command_pattern" },
         "learned_prior": learned,
         "store": config.config_dir.join(pt_core::decision::decision_store::DECISIONS_FILE),
         "recorded_source": recorded_target.as_ref().map(|target| &target.source),

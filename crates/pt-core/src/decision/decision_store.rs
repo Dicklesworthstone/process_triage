@@ -824,6 +824,8 @@ enum StoredEntry {
 /// Errors reading or writing the decision store.
 #[derive(Debug, thiserror::Error)]
 pub enum DecisionStoreError {
+    #[error("PID {pid} has no verified process birth; use --cmd for an explicit command-pattern verdict")]
+    UnverifiedProcess { pid: u32 },
     #[error("decision store I/O at {path}: {source}")]
     Io {
         path: PathBuf,
@@ -865,6 +867,142 @@ pub struct DecisionStore {
     entries: BTreeMap<String, PatternCounts>,
     /// Verdicts recorded since the last save, merged into the on-disk file on save.
     pending: BTreeMap<String, PatternCounts>,
+    pending_reviews: BTreeMap<String, ProcessReview>,
+}
+
+/// Keep the command-only baseline for keys touched by identified reviews.
+/// Top-level pattern counts remain materialized for readers of decisions.json.
+/// Older Rust stores reject the reserved metadata object as a non-count entry,
+/// so an older writer cannot silently strip the corrections ledger.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewLedger {
+    baseline: BTreeMap<String, PatternCounts>,
+    votes: BTreeMap<String, ProcessReview>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProcessReview {
+    keys: Vec<String>,
+    verdict: Verdict,
+    /// Evidence decays from the first submission of the current judgment.
+    at: chrono::DateTime<chrono::Utc>,
+    /// Replays may acknowledge the same judgment without refreshing its weight.
+    confirmed_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredDecisions<T> {
+    #[serde(
+        default,
+        rename = "$process_reviews",
+        skip_serializing_if = "ReviewLedger::is_empty"
+    )]
+    reviews: ReviewLedger,
+    #[serde(flatten)]
+    patterns: BTreeMap<String, T>,
+}
+
+impl ReviewLedger {
+    fn is_empty(&self) -> bool {
+        self.votes.is_empty() && self.baseline.is_empty()
+    }
+
+    fn validate(&self, path: &Path) -> Result<(), DecisionStoreError> {
+        let mut keys = std::collections::BTreeSet::new();
+        for (id, review) in &self.votes {
+            if id.len() != 64
+                || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || review.confirmed_at < review.at
+                || review.keys.is_empty()
+                || review.keys.len() > 3
+                || review.keys.iter().any(|key| {
+                    !matches!(
+                        key.split_once('|'),
+                        Some(("exact" | "standard" | "broad", _))
+                    )
+                })
+                || review
+                    .keys
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    != review.keys.len()
+            {
+                return Err(DecisionStoreError::InvalidData {
+                    path: path.to_owned(),
+                    entry_id: source_id(id),
+                    message: "invalid process verdict receipt".into(),
+                });
+            }
+            keys.extend(review.keys.iter());
+        }
+        for (key, counts) in &self.baseline {
+            if !keys.contains(key) {
+                return Err(DecisionStoreError::InvalidData {
+                    path: path.to_owned(),
+                    entry_id: source_id(key),
+                    message: "baseline has no matching process verdict".into(),
+                });
+            }
+            validate_entry(path, key, counts)?;
+        }
+        Ok(())
+    }
+
+    fn restore_baseline(&mut self, patterns: &mut BTreeMap<String, PatternCounts>) {
+        for key in self.votes.values().flat_map(|review| &review.keys) {
+            patterns.remove(key);
+        }
+        patterns.append(&mut self.baseline);
+    }
+
+    fn materialize(
+        &mut self,
+        patterns: &mut BTreeMap<String, PatternCounts>,
+        path: &Path,
+    ) -> Result<(), DecisionStoreError> {
+        for key in self.votes.values().flat_map(|review| &review.keys) {
+            if let Some(counts) = patterns.get(key) {
+                self.baseline
+                    .entry(key.clone())
+                    .or_insert_with(|| counts.clone());
+            }
+        }
+        for review in self.votes.values() {
+            let delta = verdict_counts(&review.keys[0], review.verdict, review.at);
+            for key in &review.keys {
+                let counts = patterns.entry(key.clone()).or_default();
+                add_counts(counts, &delta);
+                validate_entry(path, key, counts)?;
+                counts.bound_sources();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn verdict_counts(
+    most_specific: &str,
+    verdict: Verdict,
+    at: chrono::DateTime<chrono::Utc>,
+) -> PatternCounts {
+    PatternCounts {
+        kill: u32::from(verdict == Verdict::Kill),
+        spare: u32::from(verdict == Verdict::Spare),
+        last: Some(verdict),
+        updated_at: Some(at.to_rfc3339()),
+        kill_weight: None,
+        spare_weight: None,
+        source_weights: BTreeMap::from([(
+            source_id(most_specific),
+            SourceWeights {
+                kill: f64::from(u32::from(verdict == Verdict::Kill)),
+                spare: f64::from(u32::from(verdict == Verdict::Spare)),
+            },
+        )]),
+    }
 }
 
 fn validate_entry(
@@ -881,7 +1019,11 @@ fn validate_entry(
         })
 }
 
-fn read_entries(path: &Path) -> Result<BTreeMap<String, PatternCounts>, DecisionStoreError> {
+fn read_entries(path: &Path) -> Result<StoredDecisions<PatternCounts>, DecisionStoreError> {
+    let empty = || StoredDecisions {
+        reviews: ReviewLedger::default(),
+        patterns: BTreeMap::new(),
+    };
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(source) => {
@@ -890,7 +1032,7 @@ fn read_entries(path: &Path) -> Result<BTreeMap<String, PatternCounts>, Decision
             let source = if source.kind() == std::io::ErrorKind::NotFound {
                 match std::fs::symlink_metadata(path) {
                     Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok(BTreeMap::new());
+                        return Ok(empty());
                     }
                     Err(metadata_error) => metadata_error,
                     Ok(_) => source,
@@ -905,14 +1047,17 @@ fn read_entries(path: &Path) -> Result<BTreeMap<String, PatternCounts>, Decision
         }
     };
     if text.trim().is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok(empty());
     }
-    let raw: BTreeMap<String, StoredEntry> =
+    let raw: StoredDecisions<StoredEntry> =
         serde_json::from_str(&text).map_err(|e| DecisionStoreError::Parse {
             path: path.to_path_buf(),
             message: e.to_string(),
         })?;
-    raw.into_iter()
+    raw.reviews.validate(path)?;
+    let patterns = raw
+        .patterns
+        .into_iter()
         .map(|(k, v)| {
             let mut counts = match v {
                 StoredEntry::Counts(c) => c,
@@ -931,7 +1076,11 @@ fn read_entries(path: &Path) -> Result<BTreeMap<String, PatternCounts>, Decision
             counts.bound_sources();
             Ok((k, counts))
         })
-        .collect()
+        .collect::<Result<_, DecisionStoreError>>()?;
+    Ok(StoredDecisions {
+        reviews: raw.reviews,
+        patterns,
+    })
 }
 
 /// Add `delta`'s verdicts to `into`: both weight sums are decayed to the later of the
@@ -1042,11 +1191,12 @@ impl DecisionStore {
     /// Load the store from `<config_dir>/decisions.json` (missing file = empty).
     pub fn load(config_dir: &Path) -> Result<Self, DecisionStoreError> {
         let path = config_dir.join(DECISIONS_FILE);
-        let entries = read_entries(&path)?;
+        let entries = read_entries(&path)?.patterns;
         Ok(Self {
             path,
             entries,
             pending: BTreeMap::new(),
+            pending_reviews: BTreeMap::new(),
         })
     }
 
@@ -1054,7 +1204,7 @@ impl DecisionStore {
     /// lock, re-read it (other writers may have added decisions), add ours, and
     /// replace it atomically. Concurrent writers never lose each other's verdicts.
     pub fn save(&mut self) -> Result<(), DecisionStoreError> {
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && self.pending_reviews.is_empty() {
             return Ok(());
         }
         if let Some(dir) = self.path.parent() {
@@ -1064,7 +1214,11 @@ impl DecisionStore {
             })?;
         }
         let _lock = StoreLock::acquire(&self.path)?;
-        let mut merged = read_entries(&self.path)?;
+        let StoredDecisions {
+            reviews: mut ledger,
+            patterns: mut merged,
+        } = read_entries(&self.path)?;
+        ledger.restore_baseline(&mut merged);
         for (key, delta) in &self.pending {
             validate_entry(&self.path, key, delta)?;
             let counts = merged.entry(key.clone()).or_default();
@@ -1075,10 +1229,27 @@ impl DecisionStore {
             validate_entry(&self.path, key, counts)?;
             counts.bound_sources();
         }
+        for (id, review) in &self.pending_reviews {
+            if let Some(previous) = ledger.votes.get_mut(id) {
+                if previous.confirmed_at >= review.at {
+                    continue;
+                }
+                if previous.verdict == review.verdict && previous.keys == review.keys {
+                    previous.confirmed_at = review.at;
+                    continue;
+                }
+            }
+            ledger.votes.insert(id.clone(), review.clone());
+        }
+        ledger.materialize(&mut merged, &self.path)?;
         let tmp = self
             .path
             .with_extension(format!("json.tmp.{}", std::process::id()));
-        let text = serde_json::to_string_pretty(&merged).expect("counts serialize");
+        let snapshot = StoredDecisions {
+            reviews: ledger,
+            patterns: merged,
+        };
+        let text = serde_json::to_string_pretty(&snapshot).expect("counts serialize");
         std::fs::write(&tmp, format!("{text}\n")).map_err(|source| DecisionStoreError::Io {
             path: tmp.clone(),
             source,
@@ -1087,8 +1258,9 @@ impl DecisionStore {
             path: self.path.clone(),
             source,
         })?;
-        self.entries = merged;
+        self.entries = snapshot.patterns;
         self.pending.clear();
+        self.pending_reviews.clear();
         Ok(())
     }
 
@@ -1164,6 +1336,58 @@ impl DecisionStore {
             .collect()
     }
 
+    /// A PID or a synthetic/unknown birth cannot distinguish two workers.
+    pub fn validate_review_identity(
+        identity: &pt_common::ProcessIdentity,
+    ) -> Result<(), DecisionStoreError> {
+        let mut parts = identity.start_id.0.split(':');
+        let valid = identity.quality == pt_common::IdentityQuality::Full
+            && identity.pid.0 > 0
+            && parts.next().is_some_and(|boot| !matches!(boot, "" | "unknown" | "synthetic" | "unverified"))
+            && parts.next().and_then(|birth| birth.parse::<u64>().ok()).is_some_and(|birth| birth > 0)
+            && parts.next().and_then(|pid| pid.parse::<u32>().ok()) == Some(identity.pid.0)
+            && parts.next().is_none();
+        if valid {
+            Ok(())
+        } else {
+            Err(DecisionStoreError::UnverifiedProcess { pid: identity.pid.0 })
+        }
+    }
+
+    /// Stage one identified judgment. Saving under the writer lock reconciles
+    /// retries and corrections with other sessions that reviewed the same birth.
+    pub fn record_process(
+        &mut self,
+        identity: &pt_common::ProcessIdentity,
+        comm: &str,
+        cmdline: &str,
+        verdict: Verdict,
+    ) -> Result<(), DecisionStoreError> {
+        Self::validate_review_identity(identity)?;
+        let keys = Self::pattern_keys(comm, cmdline);
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut digest = Sha256::new();
+        digest.update(b"pt-process-review-v1\0");
+        let host = crate::logging::get_host_id();
+        digest.update((host.len() as u64).to_le_bytes());
+        digest.update(host.as_bytes());
+        digest.update(identity.pid.0.to_le_bytes());
+        digest.update(identity.uid.to_le_bytes());
+        digest.update(identity.start_id.0.as_bytes());
+        let id = hex::encode(digest.finalize());
+        let at = chrono::Utc::now();
+        let review = ProcessReview {
+            keys,
+            verdict,
+            at,
+            confirmed_at: at,
+        };
+        self.pending_reviews.insert(id, review);
+        Ok(())
+    }
+
     /// Record a human verdict for a process at every specificity level.
     pub fn record(&mut self, comm: &str, cmdline: &str, verdict: Verdict) {
         self.record_at(comm, cmdline, verdict, chrono::Utc::now());
@@ -1180,21 +1404,7 @@ impl DecisionStore {
         let Some(most_specific) = keys.first() else {
             return;
         };
-        let delta = PatternCounts {
-            kill: u32::from(verdict == Verdict::Kill),
-            spare: u32::from(verdict == Verdict::Spare),
-            last: Some(verdict),
-            updated_at: Some(at.to_rfc3339()),
-            kill_weight: None,
-            spare_weight: None,
-            source_weights: BTreeMap::from([(
-                source_id(most_specific),
-                SourceWeights {
-                    kill: f64::from(u32::from(verdict == Verdict::Kill)),
-                    spare: f64::from(u32::from(verdict == Verdict::Spare)),
-                },
-            )]),
-        };
+        let delta = verdict_counts(most_specific, verdict, at);
         for key in keys {
             let counts = self.entries.entry(key.clone()).or_default();
             add_counts(counts, &delta);
@@ -2085,6 +2295,92 @@ mod tests {
         assert!(
             (o.abandoned.unwrap() + o.zombie.unwrap() - learned.abandonment_prior).abs() < 1e-9
         );
+    }
+
+    #[test]
+    fn weak_or_malformed_births_cannot_issue_a_process_verdict() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = DecisionStore::load(directory.path()).unwrap();
+        for start in ["", "unknown:3:14", "synthetic:3:14", "unverified:nonce:14",
+                      "boot:3:15", "boot:0:14", "boot:3:14:extra"] {
+            let identity = pt_common::ProcessIdentity::new(14, pt_common::StartId(start.into()), 1000);
+            assert!(store.record_process(&identity, "sleep", "sleep 120", Verdict::Kill).is_err());
+        }
+        let mut weak = pt_common::ProcessIdentity::new(14, pt_common::StartId::from_linux("boot", 3, 14), 1000);
+        for quality in [pt_common::IdentityQuality::PidOnly, pt_common::IdentityQuality::NoBootId] {
+            weak.quality = quality;
+            assert!(store.record_process(&weak, "sleep", "sleep 120", Verdict::Kill).is_err());
+        }
+        store.save().unwrap();
+        assert!(!directory.path().join(DECISIONS_FILE).exists());
+    }
+
+    #[test]
+    fn one_birth_has_one_current_vote_across_stale_writers_and_replays() {
+        let directory = tempfile::tempdir().unwrap();
+        let open = || DecisionStore::load(directory.path()).unwrap();
+        let first = pt_common::ProcessIdentity::new(
+            14,
+            pt_common::StartId::from_linux("boot", 100, 14),
+            1000,
+        );
+        let reused = pt_common::ProcessIdentity::new(
+            14,
+            pt_common::StartId::from_linux("boot", 200, 14),
+            1000,
+        );
+        let mut legacy = open();
+        legacy.record("node", "node worker.js", Verdict::Spare);
+        legacy.save().unwrap();
+        let mut a = open();
+        let mut stale = open();
+        let mut b = open();
+        a.record_process(&first, "node", "node worker.js", Verdict::Kill).unwrap();
+        a.save().unwrap();
+        let key = DecisionStore::pattern_keys("node", "node worker.js").remove(0);
+        let before = open().entries[&key].clone();
+        stale.record_process(&first, "node", "node worker.js", Verdict::Spare).unwrap();
+        b.record_process(&first, "node", "node worker.js", Verdict::Kill).unwrap();
+        b.save().unwrap();
+        assert_eq!(
+            open().entries[&key],
+            before,
+            "retry must not refresh learned weights"
+        );
+        stale.save().unwrap();
+        assert_eq!(
+            open().entries[&key],
+            before,
+            "older correction cannot overtake newer confirmation"
+        );
+
+        let mut different = open();
+        different.record_process(&reused, "node", "node worker.js", Verdict::Kill).unwrap();
+        different.save().unwrap();
+        let mut correction = open();
+        correction.record_process(&first, "node", "node worker.js", Verdict::Spare).unwrap();
+        correction.save().unwrap();
+        let counts = &correction.entries[&key];
+        assert_eq!(
+            (counts.kill, counts.spare),
+            (1, 2),
+            "one legacy spare, a corrected spare and the new birth"
+        );
+        let raw = std::fs::read_to_string(directory.path().join(DECISIONS_FILE)).unwrap();
+        assert!(!raw.contains("boot:100:14"));
+        assert!(!raw.contains("boot:200:14"));
+
+        correction.record_process(&first, "node", "node different.js", Verdict::Spare).unwrap();
+        correction.save().unwrap();
+        assert_eq!(
+            (
+                correction.entries[&key].kill,
+                correction.entries[&key].spare
+            ),
+            (1, 1)
+        );
+        let changed = DecisionStore::pattern_keys("node", "node different.js").remove(0);
+        assert_eq!(correction.entries[&changed].spare, 1);
     }
 
     #[test]

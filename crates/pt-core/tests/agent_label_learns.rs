@@ -108,18 +108,16 @@ fn human_kill_labels_raise_the_plan_prior_for_that_pattern() {
         &std::fs::read_to_string(config_dir.path().join("decisions.json")).expect("store"),
     )
     .expect("store is JSON");
-    assert!(
-        store
-            .as_object()
-            .expect("object")
-            .values()
-            .all(|c| c["kill"] == 3 && c["spare"] == 0),
-        "each pattern level counts 3 kills: {store}"
-    );
+    let keys = pt_core::decision::decision_store::DecisionStore::pattern_keys("sleep", "sleep 613");
+    assert!(!keys.is_empty());
+    for key in keys {
+        assert_eq!(store[&key]["kill"], 1);
+        assert_eq!(store[&key]["spare"], 0);
+    }
 
     let after = plan_candidate(config_dir.path(), data_dir.path(), pid);
     let learned = &after["inference"]["learned_prior"];
-    assert_eq!(learned["kill"], 3, "learned prior in plan: {after}");
+    assert_eq!(learned["kill"], 1, "learned prior in plan: {after}");
     let p_before = before["posterior"]["abandoned"].as_f64().unwrap()
         + before["posterior"]["zombie"].as_f64().unwrap();
     let p_after = after["posterior"]["abandoned"].as_f64().unwrap()
@@ -166,7 +164,7 @@ fn explain(config_dir: &Path, data_dir: &Path, pid: u32) -> Value {
 }
 
 #[test]
-fn human_spares_shift_explain_toward_useful_within_the_cap() {
+fn replayed_process_spares_move_explain_once_and_a_correction_replaces_the_vote() {
     let config_dir = TempDir::new().expect("config dir");
     let data_dir = TempDir::new().expect("data dir");
     let child = ProcessCommand::new("sleep")
@@ -179,7 +177,7 @@ fn human_spares_shift_explain_toward_useful_within_the_cap() {
     let before = explain(config_dir.path(), data_dir.path(), pid);
     assert!(before["learned_prior"].is_null(), "{before}");
 
-    for _ in 0..50 {
+    for _ in 0..2 {
         pt_core(config_dir.path(), data_dir.path())
             .args(["agent", "label", "--pid"])
             .arg(pid.to_string())
@@ -191,13 +189,8 @@ fn human_spares_shift_explain_toward_useful_within_the_cap() {
     let after = explain(config_dir.path(), data_dir.path(), pid);
     let learned = &after["learned_prior"];
     assert_eq!(
-        learned["spare"], 50,
+        learned["spare"], 1,
         "explain shows the learned term: {after}"
-    );
-    // 50 spares would drive the raw estimate below 0.01; the cap holds it at 0.02.
-    assert_eq!(
-        learned["abandonment_prior"].as_f64(),
-        Some(pt_core::decision::decision_store::LEARNED_PRIOR_MIN)
     );
     let useful = |e: &Value| {
         e["posterior"]["useful"].as_f64().unwrap() + e["posterior"]["useful_bad"].as_f64().unwrap()
@@ -208,6 +201,23 @@ fn human_spares_shift_explain_toward_useful_within_the_cap() {
         useful(&before),
         useful(&after)
     );
+
+    let corrected = pt_core(config_dir.path(), data_dir.path())
+        .args([
+            "--format",
+            "json",
+            "agent",
+            "label",
+            "--pid",
+            &pid.to_string(),
+            "--kill",
+        ])
+        .output()
+        .expect("correct spare");
+    assert!(corrected.status.success(), "{corrected:?}");
+    let receipt: Value = serde_json::from_slice(&corrected.stdout).unwrap();
+    assert_eq!(receipt["learned_prior"]["kill"], 1);
+    assert_eq!(receipt["learned_prior"]["spare"], 0);
 }
 
 #[test]

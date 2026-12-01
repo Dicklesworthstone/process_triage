@@ -217,7 +217,7 @@ pub fn record_human_verdict(
 ) -> Result<String, ShadowRecordError> {
     record_reviewed_verdict(
         &shadow_config_from_env(),
-        &ProcessIdentity::new(proc.pid.0, proc.start_id.clone(), proc.uid),
+        &proc.identity(),
         &proc.comm,
         &proc.cmd,
         verdict,
@@ -236,6 +236,8 @@ pub fn record_reviewed_verdict(
     verdict: Verdict,
     source: HumanVerdictSource,
 ) -> Result<String, ShadowRecordError> {
+    crate::decision::decision_store::DecisionStore::validate_review_identity(identity)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
     let timestamp = Utc::now();
     let identity_hash =
         compute_reviewed_identity_hash(identity.uid, &identity.start_id.0, comm, cmd);
