@@ -374,6 +374,7 @@ fn classify_peer(
             .collect::<Vec<_>>()
             .join(" ");
         super::protected::builtin_protection_match(comm, &cmd)
+            .or_else(|| super::protected::builtin_force_review_match(&cmd))
     };
     if let Some((rule, notes)) = protection {
         return Ok(Some(PeerProtection::Infrastructure {
@@ -1718,6 +1719,58 @@ mod tests {
         let inet = b"sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n0: 0100007F:1234 0100007F:4321 01 0:0 0:0 0 1000 0 500 1\n1: 0100007F:1234 0:0 06 0:0 0:0 0 1000 0 0 1\n";
         assert_eq!(inet_socket_inodes(inet), Some(BTreeSet::from([500])));
         assert!(inet_socket_inodes(b"sl inode\n0: malformed\n").is_none());
+    }
+
+    #[test]
+    fn anonymous_helper_of_review_only_agent_inherits_review() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        // Keep the kernel task name as sh. Recognition must use the holder's
+        // argv, independently of its task name and ss's reported owner label.
+        for (program, expected_rule) in [("pi", Some("builtin.agent_cli")), ("pt-worker", None)] {
+            let (peer, transport) = UnixStream::pair().unwrap();
+            let mut server = TestChild(
+                Command::new("/bin/sh")
+                    .arg0(program)
+                    .args(["-c", "read -r finish || exit 0"])
+                    .stdin(Stdio::piped())
+                    .stderr(Stdio::from(OwnedFd::from(peer)))
+                    .spawn()
+                    .unwrap(),
+            );
+            let (mut helper, control, _output) = spawn_endpoint_holder(transport, "pt-helper");
+            let pid = helper.0.id();
+            let server_pid = server.0.id();
+            let local = socket_inode(server_pid, 2).unwrap();
+            let remote = socket_inode(pid, 9).unwrap();
+            let rows = format!(
+                "u_str ESTAB 0 0 * {local} * {remote} users:((\"worker\",pid={server_pid},fd=2))"
+            );
+            let refusal = FusePeerLookup::default().refusal_with(
+                pid,
+                "pt-helper",
+                || Some(index_peers(&rows)),
+                protected_peer,
+            );
+            match expected_rule {
+                Some(rule) => {
+                    let reason = refusal.expect("agent peer must protect its helper");
+                    assert!(
+                        reason.contains("builtin.peer_transport") && reason.contains(rule),
+                        "{reason}"
+                    );
+                    assert!(reason.contains(&format!("(PID {server_pid})")), "{reason}");
+                }
+                None => assert!(refusal.is_none(), "{refusal:?}"),
+            }
+            drop(server.0.stdin.take());
+            drop(control);
+            assert!(server.0.wait().unwrap().success());
+            assert!(helper.0.wait().unwrap().success());
+        }
     }
 
     #[test]

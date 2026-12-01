@@ -1055,6 +1055,20 @@ static BUILTIN_PROTECTED: std::sync::LazyLock<Vec<BuiltinRule>> = std::sync::Laz
             "login/desktop session infrastructure",
         ),
         builtin_rule(
+            "builtin.filesystem_service",
+            Cmd,
+            // GVfs backends also serve mounts over D-Bus without owning /dev/fuse.
+            // Match rclone's mount commands without including copy/sync jobs.
+            r"^(\S*/)?(gvfsd(-[a-z0-9-]+)?(\s|$)|rclone\s+(mount|mount2|cmount)(\s|$))",
+            "filesystem service: stopping its server or transport can interrupt mount access",
+        ),
+        builtin_rule(
+            "builtin.editor_daemon",
+            Cmd,
+            r"^(\S*/)?emacs(-[0-9.]+|-nox|-gtk|-pgtk|-lucid)?\s+--?((fg|bg)-)?daemon(=\S*)?(\s|$)",
+            "Emacs server: hosts persistent editor sessions and their buffers",
+        ),
+        builtin_rule(
             "builtin.display_manager_session",
             CommOrCmd,
             // The process a display manager or session manager keeps alive for the
@@ -4267,6 +4281,48 @@ mod tests {
         ];
         for (comm, cmd) in not_daemons {
             assert!(!is_service_daemon(comm, cmd), "{comm} / {cmd}");
+        }
+    }
+
+    #[test]
+    fn filesystem_and_editor_daemons_are_distinct_from_clients_and_batch_jobs() {
+        for (cmd, rule) in [
+            (
+                "/usr/libexec/gvfsd-sftp --spawner :1.20",
+                "builtin.filesystem_service",
+            ),
+            ("gvfsd", "builtin.filesystem_service"),
+            (
+                "/usr/bin/rclone mount remote: /mnt/remote",
+                "builtin.filesystem_service",
+            ),
+            (
+                "rclone cmount remote:path /mnt",
+                "builtin.filesystem_service",
+            ),
+            ("emacs --daemon", "builtin.editor_daemon"),
+            (
+                "/usr/bin/emacs-30.1 --fg-daemon=work",
+                "builtin.editor_daemon",
+            ),
+        ] {
+            assert_eq!(
+                builtin_protection_match("", cmd).map(|(rule, _)| rule),
+                Some(rule),
+                "{cmd}"
+            );
+        }
+        for cmd in [
+            "gvfs-mount --list",
+            "rclone sync a b",
+            "rclone mountinfo",
+            "emacsclient -c",
+            "emacs --batch --eval expression",
+            "emacs document -- --daemon",
+            "rg rclone mount",
+            "echo gvfsd-sftp",
+        ] {
+            assert!(builtin_protection_match("", cmd).is_none(), "{cmd}");
         }
     }
 
