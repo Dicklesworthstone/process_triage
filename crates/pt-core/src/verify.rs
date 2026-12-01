@@ -1282,6 +1282,55 @@ pub fn observe_respawn<'a>(
     executed: &SavedActionOutcome,
     current: &'a [ProcessRecord],
 ) -> RespawnObservation<'a> {
+    observe_respawn_candidates(action, executed, current, |_| {})
+}
+
+/// Attribute births across a single post-action census. Two children killed
+/// under the same spawner can have identical command lines. One new process
+/// cannot establish two separate replacements, even if each kill considered
+/// alone has exactly one match.
+pub fn observe_respawn_batch<'a>(
+    executions: &[(&PlanAction, &SavedActionOutcome)],
+    current: &'a [ProcessRecord],
+) -> Vec<RespawnObservation<'a>> {
+    let mut observations = Vec::with_capacity(executions.len());
+    let mut claims = HashMap::<u32, usize>::new();
+    let mut possible_pids = Vec::new();
+    for &(action, execution) in executions {
+        possible_pids.clear();
+        let observation = observe_respawn_candidates(action, execution, current, |pid| {
+            possible_pids.push(pid);
+        });
+        // An independently live original excludes the entire attempt, even
+        // when its row comes after a potential replacement in the census.
+        if !matches!(observation, RespawnObservation::NotObserved) {
+            possible_pids.sort_unstable();
+            possible_pids.dedup();
+            for &pid in &possible_pids {
+                *claims.entry(pid).or_default() += 1;
+            }
+        }
+        observations.push(observation);
+    }
+    for observation in &mut observations {
+        if let RespawnObservation::Confirmed(child) = observation {
+            if claims.get(&child.pid).is_some_and(|&claims| claims > 1) {
+                *observation = RespawnObservation::Unavailable {
+                    status: "respawn_claimed_by_multiple_kills",
+                    reason: "One matching birth is consistent with multiple executed kills. The census cannot establish which target it replaced",
+                };
+            }
+        }
+    }
+    observations
+}
+
+fn observe_respawn_candidates<'a>(
+    action: &PlanAction,
+    executed: &SavedActionOutcome,
+    current: &'a [ProcessRecord],
+    mut possible: impl FnMut(u32),
+) -> RespawnObservation<'a> {
     use std::cmp::Ordering;
     if action.action != Action::Kill || action.blocked || executed.status != "success" {
         return RespawnObservation::NotObserved;
@@ -1327,16 +1376,20 @@ pub fn observe_respawn<'a>(
     let mut candidate = None;
     let mut several = false;
     let mut unordered = None;
+    let mut target_state_unknown = false;
     for process in current {
         if process.pid == action.target.pid && process.matches_saved_identity(&action.target) {
             // Signal delivery can succeed while the original worker stays alive.
             // A newly started sibling is not its replacement.
             match process.state {
                 ProcessState::Zombie | ProcessState::Dead => continue,
-                ProcessState::Unknown => return RespawnObservation::Unavailable {
-                    status: "respawn_target_state_unverified",
-                    reason: "The executed target remains present, but its state cannot establish termination or replacement",
-                },
+                ProcessState::Unknown => {
+                    // Finish collecting possible births. Although this target
+                    // cannot be verified, a sibling kill cannot claim one of
+                    // those births exclusively either.
+                    target_state_unknown = true;
+                    continue;
+                }
                 _ => return RespawnObservation::NotObserved,
             }
         }
@@ -1349,18 +1402,26 @@ pub fn observe_respawn<'a>(
         }
         let order = match execution_birth_order(process, executed, executed_at) {
             Err(reason) => {
+                possible(process.pid.0);
                 unordered = Some((process, reason));
                 continue;
             }
             Ok(None | Some(Ordering::Less)) => continue,
             Ok(Some(order)) => order,
         };
+        possible(process.pid.0);
         several |= candidate.is_some();
         // A deterministic example for reporting when multiple births match.
         let rank = (order, process.start_time_unix, process.pid.0);
         if candidate.as_ref().is_none_or(|(best, _)| rank > *best) {
             candidate = Some((rank, process));
         }
+    }
+    if target_state_unknown {
+        return RespawnObservation::Unavailable {
+            status: "respawn_target_state_unverified",
+            reason: "The executed target remains present, but its state cannot establish termination or replacement",
+        };
     }
     if let Some((process, reason)) = unordered {
         return RespawnObservation::UnverifiedLineage(process, reason);
@@ -1549,7 +1610,8 @@ pub fn verify_plan_with_postconditions(
     let mut any_failed = false;
     let mut any_success = false;
 
-    for (action, execution) in recorded {
+    let respawns = observe_respawn_batch(&recorded, current);
+    for ((action, execution), observation) in recorded.into_iter().zip(respawns) {
         if is_failed_attempt(&execution.status) || execution.status == "execution_started" {
             any_failed = true;
             let uncertain = execution.status == "execution_started";
@@ -1622,7 +1684,6 @@ pub fn verify_plan_with_postconditions(
             None
         };
         let current_target = by_pid.get(&action.target.pid.0).copied();
-        let observation = observe_respawn(action, execution, current);
         let (respawn, ambiguous_respawn, unverified_lineage, unavailable) = match observation {
             RespawnObservation::NotObserved => (None, None, None, None),
             RespawnObservation::Confirmed(child) => (Some(child), None, None, None),
@@ -3345,6 +3406,42 @@ mod tests {
         );
         assert_eq!(verified.action_outcomes[0].verified, Some(false));
         assert!(verified.recommendations.unwrap()[0].contains("spawner PID 10"));
+    }
+
+    #[test]
+    fn one_birth_cannot_verify_two_sibling_kills_in_either_order() {
+        let a = make_action(123, Action::Kill);
+        let b = make_action(124, Action::Kill);
+        let (first, parent) = execution_with_parent(&a);
+        let (second, _) = execution_with_parent(&b);
+        let replacement = make_proc(456, 1000, "node app --port 3000", 20, ProcessState::Running);
+        let current = vec![replacement, parent];
+        for actions in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
+            let verified = report(
+                &make_plan(actions),
+                &[first.clone(), second.clone()],
+                &current,
+            );
+            assert_eq!(verified.action_outcomes.len(), 2);
+            for outcome in verified.action_outcomes {
+                assert_eq!(
+                    outcome.actual.as_deref(),
+                    Some("respawn_claimed_by_multiple_kills")
+                );
+                assert!(outcome.respawn_detected.is_none());
+                assert!(outcome.verified != Some(true));
+            }
+        }
+
+        // A sibling still present and running was demonstrably not replaced.
+        // Its otherwise plausible claim must not hide the genuine replacement.
+        let mut live = current.clone();
+        let mut original = make_proc(124, 1000, "node app --port 3000", 5, ProcessState::Running);
+        original.start_id = b.target.start_id.clone();
+        live.push(original);
+        let resolved = observe_respawn_batch(&[(&a, &first), (&b, &second)], &live);
+        assert_eq!(resolved[0].detected(), Some(true));
+        assert_eq!(resolved[1].detected(), Some(false));
     }
 
     #[test]

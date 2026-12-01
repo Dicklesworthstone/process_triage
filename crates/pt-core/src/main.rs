@@ -28224,22 +28224,12 @@ mod process_tree_safety_tests {
         let successful =
             super::successful_goal_action_outcomes(&plan, std::slice::from_ref(&payload)).unwrap();
         assert_eq!(successful.len(), 1);
-        assert_eq!(
-            super::detect_respawn_for_goal_progress(
-                action,
-                &successful[0],
-                &[replacement.clone(), parent.clone()]
-            ),
-            Some(true)
-        );
-        assert_eq!(
-            super::detect_respawn_for_goal_progress(
-                action,
-                &successful[0],
-                std::slice::from_ref(&replacement)
-            ),
-            None
-        );
+        let detected = |processes: &[ProcessRecord]| {
+            pt_core::verify::observe_respawn_batch(&[(action, &successful[0])], processes)[0]
+                .detected()
+        };
+        assert_eq!(detected(&[replacement.clone(), parent.clone()]), Some(true));
+        assert_eq!(detected(std::slice::from_ref(&replacement)), None);
         for variant in ["parent", "uid", "substring", "preexisting"] {
             let mut unrelated = replacement.clone();
             match variant {
@@ -28250,11 +28240,7 @@ mod process_tree_safety_tests {
                 _ => unreachable!(),
             }
             assert_eq!(
-                super::detect_respawn_for_goal_progress(
-                    action,
-                    &successful[0],
-                    &[unrelated, parent.clone()]
-                ),
+                detected(&[unrelated, parent.clone()]),
                 Some(false),
                 "{variant}"
             );
@@ -43006,20 +42992,14 @@ fn successful_goal_action_outcomes(
         .map_err(|error| format!("cannot bind goal execution evidence: {error}"))
 }
 
-fn detect_respawn_for_goal_progress(
-    action: &PlanAction,
-    execution: &pt_core::verify::SavedActionOutcome,
-    after_processes: &[ProcessRecord],
-) -> Option<bool> {
-    pt_core::verify::observe_respawn(action, execution, after_processes).detected()
-}
-
 #[derive(Default, serde::Serialize)]
 struct RespawnHistoryUpdate {
     observations_available: bool,
     new_events: usize,
     events: Vec<RespawnHistoryObservation>,
     errors: Vec<String>,
+    #[serde(skip)]
+    by_action: HashMap<String, Option<bool>>,
 }
 
 #[derive(serde::Serialize)]
@@ -43077,6 +43057,11 @@ fn record_respawn_history_in_data_dir(
             return update;
         }
     };
+    update.by_action = executed
+        .iter()
+        .zip(pt_core::verify::observe_respawn_batch(&executed, current))
+        .map(|((action, _), observation)| (action.action_id.clone(), observation.detected()))
+        .collect();
     if !executed
         .iter()
         .any(|(action, _)| action.action == Action::Kill)
@@ -43092,7 +43077,7 @@ fn record_respawn_history_in_data_dir(
     let store = RespawnHistoryStore::from_data_dir(data_dir);
     let inbox = InboxStore::from_data_dir(data_dir);
     for (action, execution) in executed {
-        if action.action != Action::Kill {
+        if update.by_action.get(&action.action_id) != Some(&Some(true)) {
             continue;
         }
         match store.ingest_verified_respawn(action, execution, current, &session_id.0, observed_at)
@@ -45905,7 +45890,7 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
         eprintln!("agent apply: {error}");
     }
 
-    let mut respawn_by_action: HashMap<String, Option<bool>> = HashMap::new();
+    let respawn_by_action = &respawn_history_update.by_action;
     let mut unresolved_kills = 0usize;
     let mut memory_action_outcomes = Vec::new();
     let mut cpu_action_outcomes = Vec::new();
@@ -45936,16 +45921,10 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
         } else {
             execution.is_some()
         };
-        let respawn_observation =
-            execution
-                .zip(after_scan_processes)
-                .and_then(|(execution, processes)| {
-                    detect_respawn_for_goal_progress(action, execution, processes)
-                });
+        let respawn_observation = respawn_by_action.get(&action.action_id).copied().flatten();
         if execution.is_some() && action.action == Action::Kill && respawn_observation.is_none() {
             unresolved_kills += 1;
         }
-        respawn_by_action.insert(action.action_id.clone(), respawn_observation);
         // Only a positive observed match can support a respawn diagnosis.
         let respawn_detected = respawn_observation == Some(true);
 
