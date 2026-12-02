@@ -64,6 +64,8 @@ pub mod tick_delta;
 pub mod tool_runner;
 mod types;
 #[cfg(target_os = "linux")]
+pub(crate) mod unix_diag;
+#[cfg(target_os = "linux")]
 pub mod user_intent;
 pub mod workspace_resolver;
 

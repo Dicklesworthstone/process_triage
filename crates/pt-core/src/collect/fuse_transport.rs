@@ -10,6 +10,7 @@
 use super::{
     proc_parsers::parse_required_proc_stat_content,
     procfs::{directory_path, open_directory, read_bounded, task_descriptor_snapshot},
+    unix_diag::{anonymous_peer, collect_unix_diag, UnixSocketTable},
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
@@ -23,6 +24,8 @@ const DESCRIPTOR_BUDGET: Duration = Duration::from_millis(300);
 const MAX_TASKS: usize = 1024;
 const MAX_DESCRIPTOR_ENTRIES: usize = 50_000;
 const MAX_NETWORK_TABLE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PEER_CENSUS_ENTRIES: usize = 500_000;
+const MAX_DIAGNOSTIC_SOCKETS: usize = 200_000;
 
 /// Parse the OpenSSH argument boundaries before examining the remote command.
 /// A ProxyCommand or an argument to an unrelated remote program can mention SFTP.
@@ -269,6 +272,8 @@ struct Peer {
     target_inode: u64,
     server_inode: u64,
     pid: u32,
+    tid: u32,
+    identity: (ProcIdentity, ProcIdentity),
     fds: Vec<u32>,
 }
 
@@ -279,7 +284,10 @@ impl Peer {
             if Instant::now() >= deadline {
                 return None;
             }
-            match std::fs::read_link(format!("/proc/{}/fd/{fd}", self.pid)) {
+            match std::fs::read_link(format!(
+                "/proc/{}/task/{}/fd/{fd}",
+                self.pid, self.tid
+            )) {
                 Ok(link) if socket_link_inode(&link) == Some(self.server_inode) => {
                     return Some(true);
                 }
@@ -322,7 +330,7 @@ impl PeerProtection {
 }
 
 /// Classify the live endpoint holder itself, never the command name reported
-/// by ss. The caller binds these observations to the holder's kernel birth and
+/// by a diagnostic tool. The caller binds these observations to the holder's kernel birth and
 /// rechecks both endpoints afterwards. FUSE keeps its mount-specific guidance.
 fn protected_peer(pid: u32) -> Result<Option<PeerProtection>, &'static str> {
     classify_peer(
@@ -403,7 +411,7 @@ enum PeerLink {
 #[derive(Debug, Default)]
 struct PeerTable {
     owners: HashMap<u64, Vec<Peer>>,
-    /// Keep topology even when ss hides or cannot decode some endpoint owners.
+    /// Keep topology even when a visible endpoint holder cannot be fully inspected.
     incomplete_owners: HashSet<u64>,
     links: HashMap<u64, PeerLink>,
     // Pin the namespace so its inode cannot be reused during this planning pass.
@@ -420,6 +428,7 @@ fn namespace_matches(observed: &File, path: &Path) -> bool {
         })
 }
 
+#[cfg(test)]
 fn record_link(links: &mut HashMap<u64, PeerLink>, inode: u64, link: PeerLink) {
     links
         .entry(inode)
@@ -431,6 +440,42 @@ fn record_link(links: &mut HashMap<u64, PeerLink>, inode: u64, link: PeerLink) {
         .or_insert(link);
 }
 
+#[cfg(test)]
+fn fixture_peer(
+    target_inode: u64,
+    server_inode: u64,
+    pid: u32,
+    tid: u32,
+    fds: Vec<u32>,
+) -> Peer {
+    let unavailable = ProcIdentity {
+        device: 0,
+        inode: 0,
+        uid: 0,
+        birth_ticks: 0,
+    };
+    let identity = |path: &Path, id| {
+        open_directory(path)
+            .ok()
+            .and_then(|directory| proc_identity(&directory, path, id))
+            .unwrap_or(unavailable)
+    };
+    Peer {
+        target_inode,
+        server_inode,
+        pid,
+        tid,
+        identity: (
+            identity(Path::new(&format!("/proc/{pid}")), pid),
+            identity(Path::new(&format!("/proc/{pid}/task/{tid}")), tid),
+        ),
+        fds,
+    }
+}
+
+/// Compact topology fixtures for the existing identity/endpoint race tests.
+/// Production consumes native sock_diag records, never this text representation.
+#[cfg(test)]
 fn index_peers(table: &str) -> PeerTable {
     let mut peers = PeerTable {
         namespace: File::open("/proc/self/ns/net").ok(),
@@ -499,45 +544,225 @@ fn index_peers(table: &str) -> PeerTable {
             .owners
             .entry(remote)
             .or_default()
-            .extend(owner_fds.into_iter().map(|(pid, fds)| Peer {
-                target_inode: remote,
-                server_inode: local,
-                pid,
-                fds,
+            .extend(owner_fds.into_iter().map(|(pid, fds)| {
+                fixture_peer(remote, local, pid, pid, fds)
             }));
     }
     peers
 }
 
-fn read_peer_table() -> Option<PeerTable> {
-    use super::tool_runner::{ToolConfig, ToolRunner, ToolSpec};
-    let namespace = File::open("/proc/self/ns/net").ok()?;
-    let ss = ["/usr/bin/ss", "/usr/sbin/ss", "/bin/ss", "/sbin/ss"]
-        .into_iter()
-        .find(|path| Path::new(path).is_file())?;
-    let runner = ToolRunner::new(ToolConfig {
-        use_nice: false,
-        default_timeout: std::time::Duration::from_millis(300),
-        max_output_bytes: 512 * 1024,
+/// Native topology has no subprocess dependency or terminal-width/output limit.
+/// A single deadline covers the dump, owner census, and final topology recheck.
+fn read_peer_table(target: &TargetSockets, deadline: Instant) -> Option<PeerTable> {
+    let namespace = File::open("/proc/thread-self/ns/net").ok()?;
+    let namespace_path = directory_path(&target.directory, "ns/net");
+    if !namespace_matches(&namespace, &namespace_path) {
+        return None;
+    }
+    let topology = collect_unix_diag(deadline, MAX_DIAGNOSTIC_SOCKETS).ok()?;
+    let wanted: BTreeSet<_> = target.sockets.keys().copied().collect();
+    let links = native_peer_links(&topology, &wanted);
+    let peer_inodes: BTreeSet<_> = links
+        .values()
+        .filter_map(|link| match link {
+            PeerLink::Anonymous(inode) => Some(*inode),
+            _ => None,
+        })
+        .collect();
+    let mut table = PeerTable {
+        links,
+        namespace: Some(namespace),
         ..Default::default()
-    });
-    // ss pads every row to the widest `users:(...)` list. One process holding
-    // many descriptors turned a 606-socket table into 680 KB on a dev host,
-    // past the cap, so the table was dropped and no transport resolved to its
-    // FUSE server. A one-column "terminal" disables the padding: same rows,
-    // same fields, 45 KB.
-    let spec = ToolSpec::new(ss, ["-H", "-x", "-n", "-p"].map(String::from).to_vec())
-        .with_env("COLUMNS", "1");
-    let table = runner.run(&spec).ok()?;
-    if !table.success() || table.truncated || !table.stderr.is_empty() {
+    };
+    if !peer_inodes.is_empty() {
+        collect_visible_peer_owners(target, &peer_inodes, &mut table, deadline)?;
+        // Descriptor ownership checks do not detect a reconnect using the
+        // same inode. The second complete dump must preserve every used link.
+        let after = collect_unix_diag(deadline, MAX_DIAGNOSTIC_SOCKETS).ok()?;
+        if native_peer_links(&after, &wanted) != table.links {
+            return None;
+        }
+    }
+    if Instant::now() >= deadline
+        || !table.namespace.as_ref().is_some_and(|namespace| {
+            namespace_matches(namespace, Path::new("/proc/thread-self/ns/net"))
+                && namespace_matches(namespace, &namespace_path)
+        })
+    {
         return None;
     }
-    if !namespace_matches(&namespace, Path::new("/proc/self/ns/net")) {
+    Some(table)
+}
+
+fn native_peer_links(
+    topology: &UnixSocketTable,
+    wanted: &BTreeSet<u64>,
+) -> HashMap<u64, PeerLink> {
+    wanted
+        .iter()
+        .filter_map(|&inode| {
+            let socket = topology.get(&inode)?;
+            let link = match anonymous_peer(topology, inode) {
+                Ok(Some(peer)) => PeerLink::Anonymous(peer),
+                Ok(None) if socket.named => PeerLink::Named,
+                Ok(None) => PeerLink::Disconnected,
+                Err(_) => PeerLink::Conflicting,
+            };
+            Some((inode, link))
+        })
+        .collect()
+}
+
+/// Find visible holders using descriptor links only, including private worker
+/// tables. As with `ss -p`, procfs can hide unrelated processes from this user;
+/// this is an observable-owner census, not proof against invisible cross-UID
+/// copies. Missing owners and any incomplete *observed* holder remain unknown.
+/// Matching holders receive the same bounded, stable all-task snapshot as the
+/// target before their ownership can be used for either refusal or clearance.
+/// The coarse walk has one entry limit; each detailed snapshot has its own
+/// descriptor limit. All phases share the original end-to-end deadline.
+fn collect_visible_peer_owners(
+    target: &TargetSockets,
+    wanted: &BTreeSet<u64>,
+    table: &mut PeerTable,
+    deadline: Instant,
+) -> Option<()> {
+    let mut remaining = MAX_PEER_CENSUS_ENTRIES;
+    let targets: HashMap<_, _> = table
+        .links
+        .iter()
+        .filter_map(|(&target, link)| match link {
+            PeerLink::Anonymous(peer) => Some((*peer, target)),
+            _ => None,
+        })
+        .collect();
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries {
+        census_visit(deadline, &mut remaining)?;
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == 0 || pid > i32::MAX as u32 {
+            continue;
+        }
+        if pid == target.pid {
+            index_native_owner(target, &targets, table);
+            continue;
+        }
+        let path = entry.path();
+        let hinted = visible_peer_hints(&path, wanted, deadline, &mut remaining)?;
+        if hinted.is_empty() {
+            continue;
+        }
+        let snapshot = TargetSockets::collect(&path, pid, deadline);
+        if let Some(snapshot) = snapshot {
+            for inode in &hinted {
+                if !snapshot.sockets.contains_key(inode) {
+                    mark_incomplete_owner(table, *inode);
+                }
+            }
+            index_native_owner(&snapshot, &targets, table);
+        } else {
+            for inode in hinted {
+                mark_incomplete_owner(table, inode);
+            }
+        }
+    }
+    census_visit(deadline, &mut remaining)
+}
+
+fn census_visit(deadline: Instant, remaining: &mut usize) -> Option<()> {
+    if Instant::now() >= deadline {
         return None;
     }
-    let mut indexed = index_peers(std::str::from_utf8(&table.stdout).ok()?);
-    indexed.namespace = Some(namespace);
-    Some(indexed)
+    *remaining = remaining.checked_sub(1)?;
+    Some(())
+}
+
+/// Procfs explicitly hides some process evidence, and entries can disappear
+/// during exit. Operational failures (including descriptor exhaustion), invalid
+/// entries and directory-iteration errors must invalidate the whole census.
+fn hidden_or_gone(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+    )
+}
+
+fn visible_peer_hints(
+    path: &Path,
+    wanted: &BTreeSet<u64>,
+    deadline: Instant,
+    remaining: &mut usize,
+) -> Option<BTreeSet<u64>> {
+    let mut hints = BTreeSet::new();
+    let tasks = match std::fs::read_dir(path.join("task")) {
+        Ok(tasks) => tasks,
+        Err(error) if hidden_or_gone(&error) => return Some(hints),
+        Err(_) => return None,
+    };
+    for task in tasks {
+        census_visit(deadline, remaining)?;
+        let task = task.ok()?;
+        let descriptors = match std::fs::read_dir(task.path().join("fd")) {
+            Ok(descriptors) => descriptors,
+            Err(error) if hidden_or_gone(&error) => continue,
+            Err(_) => return None,
+        };
+        for descriptor in descriptors {
+            census_visit(deadline, remaining)?;
+            let descriptor = descriptor.ok()?;
+            let link = match std::fs::read_link(descriptor.path()) {
+                Ok(link) => link,
+                Err(error) if hidden_or_gone(&error) => continue,
+                Err(_) => return None,
+            };
+            if let Some(inode) = socket_link_inode(&link).filter(|inode| wanted.contains(inode)) {
+                hints.insert(inode);
+            }
+        }
+    }
+    Some(hints)
+}
+
+fn mark_incomplete_owner(table: &mut PeerTable, server_inode: u64) {
+    for (&inode, link) in &table.links {
+        if *link == PeerLink::Anonymous(server_inode) {
+            table.incomplete_owners.insert(inode);
+        }
+    }
+}
+
+fn index_native_owner(
+    owner: &TargetSockets,
+    targets: &HashMap<u64, u64>,
+    table: &mut PeerTable,
+) {
+    for (&server_inode, descriptors) in &owner.sockets {
+        let Some(&target_inode) = targets.get(&server_inode) else {
+            continue;
+        };
+        let mut tasks = BTreeMap::<u32, (ProcIdentity, Vec<u32>)>::new();
+        for descriptor in descriptors {
+            tasks
+                .entry(descriptor.tid)
+                .or_insert_with(|| (descriptor.task_identity, Vec::new()))
+                .1
+                .push(descriptor.fd);
+        }
+        table.owners.entry(target_inode).or_default().extend(
+            tasks.into_iter().map(|(tid, (task_identity, fds))| Peer {
+                target_inode,
+                server_inode,
+                pid: owner.pid,
+                tid,
+                identity: (owner.identity, task_identity),
+                fds,
+            }),
+        );
+    }
 }
 
 /// Reuse protective hints across a planning pass. Clearance always uses current
@@ -550,14 +775,25 @@ pub(crate) struct FusePeerLookup {
 
 impl FusePeerLookup {
     pub(crate) fn refusal(&self, pid: u32, comm: &str) -> Option<String> {
-        self.refusal_with(pid, comm, read_peer_table, protected_peer)
+        self.refusal_with_reader(pid, comm, read_peer_table, protected_peer)
     }
 
+    #[cfg(test)]
     fn refusal_with(
         &self,
         pid: u32,
         comm: &str,
         read: impl FnOnce() -> Option<PeerTable>,
+        server_protection: impl FnMut(u32) -> Result<Option<PeerProtection>, &'static str>,
+    ) -> Option<String> {
+        self.refusal_with_reader(pid, comm, |_, _| read(), server_protection)
+    }
+
+    fn refusal_with_reader(
+        &self,
+        pid: u32,
+        comm: &str,
+        read: impl FnOnce(&TargetSockets, Instant) -> Option<PeerTable>,
         mut server_protection: impl FnMut(u32) -> Result<Option<PeerProtection>, &'static str>,
     ) -> Option<String> {
         let deadline = Instant::now() + DESCRIPTOR_BUDGET;
@@ -603,7 +839,7 @@ impl FusePeerLookup {
                     "socket peer inspection exceeded its time budget",
                 ));
             }
-            let fresh = read();
+            let fresh = read(&target, deadline);
             // Inspect the owned fresh result before publishing a cache hint.
             // A concurrent initializer must never substitute an older census.
             let observed = inspect_current_peers(
@@ -889,6 +1125,13 @@ fn confirm_peer(
     let directory = open_directory(&path).map_err(|_| "peer process is unavailable")?;
     let before =
         proc_identity(&directory, &path, peer.pid).ok_or("peer process identity is unavailable")?;
+    let task_path = directory_path(&directory, &format!("task/{}", peer.tid));
+    let task = open_directory(&task_path).map_err(|_| "peer task is unavailable")?;
+    let task_before =
+        proc_identity(&task, &task_path, peer.tid).ok_or("peer task identity is unavailable")?;
+    if peer.identity != (before, task_before) {
+        return Err("peer process or task identity changed after the ownership census");
+    }
     if !peer
         .holds_endpoint(deadline)
         .ok_or("peer endpoint evidence is unavailable or over budget")?
@@ -896,7 +1139,9 @@ fn confirm_peer(
             .contains(peer.target_inode, deadline)
             .ok_or("transport endpoint identity or descriptor evidence changed or is unavailable")?
     {
-        if proc_identity(&directory, &path, peer.pid) != Some(before) {
+        if proc_identity(&directory, &path, peer.pid) != Some(before)
+            || proc_identity(&task, &task_path, peer.tid) != Some(task_before)
+        {
             return Err("peer process identity changed or became unavailable");
         }
         // A disappearing endpoint is not evidence that the other owner is
@@ -907,7 +1152,9 @@ fn confirm_peer(
     let protection = server_protection(peer.pid)?;
     // A negative protection result needs the same identity/endpoint rechecks as
     // a positive one. Unreadable or replaced evidence is never a safe negative.
-    if proc_identity(&directory, &path, peer.pid) != Some(before) {
+    if proc_identity(&directory, &path, peer.pid) != Some(before)
+        || proc_identity(&task, &task_path, peer.tid) != Some(task_before)
+    {
         return Err("peer process identity changed or became unavailable");
     }
     if !peer
@@ -1015,6 +1262,87 @@ mod tests {
         assert_eq!(target.contains(900, deadline), Some(true));
         assert_eq!(target.contains(901, deadline), Some(false));
         assert_eq!(target.contains(500, Instant::now()), None);
+    }
+
+    #[test]
+    fn native_owner_index_keeps_private_task_descriptors_and_census_identity() {
+        use std::os::unix::fs::symlink;
+
+        let process = fixture_process();
+        let worker = fixture_task(&process, 43, 101);
+        symlink("socket:[900]", worker.join("fd/8")).unwrap();
+        symlink("socket:[900]", worker.join("fd/9")).unwrap();
+        let observed = fixture_sockets(&process);
+        let mut table = PeerTable {
+            links: HashMap::from([(100, PeerLink::Anonymous(900))]),
+            ..Default::default()
+        };
+        index_native_owner(&observed, &HashMap::from([(900, 100)]), &mut table);
+        let owners = &table.owners[&100];
+        assert_eq!(owners.len(), 1);
+        assert_eq!(owners[0].pid, 42);
+        assert_eq!(owners[0].tid, 43);
+        assert_eq!(owners[0].fds, vec![8, 9]);
+        assert_eq!(owners[0].identity.0, observed.identity);
+        assert_eq!(
+            owners[0].identity.1,
+            observed.sockets[&900][0].task_identity
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut budget = 100;
+        assert_eq!(
+            visible_peer_hints(&process, &BTreeSet::from([900]), deadline, &mut budget),
+            Some(BTreeSet::from([900]))
+        );
+        assert!(visible_peer_hints(
+            &process,
+            &BTreeSet::from([900]),
+            deadline,
+            &mut 0,
+        )
+        .is_none());
+        assert!(visible_peer_hints(
+            &process,
+            &BTreeSet::from([900]),
+            Instant::now(),
+            &mut 100,
+        )
+        .is_none());
+        mark_incomplete_owner(&mut table, 900);
+        assert!(table.incomplete_owners.contains(&100));
+        assert!(!table.incomplete_owners.contains(&900));
+    }
+
+    #[test]
+    fn native_owner_census_preserves_operational_errors() {
+        let root = tempfile::tempdir().unwrap().keep();
+        let wanted = BTreeSet::from([900]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            visible_peer_hints(&root, &wanted, deadline, &mut 100),
+            Some(BTreeSet::new()),
+            "a vanished process is outside this visible census"
+        );
+
+        std::fs::write(root.join("task"), "invalid procfs task directory").unwrap();
+        assert!(
+            visible_peer_hints(&root, &wanted, deadline, &mut 100).is_none(),
+            "an operational traversal failure is not an empty owner set"
+        );
+
+        let process = fixture_process();
+        std::fs::write(process.join("task/42/fd/8"), "not a descriptor symlink").unwrap();
+        assert!(
+            visible_peer_hints(&process, &wanted, deadline, &mut 100).is_none(),
+            "malformed or unreadable descriptor evidence must invalidate the census"
+        );
+        for errno in [libc::EIO, libc::EMFILE, libc::ENFILE, libc::EINVAL] {
+            assert!(!hidden_or_gone(&std::io::Error::from_raw_os_error(errno)));
+        }
+        for errno in [libc::ENOENT, libc::EACCES, libc::EPERM] {
+            assert!(hidden_or_gone(&std::io::Error::from_raw_os_error(errno)));
+        }
+
     }
 
     #[test]
@@ -1267,12 +1595,7 @@ mod tests {
         // The cached socket row must not lend protection to stale target data.
         let description = confirm_peer(
             &target,
-            &Peer {
-                target_inode: remote,
-                server_inode: local,
-                pid: owner_pid,
-                fds: vec![fd],
-            },
+            &fixture_peer(remote, local, owner_pid, owner_pid, vec![fd]),
             |server| {
                 input.write_all(b"close-last\n").unwrap();
                 line.clear();
@@ -1322,13 +1645,6 @@ mod tests {
     fn live_peer_tools_available() -> bool {
         use std::os::fd::{FromRawFd, OwnedFd};
 
-        if !["/usr/bin/ss", "/usr/sbin/ss", "/bin/ss", "/sbin/ss"]
-            .iter()
-            .any(|path| Path::new(path).is_file())
-        {
-            eprintln!("skipping live peer attribution: ss is not installed");
-            return false;
-        }
         // Some test containers allow socketpair but prohibit sock_diag. Probe
         // that capability independently of the parser under test: a parser or
         // attribution regression must still fail on a supported kernel.
@@ -1468,6 +1784,23 @@ mod tests {
             .is_err(),
             "absence from this namespace is not evidence of a non-Unix socket"
         );
+        for changed_task in [false, true] {
+            let mut stale = fixture_peer(remote, local, server.0.id(), server.0.id(), vec![9]);
+            if changed_task {
+                stale.identity.1.birth_ticks = stale.identity.1.birth_ticks.saturating_add(1);
+            } else {
+                stale.identity.0.birth_ticks = stale.identity.0.birth_ticks.saturating_add(1);
+            }
+            let error = confirm_peer(
+                &target,
+                &stale,
+                |_| panic!("stale owner identity cannot authorize a negative classification"),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap_err();
+            assert!(error.contains("identity changed after the ownership census"));
+        }
+
         let mut wrong_namespace = index_peers(&format!(
             "u_str ESTAB 0 0 /named/service {local} * {remote}"
         ));
@@ -1517,12 +1850,8 @@ mod tests {
         // Explicitly exercise the early peer-loss branch. The owner has
         // detached from fd 9, but an absent endpoint is not permission to
         // disrupt the still-live opposite endpoint.
-        let stale_owner = Peer {
-            target_inode: remote,
-            server_inode: local,
-            pid: server.0.id(),
-            fds: vec![9],
-        };
+        let stale_owner =
+            fixture_peer(remote, local, server.0.id(), server.0.id(), vec![9]);
         let error = confirm_peer(
             &target,
             &stale_owner,
@@ -1861,8 +2190,9 @@ mod tests {
             );
         }
 
-        // A stale ss process title cannot lend protection to an ordinary peer.
+        // A stale diagnostic label cannot lend protection to an ordinary peer.
         // Nor may the plan's table survive the owner closing/replacing its FD.
+        let native_available = live_peer_tools_available();
         for (command, protected) in [("ordinary", false), ("protected", true)] {
             writeln!(control, "{command}").unwrap();
             let mut acknowledged = String::new();
@@ -1879,6 +2209,10 @@ mod tests {
                     .is_some(),
                 protected
             );
+            if native_available {
+                let actual = FusePeerLookup::default().refusal(pid, "pt-helper");
+                assert_eq!(actual.is_some(), protected, "{command}: {actual:?}");
+            }
         }
         writeln!(control, "detached").unwrap();
         let mut acknowledged = String::new();
@@ -2064,48 +2398,76 @@ mod tests {
         assert!(helper.0.wait().unwrap().success());
     }
 
-    /// ss pads every row to the widest owner list, so one process holding many
-    /// descriptors of a socket pushed the table past the output cap and it was
-    /// discarded: no transport could resolve to its FUSE server. Build that
-    /// shape (a wide owner list across 120+ rows, ~950 KB padded) and require
-    /// the real table to resolve this process's own socketpair.
+    /// Native topology and task-aware ownership are independent of the old
+    /// subprocess's padded owner-list output and of whether ss is installed.
     #[test]
     fn peer_table_resolves_owners_despite_a_wide_owner_list() {
-        use std::os::fd::AsRawFd;
+        use std::io::{BufRead, BufReader};
+        use std::os::fd::OwnedFd;
         use std::os::unix::net::UnixStream;
-        if !["/usr/bin/ss", "/usr/sbin/ss", "/bin/ss", "/sbin/ss"]
-            .iter()
-            .any(|path| Path::new(path).is_file())
-        {
-            eprintln!("skipping: ss is not installed");
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        if !live_peer_tools_available() {
             return;
         }
-        let inode = |stream: &UnixStream| {
-            let fd = u32::try_from(stream.as_raw_fd()).expect("open descriptor");
-            socket_inode(std::process::id(), fd).expect("socket inode")
-        };
-        let (held, target) = UnixStream::pair().expect("socketpair");
-        let wide: Vec<UnixStream> = (0..200).map(|_| held.try_clone().expect("dup")).collect();
+        let (held, transport) = UnixStream::pair().expect("socketpair");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "printf 'ready\\n'; read -r finish || exit 0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(OwnedFd::from(held)));
+        // SAFETY: pre_exec performs only async-signal-safe fcntl calls on the
+        // inherited socket. The parent and its other test threads are untouched.
+        unsafe {
+            command.pre_exec(|| {
+                for _ in 0..200 {
+                    if libc::fcntl(2, libc::F_DUPFD, 10) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let mut server = TestChild(command.spawn().unwrap());
+        let mut ready = String::new();
+        BufReader::new(server.0.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready.trim(), "ready");
+        let (mut helper, input, _output) = spawn_endpoint_holder(transport, "pt-helper");
+        let peer_inode = socket_inode(server.0.id(), 2).unwrap();
+        let target_inode = socket_inode(helper.0.id(), 9).unwrap();
         let rows: Vec<_> = (0..60)
             .map(|_| UnixStream::pair().expect("socketpair"))
             .collect();
-
-        // A loaded host can exceed the 300 ms tool deadline; the padding
-        // failure is deterministic, so retrying cannot hide it.
-        let table = (0..3)
-            .find_map(|_| read_peer_table())
-            .expect("the socket table fits the output cap");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let target = TargetSockets::collect(
+            Path::new(&format!("/proc/{}", helper.0.id())),
+            helper.0.id(),
+            deadline,
+        )
+        .unwrap();
+        let table = read_peer_table(&target, deadline).expect("complete native peer observation");
         let owners = table
             .owners
-            .get(&inode(&target))
+            .get(&target_inode)
             .expect("the target's peer row is indexed");
         assert!(
-            owners
-                .iter()
-                .any(|peer| peer.pid == std::process::id() && peer.server_inode == inode(&held)),
+            owners.iter().any(|peer| {
+                peer.pid == server.0.id()
+                    && peer.tid == server.0.id()
+                    && peer.server_inode == peer_inode
+                    && peer.fds.len() >= 201
+            }),
             "{owners:?}"
         );
-        drop((wide, rows));
+        drop(rows);
+        drop(server.0.stdin.take());
+        drop(input);
+        assert!(server.0.wait().unwrap().success());
+        assert!(helper.0.wait().unwrap().success());
     }
 
     #[test]
@@ -2271,12 +2633,7 @@ mod tests {
         assert_eq!(table.owners[&301][0].server_inode, 300);
         assert_eq!(
             table.owners.remove(&100).unwrap(),
-            [Peer {
-                target_inode: 100,
-                server_inode: 200,
-                pid: 42,
-                fds: vec![4]
-            }]
+            [fixture_peer(100, 200, 42, 42, vec![4])]
         );
     }
 
@@ -2395,12 +2752,13 @@ mod tests {
         assert_eq!(comm.trim(), "ssh");
         // Stand-in protected owner, genuine Unix socketpair, process births
         // and procfs FD links. A stale/wrong fd must not be attributed.
-        let mut owner = Peer {
-            pid: std::process::id(),
-            fds: vec![peer.as_raw_fd() as u32],
-            server_inode: socket_inode(std::process::id(), peer.as_raw_fd() as u32).unwrap(),
-            target_inode: socket_inode(pid, 0).unwrap(),
-        };
+        let mut owner = fixture_peer(
+            socket_inode(pid, 0).unwrap(),
+            socket_inode(std::process::id(), peer.as_raw_fd() as u32).unwrap(),
+            std::process::id(),
+            std::process::id(),
+            vec![peer.as_raw_fd() as u32],
+        );
         let mount = |server| {
             Ok((server == std::process::id())
                 .then(|| PeerProtection::Fuse(vec!["/stand-in".to_string()])))
