@@ -3338,6 +3338,191 @@ fn plan_reviews_fuse_device_holders_before_disruptive_actions() {
     }
 }
 
+/// A helper can depend on protected infrastructure without sharing its name,
+/// ancestry or /dev/fuse descriptor. Resolve its anonymous Unix peer even when
+/// the server is outside the requested candidate set. An ordinary socketpair
+/// remains distinguishable from a protected dependency; no process is signaled.
+#[cfg(target_os = "linux")]
+#[test]
+fn plan_resolves_protected_socket_peers_outside_the_candidate_set() {
+    use std::io::{BufRead, BufReader};
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command as ProcessCommand, Stdio};
+
+    // Probe kernel availability independently of the collector. Once supported,
+    // a parsing or ownership regression must fail this test, not skip it.
+    // SAFETY: socket takes only value arguments and returns a new owned FD.
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_SOCK_DIAG,
+        )
+    };
+    if raw < 0 {
+        let error = std::io::Error::last_os_error();
+        if matches!(
+            error.raw_os_error(),
+            Some(libc::EPERM | libc::EACCES | libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
+        ) {
+            eprintln!("SKIP native socket-peer planning: sock_diag unavailable: {error}");
+            return;
+        }
+        panic!("cannot probe sock_diag availability: {error}");
+    }
+    // SAFETY: this test is the sole owner of the successful socket call.
+    drop(unsafe { OwnedFd::from_raw_fd(raw) });
+
+    struct OwnedChild(Child);
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn pair(owner_name: &str) -> (OwnedChild, OwnedChild) {
+        let (owner_socket, helper_socket) = UnixStream::pair().expect("create real socketpair");
+        let mut owner = OwnedChild(
+            ProcessCommand::new("/bin/sh")
+                .arg0("peer-holder")
+                .args([
+                    "-c",
+                    "set -eu; printf '%s' \"$1\" >/proc/self/comm; printf 'ready\\n'; IFS= read -r unused",
+                    "peer-holder",
+                    owner_name,
+                ])
+                .stdin(Stdio::from(OwnedFd::from(owner_socket)))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn test-owned peer holder"),
+        );
+        let mut ready = String::new();
+        BufReader::new(owner.0.stdout.take().expect("peer readiness pipe"))
+            .read_line(&mut ready)
+            .expect("read peer readiness");
+        assert_eq!(ready.trim(), "ready");
+        let helper = OwnedChild(
+            ProcessCommand::new("sleep")
+                .arg("900")
+                .stdin(Stdio::from(OwnedFd::from(helper_socket)))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn test-owned transport helper"),
+        );
+        (owner, helper)
+    }
+
+    let (protected_owner, mut protected_helper) = pair("tmux");
+    let (_ordinary_owner, mut ordinary_helper) = pair("peer-holder");
+    let config = tempdir().expect("isolated config");
+    let data = tempdir().expect("isolated sessions");
+    let pids = format!("{},{}", protected_helper.0.id(), ordinary_helper.0.id());
+
+    for proposed_action in ["kill", "pause"] {
+        let mut policy = pt_core::config::Policy::default();
+        for row in [
+            &mut policy.loss_matrix.useful,
+            &mut policy.loss_matrix.useful_bad,
+            &mut policy.loss_matrix.abandoned,
+            &mut policy.loss_matrix.zombie,
+        ] {
+            row.keep = 10.0;
+            if proposed_action == "kill" {
+                row.kill = 0.0;
+            } else {
+                row.pause = Some(0.0);
+            }
+        }
+        policy.guardrails.min_process_age_seconds = 0;
+        policy.guardrails.protected_users.clear();
+        std::fs::write(
+            config.path().join("policy.json"),
+            serde_json::to_vec_pretty(&policy).unwrap(),
+        )
+        .unwrap();
+
+        let output = pt_core()
+            .env_remove("PT_SKIP_GLOBAL_LOCK")
+            .env("PROCESS_TRIAGE_DATA", data.path())
+            .env("PROCESS_TRIAGE_RETENTION", "off")
+            .arg("--config")
+            .arg(config.path())
+            .args([
+                "--format",
+                "json",
+                "agent",
+                "plan",
+                "--min-age",
+                "0",
+                "--min-posterior",
+                "0",
+                "--pids",
+                &pids,
+            ])
+            .output()
+            .expect("run native socket-peer plan");
+        assert!(
+            matches!(output.status.code(), Some(0 | 1)),
+            "{proposed_action}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "invalid {proposed_action} plan ({error}): {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        let candidates = document["candidates"].as_array().expect("candidate inventory");
+        let candidate = |pid| {
+            candidates
+                .iter()
+                .find(|candidate| candidate["pid"].as_u64() == Some(u64::from(pid)))
+                .unwrap_or_else(|| panic!("PID {pid} absent from {document}"))
+        };
+        let protected = candidate(protected_helper.0.id());
+        let ordinary = candidate(ordinary_helper.0.id());
+        assert_eq!(protected["fuse_server"], false, "{protected}");
+        assert_eq!(protected["recommended_action"], "review", "{protected}");
+        assert_eq!(
+            protected["predicted_refusal"]["check"], "check_not_protected",
+            "{protected}"
+        );
+        let reason = protected["predicted_refusal"]["reason"]
+            .as_str()
+            .expect("peer refusal");
+        assert!(reason.contains("builtin.peer_transport"), "{reason}");
+        assert!(
+            reason.contains(&format!("PID {}", protected_owner.0.id())),
+            "{reason}"
+        );
+        assert_ne!(
+            ordinary["predicted_refusal"]["check"], "check_not_protected",
+            "ordinary pair acquired an infrastructure refusal: {ordinary}"
+        );
+        assert!(
+            !candidates.iter().any(|candidate| candidate["pid"].as_u64()
+                == Some(u64::from(protected_owner.0.id()))),
+            "peer owner should be outside the requested candidate set"
+        );
+        assert!(
+            document["actions"]
+                .as_array()
+                .expect("executable actions")
+                .iter()
+                .all(|action| action["target"]["pid"].as_u64()
+                    != Some(u64::from(protected_helper.0.id()))),
+            "protected transport acquired an executable action: {document}"
+        );
+        assert!(protected_helper.0.try_wait().unwrap().is_none());
+        assert!(ordinary_helper.0.try_wait().unwrap().is_none());
+    }
+}
+
 /// An agent CLI is identified in the plan (`agent_kind`) and never gets an
 /// automatic action.
 #[cfg(unix)]
