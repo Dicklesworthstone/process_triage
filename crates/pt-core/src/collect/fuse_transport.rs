@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const RULE: &str = "builtin.sftp_transport";
@@ -286,10 +286,7 @@ impl Peer {
             if Instant::now() >= deadline {
                 return None;
             }
-            match std::fs::read_link(format!(
-                "/proc/{}/task/{}/fd/{fd}",
-                self.pid, self.tid
-            )) {
+            match std::fs::read_link(format!("/proc/{}/task/{}/fd/{fd}", self.pid, self.tid)) {
                 Ok(link) if socket_link_inode(&link) == Some(self.server_inode) => {
                     return Some(true);
                 }
@@ -443,13 +440,7 @@ fn record_link(links: &mut HashMap<u64, PeerLink>, inode: u64, link: PeerLink) {
 }
 
 #[cfg(test)]
-fn fixture_peer(
-    target_inode: u64,
-    server_inode: u64,
-    pid: u32,
-    tid: u32,
-    fds: Vec<u32>,
-) -> Peer {
+fn fixture_peer(target_inode: u64, server_inode: u64, pid: u32, tid: u32, fds: Vec<u32>) -> Peer {
     let unavailable = ProcIdentity {
         device: 0,
         inode: 0,
@@ -542,13 +533,11 @@ fn index_peers(table: &str) -> PeerTable {
         if !complete || owner_fds.is_empty() || parsed_owners != row.matches(",fd=").count() {
             peers.incomplete_owners.insert(remote);
         }
-        peers
-            .owners
-            .entry(remote)
-            .or_default()
-            .extend(owner_fds.into_iter().map(|(pid, fds)| {
-                fixture_peer(remote, local, pid, pid, fds)
-            }));
+        peers.owners.entry(remote).or_default().extend(
+            owner_fds
+                .into_iter()
+                .map(|(pid, fds)| fixture_peer(remote, local, pid, pid, fds)),
+        );
     }
     peers
 }
@@ -562,17 +551,15 @@ fn read_peer_table(target: &TargetSockets, deadline: Instant) -> Option<PeerTabl
 /// The planning batch queries the union of its endpoints. All targets must be
 /// in the diagnostic socket's namespace; an unavailable or foreign target
 /// cannot borrow another target's topology.
-fn read_peer_table_for_targets(
-    targets: &[&TargetSockets],
-    deadline: Instant,
-) -> Option<PeerTable> {
+fn read_peer_table_for_targets(targets: &[&TargetSockets], deadline: Instant) -> Option<PeerTable> {
     if targets.is_empty() {
         return None;
     }
     let namespace = File::open("/proc/thread-self/ns/net").ok()?;
-    if targets.iter().any(|target| {
-        !namespace_matches(&namespace, &directory_path(&target.directory, "ns/net"))
-    }) {
+    if targets
+        .iter()
+        .any(|target| !namespace_matches(&namespace, &directory_path(&target.directory, "ns/net")))
+    {
         return None;
     }
     let topology = collect_unix_diag(deadline, MAX_DIAGNOSTIC_SOCKETS).ok()?;
@@ -619,10 +606,7 @@ fn read_peer_table_for_targets(
     Some(table)
 }
 
-fn native_peer_links(
-    topology: &UnixSocketTable,
-    wanted: &BTreeSet<u64>,
-) -> HashMap<u64, PeerLink> {
+fn native_peer_links(topology: &UnixSocketTable, wanted: &BTreeSet<u64>) -> HashMap<u64, PeerLink> {
     wanted
         .iter()
         .filter_map(|&inode| {
@@ -760,11 +744,7 @@ fn mark_incomplete_owner(table: &mut PeerTable, server_inode: u64) {
     }
 }
 
-fn index_native_owner(
-    owner: &TargetSockets,
-    targets: &HashMap<u64, u64>,
-    table: &mut PeerTable,
-) {
+fn index_native_owner(owner: &TargetSockets, targets: &HashMap<u64, u64>, table: &mut PeerTable) {
     for (&server_inode, descriptors) in &owner.sockets {
         let Some(&target_inode) = targets.get(&server_inode) else {
             continue;
@@ -777,16 +757,18 @@ fn index_native_owner(
                 .1
                 .push(descriptor.fd);
         }
-        table.owners.entry(target_inode).or_default().extend(
-            tasks.into_iter().map(|(tid, (task_identity, fds))| Peer {
+        table
+            .owners
+            .entry(target_inode)
+            .or_default()
+            .extend(tasks.into_iter().map(|(tid, (task_identity, fds))| Peer {
                 target_inode,
                 server_inode,
                 pid: owner.pid,
                 tid,
                 identity: (owner.identity, task_identity),
                 fds,
-            }),
-        );
+            }));
     }
 }
 
@@ -795,15 +777,22 @@ fn index_native_owner(
 /// another copy of a peer endpoint does not change existing descriptors, so
 /// live action admission must continue to use a fresh `FusePeerLookup`.
 ///
-/// The fixed deadline starts on the first covered planning query. Repeated
-/// zombie-parent predictions may reuse it only while the original interval is
-/// still open, with complete target and known-owner revalidation. Expired,
-/// changed, missing or incomplete observations return `None` so the caller must
-/// fall back to its ordinary fresh lookup. No deadline is extended on reuse.
+/// Repeated zombie-parent predictions may reuse an observation only while its
+/// original interval is still open, with target and known-owner revalidation.
+/// A request outside that window of targets, or after its deadline, obtains a
+/// wholly new census after dropping the previous handles. No snapshot's lifetime
+/// is extended. Contention and incomplete individual evidence use the ordinary
+/// fresh path; an unproductive batch disables batching for the rest of the scan.
 #[derive(Default)]
 pub(crate) struct FusePeerScan {
     pids: Vec<u32>,
-    batch: OnceLock<ScanPeerBatch>,
+    state: Mutex<ScanPeerState>,
+}
+
+#[derive(Default)]
+struct ScanPeerState {
+    batch: Option<ScanPeerBatch>,
+    disabled: bool,
 }
 
 impl FusePeerScan {
@@ -821,7 +810,7 @@ impl FusePeerScan {
         }
         Self {
             pids: registered,
-            batch: OnceLock::new(),
+            state: Mutex::default(),
         }
     }
 
@@ -848,38 +837,70 @@ impl FusePeerScan {
         if !self.pids.contains(&pid) {
             return None;
         }
-        let batch = self.batch.get_or_init(|| {
+        // Planning must never wait for another prediction or recover poisoned
+        // evidence. The caller can always perform its independent fresh check.
+        let mut state = self.state.try_lock().ok()?;
+        if state.disabled {
+            return None;
+        }
+        let refresh = state
+            .batch
+            .as_ref()
+            .is_none_or(|batch| Instant::now() >= batch.deadline || !batch.selected.contains(&pid));
+        if refresh {
+            if state
+                .batch
+                .as_ref()
+                .is_some_and(|batch| !batch.yielded_prediction)
+            {
+                // A sealed result that could not survive consumption is not
+                // progress either. Avoid repeating that cost in later windows.
+                state.batch = None;
+                state.disabled = true;
+                return None;
+            }
+            // Release every old proc and namespace handle before opening the
+            // next window, keeping resource bounds independent of scan length.
+            state.batch = None;
             let targets = select_scan_targets(&self.pids, pid);
-            ScanPeerBatch::collect(
+            let batch = ScanPeerBatch::collect(
                 &targets,
                 Instant::now() + budget,
                 read,
                 &mut server_protection,
-            )
-        });
-        if Instant::now() >= batch.deadline {
-            return None;
+            );
+            if !batch.has_usable_predictions() {
+                // Unsupported or repeatedly incomplete/over-budget native
+                // evidence must not add another batch attempt to every PID.
+                state.disabled = true;
+                return None;
+            }
+            state.batch = Some(batch);
         }
+        let batch = state.batch.as_mut()?;
         let entry = batch.entries.get(&pid)?;
         if entry.comm != comm {
             return None;
         }
         let prediction = entry.prediction.as_ref()?;
-        if let Some(reason) = prediction {
-            return entry
+        let result = if let Some(reason) = prediction {
+            entry
                 .unchanged(batch.deadline)
-                .then(|| Some(reason.clone()));
-        }
-        // Recheck every captured peer's identity, descriptor and current
-        // protection before returning a negative prediction. This still cannot
-        // discover newly duplicated owners; the interval remains bounded and
-        // the execution path always obtains a fresh complete owner census.
-        scan_entry_refusal(
-            entry,
-            batch.table.as_ref(),
-            &mut server_protection,
-            batch.deadline,
-        )
+                .then(|| Some(reason.clone()))
+        } else {
+            // Recheck every captured peer's identity, descriptor and current
+            // protection before returning a negative prediction. This cannot
+            // discover newly duplicated owners; execution always obtains a
+            // fresh complete census independently of planning.
+            scan_entry_refusal(
+                entry,
+                batch.table.as_ref(),
+                &mut server_protection,
+                batch.deadline,
+            )
+        };
+        batch.yielded_prediction |= result.is_some();
+        result
     }
 }
 
@@ -902,7 +923,9 @@ fn reserve_scan_descriptors(target: &TargetSockets, remaining: &mut usize) -> bo
     let Some(count) = target
         .sockets
         .values()
-        .try_fold(0usize, |total, descriptors| total.checked_add(descriptors.len()))
+        .try_fold(0usize, |total, descriptors| {
+            total.checked_add(descriptors.len())
+        })
     else {
         return false;
     };
@@ -932,12 +955,31 @@ impl ScanPeerEntry {
 }
 
 struct ScanPeerBatch {
+    /// Include failed captures so an unavailable member does not rebuild the
+    /// same window on each query. It uses the fresh individual path instead.
+    selected: Vec<u32>,
+    yielded_prediction: bool,
     entries: BTreeMap<u32, ScanPeerEntry>,
     table: Option<PeerTable>,
     deadline: Instant,
 }
 
 impl ScanPeerBatch {
+    fn has_usable_predictions(&self) -> bool {
+        if Instant::now() >= self.deadline {
+            return false;
+        }
+        let needs_peers = self.entries.values().any(|entry| entry.needs_peers);
+        if needs_peers && self.table.is_none() {
+            return false;
+        }
+        // Unrelated pipe/TCP-only successes must not hide a failed native
+        // batch and trigger the same expensive failure in every later window.
+        self.entries
+            .values()
+            .any(|entry| entry.prediction.is_some() && (!needs_peers || entry.needs_peers))
+    }
+
     fn collect(
         pids: &[u32],
         deadline: Instant,
@@ -969,8 +1011,7 @@ impl ScanPeerBatch {
             let sockets: BTreeSet<_> = target.sockets.keys().copied().collect();
             let needs_peers = !sockets.is_empty()
                 && confirm_non_transport_sockets(&target, &sockets, deadline).is_err();
-            if needs_peers
-                && !namespace_matches(&namespace, Path::new("/proc/thread-self/ns/net"))
+            if needs_peers && !namespace_matches(&namespace, Path::new("/proc/thread-self/ns/net"))
             {
                 // One foreign namespace must not invalidate the covered peers
                 // of every other candidate. This target uses the fresh path.
@@ -1012,6 +1053,8 @@ impl ScanPeerBatch {
             }
         }
         Self {
+            selected: pids.to_vec(),
+            yielded_prediction: false,
             entries,
             table,
             deadline,
@@ -1593,20 +1636,11 @@ mod tests {
             visible_peer_hints(&process, &BTreeSet::from([900]), deadline, &mut budget),
             Some(BTreeSet::from([900]))
         );
-        assert!(visible_peer_hints(
-            &process,
-            &BTreeSet::from([900]),
-            deadline,
-            &mut 0,
-        )
-        .is_none());
-        assert!(visible_peer_hints(
-            &process,
-            &BTreeSet::from([900]),
-            Instant::now(),
-            &mut 100,
-        )
-        .is_none());
+        assert!(visible_peer_hints(&process, &BTreeSet::from([900]), deadline, &mut 0,).is_none());
+        assert!(
+            visible_peer_hints(&process, &BTreeSet::from([900]), Instant::now(), &mut 100,)
+                .is_none()
+        );
         mark_incomplete_owner(&mut table, 900);
         assert!(table.incomplete_owners.contains(&100));
         assert!(!table.incomplete_owners.contains(&900));
@@ -1641,7 +1675,6 @@ mod tests {
         for errno in [libc::ENOENT, libc::EACCES, libc::EPERM] {
             assert!(hidden_or_gone(&std::io::Error::from_raw_os_error(errno)));
         }
-
     }
 
     #[test]
@@ -1905,7 +1938,10 @@ mod tests {
             Instant::now() + Duration::from_secs(5),
         );
         let error = description.unwrap_err();
-        assert!(error.contains("changed during protection inspection"), "{error}");
+        assert!(
+            error.contains("changed during protection inspection"),
+            "{error}"
+        );
         input.write_all(b"finish\n").unwrap();
         assert!(child.0.wait().unwrap().success());
     }
@@ -2032,23 +2068,23 @@ mod tests {
         let (mut second, second_input, _) = spawn_endpoint_holder(second_transport, "pt-helper-b");
         let first_pid = first.0.id();
         let second_pid = second.0.id();
-        let rows = [
-            (ordinary.0.id(), first_pid),
-            (protected.0.id(), second_pid),
-        ]
-        .into_iter()
-        .map(|(owner, target)| {
-            let local = socket_inode(owner, 9).unwrap();
-            let remote = socket_inode(target, 9).unwrap();
-            format!("u_str ESTAB 0 0 * {local} * {remote} users:((\"peer\",pid={owner},fd=9))")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+        let rows = [(ordinary.0.id(), first_pid), (protected.0.id(), second_pid)]
+            .into_iter()
+            .map(|(owner, target)| {
+                let local = socket_inode(owner, 9).unwrap();
+                let remote = socket_inode(target, 9).unwrap();
+                format!("u_str ESTAB 0 0 * {local} * {remote} users:((\"peer\",pid={owner},fd=9))")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         let calls = Cell::new(0);
         let unrelated = i32::MAX as u32 - 100..i32::MAX as u32 - 20;
         let mut scan = FusePeerScan::new(unrelated.chain([first_pid, second_pid, first_pid]));
         assert!(scan.pids.iter().position(|&pid| pid == first_pid).unwrap() >= MAX_SCAN_TARGETS);
-        assert!(scan.batch.get().is_none(), "registration must stay lazy");
+        assert!(
+            scan.state.lock().unwrap().batch.is_none(),
+            "registration must stay lazy"
+        );
         assert_eq!(
             scan.try_refusal_with(
                 u32::MAX,
@@ -2059,7 +2095,7 @@ mod tests {
             ),
             None
         );
-        assert!(scan.batch.get().is_none());
+        assert!(scan.state.lock().unwrap().batch.is_none());
         assert_eq!(
             scan.try_refusal_with(
                 first_pid,
@@ -2129,20 +2165,34 @@ mod tests {
                 )
                 .flatten()
                 .expect("native shared census must retain the protected peer");
-            assert!(native_refusal.contains("builtin.peer_transport"), "{native_refusal}");
+            assert!(
+                native_refusal.contains("builtin.peer_transport"),
+                "{native_refusal}"
+            );
             assert_eq!(native_calls.get(), 1);
         }
-        scan.batch.get_mut().unwrap().deadline = Instant::now();
+        scan.state
+            .get_mut()
+            .unwrap()
+            .batch
+            .as_mut()
+            .unwrap()
+            .deadline = Instant::now();
         assert_eq!(
             scan.try_refusal_with(
                 first_pid,
                 "pt-helper-a",
                 Duration::from_secs(5),
-                |_, _| panic!("an expired observation must not extend its deadline"),
-                |_| panic!("expired evidence must fall back before classification"),
+                |_, _| {
+                    calls.set(calls.get() + 1);
+                    Some(index_peers(&rows))
+                },
+                protected_peer,
             ),
-            None
+            Some(None),
+            "expiry must obtain new evidence instead of extending the old snapshot"
         );
+        assert_eq!(calls.get(), 2);
         drop((ordinary_input, protected_input, first_input, second_input));
         for child in [&mut ordinary, &mut protected, &mut first, &mut second] {
             assert!(child.0.wait().unwrap().success());
@@ -2156,7 +2206,8 @@ mod tests {
 
         let (peer, transport) = UnixStream::pair().unwrap();
         let (mut server, mut control, mut output) = spawn_endpoint_holder(peer, "tmux");
-        let (mut helper, mut input, mut helper_output) = spawn_endpoint_holder(transport, "pt-helper");
+        let (mut helper, mut input, mut helper_output) =
+            spawn_endpoint_holder(transport, "pt-helper");
         writeln!(control, "ordinary").unwrap();
         let mut acknowledged = String::new();
         output.read_line(&mut acknowledged).unwrap();
@@ -2229,7 +2280,9 @@ mod tests {
         for table in [
             None,
             Some(index_peers("")),
-            Some(index_peers(&format!("u_str ESTAB 0 0 * {local} * {remote}"))),
+            Some(index_peers(&format!(
+                "u_str ESTAB 0 0 * {local} * {remote}"
+            ))),
         ] {
             let scan = FusePeerScan::new([pid]);
             assert_eq!(
@@ -2255,6 +2308,16 @@ mod tests {
             ),
             None
         );
+        assert_eq!(
+            exhausted.try_refusal_with(
+                pid,
+                "pt-helper",
+                Duration::from_secs(5),
+                |_, _| panic!("a batch with no progress must remain disabled for this scan"),
+                protected_peer,
+            ),
+            None
+        );
         for change in ["process", "task", "namespace", "comm"] {
             let mut scan = FusePeerScan::new([pid]);
             assert_eq!(
@@ -2267,7 +2330,16 @@ mod tests {
                 ),
                 Some(None)
             );
-            let entry = scan.batch.get_mut().unwrap().entries.get_mut(&pid).unwrap();
+            let entry = scan
+                .state
+                .get_mut()
+                .unwrap()
+                .batch
+                .as_mut()
+                .unwrap()
+                .entries
+                .get_mut(&pid)
+                .unwrap();
             match change {
                 "process" => entry.target.identity.birth_ticks += 1,
                 "task" => {
@@ -2297,6 +2369,256 @@ mod tests {
     }
 
     #[test]
+    fn planning_batches_roll_to_new_windows_and_refresh_expired_evidence() {
+        use std::cell::Cell;
+        use std::os::unix::net::UnixStream;
+
+        let (first_peer, first_transport) = UnixStream::pair().unwrap();
+        let (second_peer, second_transport) = UnixStream::pair().unwrap();
+        let (mut first_owner, first_control, _) = spawn_endpoint_holder(first_peer, "pt-peer");
+        let (mut second_owner, second_control, _) = spawn_endpoint_holder(second_peer, "pt-peer");
+        let (mut first, first_input, _) = spawn_endpoint_holder(first_transport, "pt-helper-a");
+        let (mut second, second_input, _) = spawn_endpoint_holder(second_transport, "pt-helper-b");
+        let first_pid = first.0.id();
+        let second_pid = second.0.id();
+        let row = |owner, target| {
+            let local = socket_inode(owner, 9).unwrap();
+            let remote = socket_inode(target, 9).unwrap();
+            format!("u_str ESTAB 0 0 * {local} * {remote} users:((\"peer\",pid={owner},fd=9))")
+        };
+        let first_row = row(first_owner.0.id(), first_pid);
+        let second_row = row(second_owner.0.id(), second_pid);
+        let unused = i32::MAX as u32 - 1000;
+        let registrations = std::iter::once(first_pid)
+            .chain(unused..unused + 128)
+            .chain(std::iter::once(second_pid))
+            .chain(unused + 200..unused + 328);
+        let mut scan = FusePeerScan::new(registrations);
+        let calls = Cell::new(0);
+        let native_available = live_peer_tools_available();
+        let read = |targets: &[&TargetSockets], deadline: Instant| {
+            calls.set(calls.get() + 1);
+            assert_eq!(targets.len(), 1, "the requested windows must be distinct");
+            if native_available {
+                read_peer_table_for_targets(targets, deadline)
+            } else {
+                // Keep orchestration coverage in sandboxes that prohibit
+                // sock_diag; supported kernels use the real union reader.
+                Some(index_peers(if targets[0].pid == first_pid {
+                    &first_row
+                } else {
+                    assert_eq!(targets[0].pid, second_pid);
+                    &second_row
+                }))
+            }
+        };
+        assert_eq!(
+            scan.try_refusal_with(
+                first_pid,
+                "pt-helper-a",
+                Duration::from_secs(5),
+                &read,
+                protected_peer,
+            ),
+            Some(None)
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            scan.try_refusal_with(
+                unused,
+                "missing-process",
+                Duration::from_secs(5),
+                |_, _| panic!("a failed member of this window must not rebuild the batch"),
+                protected_peer,
+            ),
+            None
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            scan.try_refusal_with(
+                second_pid,
+                "pt-helper-b",
+                Duration::from_secs(5),
+                &read,
+                protected_peer,
+            ),
+            Some(None)
+        );
+        assert_eq!(calls.get(), 2, "a new window needs a fresh complete census");
+        let expired = Instant::now();
+        scan.state
+            .get_mut()
+            .unwrap()
+            .batch
+            .as_mut()
+            .unwrap()
+            .deadline = expired;
+        assert_eq!(
+            scan.try_refusal_with(
+                second_pid,
+                "pt-helper-b",
+                Duration::from_secs(5),
+                &read,
+                protected_peer,
+            ),
+            Some(None)
+        );
+        assert_eq!(
+            calls.get(),
+            3,
+            "expiry must recollect, never extend old evidence"
+        );
+        assert!(scan.state.lock().unwrap().batch.as_ref().unwrap().deadline > expired);
+        drop((first_control, second_control, first_input, second_input));
+        for child in [&mut first_owner, &mut second_owner, &mut first, &mut second] {
+            assert!(child.0.wait().unwrap().success());
+        }
+    }
+
+    #[test]
+    fn planning_batches_stop_after_native_or_consumption_makes_no_progress() {
+        use std::cell::Cell;
+        use std::os::unix::net::UnixStream;
+
+        let (first_peer, first_transport) = UnixStream::pair().unwrap();
+        let (second_peer, second_transport) = UnixStream::pair().unwrap();
+        let (mut first_owner, first_control, _) = spawn_endpoint_holder(first_peer, "pt-peer");
+        let (mut second_owner, second_control, _) = spawn_endpoint_holder(second_peer, "pt-peer");
+        let (mut first, first_input, _) = spawn_endpoint_holder(first_transport, "pt-helper-a");
+        let (mut second, second_input, _) = spawn_endpoint_holder(second_transport, "pt-helper-b");
+        let (mut pipe_only, pipe_input, _) =
+            spawn_endpoint_holder(File::open("/dev/null").unwrap(), "pt-pipe");
+        let first_pid = first.0.id();
+        let second_pid = second.0.id();
+        let unused = i32::MAX as u32 - 1000;
+        for incomplete_table in [false, true] {
+            let scan = FusePeerScan::new(
+                [first_pid, pipe_only.0.id()]
+                    .into_iter()
+                    .chain(unused..unused + 128)
+                    .chain(std::iter::once(second_pid)),
+            );
+            let calls = Cell::new(0);
+            assert_eq!(
+                scan.try_refusal_with(
+                    first_pid,
+                    "pt-helper-a",
+                    Duration::from_secs(5),
+                    |_, _| {
+                        calls.set(calls.get() + 1);
+                        incomplete_table.then(|| index_peers(""))
+                    },
+                    protected_peer,
+                ),
+                None,
+                "pipe-only successes cannot mask an unusable native peer census"
+            );
+            assert_eq!(
+                scan.try_refusal_with(
+                    second_pid,
+                    "pt-helper-b",
+                    Duration::from_secs(5),
+                    |_, _| panic!(
+                        "unsupported/incomplete native evidence must not retry per window"
+                    ),
+                    protected_peer,
+                ),
+                None
+            );
+            assert_eq!(calls.get(), 1);
+            let state = scan.state.lock().unwrap();
+            assert!(state.disabled);
+            assert!(
+                state.batch.is_none(),
+                "failed batches must release their handles"
+            );
+        }
+
+        // A sealed negative that never survived consumption must not trigger
+        // another batch after it expires, even though capture initially worked.
+        let local = socket_inode(first_owner.0.id(), 9).unwrap();
+        let remote = socket_inode(first_pid, 9).unwrap();
+        let owner = first_owner.0.id();
+        let row =
+            format!("u_str ESTAB 0 0 * {local} * {remote} users:((\"peer\",pid={owner},fd=9))");
+        let mut scan = FusePeerScan::new([first_pid]);
+        assert_eq!(
+            scan.try_refusal_with(
+                first_pid,
+                "mismatched-command",
+                Duration::from_secs(5),
+                |_, _| Some(index_peers(&row)),
+                protected_peer,
+            ),
+            None
+        );
+        let batch = scan.state.get_mut().unwrap().batch.as_mut().unwrap();
+        assert!(!batch.yielded_prediction);
+        assert!(batch.entries[&first_pid].prediction.is_some());
+        batch.deadline = Instant::now();
+        assert_eq!(
+            scan.try_refusal_with(
+                first_pid,
+                "pt-helper-a",
+                Duration::from_secs(5),
+                |_, _| panic!("an unproductive consumed batch must not restart"),
+                protected_peer,
+            ),
+            None
+        );
+        assert!(scan.state.lock().unwrap().disabled);
+        drop((
+            first_control,
+            second_control,
+            first_input,
+            second_input,
+            pipe_input,
+        ));
+        for child in [
+            &mut first_owner,
+            &mut second_owner,
+            &mut first,
+            &mut second,
+            &mut pipe_only,
+        ] {
+            assert!(child.0.wait().unwrap().success());
+        }
+    }
+
+    #[test]
+    fn planning_batch_lock_contention_and_poison_request_fresh_individual_work() {
+        let scan = FusePeerScan::new([42]);
+        let guard = scan.state.lock().unwrap();
+        assert_eq!(
+            scan.try_refusal_with(
+                42,
+                "pt-helper",
+                Duration::from_secs(5),
+                |_, _| panic!("contended planning state must not collect or block"),
+                protected_peer,
+            ),
+            None
+        );
+        drop(guard);
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = scan.state.lock().unwrap();
+            panic!("intentional planning state poison");
+        }));
+        assert!(poisoned.is_err());
+        assert!(scan.state.is_poisoned());
+        assert_eq!(
+            scan.try_refusal_with(
+                42,
+                "pt-helper",
+                Duration::from_secs(5),
+                |_, _| panic!("poisoned planning state must not be reused"),
+                protected_peer,
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn planning_batch_bounds_registration_selection_and_retained_descriptors() {
         use std::os::unix::fs::symlink;
 
@@ -2309,7 +2631,7 @@ mod tests {
         assert!(!scan.pids.contains(&0));
         assert!(!scan.pids.contains(&1));
         assert!(!scan.pids.contains(&u32::MAX));
-        assert!(scan.batch.get().is_none());
+        assert!(scan.state.lock().unwrap().batch.is_none());
         let selected = select_scan_targets(&scan.pids, 1000);
         assert_eq!(selected.len(), MAX_SCAN_TARGETS);
         assert_eq!(selected[0], 1000);
@@ -2463,8 +2785,7 @@ mod tests {
         // Explicitly exercise the early peer-loss branch. The owner has
         // detached from fd 9, but an absent endpoint is not permission to
         // disrupt the still-live opposite endpoint.
-        let stale_owner =
-            fixture_peer(remote, local, server.0.id(), server.0.id(), vec![9]);
+        let stale_owner = fixture_peer(remote, local, server.0.id(), server.0.id(), vec![9]);
         let error = confirm_peer(
             &target,
             &stale_owner,
@@ -2472,7 +2793,10 @@ mod tests {
             Instant::now() + Duration::from_secs(5),
         )
         .unwrap_err();
-        assert!(error.contains("changed after the ownership census"), "{error}");
+        assert!(
+            error.contains("changed after the ownership census"),
+            "{error}"
+        );
 
         drop(control);
         drop(input);
@@ -3402,7 +3726,10 @@ mod tests {
             Instant::now() + Duration::from_secs(5),
         )
         .unwrap_err();
-        assert!(error.contains("changed after the ownership census"), "{error}");
+        assert!(
+            error.contains("changed after the ownership census"),
+            "{error}"
+        );
         let fallback = FusePeerLookup::default()
             .refusal_with(pid, &comm, || None, mount)
             .unwrap();
