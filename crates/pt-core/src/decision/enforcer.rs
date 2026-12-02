@@ -355,6 +355,8 @@ pub struct PolicyEnforcer {
     planning_group_names: crate::collect::protected::PlanningGroupNames,
     #[cfg(target_os = "linux")]
     planning_fuse_peers: crate::collect::fuse_transport::FusePeerLookup,
+    #[cfg(target_os = "linux")]
+    planning_fuse_scan: std::sync::OnceLock<crate::collect::fuse_transport::FusePeerScan>,
     /// Protected categories (lowercase).
     protected_categories: HashSet<String>,
     /// Never kill these PIDs.
@@ -457,6 +459,8 @@ impl PolicyEnforcer {
             planning_group_names: Default::default(),
             #[cfg(target_os = "linux")]
             planning_fuse_peers: Default::default(),
+            #[cfg(target_os = "linux")]
+            planning_fuse_scan: Default::default(),
             protected_categories,
             never_kill_pid,
             never_kill_ppid,
@@ -557,8 +561,21 @@ impl PolicyEnforcer {
                     .is_some_and(|policy| policy.requires_cwd_evidence()))
     }
 
-    /// Planners construct a fresh enforcer per census. Share the bounded Unix
-    /// peer table across its candidates, rechecking both endpoints on each hit.
+    /// Register candidates and possible zombie parents for one planning pass.
+    /// Collection is lazy: keep/recovery actions and direct FUSE refusals never
+    /// start a host-wide peer census. Construct a new enforcer for each scan.
+    #[cfg(target_os = "linux")]
+    pub fn prepare_planning_fuse_peers(&self, pids: impl IntoIterator<Item = u32>) {
+        if self.requires_builtin_placement() {
+            let _ = self
+                .planning_fuse_scan
+                .set(crate::collect::fuse_transport::FusePeerScan::new(pids));
+        }
+    }
+
+    /// Share a bounded peer observation only for predictions from this scan.
+    /// Missing, expired or changed batch evidence falls back to a fresh lookup;
+    /// action-time admission always uses the independent live precheck.
     #[cfg(target_os = "linux")]
     pub fn planning_fuse_target_precheck(
         &self,
@@ -567,12 +584,15 @@ impl PolicyEnforcer {
         evidence: Option<bool>,
         action: Action,
     ) -> crate::action::prechecks::PreCheckResult {
-        crate::action::prechecks::fuse_target_precheck_with(
-            pid,
-            comm,
+        crate::action::prechecks::fuse_target_precheck_with_peer_refusal(
             evidence,
             action,
-            &self.planning_fuse_peers,
+            || {
+                self.planning_fuse_scan
+                    .get()
+                    .and_then(|scan| scan.try_refusal(pid, comm))
+                    .unwrap_or_else(|| self.planning_fuse_peers.refusal(pid, comm))
+            },
         )
     }
 

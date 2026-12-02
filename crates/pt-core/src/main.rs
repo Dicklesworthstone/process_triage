@@ -9695,6 +9695,24 @@ fn build_tui_rows(
     let cpu_total = pressure.cpu_goal_baseline().unwrap_or(f64::NAN);
     let mut decision_skipped = Vec::new();
     let mut supervision = pt_core::supervision::SupervisionDetector::for_scan();
+    #[cfg(target_os = "linux")]
+    enforcer.prepare_planning_fuse_peers(
+        processes
+            .iter()
+            .filter(|proc| {
+                proc.pid.0 > 1
+                    && proc.elapsed.as_secs()
+                        >= min_age.unwrap_or(policy.guardrails.min_process_age_seconds)
+            })
+            .flat_map(|proc| {
+                let parent = if proc.state.is_zombie() {
+                    protection.parent_of(proc)
+                } else {
+                    None
+                };
+                std::iter::once(proc.pid.0).chain(parent.map(|parent| parent.pid.0))
+            }),
+    );
 
     for proc in processes {
         if proc.pid.0 == 0 || proc.pid.0 == 1 {
@@ -35891,6 +35909,15 @@ fn run_agent_snapshot(global: &GlobalOpts, args: &AgentSnapshotArgs) -> ExitCode
         let mut action_inputs = HashMap::new();
         let mut supervision = pt_core::supervision::SupervisionDetector::for_scan();
         let protection = PlanningProtection::new(&protected_filter, &scan_result.processes);
+        #[cfg(target_os = "linux")]
+        enforcer.prepare_planning_fuse_peers(plan_eligible.iter().flat_map(|proc| {
+            let parent = if proc.state.is_zombie() {
+                protection.parent_of(proc)
+            } else {
+                None
+            };
+            std::iter::once(proc.pid.0).chain(parent.map(|parent| parent.pid.0))
+        }));
         for proc in plan_eligible {
             let Some(score) = scorer.score(proc, scorer.snapshot_evidence(proc)) else {
                 completion.record_inference_error(proc.pid.0, "Process scoring unavailable");
@@ -40350,6 +40377,15 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
     // guards construct fresh detectors before authorizing a remedy.
     let mut decision_skipped = Vec::new();
     let mut supervision = pt_core::supervision::SupervisionDetector::for_scan();
+    #[cfg(target_os = "linux")]
+    enforcer.prepare_planning_fuse_peers(processes_to_infer.iter().flat_map(|proc| {
+        let parent = if proc.state.is_zombie() {
+            protection.parent_of(proc)
+        } else {
+            None
+        };
+        std::iter::once(proc.pid.0).chain(parent.map(|parent| parent.pid.0))
+    }));
 
     // Use filtered (and optionally sampled) processes for inference
     for proc in processes_to_infer {
@@ -52314,6 +52350,15 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
         // across refreshes.
         let mut supervision = pt_core::supervision::SupervisionDetector::for_scan();
         let protection = PlanningProtection::new(&protected_filter, &scan_result.processes);
+        #[cfg(target_os = "linux")]
+        enforcer.prepare_planning_fuse_peers(eligible.iter().flat_map(|proc| {
+            let parent = if proc.state.is_zombie() {
+                protection.parent_of(proc)
+            } else {
+                None
+            };
+            std::iter::once(proc.pid.0).chain(parent.map(|parent| parent.pid.0))
+        }));
         for proc in eligible {
             if let Some(error) = &decision_refresh_error {
                 unavailable.insert(

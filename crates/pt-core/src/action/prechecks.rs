@@ -931,6 +931,18 @@ pub(crate) fn fuse_target_precheck_with(
     action: Action,
     lookup: &crate::collect::fuse_transport::FusePeerLookup,
 ) -> PreCheckResult {
+    fuse_target_precheck_with_peer_refusal(evidence, action, || lookup.refusal(pid, comm))
+}
+
+/// Keep the device and recovery gates ahead of either fresh execution evidence
+/// or a planning-only batch prediction. The callback must not run for recovery
+/// actions or a target already refused by the direct FUSE-device check.
+#[cfg(target_os = "linux")]
+pub(crate) fn fuse_target_precheck_with_peer_refusal(
+    evidence: Option<bool>,
+    action: Action,
+    peer_refusal: impl FnOnce() -> Option<String>,
+) -> PreCheckResult {
     let device = fuse_action_precheck(evidence, action);
     if !device.is_passed()
         || matches!(
@@ -940,7 +952,7 @@ pub(crate) fn fuse_target_precheck_with(
     {
         return device;
     }
-    match lookup.refusal(pid, comm) {
+    match peer_refusal() {
         Some(reason) => PreCheckResult::Blocked {
             check: PreCheck::CheckNotProtected,
             reason,
@@ -4974,6 +4986,50 @@ mod tests {
         ] {
             for evidence in [Some(true), Some(false), None] {
                 assert!(fuse_action_precheck(evidence, action).is_passed());
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn planning_peer_prediction_preserves_device_and_recovery_gate_order() {
+        for action in [
+            Action::Pause,
+            Action::Freeze,
+            Action::Throttle,
+            Action::CapMemory,
+            Action::Quarantine,
+            Action::Renice,
+            Action::Restart,
+            Action::Kill,
+        ] {
+            for evidence in [Some(true), None] {
+                assert!(!fuse_target_precheck_with_peer_refusal(evidence, action, || {
+                    panic!("a refused FUSE device must not start a peer observation")
+                })
+                .is_passed());
+            }
+            assert!(fuse_target_precheck_with_peer_refusal(Some(false), action, || None)
+                .is_passed());
+            assert!(matches!(
+                fuse_target_precheck_with_peer_refusal(Some(false), action, || {
+                    Some("protected peer from this planning observation".to_string())
+                }),
+                PreCheckResult::Blocked { check: PreCheck::CheckNotProtected, reason }
+                    if reason == "protected peer from this planning observation"
+            ));
+        }
+        for action in [
+            Action::Keep,
+            Action::Resume,
+            Action::Unfreeze,
+            Action::Unquarantine,
+        ] {
+            for evidence in [Some(true), Some(false), None] {
+                assert!(fuse_target_precheck_with_peer_refusal(evidence, action, || {
+                    panic!("recovery must not depend on peer observation availability")
+                })
+                .is_passed());
             }
         }
     }
