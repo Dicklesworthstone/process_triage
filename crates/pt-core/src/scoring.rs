@@ -393,8 +393,18 @@ pub struct PipeLivenessHop {
     pub inode: u64,
 }
 
+/// Positive evidence for an idle reader's dependency on active upstream work.
+/// Paths walk backwards: each hop's reader is the preceding hop's writer.
+/// Wait samples align with the path and bind every reader to the shared window.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PipeUpstreamEvidence {
+    pub path: Vec<PipeLivenessHop>,
+    pub waiting_readers: Vec<ProcessActivity>,
+    pub active_producer: ProcessActivity,
+}
+
 /// Captured pipe observations for one incarnation. Positive paths can justify
-/// retaining a producer even when the census is partial. Missing paths cannot
+/// retaining a pipeline participant even when the census is partial. Missing paths cannot
 /// establish abandonment, inactivity, or the absence of other consumers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PipeLivenessEvidence {
@@ -405,6 +415,8 @@ pub struct PipeLivenessEvidence {
     /// A shortest observed stdout/stderr path to a distinct active consumer.
     pub path: Vec<PipeLivenessHop>,
     pub active_consumer: Option<ProcessActivity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<PipeUpstreamEvidence>,
     pub census_complete: bool,
     pub collection_complete: bool,
     pub scope: String,
@@ -466,6 +478,33 @@ fn pipe_consumer_activity_observed(activity: &ProcessActivity) -> bool {
             .observed_io_rates()
             .is_some_and(|(read, write)| read > 0.0 || write > 0.0);
     cpu || io
+}
+
+/// Only a completed identity-bound native sample can establish a current pipe
+/// read. A sleeping task with a hidden wchan is unknown, not a pipe dependency.
+fn pipe_read_wait_observed(activity: &ProcessActivity) -> bool {
+    use crate::collect::{LeaderWait, ProcessState, WaitClass};
+    if activity.source != "procfs_window"
+        || activity.requested_window_ms == 0
+        || activity.cpu_error.is_some()
+        || !activity.cpu_window_seconds.is_some_and(|seconds| {
+            seconds.is_finite()
+                && seconds > 0.0
+                && seconds >= activity.requested_window_ms as f64 / 1000.0
+        })
+    {
+        return false;
+    }
+    activity
+        .pressure
+        .as_ref()
+        .and_then(|pressure| pressure.leader_wait.as_ref())
+        .is_some_and(|wait| {
+            wait.state == ProcessState::Sleeping
+                && wait.class == WaitClass::PipeRead
+                && LeaderWait::from_sample(wait.state, wait.state, wait.wchan.as_deref()).as_ref()
+                    == Some(wait)
+        })
 }
 
 #[cfg(target_os = "linux")]
@@ -548,9 +587,47 @@ impl PipeLivenessEvidence {
             return false;
         }
         if !self.identity_verified
-            && (!self.readers.is_empty() || !self.writers.is_empty() || !self.path.is_empty())
+            && (!self.readers.is_empty()
+                || !self.writers.is_empty()
+                || !self.path.is_empty()
+                || self.upstream.is_some())
         {
             return false;
+        }
+        if let Some(upstream) = &self.upstream {
+            if self.scope != PIPE_LIVENESS_SCOPE
+                || upstream.path.is_empty()
+                || upstream.path.len() > PIPE_LIVENESS_MAX_HOPS
+                || upstream.path.len() != upstream.waiting_readers.len()
+                || !pipe_consumer_activity_observed(&upstream.active_producer)
+            {
+                return false;
+            }
+            let mut previous = &self.identity;
+            let mut seen = std::collections::BTreeSet::from([self.identity.pid.0]);
+            for (hop, wait) in upstream.path.iter().zip(&upstream.waiting_readers) {
+                if !valid_hop(hop)
+                    || hop.reader != *previous
+                    || hop.reader_worker_tid.is_some()
+                    || hop.reader_fd != 0
+                    || !seen.insert(hop.writer.pid.0)
+                    || wait.pid != previous.pid.0
+                    || wait.start_id != previous.start_id
+                    || wait.uid != previous.uid
+                    || wait.requested_window_ms != upstream.active_producer.requested_window_ms
+                    || !pipe_read_wait_observed(wait)
+                {
+                    return false;
+                }
+                previous = &hop.writer;
+            }
+            if !self.writers.contains(&upstream.path[0])
+                || upstream.active_producer.pid != previous.pid.0
+                || upstream.active_producer.start_id != previous.start_id
+                || upstream.active_producer.uid != previous.uid
+            {
+                return false;
+            }
         }
         if self.path.is_empty() {
             return self.active_consumer.is_none();
@@ -584,20 +661,41 @@ impl PipeLivenessEvidence {
         !self.path.is_empty() && self.valid_observation()
     }
 
+    pub fn preserves_active_producer(&self) -> bool {
+        self.upstream.is_some() && self.valid_observation()
+    }
+
     pub fn observation_summary(&self) -> Option<String> {
-        if !self.preserves_active_consumer() {
+        if !self.valid_observation() {
             return None;
         }
-        let consumer = self.path.last()?.reader.pid.0;
-        Some(format!(
-            "Observed stdout/stderr pipe path to process {consumer} with activity in the shared sample through {} verified pipe link(s); process activity does not prove traffic on this pipe",
-            self.path.len(),
-        ))
+        let mut summaries = Vec::new();
+        if let Some(hop) = self.path.last() {
+            summaries.push(format!(
+                "Observed stdout/stderr pipe path to process {} with activity in the shared sample through {} verified pipe link(s); process activity does not prove traffic on this pipe",
+                hop.reader.pid.0,
+                self.path.len(),
+            ));
+        }
+        if let Some(upstream) = &self.upstream {
+            summaries.push(format!(
+                "Observed stdin pipe dependency on process {} with activity in the shared sample through {} verified pipe link(s); each reader was observed waiting in pipe_read, but the wait does not identify a descriptor and activity does not prove traffic on this pipe",
+                upstream.active_producer.pid,
+                upstream.path.len(),
+            ));
+        }
+        (!summaries.is_empty()).then(|| summaries.join("; "))
     }
 
     pub fn review_reason(&self) -> Option<String> {
-        self.observation_summary()
-            .map(|summary| format!("{summary}; preserve the producer for review"))
+        self.observation_summary().map(|summary| {
+            let subject = if self.upstream.is_some() {
+                "waiting reader"
+            } else {
+                "producer"
+            };
+            format!("{summary}; preserve the {subject} for review")
+        })
     }
 }
 
@@ -1312,7 +1410,9 @@ impl Scorer {
                 .and_modify(|parent| *parent = None)
                 .or_insert(Some(process));
         }
-        for summary in history.review_spawners(observed_at, |pid| parents.get(&pid).copied().flatten()) {
+        for summary in
+            history.review_spawners(observed_at, |pid| parents.get(&pid).copied().flatten())
+        {
             self.spawner_reviews
                 .entry(summary.parent.pid.0)
                 .or_default()
@@ -1354,7 +1454,11 @@ impl Scorer {
     pub fn spawner_reviews_for(&self, process: &ProcessRecord) -> &[RespawnLoopSummary] {
         self.spawner_reviews
             .get(&process.pid.0)
-            .filter(|reviews| reviews.iter().all(|summary| summary.matches_review_spawner(process)))
+            .filter(|reviews| {
+                reviews
+                    .iter()
+                    .all(|summary| summary.matches_review_spawner(process))
+            })
             .map(Vec::as_slice)
             .unwrap_or_default()
     }
@@ -1442,23 +1546,35 @@ impl Scorer {
         };
         let activity_samples = &self.activity;
         let sampling_window = self.activity_window;
-        let valid_sample = |key: &PipeProcessIdentity| {
+        let sampled = |key: &PipeProcessIdentity| {
             verified_identity(key)?;
             let process = eligible.get(key)?;
             let activity = activity_samples.get(&key.pid)?;
             let window_ms = sampling_window?.as_millis();
             (window_ms > 0
                 && u128::from(activity.requested_window_ms) == window_ms
-                && activity.matches_record(process)
-                && pipe_consumer_activity_observed(activity))
+                && activity.matches_record(process))
             .then_some(activity)
+        };
+        let valid_sample = |key: &PipeProcessIdentity| {
+            sampled(key).filter(|activity| pipe_consumer_activity_observed(activity))
+        };
+        let waiting_sample = |key: &PipeProcessIdentity| {
+            sampled(key).filter(|activity| pipe_read_wait_observed(activity))
         };
         let active = eligible
             .keys()
             .copied()
             .filter(|key| valid_sample(key).is_some())
             .collect();
+        let waiting_readers = eligible
+            .keys()
+            .copied()
+            .filter(|key| waiting_sample(key).is_some())
+            .collect();
         let paths = snapshot.active_downstream_paths(&active, PIPE_LIVENESS_MAX_HOPS);
+        let upstream_paths =
+            snapshot.active_upstream_paths(&active, &waiting_readers, PIPE_LIVENESS_MAX_HOPS);
         let output_hop = |writer: &PipeProcessIdentity,
                           peer: &crate::collect::pipe_liveness::PipePeer| {
             Some(PipeLivenessHop {
@@ -1468,6 +1584,18 @@ impl Scorer {
                 reader: verified_identity(&peer.identity)?,
                 reader_fd: peer.peer_fd,
                 reader_worker_tid: peer.peer_worker_tid,
+                inode: peer.inode,
+            })
+        };
+        let input_hop = |reader: &PipeProcessIdentity,
+                         peer: &crate::collect::pipe_liveness::PipePeer| {
+            Some(PipeLivenessHop {
+                writer: verified_identity(&peer.identity)?,
+                writer_fd: peer.peer_fd,
+                writer_worker_tid: peer.peer_worker_tid,
+                reader: verified_identity(reader)?,
+                reader_fd: peer.local_fd,
+                reader_worker_tid: peer.local_worker_tid,
                 inode: peer.inode,
             })
         };
@@ -1510,17 +1638,7 @@ impl Scorer {
             let writers: Vec<_> = observed
                 .into_iter()
                 .flat_map(|observed| &observed.writers)
-                .filter_map(|peer| {
-                    Some(PipeLivenessHop {
-                        writer: verified_identity(&peer.identity)?,
-                        writer_fd: peer.peer_fd,
-                        writer_worker_tid: peer.peer_worker_tid,
-                        reader: verified_identity(key)?,
-                        reader_fd: peer.local_fd,
-                        reader_worker_tid: peer.local_worker_tid,
-                        inode: peer.inode,
-                    })
-                })
+                .filter_map(|peer| input_hop(key, peer))
                 .collect();
             let mut writer = *key;
             let path = paths.get(key).and_then(|peers| {
@@ -1538,6 +1656,21 @@ impl Scorer {
                 .filter(|path| !path.is_empty())
                 .and_then(|_| valid_sample(&writer))
                 .cloned();
+            let upstream = upstream_paths.get(key).and_then(|peers| {
+                let mut reader = *key;
+                let mut path = Vec::with_capacity(peers.len());
+                let mut waiting_readers = Vec::with_capacity(peers.len());
+                for peer in peers {
+                    waiting_readers.push(waiting_sample(&reader)?.clone());
+                    path.push(input_hop(&reader, peer)?);
+                    reader = peer.identity;
+                }
+                Some(PipeUpstreamEvidence {
+                    path,
+                    waiting_readers,
+                    active_producer: valid_sample(&reader)?.clone(),
+                })
+            });
             let evidence = PipeLivenessEvidence {
                 identity,
                 identity_verified,
@@ -1549,6 +1682,7 @@ impl Scorer {
                     Vec::new()
                 },
                 active_consumer,
+                upstream,
                 census_complete,
                 collection_complete: snapshot.complete
                     && observed.is_some_and(|observed| observed.complete)
@@ -5140,6 +5274,19 @@ int main(int argc, char **argv) {
         activity
     }
 
+    fn sampled_pipe_wait(process: &ProcessRecord) -> ProcessActivity {
+        let mut activity = sampled_idle(process);
+        activity.pressure = Some(crate::collect::ProcessPressureActivity {
+            leader_wait: crate::collect::LeaderWait::from_sample(
+                ProcessState::Sleeping,
+                ProcessState::Sleeping,
+                Some("pipe_read"),
+            ),
+            ..Default::default()
+        });
+        activity
+    }
+
     fn pipe_evidence_fixture(
         producer: &ProcessRecord,
         consumer: &ProcessRecord,
@@ -5163,11 +5310,33 @@ int main(int argc, char **argv) {
             writers: Vec::new(),
             path: vec![hop],
             active_consumer: Some(activity),
+            upstream: None,
             census_complete: true,
             collection_complete: true,
             scope: PIPE_LIVENESS_SCOPE.to_string(),
             unavailable: Vec::new(),
         }
+    }
+
+    fn upstream_pipe_evidence_fixture(
+        producer: &ProcessRecord,
+        reader: &ProcessRecord,
+    ) -> PipeLivenessEvidence {
+        let mut evidence = pipe_evidence_fixture(producer, reader);
+        let path = std::mem::take(&mut evidence.path);
+        evidence.identity = pipe_record_identity(reader).unwrap();
+        evidence.readers.clear();
+        evidence.writers = path.clone();
+        evidence.active_consumer = None;
+        let mut active_producer = sampled_idle(producer);
+        active_producer.cpu_ticks = Some(2);
+        active_producer.cpu_percent = Some(4.0);
+        evidence.upstream = Some(PipeUpstreamEvidence {
+            path,
+            waiting_readers: vec![sampled_pipe_wait(reader)],
+            active_producer,
+        });
+        evidence
     }
 
     #[test]
@@ -5213,6 +5382,177 @@ int main(int argc, char **argv) {
             .score_recorded(&producer, evidence, older)
             .unwrap();
         assert_eq!(replayed.posterior.posterior, expected.posterior.posterior);
+    }
+
+    #[test]
+    fn pipe_upstream_preservation_round_trips_without_changing_the_posterior() {
+        let producer = record(6201, "producer", "producer", Duration::from_secs(10));
+        let reader = record(6202, "reader", "reader", FOUR_DAYS);
+        let reference = scorer(SignatureDatabase::new());
+        let input = reference.snapshot_evidence(&reader);
+        let expected = reference
+            .score_with_desktop(&reader, input.clone(), None)
+            .unwrap();
+        let mut measured = reference.clone();
+        let mut pipes = upstream_pipe_evidence_fixture(&producer, &reader);
+        pipes.census_complete = false;
+        pipes.collection_complete = false;
+        assert!(pipes.preserves_active_producer());
+        assert!(!pipes.preserves_active_consumer());
+        assert!(pipes
+            .review_reason()
+            .unwrap()
+            .contains("preserve the waiting reader for review"));
+        measured.pipe_liveness.insert(reader.pid.0, pipes);
+        let serialized =
+            serde_json::to_value(measured.recorded_observations(&reader, None)).unwrap();
+        let observed: ScoringObservations = serde_json::from_value(serialized.clone()).unwrap();
+        let actual = reference
+            .score_recorded(&reader, input.clone(), observed)
+            .unwrap();
+        assert_eq!(actual.posterior.posterior, expected.posterior.posterior);
+        assert_eq!(
+            serde_json::to_value(&actual.posterior.evidence_terms).unwrap(),
+            serde_json::to_value(&expected.posterior.evidence_terms).unwrap()
+        );
+        assert!(actual.pipe_liveness.unwrap().preserves_active_producer());
+        assert!(actual.ledger.top_evidence.iter().any(|line| {
+            line.contains("Observed stdin pipe dependency on process 6201")
+                && line.contains("does not prove traffic")
+        }));
+        assert!(reference.pipe_liveness_for(&reader).is_none());
+
+        // Existing recordings retain positive peer diagnostics but must not
+        // invent an upstream proof when no wait samples were recorded.
+        let mut older = serialized;
+        older["pipe_liveness"]
+            .as_object_mut()
+            .unwrap()
+            .remove("upstream");
+        let older: ScoringObservations = serde_json::from_value(older).unwrap();
+        let proof = older.pipe_liveness.as_ref().unwrap();
+        assert_eq!(proof.writers.len(), 1);
+        assert!(proof.upstream.is_none());
+        assert!(proof.review_reason().is_none());
+        let replayed = reference.score_recorded(&reader, input, older).unwrap();
+        assert_eq!(replayed.posterior.posterior, expected.posterior.posterior);
+    }
+
+    #[test]
+    fn pipe_upstream_replay_rejects_unverified_or_inconsistent_dependency_proofs() {
+        let producer = record(6201, "producer", "producer", FOUR_DAYS);
+        let reader = record(6202, "reader", "reader", FOUR_DAYS);
+        let reference = scorer(SignatureDatabase::new());
+        for mutation in [
+            "unverified_subject",
+            "empty_path",
+            "missing_wait",
+            "non_stdin",
+            "worker_reader",
+            "self_cycle",
+            "producer_uid",
+            "producer_birth",
+            "producer_source",
+            "idle_producer",
+            "partial_activity",
+            "missing_wait_channel",
+            "hidden_wait_channel",
+            "other_wait",
+            "failed_wait_sample",
+            "different_window",
+            "reader_uid",
+            "reader_birth",
+            "legacy_scope",
+            "missing_first_peer",
+            "cyclic_path",
+            "too_many_hops",
+            "partial_wait",
+            "wrong_seed_pid",
+        ] {
+            let mut pipes = upstream_pipe_evidence_fixture(&producer, &reader);
+            let upstream = pipes.upstream.as_mut().unwrap();
+            match mutation {
+                "unverified_subject" => pipes.identity_verified = false,
+                "empty_path" => upstream.path.clear(),
+                "missing_wait" => upstream.waiting_readers.clear(),
+                "non_stdin" => upstream.path[0].reader_fd = 3,
+                "worker_reader" => upstream.path[0].reader_worker_tid = Some(6299),
+                "self_cycle" => upstream.path[0].writer = pipes.identity.clone(),
+                "producer_uid" => upstream.active_producer.uid += 1,
+                "producer_birth" => {
+                    upstream.active_producer.start_id =
+                        StartId::from_linux("test-boot-id", 999, 6201);
+                }
+                "producer_source" => {
+                    upstream.active_producer.source = "ps_lifetime_fallback".into()
+                }
+                "idle_producer" => {
+                    upstream.active_producer.cpu_ticks = Some(0);
+                    upstream.active_producer.cpu_percent = Some(0.0);
+                }
+                "partial_activity" => upstream.active_producer.cpu_window_seconds = Some(0.1),
+                "missing_wait_channel" => upstream.waiting_readers[0].pressure = None,
+                "hidden_wait_channel" => {
+                    upstream.waiting_readers[0]
+                        .pressure
+                        .as_mut()
+                        .unwrap()
+                        .leader_wait
+                        .as_mut()
+                        .unwrap()
+                        .wchan = Some("0".into());
+                }
+                "other_wait" => {
+                    upstream.waiting_readers[0]
+                        .pressure
+                        .as_mut()
+                        .unwrap()
+                        .leader_wait = crate::collect::LeaderWait::from_sample(
+                        ProcessState::Sleeping,
+                        ProcessState::Sleeping,
+                        Some("ep_poll"),
+                    );
+                }
+                "failed_wait_sample" => {
+                    upstream.waiting_readers[0].cpu_error = Some("unreadable".into())
+                }
+                "different_window" => {
+                    upstream.waiting_readers[0].requested_window_ms = 1000;
+                    upstream.waiting_readers[0].cpu_window_seconds = Some(1.0);
+                }
+                "reader_uid" => upstream.waiting_readers[0].uid += 1,
+                "reader_birth" => {
+                    upstream.waiting_readers[0].start_id =
+                        StartId::from_linux("test-boot-id", 999, 6202);
+                }
+                "legacy_scope" => pipes.scope = LEGACY_PIPE_LIVENESS_SCOPE.into(),
+                "missing_first_peer" => pipes.writers.clear(),
+                "cyclic_path" => {
+                    upstream.path.push(upstream.path[0].clone());
+                    upstream
+                        .waiting_readers
+                        .push(upstream.waiting_readers[0].clone());
+                }
+                "too_many_hops" => {
+                    upstream.path = vec![upstream.path[0].clone(); PIPE_LIVENESS_MAX_HOPS + 1];
+                    upstream.waiting_readers =
+                        vec![upstream.waiting_readers[0].clone(); PIPE_LIVENESS_MAX_HOPS + 1];
+                }
+                "partial_wait" => upstream.waiting_readers[0].cpu_window_seconds = Some(0.1),
+                "wrong_seed_pid" => upstream.active_producer.pid += 1,
+                _ => unreachable!(),
+            }
+            assert!(!pipes.preserves_active_producer(), "{mutation}");
+            assert!(pipes.review_reason().is_none(), "{mutation}");
+            let mut observations = reference.recorded_observations(&reader, None);
+            observations.pipe_liveness = Some(pipes);
+            assert!(
+                reference
+                    .score_recorded(&reader, reference.snapshot_evidence(&reader), observations)
+                    .is_none(),
+                "{mutation}"
+            );
+        }
     }
 
     #[test]
@@ -5352,17 +5692,13 @@ int main(int argc, char **argv) {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn pipe_snapshot_adapter_reaches_young_consumers_and_keeps_unknown_activity_unknown() {
+    fn pipe_chain_snapshot(
+        population: &[ProcessRecord],
+    ) -> crate::collect::pipe_liveness::PipeLivenessSnapshot {
         use crate::collect::pipe_liveness::{
             PipeAccess, PipeEndpoint, PipeLivenessSnapshot, PipePeer, ProcessPipeLiveness,
         };
-        let population = [
-            record(6101, "producer", "producer", FOUR_DAYS),
-            record(6102, "filter", "filter", FOUR_DAYS),
-            record(6103, "consumer", "consumer", Duration::from_secs(10)),
-        ];
-        let eligible = pipe_population(&population);
+        let eligible = pipe_population(population);
         let keys: Vec<_> = eligible.keys().copied().collect();
         let mut snapshot = PipeLivenessSnapshot {
             boot_id: Some("test-boot-id".to_string()),
@@ -5421,6 +5757,19 @@ int main(int argc, char **argv) {
                 peer_worker_tid: None,
             });
         }
+        snapshot
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipe_snapshot_adapter_reaches_young_consumers_and_keeps_unknown_activity_unknown() {
+        let population = [
+            record(6101, "producer", "producer", FOUR_DAYS),
+            record(6102, "filter", "filter", FOUR_DAYS),
+            record(6103, "consumer", "consumer", Duration::from_secs(10)),
+        ];
+        let eligible = pipe_population(&population);
+        let snapshot = pipe_chain_snapshot(&population);
         let mut activity = sampled_idle(&population[2]);
         activity.cpu_ticks = Some(2);
         activity.cpu_percent = Some(4.0);
@@ -5475,6 +5824,120 @@ int main(int argc, char **argv) {
         assert_eq!(unknown.readers.len(), 1);
         assert!(unknown.path.is_empty());
         assert!(unknown.active_consumer.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipe_snapshot_adapter_retains_waiters_only_for_verified_active_upstream_work() {
+        let population = [
+            record(6201, "producer", "producer", Duration::from_secs(10)),
+            record(6202, "filter", "filter", FOUR_DAYS),
+            record(6203, "reader", "reader", FOUR_DAYS),
+        ];
+        let eligible = pipe_population(&population);
+        let mut snapshot = pipe_chain_snapshot(&population);
+        snapshot.complete = false;
+        snapshot.processes.get_mut(&6202).unwrap().complete = false;
+        let mut producer = sampled_idle(&population[0]);
+        producer.cpu_ticks = Some(2);
+        producer.cpu_percent = Some(4.0);
+        let samples = BTreeMap::from([
+            (6201, producer),
+            (6202, sampled_pipe_wait(&population[1])),
+            (6203, sampled_pipe_wait(&population[2])),
+        ]);
+        let mut measured = scorer(SignatureDatabase::new());
+        measured.activity_window = Some(Duration::from_millis(500));
+        measured.activity = samples.clone();
+        measured.prepare_pipe_liveness(&eligible, false, &snapshot);
+        let reader = measured.pipe_liveness_for(&population[2]).unwrap();
+        assert!(reader.preserves_active_producer());
+        assert!(!reader.preserves_active_consumer());
+        assert!(!reader.census_complete);
+        assert!(!reader.collection_complete);
+        let upstream = reader.upstream.as_ref().unwrap();
+        assert_eq!(upstream.path.len(), 2);
+        assert_eq!(upstream.path[0].reader.pid.0, 6203);
+        assert_eq!(upstream.path[0].writer.pid.0, 6202);
+        assert_eq!(upstream.path[1].reader.pid.0, 6202);
+        assert_eq!(upstream.path[1].writer.pid.0, 6201);
+        assert_eq!(upstream.active_producer.pid, 6201);
+        assert_eq!(
+            upstream
+                .waiting_readers
+                .iter()
+                .map(|sample| sample.pid)
+                .collect::<Vec<_>>(),
+            [6203, 6202]
+        );
+        assert!(measured
+            .pipe_liveness_for(&population[1])
+            .unwrap()
+            .preserves_active_producer());
+        assert!(!measured
+            .pipe_liveness_for(&population[0])
+            .unwrap()
+            .preserves_active_producer());
+        let replay: PipeLivenessEvidence =
+            serde_json::from_value(serde_json::to_value(reader).unwrap()).unwrap();
+        assert!(replay.preserves_active_producer());
+
+        for missing in [
+            "producer_sample",
+            "producer_activity",
+            "producer_identity",
+            "producer_error",
+            "intermediate_wait",
+            "intermediate_window",
+            "reader_wait",
+            "reader_identity",
+            "verified_peer",
+            "boot_identity",
+            "requested_window",
+        ] {
+            measured.activity = samples.clone();
+            measured.activity_window = Some(Duration::from_millis(500));
+            let mut observation = snapshot.clone();
+            match missing {
+                "producer_sample" => {
+                    measured.activity.remove(&6201);
+                }
+                "producer_activity" => {
+                    measured.activity.insert(6201, sampled_idle(&population[0]));
+                }
+                "producer_identity" => {
+                    measured.activity.get_mut(&6201).unwrap().start_id =
+                        StartId::from_linux("test-boot-id", 999, 6201);
+                }
+                "producer_error" => {
+                    measured.activity.get_mut(&6201).unwrap().cpu_error = Some("unreadable".into());
+                }
+                "intermediate_wait" => measured.activity.get_mut(&6202).unwrap().pressure = None,
+                "intermediate_window" => {
+                    measured
+                        .activity
+                        .get_mut(&6202)
+                        .unwrap()
+                        .requested_window_ms = 1000;
+                }
+                "reader_wait" => measured.activity.get_mut(&6203).unwrap().pressure = None,
+                "reader_identity" => measured.activity.get_mut(&6203).unwrap().uid += 1,
+                "verified_peer" => {
+                    observation
+                        .processes
+                        .get_mut(&6202)
+                        .unwrap()
+                        .identity_verified = false
+                }
+                "boot_identity" => observation.boot_id = Some("different-boot".into()),
+                "requested_window" => measured.activity_window = None,
+                _ => unreachable!(),
+            }
+            measured.prepare_pipe_liveness(&eligible, true, &observation);
+            let reader = measured.pipe_liveness_for(&population[2]).unwrap();
+            assert!(reader.upstream.is_none(), "{missing}");
+            assert!(reader.review_reason().is_none(), "{missing}");
+        }
     }
 
     fn configured_signature_scorer(priors: SignaturePriors) -> Scorer {

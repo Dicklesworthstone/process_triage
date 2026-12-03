@@ -1283,14 +1283,26 @@ quarantine. Paths can span multiple pipeline stages, and the ordinary process
 tree checks then retain parents of stages held for review. Keep and recovery
 actions remain available.
 
+Protection also follows a waiting reader's stdin upstream. When the shared
+sample observes the reader in a kernel pipe-read wait and a verified writer
+doing CPU or storage work, `pipe_liveness.upstream` retains the descriptor path,
+each reader's wait observation, and the producer's activity sample. Intermediate
+stages must also have observed pipe-read waits. This keeps an idle parser or
+filter available while its producer is still working, even when that producer
+is outside the requested candidate list. Traversal is bounded to 32 links;
+unseeded cycles and idle or unobserved writers supply no preservation evidence.
+
 A readable endpoint proves that the other process holds the pipe, and the rate
 sample proves recent CPU or storage activity. Neither proves traffic on that
-particular pipe. These facts do not change the abandonment posterior. Missing,
+particular pipe, and a pipe-read wait does not identify the descriptor being
+read. These facts do not change the abandonment posterior. Missing,
 unreadable, replaced, or over-budget observations stay unknown; an empty peer
 list never proves abandonment. Collection checks process births, ownership,
 boot identity, and endpoint stability, but remains a bounded observation rather
-than an atomic kernel snapshot. Named FIFOs, socketpairs, and thread-specific
-unshared descriptor tables are outside this collector's scope.
+than an atomic kernel snapshot. The census includes worker-task descriptor
+tables, but upstream wait evidence currently covers the leader's stdin only.
+Named FIFOs and socketpairs are outside this collector's scope. These are
+planning-time observations; action prechecks do not repeat the pipe census.
 
 #### Resource trends from saved observations
 

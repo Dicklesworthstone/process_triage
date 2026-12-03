@@ -39,8 +39,8 @@ use pt_core::events::{
 };
 use pt_core::exit_codes::ExitCode;
 use pt_core::fleet::apply::{
-    bind_fleet_execution, execute_fleet_apply_journaled, prepare_fleet_apply, validate_apply_binding,
-    ApplyBindingReceipt, FleetApplyConfig, FleetApplyEvent,
+    bind_fleet_execution, execute_fleet_apply_journaled, prepare_fleet_apply,
+    validate_apply_binding, ApplyBindingReceipt, FleetApplyConfig, FleetApplyEvent,
 };
 use pt_core::fleet::discovery::{
     FleetDiscoveryConfig, InventoryProvider, ProviderRegistry, SshConfigInventoryProvider,
@@ -1472,22 +1472,37 @@ mod ssh_dependency_plan_cli_tests {
     fn ssh_capture_is_explicit_and_requires_full_plan_output() {
         for capture in [false, true] {
             let mut argv = vec![
-                "pt-core", "agent", "plan", "--pids", "42", "--min-age", "3600",
+                "pt-core",
+                "agent",
+                "plan",
+                "--pids",
+                "42",
+                "--min-age",
+                "3600",
             ];
             if capture {
                 argv.push("--capture-ssh-dependencies");
             }
             let cli = Cli::try_parse_from(argv).unwrap();
-            let Some(Commands::Agent(agent)) = cli.command else { panic!("expected agent"); };
-            let AgentCommands::Plan(args) = agent.command else { panic!("expected plan"); };
+            let Some(Commands::Agent(agent)) = cli.command else {
+                panic!("expected agent");
+            };
+            let AgentCommands::Plan(args) = agent.command else {
+                panic!("expected plan");
+            };
             assert_eq!(args.capture_ssh_dependencies, capture);
             assert_eq!(args.pids, [42]);
             assert_eq!(args.min_age, Some(3600));
         }
         for compact in ["--minimal", "--brief", "--narrative"] {
             assert!(Cli::try_parse_from([
-                "pt-core", "agent", "plan", "--capture-ssh-dependencies", compact,
-            ]).is_err());
+                "pt-core",
+                "agent",
+                "plan",
+                "--capture-ssh-dependencies",
+                compact,
+            ])
+            .is_err());
         }
     }
 }
@@ -3428,12 +3443,14 @@ fn record_confirmed_spares(
                  (earlier verdicts may already be retained)"
             )
         })?;
-        updated.record_process(
-            &reviewed.identity,
-            &reviewed.comm,
-            &reviewed.cmd,
-            Verdict::Spare,
-        ).map_err(|error| format!("save spare feedback: {error}"))?;
+        updated
+            .record_process(
+                &reviewed.identity,
+                &reviewed.comm,
+                &reviewed.cmd,
+                Verdict::Spare,
+            )
+            .map_err(|error| format!("save spare feedback: {error}"))?;
     }
     updated
         .save()
@@ -10722,31 +10739,40 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
                 summary,
             )
         }
-        ReplayCommands::AuditPlan { labels, min_kill_recall, min_parent_routing_recall, .. } => {
+        ReplayCommands::AuditPlan {
+            labels,
+            min_kill_recall,
+            min_parent_routing_recall,
+            ..
+        } => {
             let audit = match read_review_labels(labels).and_then(|labels| {
                 pt_core::replay::evaluation::audit_recorded_plan(&snapshot, &labels)
             }) {
                 Ok(report) => report,
                 Err(error) => return replay_evaluation_error(error),
             };
-            let (status, exit) = if !audit.violations.is_empty() || audit.parent_routing.incorrectly_routed > 0 {
-                ("violation", ExitCode::PolicyBlocked)
-            } else if !audit.complete()
-                || (min_kill_recall.is_some() && audit.planned_kills.reviewed_recall.is_none())
-                || (min_parent_routing_recall.is_some() && audit.parent_routing.reviewed_recall.is_none())
-            {
-                ("incomplete", ExitCode::PartialFail)
-            } else if min_kill_recall.zip(audit.planned_kills.reviewed_recall)
-                .is_some_and(|(floor, recall)| recall < floor)
-            {
-                ("below_kill_recall", ExitCode::GoalUnreachable)
-            } else if min_parent_routing_recall.zip(audit.parent_routing.reviewed_recall)
-                .is_some_and(|(floor, recall)| recall < floor)
-            {
-                ("below_parent_routing_recall", ExitCode::GoalUnreachable)
-            } else {
-                ("passed", ExitCode::Clean)
-            };
+            let (status, exit) =
+                if !audit.violations.is_empty() || audit.parent_routing.incorrectly_routed > 0 {
+                    ("violation", ExitCode::PolicyBlocked)
+                } else if !audit.complete()
+                    || (min_kill_recall.is_some() && audit.planned_kills.reviewed_recall.is_none())
+                    || (min_parent_routing_recall.is_some()
+                        && audit.parent_routing.reviewed_recall.is_none())
+                {
+                    ("incomplete", ExitCode::PartialFail)
+                } else if min_kill_recall
+                    .zip(audit.planned_kills.reviewed_recall)
+                    .is_some_and(|(floor, recall)| recall < floor)
+                {
+                    ("below_kill_recall", ExitCode::GoalUnreachable)
+                } else if min_parent_routing_recall
+                    .zip(audit.parent_routing.reviewed_recall)
+                    .is_some_and(|(floor, recall)| recall < floor)
+                {
+                    ("below_parent_routing_recall", ExitCode::GoalUnreachable)
+                } else {
+                    ("passed", ExitCode::Clean)
+                };
             let mut summary = format!(
                 "Plan {}: {status}. Checked {} actionable steps against {} must_not_act identities. {} blocked steps, {} skipped decisions, {} scan warnings.",
                 audit.plan_id, audit.actionable_steps, audit.must_not_act_count, audit.blocked_steps,
@@ -10765,19 +10791,32 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
                 routing.incorrectly_routed, routing.unreviewed_routed,
             ));
             for finding in &audit.violations {
-                summary.push_str(&format!("\n{}: {} targets PID {} ({:?}, start {}).",
-                    finding.action_id, finding.action.as_str(), finding.target.pid.0,
-                    finding.comm, finding.target.start_id.0));
+                summary.push_str(&format!(
+                    "\n{}: {} targets PID {} ({:?}, start {}).",
+                    finding.action_id,
+                    finding.action.as_str(),
+                    finding.target.pid.0,
+                    finding.comm,
+                    finding.target.start_id.0
+                ));
             }
-            let emitted = output_replay_result(global, serde_json::json!({
-                "command": "replay audit-plan",
-                "min_kill_recall": min_kill_recall,
-                "min_parent_routing_recall": min_parent_routing_recall,
-                "schema_version": SCHEMA_VERSION,
-                "status": status,
-                "audit": audit,
-            }), &summary);
-            return if emitted == ExitCode::Clean { exit } else { emitted };
+            let emitted = output_replay_result(
+                global,
+                serde_json::json!({
+                    "command": "replay audit-plan",
+                    "min_kill_recall": min_kill_recall,
+                    "min_parent_routing_recall": min_parent_routing_recall,
+                    "schema_version": SCHEMA_VERSION,
+                    "status": status,
+                    "audit": audit,
+                }),
+                &summary,
+            );
+            return if emitted == ExitCode::Clean {
+                exit
+            } else {
+                emitted
+            };
         }
         ReplayCommands::Evaluate {
             labels,
@@ -12158,7 +12197,8 @@ fn finalize_relief_action_plan(
     builtin_protection: bool,
 ) -> GoalPlanOutput {
     loop {
-        let relief = select_relief_plan_with_swap_target(scope, candidates, plan, None, required_swap_bytes);
+        let relief =
+            select_relief_plan_with_swap_target(scope, candidates, plan, None, required_swap_bytes);
         let selected: HashSet<_> = relief.selected_targets.iter().collect();
         let mut selected_candidates: Vec<_> = candidates
             .iter()
@@ -12238,11 +12278,12 @@ fn finalize_goal_action_plan(
         let mut observation = serde_json::Value::Null;
         let mut required_swap_bytes = None;
         if let Goal::PressureBelow(target) = goal {
-            let Some((_, before)) = resources
-                .pressure_baseline
-                .filter(|(observed_scope, value)| {
-                    *observed_scope == scope && scope.valid_observation(*value)
-                })
+            let Some((_, before)) =
+                resources
+                    .pressure_baseline
+                    .filter(|(observed_scope, value)| {
+                        *observed_scope == scope && scope.valid_observation(*value)
+                    })
             else {
                 constrain_plan_to_goal_selection(plan, candidates, &[]);
                 return Err(format!(
@@ -12257,8 +12298,14 @@ fn finalize_goal_action_plan(
                 constrain_plan_to_goal_selection(plan, candidates, &[]);
             }
         }
-        let mut output =
-            finalize_relief_action_plan(scope, required_swap_bytes, candidates, plan, population, builtin_protection);
+        let mut output = finalize_relief_action_plan(
+            scope,
+            required_swap_bytes,
+            candidates,
+            plan,
+            population,
+            builtin_protection,
+        );
         output.resource_observations = observation;
         return Ok(output);
     }
@@ -18041,14 +18088,26 @@ fn run_agent_fleet_plan(global: &GlobalOpts, args: &AgentFleetPlanArgs) -> ExitC
             );
             println!("Fleet session: {}", fleet_session_id.0);
             if args.cross_host_dependencies || dependency_report.has_observations() {
-                println!("Observed {} paired SSH connections; {} host process sets protected.",
-                    dependency_report.pairs.len(), dependency_report.protected.len());
+                println!(
+                    "Observed {} paired SSH connections; {} host process sets protected.",
+                    dependency_report.pairs.len(),
+                    dependency_report.protected.len()
+                );
                 for pair in &dependency_report.pairs {
-                    let pids = |owners: &[pt_common::ProcessIdentity]| owners.iter()
-                        .map(|owner| owner.pid.0.to_string()).collect::<Vec<_>>().join(",");
-                    println!("  {} PID {} <-> {} PID {}: recorded live SSH endpoints",
-                        pair.client.host, pids(&pair.client.owners),
-                        pair.server.host, pids(&pair.server.owners));
+                    let pids = |owners: &[pt_common::ProcessIdentity]| {
+                        owners
+                            .iter()
+                            .map(|owner| owner.pid.0.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    };
+                    println!(
+                        "  {} PID {} <-> {} PID {}: recorded live SSH endpoints",
+                        pair.client.host,
+                        pids(&pair.client.owners),
+                        pair.server.host,
+                        pids(&pair.server.owners)
+                    );
                 }
                 println!("Missing peers remain unknown; observations do not establish a distributed consistent cut.");
             }
@@ -18198,26 +18257,27 @@ fn run_agent_fleet_apply(global: &GlobalOpts, args: &AgentFleetApplyArgs) -> Exi
         receipt_path = Some(path.display().to_string());
         receipt_file = Some(file);
     }
-    let mut report = execute_fleet_apply_journaled(&prepared, &execution.transport, &config, |event| {
-        if let Some(file) = receipt_file.as_mut() {
-            let entry = match event {
-                FleetApplyEvent::AdmitBatch(hosts) => serde_json::json!({
-                    "event": "batch_admitted",
-                    "attempt_id": attempt_id,
-                    "recorded_at": chrono::Utc::now().to_rfc3339(),
-                    "hosts": hosts,
-                }),
-                FleetApplyEvent::HostResult(host) => serde_json::json!({
-                    "event": "host_result",
-                    "attempt_id": attempt_id,
-                    "recorded_at": chrono::Utc::now().to_rfc3339(),
-                    "result": host,
-                }),
-            };
-            append_fleet_apply_receipt(file, &entry).map_err(|error| error.to_string())?;
-        }
-        Ok(())
-    });
+    let mut report =
+        execute_fleet_apply_journaled(&prepared, &execution.transport, &config, |event| {
+            if let Some(file) = receipt_file.as_mut() {
+                let entry = match event {
+                    FleetApplyEvent::AdmitBatch(hosts) => serde_json::json!({
+                        "event": "batch_admitted",
+                        "attempt_id": attempt_id,
+                        "recorded_at": chrono::Utc::now().to_rfc3339(),
+                        "hosts": hosts,
+                    }),
+                    FleetApplyEvent::HostResult(host) => serde_json::json!({
+                        "event": "host_result",
+                        "attempt_id": attempt_id,
+                        "recorded_at": chrono::Utc::now().to_rfc3339(),
+                        "result": host,
+                    }),
+                };
+                append_fleet_apply_receipt(file, &entry).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        });
     if let Some(file) = receipt_file.as_mut() {
         if let Err(error) = append_fleet_apply_receipt(
             file,
@@ -18250,7 +18310,11 @@ fn run_agent_fleet_apply(global: &GlobalOpts, args: &AgentFleetApplyArgs) -> Exi
         .iter()
         .map(|host| host.kill_signals_delivered)
         .sum();
-    let status = if executing { execution_status } else { "preview" };
+    let status = if executing {
+        execution_status
+    } else {
+        "preview"
+    };
     let response = serde_json::json!({
         "schema_version": SCHEMA_VERSION,
         "fleet_session_id": fleet.fleet_session_id,
@@ -18940,7 +19004,11 @@ fn run_agent_fleet_verify(global: &GlobalOpts, args: &AgentFleetVerifyArgs) -> E
         Err(error) => return output_agent_error(global, "fleet verify", &error),
     };
     let Some(execution) = fleet.execution.as_ref() else {
-        return output_agent_error(global, "fleet verify", "retained execution binding is missing");
+        return output_agent_error(
+            global,
+            "fleet verify",
+            "retained execution binding is missing",
+        );
     };
     let config = FleetVerifyConfig {
         parallel: args.parallel as usize,
@@ -18993,8 +19061,10 @@ fn run_agent_fleet_verify(global: &GlobalOpts, args: &AgentFleetVerifyArgs) -> E
             println!("# Fleet Verification: {}", fleet.fleet_session_id);
             println!(
                 "{} verified hosts, {} incomplete, {} unavailable, {} without approved actions",
-                report.verified_hosts, report.incomplete_hosts,
-                report.unavailable_hosts, report.no_action_hosts,
+                report.verified_hosts,
+                report.incomplete_hosts,
+                report.unavailable_hosts,
+                report.no_action_hosts,
             );
             for host in &report.hosts {
                 println!("  {}: {:?}", host.host, host.status);
@@ -19004,11 +19074,16 @@ fn run_agent_fleet_verify(global: &GlobalOpts, args: &AgentFleetVerifyArgs) -> E
                 for action in &host.actions {
                     println!(
                         "    {} {} (PID {}): {:?}",
-                        action.action.as_str(), action.action_id, action.target.pid.0, action.status,
+                        action.action.as_str(),
+                        action.action_id,
+                        action.target.pid.0,
+                        action.status,
                     );
                 }
             }
-            println!("No actions were dispatched or retried. Historical apply receipts are unchanged.");
+            println!(
+                "No actions were dispatched or retried. Historical apply receipts are unchanged."
+            );
             if persistence_error.is_none() {
                 println!("Observation: {}", report_path.display());
             }
@@ -19101,10 +19176,15 @@ fn run_agent_fleet_status(global: &GlobalOpts, args: &AgentFleetStatusArgs) -> E
             println!("Processes:  {}", fleet.aggregate.total_processes);
             println!("Candidates: {}", fleet.aggregate.total_candidates);
             println!("Recorded apply attempts: {}", attempts.len());
-            if let Some(dependencies) = fleet.execution.as_ref().and_then(|execution| execution.ssh_dependencies.as_ref()) {
+            if let Some(dependencies) = fleet
+                .execution
+                .as_ref()
+                .and_then(|execution| execution.ssh_dependencies.as_ref())
+            {
                 println!(
                     "Saved SSH dependencies: {} paired connections, {} protected host process sets",
-                    dependencies.pairs.len(), dependencies.protected.len(),
+                    dependencies.pairs.len(),
+                    dependencies.protected.len(),
                 );
             }
             if let Some(note) = unfinished_note {
@@ -28287,7 +28367,12 @@ mod process_tree_safety_tests {
                     candidate["pressure_decision"] = observed["pressure_decision"].clone();
                 }
                 if blocked {
-                    fixture.inputs.get_mut(&300).unwrap().blocked_reasons.push("protected".into());
+                    fixture
+                        .inputs
+                        .get_mut(&300)
+                        .unwrap()
+                        .blocked_reasons
+                        .push("protected".into());
                 }
                 let output = fixture
                     .optimize_with_limit("cpu-pressure", 0.0, &Default::default(), 1)
@@ -30692,7 +30777,9 @@ mod process_tree_safety_tests {
             Default::default(),
             Default::default(),
         );
-        let mut score = scorer.score(&parent, scorer.snapshot_evidence(&parent)).unwrap();
+        let mut score = scorer
+            .score(&parent, scorer.snapshot_evidence(&parent))
+            .unwrap();
         let policy = pt_core::config::Policy::default();
         let enforcer = PolicyEnforcer::new(&policy, None).unwrap();
         let mut decision = decide_action(
@@ -30715,7 +30802,8 @@ mod process_tree_safety_tests {
                 "avg_respawn_delay_secs": 0.5, "recommendation": "WarnRespawn",
                 "kill_utility_multiplier": 0.68},
             "review_message": "Inspect the bash session that relaunched sleep 1000 twice."
-        })).unwrap();
+        }))
+        .unwrap();
         score.spawner_reviews.push(summary);
         for robot in [false, true] {
             let advice = super::candidate_recommendation(
@@ -36625,11 +36713,16 @@ fn observed_process_swap(
     activity: Option<&pt_core::collect::ProcessActivity>,
 ) -> Option<serde_json::Value> {
     let sample = activity.filter(|sample| {
-        sample.source == "procfs_window" && sample.pid == process.pid.0
-            && sample.uid == process.uid && sample.start_id == process.start_id
+        sample.source == "procfs_window"
+            && sample.pid == process.pid.0
+            && sample.uid == process.uid
+            && sample.start_id == process.start_id
     })?;
     let pressure = sample.pressure.as_ref()?;
-    let memory = pressure.memory.as_ref().filter(|_| pressure.memory_error.is_none())?;
+    let memory = pressure
+        .memory
+        .as_ref()
+        .filter(|_| pressure.memory_error.is_none())?;
     Some(serde_json::json!({
         "source": "proc_status_vmswap", "identity": process.identity(), "bytes": memory.swap_bytes
     }))
@@ -41570,13 +41663,15 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
     let brief_spawner_reviews = || {
         spawner_reviews
             .iter()
-            .map(|review| serde_json::json!({
-                "parent_pid": review.parent.pid.0,
-                "parent_start_id": review.parent.start_id.0,
-                "role": review.parent_role,
-                "child": truncate_ascii(&review.command, 80),
-                "verified_respawns": review.detection.loop_count,
-            }))
+            .map(|review| {
+                serde_json::json!({
+                    "parent_pid": review.parent.pid.0,
+                    "parent_start_id": review.parent.start_id.0,
+                    "role": review.parent_role,
+                    "child": truncate_ascii(&review.command, 80),
+                    "verified_respawns": review.detection.loop_count,
+                })
+            })
             .collect::<Vec<_>>()
     };
 
@@ -41837,17 +41932,21 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
     drop(publication_lock);
 
     if let Some(path) = &args.record_replay {
-        let capture = pt_core::replay::record_snapshot(&scan_result, Some(&session_id.0))
-            .and_then(|mut snapshot| {
+        let capture = pt_core::replay::record_snapshot(&scan_result, Some(&session_id.0)).and_then(
+            |mut snapshot| {
                 snapshot.recorded_plan = Some(pt_core::replay::snapshot::RecordedPlan {
                     plan: action_plan,
                     skipped_decisions: decision_skipped.len(),
                 });
                 snapshot.save_new_private(path)
-            });
+            },
+        );
         if let Err(error) = capture {
-            eprintln!("agent plan: saved plan at {}. Could not write replay capture {}: {error}",
-                plan_path.display(), path.display());
+            eprintln!(
+                "agent plan: saved plan at {}. Could not write replay capture {}: {error}",
+                plan_path.display(),
+                path.display()
+            );
             return ExitCode::IoError;
         }
     }
@@ -48832,7 +48931,8 @@ fn agent_recover_execution_requested(global: &GlobalOpts, args: &AgentRecoverArg
 /// already authorized expired controls. No plan or new target selection is made.
 fn run_agent_recover(global: &GlobalOpts, args: &AgentRecoverArgs) -> ExitCode {
     use pt_core::action::reversal::{
-        inspect_recovery_leases, recover_expired_controls_page, RecoveryLeaseState, RestorationStatus,
+        inspect_recovery_leases, recover_expired_controls_page, RecoveryLeaseState,
+        RestorationStatus,
     };
 
     let execute = agent_recover_execution_requested(global, args);
@@ -48896,12 +48996,17 @@ fn run_agent_recover(global: &GlobalOpts, args: &AgentRecoverArgs) -> ExitCode {
     };
 
     if execute {
-        let report = match recover_expired_controls_page(sessions_root, args.after_session.as_deref()) {
-            Ok(report) => report,
-            Err(error) => {
-                return unavailable("recovery_unavailable", error.to_string(), ExitCode::IoError);
-            }
-        };
+        let report =
+            match recover_expired_controls_page(sessions_root, args.after_session.as_deref()) {
+                Ok(report) => report,
+                Err(error) => {
+                    return unavailable(
+                        "recovery_unavailable",
+                        error.to_string(),
+                        ExitCode::IoError,
+                    );
+                }
+            };
         let incomplete = report.budget_exhausted
             || !report.errors.is_empty()
             || report.outcomes.iter().any(|result| {
@@ -48950,7 +49055,11 @@ fn run_agent_recover(global: &GlobalOpts, args: &AgentRecoverArgs) -> ExitCode {
         let report = match inspect_recovery_leases(sessions_root, args.after_session.as_deref()) {
             Ok(report) => report,
             Err(error) => {
-                return unavailable("inspection_unavailable", error.to_string(), ExitCode::IoError);
+                return unavailable(
+                    "inspection_unavailable",
+                    error.to_string(),
+                    ExitCode::IoError,
+                );
             }
         };
         let incomplete = report.scan.budget_exhausted || !report.scan.errors.is_empty();
@@ -49003,7 +49112,10 @@ mod agent_recover_tests {
             let AgentCommands::Recover(args) = &agent.command else {
                 panic!("expected recover")
             };
-            assert_eq!(agent_recover_execution_requested(&cli.global, args), expected);
+            assert_eq!(
+                agent_recover_execution_requested(&cli.global, args),
+                expected
+            );
             assert!(args.after_session.is_none());
         }
     }
@@ -49011,7 +49123,11 @@ mod agent_recover_tests {
     #[test]
     fn recovery_cursor_is_a_bounded_session_name_and_never_a_filesystem_path() {
         let cli = Cli::try_parse_from([
-            "pt-core", "agent", "recover", "--after-session", "pt-20261108-120000-abcd",
+            "pt-core",
+            "agent",
+            "recover",
+            "--after-session",
+            "pt-20261108-120000-abcd",
         ])
         .unwrap();
         let Some(Commands::Agent(agent)) = &cli.command else {
@@ -49020,17 +49136,30 @@ mod agent_recover_tests {
         let AgentCommands::Recover(args) = &agent.command else {
             panic!("expected recover")
         };
-        assert_eq!(args.after_session.as_deref(), Some("pt-20261108-120000-abcd"));
-        for cursor in ["", ".", "../session", "/tmp/session", "session name", "session\nname"] {
+        assert_eq!(
+            args.after_session.as_deref(),
+            Some("pt-20261108-120000-abcd")
+        );
+        for cursor in [
+            "",
+            ".",
+            "../session",
+            "/tmp/session",
+            "session name",
+            "session\nname",
+        ] {
             assert!(Cli::try_parse_from([
-                "pt-core", "agent", "recover", "--after-session", cursor,
+                "pt-core",
+                "agent",
+                "recover",
+                "--after-session",
+                cursor,
             ])
             .is_err());
         }
         assert!(parse_recovery_cursor(&"a".repeat(129)).is_err());
     }
 }
-
 
 fn parse_undo_action(
     content: &str,
@@ -50421,7 +50550,9 @@ fn run_agent_label(global: &GlobalOpts, args: &AgentLabelArgs) -> ExitCode {
             return ExitCode::IoError;
         }
     };
-    let review_identity = recorded_target.as_ref().map(|target| target.identity.clone())
+    let review_identity = recorded_target
+        .as_ref()
+        .map(|target| target.identity.clone())
         .or_else(|| labeled_process.as_ref().map(ProcessRecord::identity));
     if let Some(identity) = &review_identity {
         if let Err(error) = store.record_process(identity, &comm, &cmd, verdict) {
@@ -53275,7 +53406,7 @@ mod pipe_consumer_safety_tests {
     use pt_core::collect::ProcessActivity;
     use pt_core::decision::decide_action;
     use pt_core::inference::ClassScores;
-    use pt_core::scoring::{PipeLivenessEvidence, PipeLivenessHop};
+    use pt_core::scoring::{PipeLivenessEvidence, PipeLivenessHop, PipeUpstreamEvidence};
 
     fn process(pid: u32, ppid: u32) -> ProcessRecord {
         ProcessRecord {
@@ -53337,6 +53468,7 @@ mod pipe_consumer_safety_tests {
             writers: Vec::new(),
             path: vec![hop],
             active_consumer: Some(activity),
+            upstream: None,
             census_complete: true,
             collection_complete: true,
             scope: "linux_procfs_leader_pipe_peers".to_string(),
@@ -53370,6 +53502,130 @@ mod pipe_consumer_safety_tests {
             supervisor_restart: None,
             memory_cap: None,
         }
+    }
+
+    fn upstream_observation(
+        producer: &ProcessRecord,
+        reader: &ProcessRecord,
+    ) -> PipeLivenessEvidence {
+        let downstream = observation(producer, reader);
+        let hop = downstream.path[0].clone();
+        let mut active_producer = downstream.active_consumer.unwrap();
+        active_producer.pid = producer.pid.0;
+        active_producer.start_id = producer.start_id.clone();
+        active_producer.uid = producer.uid;
+        let mut waiting_reader = active_producer.clone();
+        waiting_reader.pid = reader.pid.0;
+        waiting_reader.start_id = reader.start_id.clone();
+        waiting_reader.uid = reader.uid;
+        waiting_reader.cpu_ticks = Some(0);
+        waiting_reader.cpu_percent = Some(0.0);
+        waiting_reader.pressure = Some(pt_core::collect::ProcessPressureActivity {
+            leader_wait: Some(pt_core::collect::LeaderWait {
+                state: ProcessState::Sleeping,
+                class: pt_core::collect::WaitClass::PipeRead,
+                wchan: Some("pipe_read".to_string()),
+            }),
+            ..Default::default()
+        });
+        PipeLivenessEvidence {
+            identity: process_identity_from_record(reader),
+            identity_verified: true,
+            readers: Vec::new(),
+            writers: vec![hop.clone()],
+            path: Vec::new(),
+            active_consumer: None,
+            upstream: Some(PipeUpstreamEvidence {
+                path: vec![hop],
+                waiting_readers: vec![waiting_reader],
+                active_producer,
+            }),
+            census_complete: true,
+            collection_complete: true,
+            scope: "linux_procfs_task_pipe_peers".to_string(),
+            unavailable: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn active_upstream_work_preserves_waiting_reader_and_its_parent() {
+        let parent = process(40, 1);
+        let reader = process(41, 40);
+        let producer = process(42, 1);
+        let evidence = upstream_observation(&producer, &reader);
+        for action in [
+            "kill",
+            "restart",
+            "pause",
+            "freeze",
+            "renice",
+            "throttle",
+            "cap_memory",
+            "quarantine",
+        ] {
+            let reason = pipe_consumer_preservation_refusal(Some(&evidence), action, true)
+                .unwrap_or_else(|| panic!("waiting reader must survive {action}"));
+            assert!(reason.contains("preserve the waiting reader for review"));
+            assert!(reason.contains("process 42"));
+        }
+        for action in ["keep", "review", "resume", "unfreeze", "unquarantine"] {
+            assert!(pipe_consumer_preservation_refusal(Some(&evidence), action, true).is_none());
+        }
+        assert!(pipe_consumer_preservation_refusal(Some(&evidence), "kill", false).is_none());
+
+        let policy = pt_core::config::Policy::default();
+        let population = vec![parent.clone(), reader.clone(), producer];
+        let inputs = HashMap::from([(40, decision_input(&parent)), (41, decision_input(&reader))]);
+        let mut candidates = vec![
+            serde_json::json!({"pid": 40, "recommended_action": "kill"}),
+            serde_json::json!({"pid": 41, "recommended_action": "kill"}),
+        ];
+        let session = SessionId::new();
+        let baseline = build_agent_action_plan(
+            &session,
+            &policy,
+            &candidates,
+            &inputs,
+            "2026-11-26T12:00:00Z".to_string(),
+        );
+        assert!(baseline
+            .actions
+            .iter()
+            .any(|action| action.action == Action::Kill));
+
+        let reason = pipe_consumer_preservation_refusal(Some(&evidence), "kill", true).unwrap();
+        candidates[1]["recommended_action"] = serde_json::json!("review");
+        candidates[1]["action_rationale"] = serde_json::json!(reason);
+        candidates[1]["pipe_liveness"] = serde_json::to_value(&evidence).unwrap();
+        assert_eq!(
+            apply_process_tree_safety(
+                &mut candidates.iter_mut().collect::<Vec<_>>(),
+                &population,
+                true,
+            ),
+            1,
+        );
+        assert_eq!(candidates[0]["tree_safety"]["rule"], "live_child");
+        let reviewed = build_agent_action_plan(
+            &session,
+            &policy,
+            &candidates,
+            &inputs,
+            "2026-11-26T12:00:00Z".to_string(),
+        );
+        assert!(reviewed
+            .actions
+            .iter()
+            .all(|action| action.action == Action::Keep));
+
+        let mut no_wait = evidence.clone();
+        no_wait.upstream.as_mut().unwrap().waiting_readers[0].pressure = None;
+        assert!(pipe_consumer_preservation_refusal(Some(&no_wait), "kill", true).is_none());
+        let mut idle = evidence;
+        let upstream = idle.upstream.as_mut().unwrap();
+        upstream.active_producer.cpu_ticks = Some(0);
+        upstream.active_producer.cpu_percent = Some(0.0);
+        assert!(pipe_consumer_preservation_refusal(Some(&idle), "kill", true).is_none());
     }
 
     #[test]

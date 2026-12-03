@@ -214,6 +214,30 @@ impl PipeLivenessSnapshot {
         active: &BTreeSet<PipeProcessIdentity>,
         max_hops: usize,
     ) -> BTreeMap<PipeProcessIdentity, Vec<PipePeer>> {
+        self.paths_to_active(active, max_hops, None)
+    }
+
+    /// Find bounded stdin dependencies of readers independently observed waiting
+    /// in a pipe read. Each returned peer points from the local reader to its
+    /// upstream writer; the final peer is a distinct, independently active seed.
+    /// Every intermediate reader must also be in `waiting_readers`. Mere pipe
+    /// ownership, an unknown wait, and an unseeded cycle establish no liveness.
+    /// Writers may use any verified descriptor, including a worker task's table.
+    pub fn active_upstream_paths(
+        &self,
+        active: &BTreeSet<PipeProcessIdentity>,
+        waiting_readers: &BTreeSet<PipeProcessIdentity>,
+        max_hops: usize,
+    ) -> BTreeMap<PipeProcessIdentity, Vec<PipePeer>> {
+        self.paths_to_active(active, max_hops, Some(waiting_readers))
+    }
+
+    fn paths_to_active(
+        &self,
+        active: &BTreeSet<PipeProcessIdentity>,
+        max_hops: usize,
+        waiting_readers: Option<&BTreeSet<PipeProcessIdentity>>,
+    ) -> BTreeMap<PipeProcessIdentity, Vec<PipePeer>> {
         let max_hops = max_hops.min(32);
         if self.boot_id.is_none() || max_hops == 0 {
             return BTreeMap::new();
@@ -229,7 +253,19 @@ impl PipeLivenessSnapshot {
             if !verified(&process.identity) {
                 continue;
             }
-            for &peer in process.output_readers() {
+            let peers = match waiting_readers {
+                Some(waiting) if waiting.contains(&process.identity) => &process.writers,
+                Some(_) => continue,
+                None => &process.readers,
+            };
+            for &peer in peers.iter().filter(|peer| {
+                peer.local_worker_tid.is_none()
+                    && if waiting_readers.is_some() {
+                        peer.local_fd == 0
+                    } else {
+                        matches!(peer.local_fd, 1 | 2)
+                    }
+            }) {
                 if peer.identity.pid != process.identity.pid && verified(&peer.identity) {
                     incoming
                         .entry(peer.identity)
@@ -248,8 +284,8 @@ impl PipeLivenessSnapshot {
             distance: usize,
             next: Option<PipePeer>,
         }
-        // Retain two distinct nearest seeds, so a writer that is itself active
-        // can still receive evidence for a DIFFERENT active consumer. There
+        // Retain two distinct nearest seeds, so an active dependent process
+        // can still receive evidence for a DIFFERENT active process. There
         // are at most two queued states per node, independent of seed count.
         let mut routes: BTreeMap<PipeProcessIdentity, Vec<Route>> = BTreeMap::new();
         let mut queue = VecDeque::new();
@@ -1291,6 +1327,161 @@ mod tests {
             .contains_key(&identity(1)));
         snapshot.boot_id = None;
         assert!(snapshot.active_downstream_paths(&seeds, 32).is_empty());
+    }
+
+    #[test]
+    fn active_upstream_work_preserves_each_waiting_stage_of_a_pipeline() {
+        let snapshot = graph(&[1, 2, 3, 4], &[(1, 7, 2, 0, 50), (2, 1, 3, 0, 60)]);
+        let active = BTreeSet::from([identity(1)]);
+        let waiting = BTreeSet::from([identity(2), identity(3)]);
+        let paths = snapshot.active_upstream_paths(&active, &waiting, 32);
+        assert_eq!(paths[&identity(2)][0].identity, identity(1));
+        assert_eq!(paths[&identity(2)][0].local_fd, 0);
+        assert_eq!(paths[&identity(2)][0].peer_fd, 7);
+        assert_eq!(
+            paths[&identity(3)]
+                .iter()
+                .map(|peer| peer.identity)
+                .collect::<Vec<_>>(),
+            [identity(2), identity(1)]
+        );
+        assert!(!paths.contains_key(&identity(1)));
+        assert!(!paths.contains_key(&identity(4)));
+        assert!(snapshot.active_downstream_paths(&active, 32).is_empty());
+
+        // An intermediate holder with no observed pipe wait cannot transmit
+        // upstream activity. If it did work itself, it can be a direct seed.
+        let last_waiting = BTreeSet::from([identity(3)]);
+        assert!(snapshot
+            .active_upstream_paths(&active, &last_waiting, 32)
+            .is_empty());
+        let direct =
+            snapshot.active_upstream_paths(&BTreeSet::from([identity(2)]), &last_waiting, 32);
+        assert_eq!(direct[&identity(3)].len(), 1);
+        assert!(snapshot
+            .active_upstream_paths(&BTreeSet::new(), &waiting, 32)
+            .is_empty());
+    }
+
+    #[test]
+    fn upstream_paths_resolve_shared_writers_deterministically_and_only_from_leader_stdin() {
+        let edges = [
+            (2, 8, 3, 0, 50),
+            (1, 7, 3, 0, 50),
+            (1, 7, 3, 0, 50),
+            (1, 9, 3, 0, 50),
+            (1, 1, 4, 3, 60),
+            (1, 1, 5, 0, 70),
+        ];
+        let with_worker_tables = |mut snapshot: PipeLivenessSnapshot| {
+            for peer in &mut snapshot.processes.get_mut(&3).unwrap().writers {
+                if peer.identity == identity(1) {
+                    peer.peer_worker_tid = Some(11);
+                }
+            }
+            snapshot.processes.get_mut(&5).unwrap().writers[0].local_worker_tid = Some(51);
+            snapshot
+        };
+        let snapshot = with_worker_tables(graph(&[1, 2, 3, 4, 5, 6], &edges));
+        let mut reverse_edges = edges;
+        reverse_edges.reverse();
+        let reordered = with_worker_tables(graph(&[6, 5, 4, 3, 2, 1], &reverse_edges));
+        let active = BTreeSet::from([identity(1), identity(2)]);
+        let waiting = BTreeSet::from([identity(3), identity(4), identity(5), identity(6)]);
+        let paths = snapshot.active_upstream_paths(&active, &waiting, 32);
+        assert_eq!(
+            paths,
+            reordered.active_upstream_paths(&active, &waiting, 32)
+        );
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[&identity(3)][0].identity, identity(1));
+        assert_eq!(paths[&identity(3)][0].peer_fd, 7);
+        assert_eq!(paths[&identity(3)][0].peer_worker_tid, Some(11));
+
+        // The lower PID's stale incarnation must not hide another actual writer.
+        let mut reused = snapshot;
+        reused.processes.get_mut(&1).unwrap().identity.start_ticks += 1;
+        let paths = reused.active_upstream_paths(&active, &waiting, 32);
+        assert_eq!(paths[&identity(3)][0].identity, identity(2));
+    }
+
+    #[test]
+    fn upstream_cycles_need_distinct_active_work_and_cannot_prove_the_seed_itself() {
+        let snapshot = graph(
+            &[1, 2, 3],
+            &[
+                (1, 1, 1, 0, 40),
+                (1, 1, 2, 0, 50),
+                (2, 1, 1, 0, 60),
+                (3, 1, 2, 0, 70),
+            ],
+        );
+        let waiting = BTreeSet::from([identity(1), identity(2)]);
+        assert!(snapshot
+            .active_upstream_paths(&BTreeSet::new(), &waiting, 32)
+            .is_empty());
+        let one_seed = snapshot.active_upstream_paths(&BTreeSet::from([identity(1)]), &waiting, 32);
+        assert!(!one_seed.contains_key(&identity(1)));
+        assert_eq!(one_seed[&identity(2)][0].identity, identity(1));
+
+        let two_seeds = snapshot.active_upstream_paths(
+            &BTreeSet::from([identity(1), identity(3)]),
+            &waiting,
+            32,
+        );
+        assert_eq!(
+            two_seeds[&identity(1)]
+                .iter()
+                .map(|peer| peer.identity)
+                .collect::<Vec<_>>(),
+            [identity(2), identity(3)]
+        );
+        assert!(!two_seeds.contains_key(&identity(3)));
+    }
+
+    #[test]
+    fn upstream_paths_bound_work_and_keep_partial_observations_separate_from_missing_identity() {
+        let pids: Vec<_> = (1..=40).collect();
+        let edges: Vec<_> = (1..40)
+            .map(|pid| (pid, 1, pid + 1, 0, u64::from(pid)))
+            .collect();
+        let mut snapshot = graph(&pids, &edges);
+        let active = BTreeSet::from([identity(1)]);
+        let waiting: BTreeSet<_> = (2..=40).map(identity).collect();
+        let paths = snapshot.active_upstream_paths(&active, &waiting, usize::MAX);
+        assert_eq!(paths[&identity(33)].len(), 32);
+        assert!(!paths.contains_key(&identity(34)));
+        assert!(snapshot
+            .active_upstream_paths(&active, &waiting, 0)
+            .is_empty());
+        assert_eq!(
+            snapshot.active_upstream_paths(&active, &waiting, 1).len(),
+            1
+        );
+
+        snapshot.complete = false;
+        snapshot
+            .processes
+            .get_mut(&2)
+            .unwrap()
+            .incomplete("another_descriptor_unavailable");
+        assert!(snapshot
+            .active_upstream_paths(&active, &waiting, 32)
+            .contains_key(&identity(3)));
+        snapshot.processes.get_mut(&2).unwrap().identity_verified = false;
+        assert!(snapshot
+            .active_upstream_paths(&active, &waiting, 32)
+            .is_empty());
+        snapshot.processes.get_mut(&2).unwrap().identity_verified = true;
+        let mut old_waiter = identity(2);
+        old_waiter.uid += 1;
+        assert!(snapshot
+            .active_upstream_paths(&active, &BTreeSet::from([old_waiter, identity(3)]), 32)
+            .is_empty());
+        snapshot.boot_id = None;
+        assert!(snapshot
+            .active_upstream_paths(&active, &waiting, 32)
+            .is_empty());
     }
 
     #[cfg(target_os = "linux")]
