@@ -279,6 +279,13 @@ impl<'a> ActionExecutor<'a> {
             return Err((ActionStatus::Skipped, None));
         }
 
+        // The saved preflight allowance covers identity reads and all live
+        // safety checks, including providers that do not have their own clock.
+        // Never shorten an evidence window to fit: if it finishes too late,
+        // refuse execution (and parallel admission) before any mutation starts.
+        let deadline = ActionDeadline::new(action.timeouts.preflight_ms);
+        deadline.check().map_err(outcome_from_error)?;
+
         if action.routing == crate::plan::ActionRouting::Supervisor
             || action.supervisor_restart.is_some()
         {
@@ -305,6 +312,7 @@ impl<'a> ActionExecutor<'a> {
                 }
             }
         }
+        deadline.check().map_err(outcome_from_error)?;
 
         // Just-in-time revalidation by the runner itself
         match self.runner.revalidate(action, self.identity_provider) {
@@ -312,6 +320,7 @@ impl<'a> ActionExecutor<'a> {
             Ok(false) => return Err(outcome_from_error(ActionError::IdentityMismatch)),
             Err(error) => return Err(outcome_from_error(error)),
         }
+        deadline.check().map_err(outcome_from_error)?;
 
         // Run other pre-checks (protected, data-loss, supervisor, session safety)
         if let Some(provider) = self.pre_check_provider {
@@ -326,7 +335,7 @@ impl<'a> ActionExecutor<'a> {
             }
         }
 
-        Ok(())
+        deadline.check().map_err(outcome_from_error)
     }
 }
 
@@ -481,6 +490,191 @@ mod tests {
         let large = ActionDeadline::new(u64::MAX);
         assert!(large.check().is_ok());
         assert!(large.remaining().unwrap() <= Duration::from_millis(u64::MAX));
+    }
+
+    #[test]
+    fn preflight_budget_covers_identity_runner_and_safety_checks() {
+        use crate::action::prechecks::PreCheckResult;
+        use std::cell::Cell;
+
+        struct TimedIdentity {
+            inner: StaticIdentityProvider,
+            delay: Duration,
+            calls: Cell<usize>,
+        }
+
+        impl IdentityProvider for TimedIdentity {
+            fn revalidate(&self, target: &ProcessIdentity) -> Result<bool, ActionError> {
+                self.calls.set(self.calls.get() + 1);
+                std::thread::sleep(self.delay);
+                self.inner.revalidate(target)
+            }
+        }
+
+        struct TimedRunner {
+            delay: Duration,
+            revalidations: Cell<usize>,
+            executions: Cell<usize>,
+            verifications: Cell<usize>,
+        }
+
+        impl ActionRunner for TimedRunner {
+            fn revalidate(
+                &self,
+                _: &PlanAction,
+                _: &dyn IdentityProvider,
+            ) -> Result<bool, ActionError> {
+                self.revalidations.set(self.revalidations.get() + 1);
+                std::thread::sleep(self.delay);
+                Ok(true)
+            }
+
+            fn execute(&self, _: &PlanAction) -> Result<(), ActionError> {
+                self.executions.set(self.executions.get() + 1);
+                Ok(())
+            }
+
+            fn verify(&self, _: &PlanAction) -> Result<(), ActionError> {
+                self.verifications.set(self.verifications.get() + 1);
+                Ok(())
+            }
+        }
+
+        struct TimedPreChecks {
+            delay: Duration,
+            started: Cell<usize>,
+            completed: Cell<usize>,
+        }
+
+        impl PreCheckProvider for TimedPreChecks {
+            fn check_not_protected(&self, _: u32) -> PreCheckResult {
+                self.started.set(self.started.get() + 1);
+                std::thread::sleep(self.delay);
+                self.completed.set(self.completed.get() + 1);
+                PreCheckResult::Passed
+            }
+
+            fn check_data_loss(&self, _: u32) -> PreCheckResult {
+                PreCheckResult::Passed
+            }
+
+            fn check_supervisor(&self, _: u32) -> PreCheckResult {
+                PreCheckResult::Passed
+            }
+
+            fn check_session_safety(&self, _: u32, _: Option<u32>) -> PreCheckResult {
+                PreCheckResult::Passed
+            }
+        }
+
+        for scenario in ["zero", "identity", "runner", "checks", "within_budget"] {
+            let within_budget = scenario == "within_budget";
+            let delay_for = |phase: &str| {
+                if scenario == phase {
+                    Duration::from_millis(20)
+                } else {
+                    Duration::ZERO
+                }
+            };
+            let mut plan = make_plan();
+            if !within_budget {
+                plan.actions[0].timeouts.preflight_ms = if scenario == "zero" { 0 } else { 1 };
+            }
+            let dir = tempdir().unwrap();
+            let identity = TimedIdentity {
+                inner: StaticIdentityProvider::default()
+                    .with_identity(plan.actions[0].target.clone()),
+                delay: delay_for("identity"),
+                calls: Cell::new(0),
+            };
+            let runner = TimedRunner {
+                delay: delay_for("runner"),
+                revalidations: Cell::new(0),
+                executions: Cell::new(0),
+                verifications: Cell::new(0),
+            };
+            let prechecks = TimedPreChecks {
+                delay: delay_for("checks"),
+                started: Cell::new(0),
+                completed: Cell::new(0),
+            };
+            let executor = ActionExecutor::new(&runner, &identity, dir.path().join("lock"))
+                .with_pre_check_provider(&prechecks);
+            let expected = if within_budget {
+                ActionStatus::Success
+            } else {
+                ActionStatus::Timeout
+            };
+
+            let result = executor.execute_plan(&plan).unwrap();
+            assert_eq!(result.summary.actions_attempted, 1, "{scenario}");
+            assert_eq!(
+                result.summary.actions_succeeded,
+                usize::from(within_budget),
+                "{scenario}"
+            );
+            assert_eq!(
+                result.summary.actions_failed,
+                usize::from(!within_budget),
+                "{scenario}"
+            );
+            assert_eq!(result.outcomes[0].status, expected, "{scenario}");
+            assert_eq!(result.outcomes[0].action_id, plan.actions[0].action_id);
+            if !within_budget {
+                assert_eq!(result.outcomes[0].details.as_deref(), Some("timeout"));
+            }
+            let serialized = serde_json::to_value(&result).unwrap();
+            assert_eq!(
+                serialized["outcomes"][0]["status"],
+                if within_budget { "success" } else { "timeout" },
+                "{scenario}"
+            );
+
+            let execution = executor.begin_execution().unwrap();
+            let admission = execution.preflight(&plan.actions[0]);
+            if within_budget {
+                admission.unwrap();
+            } else {
+                let refusal = admission.unwrap_err();
+                assert_eq!(refusal.status, ActionStatus::Timeout, "{scenario}");
+                assert_eq!(refusal.action_id, plan.actions[0].action_id);
+            }
+            assert_eq!(
+                execution.execute_action(&plan.actions[0]).status,
+                expected,
+                "{scenario}"
+            );
+            assert_eq!(
+                runner.executions.get(),
+                2 * usize::from(within_budget),
+                "{scenario}"
+            );
+            assert_eq!(
+                runner.verifications.get(),
+                2 * usize::from(within_budget),
+                "{scenario}"
+            );
+            if scenario == "zero" {
+                assert_eq!(identity.calls.get(), 0);
+                assert_eq!(runner.revalidations.get(), 0);
+                assert_eq!(prechecks.completed.get(), 0);
+            }
+            if scenario == "identity" {
+                assert_eq!(runner.revalidations.get(), 0);
+                assert_eq!(prechecks.completed.get(), 0);
+            }
+            if scenario == "runner" {
+                assert_eq!(prechecks.completed.get(), 0);
+            }
+            if scenario == "checks" {
+                assert_eq!(
+                    prechecks.completed.get(),
+                    prechecks.started.get(),
+                    "an observation that starts must finish without its evidence window being shortened"
+                );
+                assert!(prechecks.completed.get() <= 3);
+            }
+        }
     }
 
     #[test]
