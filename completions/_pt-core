@@ -264,6 +264,52 @@ prose\:"Structured natural language for agent-to-user communication"))' \
 '--version[Print version]' \
 && ret=0
 ;;
+(audit-plan)
+_arguments "${_arguments_options[@]}" : \
+'--snapshot=[]:PATH:_files' \
+'--labels=[]:PATH:_files' \
+'--min-kill-recall=[Required fraction of reviewed should_kill identities selected for a final kill]:MIN_KILL_RECALL:_default' \
+'--min-parent-routing-recall=[Required fraction of reviewed zombies with a correct parent-directed restart]:MIN_PARENT_ROUTING_RECALL:_default' \
+'--capabilities=[Path to capabilities manifest (from pt wrapper)]:CAPABILITIES:_default' \
+'--config=[Override config directory]:CONFIG:_default' \
+'-f+[Output format]:FORMAT:((json\:"Token-efficient structured JSON (default for machine consumption)"
+toon\:"Token-Optimized Object Notation (TOON)"
+md\:"Human-readable Markdown"
+jsonl\:"Streaming JSON Lines for progress events"
+summary\:"One-line summary for quick status checks"
+metrics\:"Key=value pairs for monitoring systems"
+slack\:"Human-friendly narrative for chat/notifications"
+exitcode\:"Minimal output (exit code only)"
+prose\:"Structured natural language for agent-to-user communication"))' \
+'--format=[Output format]:FORMAT:((json\:"Token-efficient structured JSON (default for machine consumption)"
+toon\:"Token-Optimized Object Notation (TOON)"
+md\:"Human-readable Markdown"
+jsonl\:"Streaming JSON Lines for progress events"
+summary\:"One-line summary for quick status checks"
+metrics\:"Key=value pairs for monitoring systems"
+slack\:"Human-friendly narrative for chat/notifications"
+exitcode\:"Minimal output (exit code only)"
+prose\:"Structured natural language for agent-to-user communication"))' \
+'--timeout=[Abort if operation exceeds time limit (seconds)]:TIMEOUT:_default' \
+'--fields=[Select specific output fields (comma-separated or preset\: minimal, standard, full)]:FIELDS:_default' \
+'--max-tokens=[Maximum token budget for output (enables truncation with continuation)]:TOKENS:_default' \
+'*-v[Increase verbosity (-v, -vv, -vvv)]' \
+'*--verbose[Increase verbosity (-v, -vv, -vvv)]' \
+'-q[Decrease verbosity (quiet mode)]' \
+'--quiet[Decrease verbosity (quiet mode)]' \
+'--no-color[Disable colored output]' \
+'--robot[Non-interactive mode; execute policy-approved actions automatically]' \
+'--shadow[Full pipeline but never execute actions (calibration mode)]' \
+'--dry-run[Compute plan only, no execution even with --robot]' \
+'--standalone[Run without wrapper (uses detected/default capabilities)]' \
+'--compact[Enable compact output (short keys, minified JSON)]' \
+'--estimate-tokens[Estimate token count without full response]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+'-V[Print version]' \
+'--version[Print version]' \
+&& ret=0
+;;
 (evaluate)
 _arguments "${_arguments_options[@]}" : \
 '--snapshot=[]:PATH:_files' \
@@ -375,6 +421,10 @@ _arguments "${_arguments_options[@]}" : \
         curcontext="${curcontext%:*:*}:pt-core-replay-help-command-$line[1]:"
         case $line[1] in
             (label-template)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(audit-plan)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -1484,6 +1534,7 @@ prose\:"Structured natural language for agent-to-user communication"))' \
         case $line[1] in
             (plan)
 _arguments "${_arguments_options[@]}" : \
+'--record-replay=[Write a new private replay file containing this census and its final action plan]:PATH:_files' \
 '--session=[Resume existing session]:SESSION:_default' \
 '--label=[Label for this plan session (e.g. "baseline" for diff --baseline)]:LABEL:_default' \
 '--max-candidates=[Maximum candidates to return]:MAX_CANDIDATES:_default' \
@@ -1522,6 +1573,7 @@ prose\:"Structured natural language for agent-to-user communication"))' \
 '--timeout=[Abort if operation exceeds time limit (seconds)]:TIMEOUT:_default' \
 '--fields=[Select specific output fields (comma-separated or preset\: minimal, standard, full)]:FIELDS:_default' \
 '--max-tokens=[Maximum token budget for output (enables truncation with continuation)]:TOKENS:_default' \
+'(--minimal --brief --narrative)--capture-ssh-dependencies[Capture identity-checked SSH endpoints and census descendants for fleet dependency protection]' \
 '--yes[Skip safety gate confirmations (use with caution)]' \
 '--include-kernel-threads[Include kernel threads as candidates (default\: exclude)]' \
 '--deep[Deep-scan every eligible candidate within the probe budget]' \
@@ -1615,6 +1667,7 @@ _arguments "${_arguments_options[@]}" : \
 '--settle=[Observe host resources after executed actions for this many seconds (0 skips the interval)]:SETTLE:_default' \
 '--expected-host-id=[Refuse if the current host or recorded plan host differs from this ID]:EXPECTED_HOST_ID:_default' \
 '--expected-plan-sha256=[Refuse if the complete saved plan differs from this approved SHA-256]:EXPECTED_PLAN_SHA256:_default' \
+'--daemon-mitigation=[Enforce a durable daemon admission for one automatic memory cap]:DAEMON_MITIGATION:_default' \
 '--capabilities=[Path to capabilities manifest (from pt wrapper)]:CAPABILITIES:_default' \
 '--config=[Override config directory]:CONFIG:_default' \
 '-f+[Output format]:FORMAT:((json\:"Token-efficient structured JSON (default for machine consumption)"
@@ -1707,10 +1760,56 @@ prose\:"Structured natural language for agent-to-user communication"))' \
 '--version[Print version]' \
 && ret=0
 ;;
+(recover)
+_arguments "${_arguments_options[@]}" : \
+'--after-session=[Continue after a session named by the previous pass'\''s next_session cursor]:AFTER_SESSION:_default' \
+'--capabilities=[Path to capabilities manifest (from pt wrapper)]:CAPABILITIES:_default' \
+'--config=[Override config directory]:CONFIG:_default' \
+'-f+[Output format]:FORMAT:((json\:"Token-efficient structured JSON (default for machine consumption)"
+toon\:"Token-Optimized Object Notation (TOON)"
+md\:"Human-readable Markdown"
+jsonl\:"Streaming JSON Lines for progress events"
+summary\:"One-line summary for quick status checks"
+metrics\:"Key=value pairs for monitoring systems"
+slack\:"Human-friendly narrative for chat/notifications"
+exitcode\:"Minimal output (exit code only)"
+prose\:"Structured natural language for agent-to-user communication"))' \
+'--format=[Output format]:FORMAT:((json\:"Token-efficient structured JSON (default for machine consumption)"
+toon\:"Token-Optimized Object Notation (TOON)"
+md\:"Human-readable Markdown"
+jsonl\:"Streaming JSON Lines for progress events"
+summary\:"One-line summary for quick status checks"
+metrics\:"Key=value pairs for monitoring systems"
+slack\:"Human-friendly narrative for chat/notifications"
+exitcode\:"Minimal output (exit code only)"
+prose\:"Structured natural language for agent-to-user communication"))' \
+'--timeout=[Abort if operation exceeds time limit (seconds)]:TIMEOUT:_default' \
+'--fields=[Select specific output fields (comma-separated or preset\: minimal, standard, full)]:FIELDS:_default' \
+'--max-tokens=[Maximum token budget for output (enables truncation with continuation)]:TOKENS:_default' \
+'--confirm[Run one bounded recovery pass; without this flag only inspect retained leases]' \
+'*-v[Increase verbosity (-v, -vv, -vvv)]' \
+'*--verbose[Increase verbosity (-v, -vv, -vvv)]' \
+'-q[Decrease verbosity (quiet mode)]' \
+'--quiet[Decrease verbosity (quiet mode)]' \
+'--no-color[Disable colored output]' \
+'--robot[Non-interactive mode; execute policy-approved actions automatically]' \
+'--shadow[Full pipeline but never execute actions (calibration mode)]' \
+'--dry-run[Compute plan only, no execution even with --robot]' \
+'--standalone[Run without wrapper (uses detected/default capabilities)]' \
+'--compact[Enable compact output (short keys, minified JSON)]' \
+'--estimate-tokens[Estimate token count without full response]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+'-V[Print version]' \
+'--version[Print version]' \
+&& ret=0
+;;
 (verify)
 _arguments "${_arguments_options[@]}" : \
 '--session=[Session ID (required)]:SESSION:_default' \
 '--wait=[Wait for termination; with --check-respawn, observe after the full window (0 = no wait)]:WAIT:_default' \
+'--expected-host-id=[Verify only on the host retained by the fleet coordinator]:EXPECTED_HOST_ID:_default' \
+'--expected-plan-sha256=[Require the complete saved plan to match the fleet'\''s canonical digest]:EXPECTED_PLAN_SHA256:_default' \
 '--capabilities=[Path to capabilities manifest (from pt wrapper)]:CAPABILITIES:_default' \
 '--config=[Override config directory]:CONFIG:_default' \
 '-f+[Output format]:FORMAT:((json\:"Token-efficient structured JSON (default for machine consumption)"
@@ -2654,6 +2753,7 @@ prose\:"Structured natural language for agent-to-user communication"))' \
 '--fields=[Select specific output fields (comma-separated or preset\: minimal, standard, full)]:FIELDS:_default' \
 '--max-tokens=[Maximum token budget for output (enables truncation with continuation)]:TOKENS:_default' \
 '--continue-on-error[Continue if a host fails]' \
+'--cross-host-dependencies[Capture SSH endpoints and protect observed paired sessions and workloads]' \
 '*-v[Increase verbosity (-v, -vv, -vvv)]' \
 '*--verbose[Increase verbosity (-v, -vv, -vvv)]' \
 '-q[Decrease verbosity (quiet mode)]' \
@@ -2789,6 +2889,52 @@ prose\:"Structured natural language for agent-to-user communication"))' \
 '--timeout=[Abort if operation exceeds time limit (seconds)]:TIMEOUT:_default' \
 '--fields=[Select specific output fields (comma-separated or preset\: minimal, standard, full)]:FIELDS:_default' \
 '--max-tokens=[Maximum token budget for output (enables truncation with continuation)]:TOKENS:_default' \
+'*-v[Increase verbosity (-v, -vv, -vvv)]' \
+'*--verbose[Increase verbosity (-v, -vv, -vvv)]' \
+'-q[Decrease verbosity (quiet mode)]' \
+'--quiet[Decrease verbosity (quiet mode)]' \
+'--no-color[Disable colored output]' \
+'--robot[Non-interactive mode; execute policy-approved actions automatically]' \
+'--shadow[Full pipeline but never execute actions (calibration mode)]' \
+'--dry-run[Compute plan only, no execution even with --robot]' \
+'--standalone[Run without wrapper (uses detected/default capabilities)]' \
+'--compact[Enable compact output (short keys, minified JSON)]' \
+'--estimate-tokens[Estimate token count without full response]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+'-V[Print version]' \
+'--version[Print version]' \
+&& ret=0
+;;
+(verify)
+_arguments "${_arguments_options[@]}" : \
+'--fleet-session=[Fleet session ID (also accepted as --session)]:FLEET_SESSION:_default' \
+'--parallel=[Max concurrent read-only host connections]:PARALLEL:_default' \
+'--timeout=[Per-host observation and SSH timeout (seconds)]:TIMEOUT:_default' \
+'--wait=[Wait for termination; with --check-respawn, observe after the full window]:WAIT:_default' \
+'--capabilities=[Path to capabilities manifest (from pt wrapper)]:CAPABILITIES:_default' \
+'--config=[Override config directory]:CONFIG:_default' \
+'-f+[Output format]:FORMAT:((json\:"Token-efficient structured JSON (default for machine consumption)"
+toon\:"Token-Optimized Object Notation (TOON)"
+md\:"Human-readable Markdown"
+jsonl\:"Streaming JSON Lines for progress events"
+summary\:"One-line summary for quick status checks"
+metrics\:"Key=value pairs for monitoring systems"
+slack\:"Human-friendly narrative for chat/notifications"
+exitcode\:"Minimal output (exit code only)"
+prose\:"Structured natural language for agent-to-user communication"))' \
+'--format=[Output format]:FORMAT:((json\:"Token-efficient structured JSON (default for machine consumption)"
+toon\:"Token-Optimized Object Notation (TOON)"
+md\:"Human-readable Markdown"
+jsonl\:"Streaming JSON Lines for progress events"
+summary\:"One-line summary for quick status checks"
+metrics\:"Key=value pairs for monitoring systems"
+slack\:"Human-friendly narrative for chat/notifications"
+exitcode\:"Minimal output (exit code only)"
+prose\:"Structured natural language for agent-to-user communication"))' \
+'--fields=[Select specific output fields (comma-separated or preset\: minimal, standard, full)]:FIELDS:_default' \
+'--max-tokens=[Maximum token budget for output (enables truncation with continuation)]:TOKENS:_default' \
+'--check-respawn[Check for replacements of successfully executed kill targets]' \
 '*-v[Increase verbosity (-v, -vv, -vvv)]' \
 '*--verbose[Increase verbosity (-v, -vv, -vvv)]' \
 '-q[Decrease verbosity (quiet mode)]' \
@@ -3072,6 +3218,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(verify)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (transfer)
 _arguments "${_arguments_options[@]}" : \
 ":: :_pt-core__subcmd__agent__subcmd__fleet__subcmd__help__subcmd__transfer_commands" \
@@ -3137,6 +3287,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (undo)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(recover)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -3237,6 +3391,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (status)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(verify)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -3336,6 +3494,7 @@ prose\:"Structured natural language for agent-to-user communication"))' \
         case $line[1] in
             (plan)
 _arguments "${_arguments_options[@]}" : \
+'--record-replay=[Write a new private replay file containing this census and its final action plan]:PATH:_files' \
 '--session=[Resume existing session]:SESSION:_default' \
 '--label=[Label for this plan session (e.g. "baseline" for diff --baseline)]:LABEL:_default' \
 '--max-candidates=[Maximum candidates to return]:MAX_CANDIDATES:_default' \
@@ -3374,6 +3533,7 @@ prose\:"Structured natural language for agent-to-user communication"))' \
 '--timeout=[Abort if operation exceeds time limit (seconds)]:TIMEOUT:_default' \
 '--fields=[Select specific output fields (comma-separated or preset\: minimal, standard, full)]:FIELDS:_default' \
 '--max-tokens=[Maximum token budget for output (enables truncation with continuation)]:TOKENS:_default' \
+'(--minimal --brief --narrative)--capture-ssh-dependencies[Capture identity-checked SSH endpoints and census descendants for fleet dependency protection]' \
 '--yes[Skip safety gate confirmations (use with caution)]' \
 '--include-kernel-threads[Include kernel threads as candidates (default\: exclude)]' \
 '--deep[Deep-scan every eligible candidate within the probe budget]' \
@@ -3467,6 +3627,7 @@ _arguments "${_arguments_options[@]}" : \
 '--settle=[Observe host resources after executed actions for this many seconds (0 skips the interval)]:SETTLE:_default' \
 '--expected-host-id=[Refuse if the current host or recorded plan host differs from this ID]:EXPECTED_HOST_ID:_default' \
 '--expected-plan-sha256=[Refuse if the complete saved plan differs from this approved SHA-256]:EXPECTED_PLAN_SHA256:_default' \
+'--daemon-mitigation=[Enforce a durable daemon admission for one automatic memory cap]:DAEMON_MITIGATION:_default' \
 '--capabilities=[Path to capabilities manifest (from pt wrapper)]:CAPABILITIES:_default' \
 '--config=[Override config directory]:CONFIG:_default' \
 '-f+[Output format]:FORMAT:((json\:"Token-efficient structured JSON (default for machine consumption)"
@@ -3559,10 +3720,56 @@ prose\:"Structured natural language for agent-to-user communication"))' \
 '--version[Print version]' \
 && ret=0
 ;;
+(recover)
+_arguments "${_arguments_options[@]}" : \
+'--after-session=[Continue after a session named by the previous pass'\''s next_session cursor]:AFTER_SESSION:_default' \
+'--capabilities=[Path to capabilities manifest (from pt wrapper)]:CAPABILITIES:_default' \
+'--config=[Override config directory]:CONFIG:_default' \
+'-f+[Output format]:FORMAT:((json\:"Token-efficient structured JSON (default for machine consumption)"
+toon\:"Token-Optimized Object Notation (TOON)"
+md\:"Human-readable Markdown"
+jsonl\:"Streaming JSON Lines for progress events"
+summary\:"One-line summary for quick status checks"
+metrics\:"Key=value pairs for monitoring systems"
+slack\:"Human-friendly narrative for chat/notifications"
+exitcode\:"Minimal output (exit code only)"
+prose\:"Structured natural language for agent-to-user communication"))' \
+'--format=[Output format]:FORMAT:((json\:"Token-efficient structured JSON (default for machine consumption)"
+toon\:"Token-Optimized Object Notation (TOON)"
+md\:"Human-readable Markdown"
+jsonl\:"Streaming JSON Lines for progress events"
+summary\:"One-line summary for quick status checks"
+metrics\:"Key=value pairs for monitoring systems"
+slack\:"Human-friendly narrative for chat/notifications"
+exitcode\:"Minimal output (exit code only)"
+prose\:"Structured natural language for agent-to-user communication"))' \
+'--timeout=[Abort if operation exceeds time limit (seconds)]:TIMEOUT:_default' \
+'--fields=[Select specific output fields (comma-separated or preset\: minimal, standard, full)]:FIELDS:_default' \
+'--max-tokens=[Maximum token budget for output (enables truncation with continuation)]:TOKENS:_default' \
+'--confirm[Run one bounded recovery pass; without this flag only inspect retained leases]' \
+'*-v[Increase verbosity (-v, -vv, -vvv)]' \
+'*--verbose[Increase verbosity (-v, -vv, -vvv)]' \
+'-q[Decrease verbosity (quiet mode)]' \
+'--quiet[Decrease verbosity (quiet mode)]' \
+'--no-color[Disable colored output]' \
+'--robot[Non-interactive mode; execute policy-approved actions automatically]' \
+'--shadow[Full pipeline but never execute actions (calibration mode)]' \
+'--dry-run[Compute plan only, no execution even with --robot]' \
+'--standalone[Run without wrapper (uses detected/default capabilities)]' \
+'--compact[Enable compact output (short keys, minified JSON)]' \
+'--estimate-tokens[Estimate token count without full response]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+'-V[Print version]' \
+'--version[Print version]' \
+&& ret=0
+;;
 (verify)
 _arguments "${_arguments_options[@]}" : \
 '--session=[Session ID (required)]:SESSION:_default' \
 '--wait=[Wait for termination; with --check-respawn, observe after the full window (0 = no wait)]:WAIT:_default' \
+'--expected-host-id=[Verify only on the host retained by the fleet coordinator]:EXPECTED_HOST_ID:_default' \
+'--expected-plan-sha256=[Require the complete saved plan to match the fleet'\''s canonical digest]:EXPECTED_PLAN_SHA256:_default' \
 '--capabilities=[Path to capabilities manifest (from pt wrapper)]:CAPABILITIES:_default' \
 '--config=[Override config directory]:CONFIG:_default' \
 '-f+[Output format]:FORMAT:((json\:"Token-efficient structured JSON (default for machine consumption)"
@@ -4506,6 +4713,7 @@ prose\:"Structured natural language for agent-to-user communication"))' \
 '--fields=[Select specific output fields (comma-separated or preset\: minimal, standard, full)]:FIELDS:_default' \
 '--max-tokens=[Maximum token budget for output (enables truncation with continuation)]:TOKENS:_default' \
 '--continue-on-error[Continue if a host fails]' \
+'--cross-host-dependencies[Capture SSH endpoints and protect observed paired sessions and workloads]' \
 '*-v[Increase verbosity (-v, -vv, -vvv)]' \
 '*--verbose[Increase verbosity (-v, -vv, -vvv)]' \
 '-q[Decrease verbosity (quiet mode)]' \
@@ -4641,6 +4849,52 @@ prose\:"Structured natural language for agent-to-user communication"))' \
 '--timeout=[Abort if operation exceeds time limit (seconds)]:TIMEOUT:_default' \
 '--fields=[Select specific output fields (comma-separated or preset\: minimal, standard, full)]:FIELDS:_default' \
 '--max-tokens=[Maximum token budget for output (enables truncation with continuation)]:TOKENS:_default' \
+'*-v[Increase verbosity (-v, -vv, -vvv)]' \
+'*--verbose[Increase verbosity (-v, -vv, -vvv)]' \
+'-q[Decrease verbosity (quiet mode)]' \
+'--quiet[Decrease verbosity (quiet mode)]' \
+'--no-color[Disable colored output]' \
+'--robot[Non-interactive mode; execute policy-approved actions automatically]' \
+'--shadow[Full pipeline but never execute actions (calibration mode)]' \
+'--dry-run[Compute plan only, no execution even with --robot]' \
+'--standalone[Run without wrapper (uses detected/default capabilities)]' \
+'--compact[Enable compact output (short keys, minified JSON)]' \
+'--estimate-tokens[Estimate token count without full response]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+'-V[Print version]' \
+'--version[Print version]' \
+&& ret=0
+;;
+(verify)
+_arguments "${_arguments_options[@]}" : \
+'--fleet-session=[Fleet session ID (also accepted as --session)]:FLEET_SESSION:_default' \
+'--parallel=[Max concurrent read-only host connections]:PARALLEL:_default' \
+'--timeout=[Per-host observation and SSH timeout (seconds)]:TIMEOUT:_default' \
+'--wait=[Wait for termination; with --check-respawn, observe after the full window]:WAIT:_default' \
+'--capabilities=[Path to capabilities manifest (from pt wrapper)]:CAPABILITIES:_default' \
+'--config=[Override config directory]:CONFIG:_default' \
+'-f+[Output format]:FORMAT:((json\:"Token-efficient structured JSON (default for machine consumption)"
+toon\:"Token-Optimized Object Notation (TOON)"
+md\:"Human-readable Markdown"
+jsonl\:"Streaming JSON Lines for progress events"
+summary\:"One-line summary for quick status checks"
+metrics\:"Key=value pairs for monitoring systems"
+slack\:"Human-friendly narrative for chat/notifications"
+exitcode\:"Minimal output (exit code only)"
+prose\:"Structured natural language for agent-to-user communication"))' \
+'--format=[Output format]:FORMAT:((json\:"Token-efficient structured JSON (default for machine consumption)"
+toon\:"Token-Optimized Object Notation (TOON)"
+md\:"Human-readable Markdown"
+jsonl\:"Streaming JSON Lines for progress events"
+summary\:"One-line summary for quick status checks"
+metrics\:"Key=value pairs for monitoring systems"
+slack\:"Human-friendly narrative for chat/notifications"
+exitcode\:"Minimal output (exit code only)"
+prose\:"Structured natural language for agent-to-user communication"))' \
+'--fields=[Select specific output fields (comma-separated or preset\: minimal, standard, full)]:FIELDS:_default' \
+'--max-tokens=[Maximum token budget for output (enables truncation with continuation)]:TOKENS:_default' \
+'--check-respawn[Check for replacements of successfully executed kill targets]' \
 '*-v[Increase verbosity (-v, -vv, -vvv)]' \
 '*--verbose[Increase verbosity (-v, -vv, -vvv)]' \
 '-q[Decrease verbosity (quiet mode)]' \
@@ -4924,6 +5178,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(verify)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (transfer)
 _arguments "${_arguments_options[@]}" : \
 ":: :_pt-core__subcmd__agent__subcmd__fleet__subcmd__help__subcmd__transfer_commands" \
@@ -4989,6 +5247,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (undo)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(recover)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5089,6 +5351,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (status)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(verify)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5717,6 +5983,90 @@ prose\:"Structured natural language for agent-to-user communication"))' \
 '--version[Print version]' \
 && ret=0
 ;;
+(pause-mitigation)
+_arguments "${_arguments_options[@]}" : \
+'--capabilities=[Path to capabilities manifest (from pt wrapper)]:CAPABILITIES:_default' \
+'--config=[Override config directory]:CONFIG:_default' \
+'-f+[Output format]:FORMAT:((json\:"Token-efficient structured JSON (default for machine consumption)"
+toon\:"Token-Optimized Object Notation (TOON)"
+md\:"Human-readable Markdown"
+jsonl\:"Streaming JSON Lines for progress events"
+summary\:"One-line summary for quick status checks"
+metrics\:"Key=value pairs for monitoring systems"
+slack\:"Human-friendly narrative for chat/notifications"
+exitcode\:"Minimal output (exit code only)"
+prose\:"Structured natural language for agent-to-user communication"))' \
+'--format=[Output format]:FORMAT:((json\:"Token-efficient structured JSON (default for machine consumption)"
+toon\:"Token-Optimized Object Notation (TOON)"
+md\:"Human-readable Markdown"
+jsonl\:"Streaming JSON Lines for progress events"
+summary\:"One-line summary for quick status checks"
+metrics\:"Key=value pairs for monitoring systems"
+slack\:"Human-friendly narrative for chat/notifications"
+exitcode\:"Minimal output (exit code only)"
+prose\:"Structured natural language for agent-to-user communication"))' \
+'--timeout=[Abort if operation exceeds time limit (seconds)]:TIMEOUT:_default' \
+'--fields=[Select specific output fields (comma-separated or preset\: minimal, standard, full)]:FIELDS:_default' \
+'--max-tokens=[Maximum token budget for output (enables truncation with continuation)]:TOKENS:_default' \
+'*-v[Increase verbosity (-v, -vv, -vvv)]' \
+'*--verbose[Increase verbosity (-v, -vv, -vvv)]' \
+'-q[Decrease verbosity (quiet mode)]' \
+'--quiet[Decrease verbosity (quiet mode)]' \
+'--no-color[Disable colored output]' \
+'--robot[Non-interactive mode; execute policy-approved actions automatically]' \
+'--shadow[Full pipeline but never execute actions (calibration mode)]' \
+'--dry-run[Compute plan only, no execution even with --robot]' \
+'--standalone[Run without wrapper (uses detected/default capabilities)]' \
+'--compact[Enable compact output (short keys, minified JSON)]' \
+'--estimate-tokens[Estimate token count without full response]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+'-V[Print version]' \
+'--version[Print version]' \
+&& ret=0
+;;
+(resume-mitigation)
+_arguments "${_arguments_options[@]}" : \
+'--capabilities=[Path to capabilities manifest (from pt wrapper)]:CAPABILITIES:_default' \
+'--config=[Override config directory]:CONFIG:_default' \
+'-f+[Output format]:FORMAT:((json\:"Token-efficient structured JSON (default for machine consumption)"
+toon\:"Token-Optimized Object Notation (TOON)"
+md\:"Human-readable Markdown"
+jsonl\:"Streaming JSON Lines for progress events"
+summary\:"One-line summary for quick status checks"
+metrics\:"Key=value pairs for monitoring systems"
+slack\:"Human-friendly narrative for chat/notifications"
+exitcode\:"Minimal output (exit code only)"
+prose\:"Structured natural language for agent-to-user communication"))' \
+'--format=[Output format]:FORMAT:((json\:"Token-efficient structured JSON (default for machine consumption)"
+toon\:"Token-Optimized Object Notation (TOON)"
+md\:"Human-readable Markdown"
+jsonl\:"Streaming JSON Lines for progress events"
+summary\:"One-line summary for quick status checks"
+metrics\:"Key=value pairs for monitoring systems"
+slack\:"Human-friendly narrative for chat/notifications"
+exitcode\:"Minimal output (exit code only)"
+prose\:"Structured natural language for agent-to-user communication"))' \
+'--timeout=[Abort if operation exceeds time limit (seconds)]:TIMEOUT:_default' \
+'--fields=[Select specific output fields (comma-separated or preset\: minimal, standard, full)]:FIELDS:_default' \
+'--max-tokens=[Maximum token budget for output (enables truncation with continuation)]:TOKENS:_default' \
+'*-v[Increase verbosity (-v, -vv, -vvv)]' \
+'*--verbose[Increase verbosity (-v, -vv, -vvv)]' \
+'-q[Decrease verbosity (quiet mode)]' \
+'--quiet[Decrease verbosity (quiet mode)]' \
+'--no-color[Disable colored output]' \
+'--robot[Non-interactive mode; execute policy-approved actions automatically]' \
+'--shadow[Full pipeline but never execute actions (calibration mode)]' \
+'--dry-run[Compute plan only, no execution even with --robot]' \
+'--standalone[Run without wrapper (uses detected/default capabilities)]' \
+'--compact[Enable compact output (short keys, minified JSON)]' \
+'--estimate-tokens[Estimate token count without full response]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+'-V[Print version]' \
+'--version[Print version]' \
+&& ret=0
+;;
 (install)
 _arguments "${_arguments_options[@]}" : \
 '--capabilities=[Path to capabilities manifest (from pt wrapper)]:CAPABILITIES:_default' \
@@ -5742,7 +6092,7 @@ prose\:"Structured natural language for agent-to-user communication"))' \
 '--timeout=[Abort if operation exceeds time limit (seconds)]:TIMEOUT:_default' \
 '--fields=[Select specific output fields (comma-separated or preset\: minimal, standard, full)]:FIELDS:_default' \
 '--max-tokens=[Maximum token budget for output (enables truncation with continuation)]:TOKENS:_default' \
-'--activate[Enable and start monitoring; the installed daemon only generates review plans]' \
+'--activate[Enable and start monitoring with the explicitly configured mitigation policy]' \
 '*-v[Increase verbosity (-v, -vv, -vvv)]' \
 '*--verbose[Increase verbosity (-v, -vv, -vvv)]' \
 '-q[Decrease verbosity (quiet mode)]' \
@@ -5865,6 +6215,14 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (status)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(pause-mitigation)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(resume-mitigation)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -6311,6 +6669,7 @@ prose\:"Structured natural language for agent-to-user communication"))' \
 '--background[Run in background (daemon-style)]' \
 '--include-kernel-threads[Include kernel threads as candidates]' \
 '--deep[Force deep scan with all available probes]' \
+'--wait-for-registration[The launching process must publish our identity before we start planning]' \
 '*-v[Increase verbosity (-v, -vv, -vvv)]' \
 '*--verbose[Increase verbosity (-v, -vv, -vvv)]' \
 '-q[Decrease verbosity (quiet mode)]' \
@@ -7690,6 +8049,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(audit-plan)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (evaluate)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -7846,6 +8209,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(recover)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (verify)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -7943,6 +8310,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (status)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(verify)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -8047,6 +8418,14 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (status)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(pause-mitigation)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(resume-mitigation)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -8306,6 +8685,7 @@ _pt-core__subcmd__agent_commands() {
 'explain:Explain reasoning for specific candidates' \
 'apply:Execute actions from a session' \
 'undo:Inspect or restore the recorded state of a reversible cgroup action' \
+'recover:Inspect retained recovery leases or explicitly restore expired controls' \
 'verify:Verify action outcomes' \
 'diff:Show changes between sessions' \
 'snapshot:Create session snapshot for later comparison' \
@@ -8366,6 +8746,7 @@ _pt-core__subcmd__agent__subcmd__fleet_commands() {
 'apply:Apply a fleet plan for a fleet session' \
 'report:Generate a fleet report from a fleet session' \
 'status:Show fleet session status' \
+'verify:Observe approved actions on each retained host without dispatching or retrying them' \
 'transfer:Transfer learning data (priors + signatures) between hosts' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
@@ -8396,6 +8777,7 @@ _pt-core__subcmd__agent__subcmd__fleet__subcmd__help_commands() {
 'apply:Apply a fleet plan for a fleet session' \
 'report:Generate a fleet report from a fleet session' \
 'status:Show fleet session status' \
+'verify:Observe approved actions on each retained host without dispatching or retrying them' \
 'transfer:Transfer learning data (priors + signatures) between hosts' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
@@ -8464,6 +8846,11 @@ _pt-core__subcmd__agent__subcmd__fleet__subcmd__help__subcmd__transfer__subcmd__
 _pt-core__subcmd__agent__subcmd__fleet__subcmd__help__subcmd__transfer__subcmd__import_commands() {
     local commands; commands=()
     _describe -t commands 'pt-core agent fleet help transfer import commands' commands "$@"
+}
+(( $+functions[_pt-core__subcmd__agent__subcmd__fleet__subcmd__help__subcmd__verify_commands] )) ||
+_pt-core__subcmd__agent__subcmd__fleet__subcmd__help__subcmd__verify_commands() {
+    local commands; commands=()
+    _describe -t commands 'pt-core agent fleet help verify commands' commands "$@"
 }
 (( $+functions[_pt-core__subcmd__agent__subcmd__fleet__subcmd__inventory_commands] )) ||
 _pt-core__subcmd__agent__subcmd__fleet__subcmd__inventory_commands() {
@@ -8540,6 +8927,11 @@ _pt-core__subcmd__agent__subcmd__fleet__subcmd__transfer__subcmd__import_command
     local commands; commands=()
     _describe -t commands 'pt-core agent fleet transfer import commands' commands "$@"
 }
+(( $+functions[_pt-core__subcmd__agent__subcmd__fleet__subcmd__verify_commands] )) ||
+_pt-core__subcmd__agent__subcmd__fleet__subcmd__verify_commands() {
+    local commands; commands=()
+    _describe -t commands 'pt-core agent fleet verify commands' commands "$@"
+}
 (( $+functions[_pt-core__subcmd__agent__subcmd__help_commands] )) ||
 _pt-core__subcmd__agent__subcmd__help_commands() {
     local commands; commands=(
@@ -8547,6 +8939,7 @@ _pt-core__subcmd__agent__subcmd__help_commands() {
 'explain:Explain reasoning for specific candidates' \
 'apply:Execute actions from a session' \
 'undo:Inspect or restore the recorded state of a reversible cgroup action' \
+'recover:Inspect retained recovery leases or explicitly restore expired controls' \
 'verify:Verify action outcomes' \
 'diff:Show changes between sessions' \
 'snapshot:Create session snapshot for later comparison' \
@@ -8607,6 +9000,7 @@ _pt-core__subcmd__agent__subcmd__help__subcmd__fleet_commands() {
 'apply:Apply a fleet plan for a fleet session' \
 'report:Generate a fleet report from a fleet session' \
 'status:Show fleet session status' \
+'verify:Observe approved actions on each retained host without dispatching or retrying them' \
 'transfer:Transfer learning data (priors + signatures) between hosts' \
     )
     _describe -t commands 'pt-core agent help fleet commands' commands "$@"
@@ -8670,6 +9064,11 @@ _pt-core__subcmd__agent__subcmd__help__subcmd__fleet__subcmd__transfer__subcmd__
     local commands; commands=()
     _describe -t commands 'pt-core agent help fleet transfer import commands' commands "$@"
 }
+(( $+functions[_pt-core__subcmd__agent__subcmd__help__subcmd__fleet__subcmd__verify_commands] )) ||
+_pt-core__subcmd__agent__subcmd__help__subcmd__fleet__subcmd__verify_commands() {
+    local commands; commands=()
+    _describe -t commands 'pt-core agent help fleet verify commands' commands "$@"
+}
 (( $+functions[_pt-core__subcmd__agent__subcmd__help__subcmd__help_commands] )) ||
 _pt-core__subcmd__agent__subcmd__help__subcmd__help_commands() {
     local commands; commands=()
@@ -8704,6 +9103,11 @@ _pt-core__subcmd__agent__subcmd__help__subcmd__list-priors_commands() {
 _pt-core__subcmd__agent__subcmd__help__subcmd__plan_commands() {
     local commands; commands=()
     _describe -t commands 'pt-core agent help plan commands' commands "$@"
+}
+(( $+functions[_pt-core__subcmd__agent__subcmd__help__subcmd__recover_commands] )) ||
+_pt-core__subcmd__agent__subcmd__help__subcmd__recover_commands() {
+    local commands; commands=()
+    _describe -t commands 'pt-core agent help recover commands' commands "$@"
 }
 (( $+functions[_pt-core__subcmd__agent__subcmd__help__subcmd__report_commands] )) ||
 _pt-core__subcmd__agent__subcmd__help__subcmd__report_commands() {
@@ -8769,6 +9173,11 @@ _pt-core__subcmd__agent__subcmd__list-priors_commands() {
 _pt-core__subcmd__agent__subcmd__plan_commands() {
     local commands; commands=()
     _describe -t commands 'pt-core agent plan commands' commands "$@"
+}
+(( $+functions[_pt-core__subcmd__agent__subcmd__recover_commands] )) ||
+_pt-core__subcmd__agent__subcmd__recover_commands() {
+    local commands; commands=()
+    _describe -t commands 'pt-core agent recover commands' commands "$@"
 }
 (( $+functions[_pt-core__subcmd__agent__subcmd__report_commands] )) ||
 _pt-core__subcmd__agent__subcmd__report_commands() {
@@ -8979,6 +9388,8 @@ _pt-core__subcmd__daemon_commands() {
 'start:Start the daemon' \
 'stop:Stop the daemon' \
 'status:Check daemon status' \
+'pause-mitigation:Inhibit automatic mitigation and request restoration of its owned caps' \
+'resume-mitigation:Remove the mitigation inhibit flag (explicit policy is still required)' \
 'install:Install a per-user monitoring service (use --dry-run to preview)' \
 'service-status:Inspect the installed service definition and service-manager state' \
 'uninstall:Disable, stop, and remove the verified managed service definition' \
@@ -8992,6 +9403,8 @@ _pt-core__subcmd__daemon__subcmd__help_commands() {
 'start:Start the daemon' \
 'stop:Stop the daemon' \
 'status:Check daemon status' \
+'pause-mitigation:Inhibit automatic mitigation and request restoration of its owned caps' \
+'resume-mitigation:Remove the mitigation inhibit flag (explicit policy is still required)' \
 'install:Install a per-user monitoring service (use --dry-run to preview)' \
 'service-status:Inspect the installed service definition and service-manager state' \
 'uninstall:Disable, stop, and remove the verified managed service definition' \
@@ -9008,6 +9421,16 @@ _pt-core__subcmd__daemon__subcmd__help__subcmd__help_commands() {
 _pt-core__subcmd__daemon__subcmd__help__subcmd__install_commands() {
     local commands; commands=()
     _describe -t commands 'pt-core daemon help install commands' commands "$@"
+}
+(( $+functions[_pt-core__subcmd__daemon__subcmd__help__subcmd__pause-mitigation_commands] )) ||
+_pt-core__subcmd__daemon__subcmd__help__subcmd__pause-mitigation_commands() {
+    local commands; commands=()
+    _describe -t commands 'pt-core daemon help pause-mitigation commands' commands "$@"
+}
+(( $+functions[_pt-core__subcmd__daemon__subcmd__help__subcmd__resume-mitigation_commands] )) ||
+_pt-core__subcmd__daemon__subcmd__help__subcmd__resume-mitigation_commands() {
+    local commands; commands=()
+    _describe -t commands 'pt-core daemon help resume-mitigation commands' commands "$@"
 }
 (( $+functions[_pt-core__subcmd__daemon__subcmd__help__subcmd__service-status_commands] )) ||
 _pt-core__subcmd__daemon__subcmd__help__subcmd__service-status_commands() {
@@ -9038,6 +9461,16 @@ _pt-core__subcmd__daemon__subcmd__help__subcmd__uninstall_commands() {
 _pt-core__subcmd__daemon__subcmd__install_commands() {
     local commands; commands=()
     _describe -t commands 'pt-core daemon install commands' commands "$@"
+}
+(( $+functions[_pt-core__subcmd__daemon__subcmd__pause-mitigation_commands] )) ||
+_pt-core__subcmd__daemon__subcmd__pause-mitigation_commands() {
+    local commands; commands=()
+    _describe -t commands 'pt-core daemon pause-mitigation commands' commands "$@"
+}
+(( $+functions[_pt-core__subcmd__daemon__subcmd__resume-mitigation_commands] )) ||
+_pt-core__subcmd__daemon__subcmd__resume-mitigation_commands() {
+    local commands; commands=()
+    _describe -t commands 'pt-core daemon resume-mitigation commands' commands "$@"
 }
 (( $+functions[_pt-core__subcmd__daemon__subcmd__service-status_commands] )) ||
 _pt-core__subcmd__daemon__subcmd__service-status_commands() {
@@ -9121,6 +9554,7 @@ _pt-core__subcmd__help__subcmd__agent_commands() {
 'explain:Explain reasoning for specific candidates' \
 'apply:Execute actions from a session' \
 'undo:Inspect or restore the recorded state of a reversible cgroup action' \
+'recover:Inspect retained recovery leases or explicitly restore expired controls' \
 'verify:Verify action outcomes' \
 'diff:Show changes between sessions' \
 'snapshot:Create session snapshot for later comparison' \
@@ -9180,6 +9614,7 @@ _pt-core__subcmd__help__subcmd__agent__subcmd__fleet_commands() {
 'apply:Apply a fleet plan for a fleet session' \
 'report:Generate a fleet report from a fleet session' \
 'status:Show fleet session status' \
+'verify:Observe approved actions on each retained host without dispatching or retrying them' \
 'transfer:Transfer learning data (priors + signatures) between hosts' \
     )
     _describe -t commands 'pt-core help agent fleet commands' commands "$@"
@@ -9243,6 +9678,11 @@ _pt-core__subcmd__help__subcmd__agent__subcmd__fleet__subcmd__transfer__subcmd__
     local commands; commands=()
     _describe -t commands 'pt-core help agent fleet transfer import commands' commands "$@"
 }
+(( $+functions[_pt-core__subcmd__help__subcmd__agent__subcmd__fleet__subcmd__verify_commands] )) ||
+_pt-core__subcmd__help__subcmd__agent__subcmd__fleet__subcmd__verify_commands() {
+    local commands; commands=()
+    _describe -t commands 'pt-core help agent fleet verify commands' commands "$@"
+}
 (( $+functions[_pt-core__subcmd__help__subcmd__agent__subcmd__import-priors_commands] )) ||
 _pt-core__subcmd__help__subcmd__agent__subcmd__import-priors_commands() {
     local commands; commands=()
@@ -9272,6 +9712,11 @@ _pt-core__subcmd__help__subcmd__agent__subcmd__list-priors_commands() {
 _pt-core__subcmd__help__subcmd__agent__subcmd__plan_commands() {
     local commands; commands=()
     _describe -t commands 'pt-core help agent plan commands' commands "$@"
+}
+(( $+functions[_pt-core__subcmd__help__subcmd__agent__subcmd__recover_commands] )) ||
+_pt-core__subcmd__help__subcmd__agent__subcmd__recover_commands() {
+    local commands; commands=()
+    _describe -t commands 'pt-core help agent recover commands' commands "$@"
 }
 (( $+functions[_pt-core__subcmd__help__subcmd__agent__subcmd__report_commands] )) ||
 _pt-core__subcmd__help__subcmd__agent__subcmd__report_commands() {
@@ -9396,6 +9841,8 @@ _pt-core__subcmd__help__subcmd__daemon_commands() {
 'start:Start the daemon' \
 'stop:Stop the daemon' \
 'status:Check daemon status' \
+'pause-mitigation:Inhibit automatic mitigation and request restoration of its owned caps' \
+'resume-mitigation:Remove the mitigation inhibit flag (explicit policy is still required)' \
 'install:Install a per-user monitoring service (use --dry-run to preview)' \
 'service-status:Inspect the installed service definition and service-manager state' \
 'uninstall:Disable, stop, and remove the verified managed service definition' \
@@ -9406,6 +9853,16 @@ _pt-core__subcmd__help__subcmd__daemon_commands() {
 _pt-core__subcmd__help__subcmd__daemon__subcmd__install_commands() {
     local commands; commands=()
     _describe -t commands 'pt-core help daemon install commands' commands "$@"
+}
+(( $+functions[_pt-core__subcmd__help__subcmd__daemon__subcmd__pause-mitigation_commands] )) ||
+_pt-core__subcmd__help__subcmd__daemon__subcmd__pause-mitigation_commands() {
+    local commands; commands=()
+    _describe -t commands 'pt-core help daemon pause-mitigation commands' commands "$@"
+}
+(( $+functions[_pt-core__subcmd__help__subcmd__daemon__subcmd__resume-mitigation_commands] )) ||
+_pt-core__subcmd__help__subcmd__daemon__subcmd__resume-mitigation_commands() {
+    local commands; commands=()
+    _describe -t commands 'pt-core help daemon resume-mitigation commands' commands "$@"
 }
 (( $+functions[_pt-core__subcmd__help__subcmd__daemon__subcmd__service-status_commands] )) ||
 _pt-core__subcmd__help__subcmd__daemon__subcmd__service-status_commands() {
@@ -9521,10 +9978,16 @@ _pt-core__subcmd__help__subcmd__query__subcmd__telemetry_commands() {
 _pt-core__subcmd__help__subcmd__replay_commands() {
     local commands; commands=(
 'label-template:Create a private review document with every captured identity left unlabeled' \
+'audit-plan:Audit recorded final actions and zombie routing against independent reviews' \
 'evaluate:Compare an incumbent and the current --config using the same reviewed capture' \
 'refit:Fit candidate class priors from reviewed training data and evaluate a separate holdout' \
     )
     _describe -t commands 'pt-core help replay commands' commands "$@"
+}
+(( $+functions[_pt-core__subcmd__help__subcmd__replay__subcmd__audit-plan_commands] )) ||
+_pt-core__subcmd__help__subcmd__replay__subcmd__audit-plan_commands() {
+    local commands; commands=()
+    _describe -t commands 'pt-core help replay audit-plan commands' commands "$@"
 }
 (( $+functions[_pt-core__subcmd__help__subcmd__replay__subcmd__evaluate_commands] )) ||
 _pt-core__subcmd__help__subcmd__replay__subcmd__evaluate_commands() {
@@ -9889,11 +10352,17 @@ _pt-core__subcmd__query__subcmd__telemetry_commands() {
 _pt-core__subcmd__replay_commands() {
     local commands; commands=(
 'label-template:Create a private review document with every captured identity left unlabeled' \
+'audit-plan:Audit recorded final actions and zombie routing against independent reviews' \
 'evaluate:Compare an incumbent and the current --config using the same reviewed capture' \
 'refit:Fit candidate class priors from reviewed training data and evaluate a separate holdout' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'pt-core replay commands' commands "$@"
+}
+(( $+functions[_pt-core__subcmd__replay__subcmd__audit-plan_commands] )) ||
+_pt-core__subcmd__replay__subcmd__audit-plan_commands() {
+    local commands; commands=()
+    _describe -t commands 'pt-core replay audit-plan commands' commands "$@"
 }
 (( $+functions[_pt-core__subcmd__replay__subcmd__evaluate_commands] )) ||
 _pt-core__subcmd__replay__subcmd__evaluate_commands() {
@@ -9904,11 +10373,17 @@ _pt-core__subcmd__replay__subcmd__evaluate_commands() {
 _pt-core__subcmd__replay__subcmd__help_commands() {
     local commands; commands=(
 'label-template:Create a private review document with every captured identity left unlabeled' \
+'audit-plan:Audit recorded final actions and zombie routing against independent reviews' \
 'evaluate:Compare an incumbent and the current --config using the same reviewed capture' \
 'refit:Fit candidate class priors from reviewed training data and evaluate a separate holdout' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'pt-core replay help commands' commands "$@"
+}
+(( $+functions[_pt-core__subcmd__replay__subcmd__help__subcmd__audit-plan_commands] )) ||
+_pt-core__subcmd__replay__subcmd__help__subcmd__audit-plan_commands() {
+    local commands; commands=()
+    _describe -t commands 'pt-core replay help audit-plan commands' commands "$@"
 }
 (( $+functions[_pt-core__subcmd__replay__subcmd__help__subcmd__evaluate_commands] )) ||
 _pt-core__subcmd__replay__subcmd__help__subcmd__evaluate_commands() {

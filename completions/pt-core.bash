@@ -133,6 +133,9 @@ _pt__core() {
             pt__core__subcmd__agent,plan)
                 cmd="pt__core__subcmd__agent__subcmd__plan"
                 ;;
+            pt__core__subcmd__agent,recover)
+                cmd="pt__core__subcmd__agent__subcmd__recover"
+                ;;
             pt__core__subcmd__agent,report)
                 cmd="pt__core__subcmd__agent__subcmd__report"
                 ;;
@@ -181,6 +184,9 @@ _pt__core() {
             pt__core__subcmd__agent__subcmd__fleet,transfer)
                 cmd="pt__core__subcmd__agent__subcmd__fleet__subcmd__transfer"
                 ;;
+            pt__core__subcmd__agent__subcmd__fleet,verify)
+                cmd="pt__core__subcmd__agent__subcmd__fleet__subcmd__verify"
+                ;;
             pt__core__subcmd__agent__subcmd__fleet__subcmd__help,apply)
                 cmd="pt__core__subcmd__agent__subcmd__fleet__subcmd__help__subcmd__apply"
                 ;;
@@ -207,6 +213,9 @@ _pt__core() {
                 ;;
             pt__core__subcmd__agent__subcmd__fleet__subcmd__help,transfer)
                 cmd="pt__core__subcmd__agent__subcmd__fleet__subcmd__help__subcmd__transfer"
+                ;;
+            pt__core__subcmd__agent__subcmd__fleet__subcmd__help,verify)
+                cmd="pt__core__subcmd__agent__subcmd__fleet__subcmd__help__subcmd__verify"
                 ;;
             pt__core__subcmd__agent__subcmd__fleet__subcmd__help__subcmd__transfer,diff)
                 cmd="pt__core__subcmd__agent__subcmd__fleet__subcmd__help__subcmd__transfer__subcmd__diff"
@@ -283,6 +292,9 @@ _pt__core() {
             pt__core__subcmd__agent__subcmd__help,plan)
                 cmd="pt__core__subcmd__agent__subcmd__help__subcmd__plan"
                 ;;
+            pt__core__subcmd__agent__subcmd__help,recover)
+                cmd="pt__core__subcmd__agent__subcmd__help__subcmd__recover"
+                ;;
             pt__core__subcmd__agent__subcmd__help,report)
                 cmd="pt__core__subcmd__agent__subcmd__help__subcmd__report"
                 ;;
@@ -327,6 +339,9 @@ _pt__core() {
                 ;;
             pt__core__subcmd__agent__subcmd__help__subcmd__fleet,transfer)
                 cmd="pt__core__subcmd__agent__subcmd__help__subcmd__fleet__subcmd__transfer"
+                ;;
+            pt__core__subcmd__agent__subcmd__help__subcmd__fleet,verify)
+                cmd="pt__core__subcmd__agent__subcmd__help__subcmd__fleet__subcmd__verify"
                 ;;
             pt__core__subcmd__agent__subcmd__help__subcmd__fleet__subcmd__transfer,diff)
                 cmd="pt__core__subcmd__agent__subcmd__help__subcmd__fleet__subcmd__transfer__subcmd__diff"
@@ -415,6 +430,12 @@ _pt__core() {
             pt__core__subcmd__daemon,install)
                 cmd="pt__core__subcmd__daemon__subcmd__install"
                 ;;
+            pt__core__subcmd__daemon,pause-mitigation)
+                cmd="pt__core__subcmd__daemon__subcmd__pause__subcmd__mitigation"
+                ;;
+            pt__core__subcmd__daemon,resume-mitigation)
+                cmd="pt__core__subcmd__daemon__subcmd__resume__subcmd__mitigation"
+                ;;
             pt__core__subcmd__daemon,service-status)
                 cmd="pt__core__subcmd__daemon__subcmd__service__subcmd__status"
                 ;;
@@ -435,6 +456,12 @@ _pt__core() {
                 ;;
             pt__core__subcmd__daemon__subcmd__help,install)
                 cmd="pt__core__subcmd__daemon__subcmd__help__subcmd__install"
+                ;;
+            pt__core__subcmd__daemon__subcmd__help,pause-mitigation)
+                cmd="pt__core__subcmd__daemon__subcmd__help__subcmd__pause__subcmd__mitigation"
+                ;;
+            pt__core__subcmd__daemon__subcmd__help,resume-mitigation)
+                cmd="pt__core__subcmd__daemon__subcmd__help__subcmd__resume__subcmd__mitigation"
                 ;;
             pt__core__subcmd__daemon__subcmd__help,service-status)
                 cmd="pt__core__subcmd__daemon__subcmd__help__subcmd__service__subcmd__status"
@@ -562,6 +589,9 @@ _pt__core() {
             pt__core__subcmd__help__subcmd__agent,plan)
                 cmd="pt__core__subcmd__help__subcmd__agent__subcmd__plan"
                 ;;
+            pt__core__subcmd__help__subcmd__agent,recover)
+                cmd="pt__core__subcmd__help__subcmd__agent__subcmd__recover"
+                ;;
             pt__core__subcmd__help__subcmd__agent,report)
                 cmd="pt__core__subcmd__help__subcmd__agent__subcmd__report"
                 ;;
@@ -607,6 +637,9 @@ _pt__core() {
             pt__core__subcmd__help__subcmd__agent__subcmd__fleet,transfer)
                 cmd="pt__core__subcmd__help__subcmd__agent__subcmd__fleet__subcmd__transfer"
                 ;;
+            pt__core__subcmd__help__subcmd__agent__subcmd__fleet,verify)
+                cmd="pt__core__subcmd__help__subcmd__agent__subcmd__fleet__subcmd__verify"
+                ;;
             pt__core__subcmd__help__subcmd__agent__subcmd__fleet__subcmd__transfer,diff)
                 cmd="pt__core__subcmd__help__subcmd__agent__subcmd__fleet__subcmd__transfer__subcmd__diff"
                 ;;
@@ -649,6 +682,12 @@ _pt__core() {
             pt__core__subcmd__help__subcmd__daemon,install)
                 cmd="pt__core__subcmd__help__subcmd__daemon__subcmd__install"
                 ;;
+            pt__core__subcmd__help__subcmd__daemon,pause-mitigation)
+                cmd="pt__core__subcmd__help__subcmd__daemon__subcmd__pause__subcmd__mitigation"
+                ;;
+            pt__core__subcmd__help__subcmd__daemon,resume-mitigation)
+                cmd="pt__core__subcmd__help__subcmd__daemon__subcmd__resume__subcmd__mitigation"
+                ;;
             pt__core__subcmd__help__subcmd__daemon,service-status)
                 cmd="pt__core__subcmd__help__subcmd__daemon__subcmd__service__subcmd__status"
                 ;;
@@ -687,6 +726,9 @@ _pt__core() {
                 ;;
             pt__core__subcmd__help__subcmd__query,telemetry)
                 cmd="pt__core__subcmd__help__subcmd__query__subcmd__telemetry"
+                ;;
+            pt__core__subcmd__help__subcmd__replay,audit-plan)
+                cmd="pt__core__subcmd__help__subcmd__replay__subcmd__audit__subcmd__plan"
                 ;;
             pt__core__subcmd__help__subcmd__replay,evaluate)
                 cmd="pt__core__subcmd__help__subcmd__replay__subcmd__evaluate"
@@ -835,6 +877,9 @@ _pt__core() {
             pt__core__subcmd__query__subcmd__help,telemetry)
                 cmd="pt__core__subcmd__query__subcmd__help__subcmd__telemetry"
                 ;;
+            pt__core__subcmd__replay,audit-plan)
+                cmd="pt__core__subcmd__replay__subcmd__audit__subcmd__plan"
+                ;;
             pt__core__subcmd__replay,evaluate)
                 cmd="pt__core__subcmd__replay__subcmd__evaluate"
                 ;;
@@ -846,6 +891,9 @@ _pt__core() {
                 ;;
             pt__core__subcmd__replay,refit)
                 cmd="pt__core__subcmd__replay__subcmd__refit"
+                ;;
+            pt__core__subcmd__replay__subcmd__help,audit-plan)
+                cmd="pt__core__subcmd__replay__subcmd__help__subcmd__audit__subcmd__plan"
                 ;;
             pt__core__subcmd__replay__subcmd__help,evaluate)
                 cmd="pt__core__subcmd__replay__subcmd__help__subcmd__evaluate"
@@ -1130,7 +1178,7 @@ _pt__core() {
             return 0
             ;;
         pt__subcmd__core__subcmd__agent)
-            opts="-f -v -q -h -V --capabilities --config --format --verbose --quiet --no-color --timeout --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version plan explain apply undo verify diff snapshot capabilities sessions list-priors label inbox tail watch export-priors import-priors report init export fleet help"
+            opts="-f -v -q -h -V --capabilities --config --format --verbose --quiet --no-color --timeout --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version plan explain apply undo recover verify diff snapshot capabilities sessions list-priors label inbox tail watch export-priors import-priors report init export fleet help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1172,7 +1220,7 @@ _pt__core() {
             return 0
             ;;
         pt__subcmd__core__subcmd__agent__subcmd__apply)
-            opts="-f -v -q -h -V --session --pids --targets --yes --recommended --min-age --min-posterior --max-blast-radius --max-total-blast-radius --max-kills --require-known-signature --only-categories --exclude-categories --abort-on-unknown --resume --settle --expected-host-id --expected-plan-sha256 --capabilities --config --format --verbose --quiet --no-color --timeout --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version"
+            opts="-f -v -q -h -V --session --pids --targets --yes --recommended --min-age --min-posterior --max-blast-radius --max-total-blast-radius --max-kills --require-known-signature --only-categories --exclude-categories --abort-on-unknown --resume --settle --expected-host-id --expected-plan-sha256 --daemon-mitigation --capabilities --config --format --verbose --quiet --no-color --timeout --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1227,6 +1275,10 @@ _pt__core() {
                     return 0
                     ;;
                 --expected-plan-sha256)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --daemon-mitigation)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -1544,7 +1596,7 @@ _pt__core() {
             return 0
             ;;
         pt__subcmd__core__subcmd__agent__subcmd__fleet)
-            opts="-f -v -q -h -V --capabilities --config --format --verbose --quiet --no-color --timeout --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version inventory health doctor plan apply report status transfer help"
+            opts="-f -v -q -h -V --capabilities --config --format --verbose --quiet --no-color --timeout --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version inventory health doctor plan apply report status verify transfer help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1796,7 +1848,7 @@ _pt__core() {
             return 0
             ;;
         pt__subcmd__core__subcmd__agent__subcmd__fleet__subcmd__help)
-            opts="inventory health doctor plan apply report status transfer help"
+            opts="inventory health doctor plan apply report status verify transfer help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1977,6 +2029,20 @@ _pt__core() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        pt__subcmd__core__subcmd__agent__subcmd__fleet__subcmd__help__subcmd__verify)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         pt__subcmd__core__subcmd__agent__subcmd__fleet__subcmd__inventory)
             opts="-f -v -q -h -V --hosts --inventory --discovery-config --ssh-config --host-filter --capabilities --config --format --verbose --quiet --no-color --timeout --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
@@ -2040,7 +2106,7 @@ _pt__core() {
             return 0
             ;;
         pt__subcmd__core__subcmd__agent__subcmd__fleet__subcmd__plan)
-            opts="-f -v -q -h -V --hosts --inventory --discovery-config --ssh-config --host-filter --parallel --timeout --remote-binary --continue-on-error --goal --min-age --min-posterior --window-ms --max-candidates --host-profile --label --max-fdr --capabilities --config --format --verbose --quiet --no-color --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version"
+            opts="-f -v -q -h -V --hosts --inventory --discovery-config --ssh-config --host-filter --parallel --timeout --remote-binary --continue-on-error --goal --min-age --min-posterior --window-ms --max-candidates --cross-host-dependencies --host-profile --label --max-fdr --capabilities --config --format --verbose --quiet --no-color --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -2519,8 +2585,62 @@ _pt__core() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        pt__subcmd__core__subcmd__agent__subcmd__fleet__subcmd__verify)
+            opts="-f -v -q -h -V --fleet-session --parallel --timeout --wait --check-respawn --capabilities --config --format --verbose --quiet --no-color --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --fleet-session)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --parallel)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --timeout)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --wait)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --capabilities)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --config)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "json toon md jsonl summary metrics slack exitcode prose" -- "${cur}"))
+                    return 0
+                    ;;
+                -f)
+                    COMPREPLY=($(compgen -W "json toon md jsonl summary metrics slack exitcode prose" -- "${cur}"))
+                    return 0
+                    ;;
+                --fields)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --max-tokens)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         pt__subcmd__core__subcmd__agent__subcmd__help)
-            opts="plan explain apply undo verify diff snapshot capabilities sessions list-priors label inbox tail watch export-priors import-priors report init export fleet help"
+            opts="plan explain apply undo recover verify diff snapshot capabilities sessions list-priors label inbox tail watch export-priors import-priors report init export fleet help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -2618,7 +2738,7 @@ _pt__core() {
             return 0
             ;;
         pt__subcmd__core__subcmd__agent__subcmd__help__subcmd__fleet)
-            opts="inventory health doctor plan apply report status transfer"
+            opts="inventory health doctor plan apply report status verify transfer"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -2785,6 +2905,20 @@ _pt__core() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        pt__subcmd__core__subcmd__agent__subcmd__help__subcmd__fleet__subcmd__verify)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         pt__subcmd__core__subcmd__agent__subcmd__help__subcmd__help)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
@@ -2870,6 +3004,20 @@ _pt__core() {
             return 0
             ;;
         pt__subcmd__core__subcmd__agent__subcmd__help__subcmd__plan)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        pt__subcmd__core__subcmd__agent__subcmd__help__subcmd__recover)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -3232,12 +3380,16 @@ _pt__core() {
             return 0
             ;;
         pt__subcmd__core__subcmd__agent__subcmd__plan)
-            opts="-f -v -q -h -V --session --label --max-candidates --pids --threshold --min-posterior --only --yes --include-kernel-threads --deep --probe-budget-ms --window-ms --min-age --sample-size --include-predictions --prediction-fields --since --since-time --goal --minimal --pretty --brief --narrative --capabilities --config --format --verbose --quiet --no-color --timeout --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version"
+            opts="-f -v -q -h -V --capture-ssh-dependencies --record-replay --session --label --max-candidates --pids --threshold --min-posterior --only --yes --include-kernel-threads --deep --probe-budget-ms --window-ms --min-age --sample-size --include-predictions --prediction-fields --since --since-time --goal --minimal --pretty --brief --narrative --capabilities --config --format --verbose --quiet --no-color --timeout --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --record-replay)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --session)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -3295,6 +3447,52 @@ _pt__core() {
                     return 0
                     ;;
                 --goal)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --capabilities)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --config)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "json toon md jsonl summary metrics slack exitcode prose" -- "${cur}"))
+                    return 0
+                    ;;
+                -f)
+                    COMPREPLY=($(compgen -W "json toon md jsonl summary metrics slack exitcode prose" -- "${cur}"))
+                    return 0
+                    ;;
+                --timeout)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --fields)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --max-tokens)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        pt__subcmd__core__subcmd__agent__subcmd__recover)
+            opts="-f -v -q -h -V --confirm --after-session --capabilities --config --format --verbose --quiet --no-color --timeout --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --after-session)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -3628,7 +3826,7 @@ _pt__core() {
             return 0
             ;;
         pt__subcmd__core__subcmd__agent__subcmd__verify)
-            opts="-f -v -q -h -V --session --wait --check-respawn --capabilities --config --format --verbose --quiet --no-color --timeout --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version"
+            opts="-f -v -q -h -V --session --wait --check-respawn --expected-host-id --expected-plan-sha256 --capabilities --config --format --verbose --quiet --no-color --timeout --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -3639,6 +3837,14 @@ _pt__core() {
                     return 0
                     ;;
                 --wait)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --expected-host-id)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --expected-plan-sha256)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -4592,7 +4798,7 @@ _pt__core() {
             return 0
             ;;
         pt__subcmd__core__subcmd__daemon)
-            opts="-f -v -q -h -V --capabilities --config --format --verbose --quiet --no-color --timeout --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version start stop status install service-status uninstall help"
+            opts="-f -v -q -h -V --capabilities --config --format --verbose --quiet --no-color --timeout --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version start stop status pause-mitigation resume-mitigation install service-status uninstall help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -4634,7 +4840,7 @@ _pt__core() {
             return 0
             ;;
         pt__subcmd__core__subcmd__daemon__subcmd__help)
-            opts="start stop status install service-status uninstall help"
+            opts="start stop status pause-mitigation resume-mitigation install service-status uninstall help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -4662,6 +4868,34 @@ _pt__core() {
             return 0
             ;;
         pt__subcmd__core__subcmd__daemon__subcmd__help__subcmd__install)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        pt__subcmd__core__subcmd__daemon__subcmd__help__subcmd__pause__subcmd__mitigation)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        pt__subcmd__core__subcmd__daemon__subcmd__help__subcmd__resume__subcmd__mitigation)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -4747,6 +4981,90 @@ _pt__core() {
             ;;
         pt__subcmd__core__subcmd__daemon__subcmd__install)
             opts="-f -v -q -h -V --activate --capabilities --config --format --verbose --quiet --no-color --timeout --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --capabilities)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --config)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "json toon md jsonl summary metrics slack exitcode prose" -- "${cur}"))
+                    return 0
+                    ;;
+                -f)
+                    COMPREPLY=($(compgen -W "json toon md jsonl summary metrics slack exitcode prose" -- "${cur}"))
+                    return 0
+                    ;;
+                --timeout)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --fields)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --max-tokens)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        pt__subcmd__core__subcmd__daemon__subcmd__pause__subcmd__mitigation)
+            opts="-f -v -q -h -V --capabilities --config --format --verbose --quiet --no-color --timeout --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --capabilities)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --config)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "json toon md jsonl summary metrics slack exitcode prose" -- "${cur}"))
+                    return 0
+                    ;;
+                -f)
+                    COMPREPLY=($(compgen -W "json toon md jsonl summary metrics slack exitcode prose" -- "${cur}"))
+                    return 0
+                    ;;
+                --timeout)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --fields)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --max-tokens)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        pt__subcmd__core__subcmd__daemon__subcmd__resume__subcmd__mitigation)
+            opts="-f -v -q -h -V --capabilities --config --format --verbose --quiet --no-color --timeout --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -5168,7 +5486,7 @@ _pt__core() {
             return 0
             ;;
         pt__subcmd__core__subcmd__help__subcmd__agent)
-            opts="plan explain apply undo verify diff snapshot capabilities sessions list-priors label inbox tail watch export-priors import-priors report init export fleet"
+            opts="plan explain apply undo recover verify diff snapshot capabilities sessions list-priors label inbox tail watch export-priors import-priors report init export fleet"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -5266,7 +5584,7 @@ _pt__core() {
             return 0
             ;;
         pt__subcmd__core__subcmd__help__subcmd__agent__subcmd__fleet)
-            opts="inventory health doctor plan apply report status transfer"
+            opts="inventory health doctor plan apply report status verify transfer"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -5433,6 +5751,20 @@ _pt__core() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        pt__subcmd__core__subcmd__help__subcmd__agent__subcmd__fleet__subcmd__verify)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         pt__subcmd__core__subcmd__help__subcmd__agent__subcmd__import__subcmd__priors)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
@@ -5504,6 +5836,20 @@ _pt__core() {
             return 0
             ;;
         pt__subcmd__core__subcmd__help__subcmd__agent__subcmd__plan)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        pt__subcmd__core__subcmd__help__subcmd__agent__subcmd__recover)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -5812,7 +6158,7 @@ _pt__core() {
             return 0
             ;;
         pt__subcmd__core__subcmd__help__subcmd__daemon)
-            opts="start stop status install service-status uninstall"
+            opts="start stop status pause-mitigation resume-mitigation install service-status uninstall"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -5826,6 +6172,34 @@ _pt__core() {
             return 0
             ;;
         pt__subcmd__core__subcmd__help__subcmd__daemon__subcmd__install)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        pt__subcmd__core__subcmd__help__subcmd__daemon__subcmd__pause__subcmd__mitigation)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        pt__subcmd__core__subcmd__help__subcmd__daemon__subcmd__resume__subcmd__mitigation)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -6120,8 +6494,22 @@ _pt__core() {
             return 0
             ;;
         pt__subcmd__core__subcmd__help__subcmd__replay)
-            opts="label-template evaluate refit"
+            opts="label-template audit-plan evaluate refit"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        pt__subcmd__core__subcmd__help__subcmd__replay__subcmd__audit__subcmd__plan)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
@@ -7340,12 +7728,70 @@ _pt__core() {
             return 0
             ;;
         pt__subcmd__core__subcmd__replay)
-            opts="-f -v -q -h -V --capabilities --config --format --verbose --quiet --no-color --timeout --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version label-template evaluate refit help"
+            opts="-f -v -q -h -V --capabilities --config --format --verbose --quiet --no-color --timeout --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version label-template audit-plan evaluate refit help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --capabilities)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --config)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "json toon md jsonl summary metrics slack exitcode prose" -- "${cur}"))
+                    return 0
+                    ;;
+                -f)
+                    COMPREPLY=($(compgen -W "json toon md jsonl summary metrics slack exitcode prose" -- "${cur}"))
+                    return 0
+                    ;;
+                --timeout)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --fields)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --max-tokens)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        pt__subcmd__core__subcmd__replay__subcmd__audit__subcmd__plan)
+            opts="-f -v -q -h -V --snapshot --labels --min-kill-recall --min-parent-routing-recall --capabilities --config --format --verbose --quiet --no-color --timeout --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --snapshot)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --labels)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --min-kill-recall)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --min-parent-routing-recall)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --capabilities)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -7440,8 +7886,22 @@ _pt__core() {
             return 0
             ;;
         pt__subcmd__core__subcmd__replay__subcmd__help)
-            opts="label-template evaluate refit help"
+            opts="label-template audit-plan evaluate refit help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        pt__subcmd__core__subcmd__replay__subcmd__help__subcmd__audit__subcmd__plan)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
@@ -8164,7 +8624,7 @@ _pt__core() {
             return 0
             ;;
         pt__subcmd__core__subcmd__shadow__subcmd__run)
-            opts="-f -v -q -h -V --interval --deep-interval --iterations --background --max-candidates --min-posterior --only --include-kernel-threads --deep --min-age --sample-size --capabilities --config --format --verbose --quiet --no-color --timeout --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version"
+            opts="-f -v -q -h -V --interval --deep-interval --iterations --background --max-candidates --min-posterior --only --include-kernel-threads --deep --min-age --sample-size --wait-for-registration --capabilities --config --format --verbose --quiet --no-color --timeout --robot --shadow --dry-run --standalone --fields --compact --max-tokens --estimate-tokens --help --version"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

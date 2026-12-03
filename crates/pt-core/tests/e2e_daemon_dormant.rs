@@ -419,6 +419,7 @@ fn incident_session_fixture(
             plan: None,
         }]
         .into(),
+        mitigation_admissions: Vec::new(),
         samples_observed: 2,
         samples_dropped: 0,
         planner_attempts_dropped: 0,
@@ -815,6 +816,13 @@ fn daemon_starts_with_defaults_when_daemon_json_is_missing() {
     assert_eq!(status["running"], true);
     assert!(status["config_error"].is_null());
     assert!(status["state"].is_object());
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(status["auto_mitigation"]["daemon_enabled"], false);
+        assert_eq!(status["auto_mitigation"]["policy_enabled"], false);
+        assert_eq!(status["auto_mitigation"]["reservations"], json!([]));
+        automatic_mitigation_cli::assert_no_action_artifacts(&data_dir);
+    }
 
     send_sigterm(&mut child);
     wait_for(
@@ -1976,4 +1984,438 @@ fn daemon_escalation_writes_dormant_inbox_item_and_session_log() {
         "escalation_stopped",
         |child| child.try_wait().unwrap().is_some(),
     );
+}
+
+#[cfg(target_os = "linux")]
+mod automatic_mitigation_cli {
+    use super::*;
+    use pt_common::{IdentityQuality, ProcessIdentity, SessionId};
+    use pt_core::action::memory_cap::MemoryCapPlan;
+    use pt_core::action::reversal::ReversalScope;
+    use pt_core::collect::{QuickScanOptions, quick_scan};
+    use pt_core::config::Policy;
+    use pt_core::decision::Action;
+    use pt_core::plan::{
+        ActionConfidence, ActionRationale, ActionRouting, ActionTimeouts, GatesSummary, Plan,
+        PlanAction,
+    };
+    use pt_core::session::{SessionContext, SessionManifest, SessionMode, SessionStore};
+
+    fn write_opt_ins(config_dir: &Path, daemon_enabled: bool, policy_enabled: bool) -> Policy {
+        let mut daemon = pt_core::daemon::DaemonConfig::default();
+        daemon.escalation.allow_auto_mitigation = daemon_enabled;
+        write_daemon_json_config(config_dir, &serde_json::to_string(&daemon).unwrap());
+
+        let mut policy = Policy::default();
+        policy.robot_mode.enabled = policy_enabled;
+        policy.load_aware.enabled = policy_enabled;
+        policy.pressure.auto_mitigation.enabled = policy_enabled;
+        if policy_enabled {
+            policy.pressure.auto_mitigation.allowed_actions =
+                vec![pt_config::policy::AutoMitigationAction::CapMemory];
+        }
+        write_config_file(
+            config_dir,
+            "policy.json",
+            &serde_json::to_string_pretty(&policy).unwrap(),
+        );
+        policy
+    }
+
+    fn output_json(output: &std::process::Output) -> Value {
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "invalid CLI JSON: {error}; status={}; stdout={}; stderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            )
+        })
+    }
+
+    fn status(config_dir: &Path, data_dir: &Path) -> Value {
+        output_json(&run_daemon_cli(config_dir, data_dir, &["daemon", "status"]))
+    }
+
+    pub(super) fn assert_no_action_artifacts(data_dir: &Path) {
+        let sessions = data_dir.join("sessions");
+        let entries = match fs::read_dir(&sessions) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => panic!("cannot inspect sessions {}: {error}", sessions.display()),
+        };
+        for entry in entries {
+            let action = entry.expect("session entry").path().join("action");
+            let outcomes = action.join("outcomes.jsonl");
+            match fs::read(&outcomes) {
+                Ok(bytes) => assert!(bytes.is_empty(), "unexpected actions at {outcomes:?}"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("cannot inspect {outcomes:?}: {error}"),
+            }
+            match fs::read_dir(action.join("reversals")) {
+                Ok(mut entries) => assert!(entries.next().is_none(), "unexpected control receipt"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("cannot inspect control receipts: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn daemon_mitigation_status_preserves_the_two_independent_opt_ins() {
+        for (daemon_enabled, policy_enabled) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let data = TempDir::new().unwrap().keep();
+            let config = TempDir::new().unwrap().keep();
+            write_opt_ins(&config, daemon_enabled, policy_enabled);
+            let output = run_daemon_cli(&config, &data, &["daemon", "status"]);
+            let document = output_json(&output);
+            let rejected_opt_in = daemon_enabled && !policy_enabled;
+            assert_eq!(output.status.success(), !rejected_opt_in, "{document}");
+            assert_eq!(document["running"], false);
+            if rejected_opt_in {
+                assert!(document["config_error"].as_str().is_some(), "{document}");
+            } else {
+                assert!(document["config_error"].is_null(), "{document}");
+            }
+            let mitigation = &document["auto_mitigation"];
+            assert_eq!(
+                mitigation["daemon_enabled"],
+                daemon_enabled && policy_enabled
+            );
+            assert_eq!(mitigation["policy_enabled"], policy_enabled);
+            assert_eq!(mitigation["paused"], false);
+            assert!(mitigation["pause_error"].is_null(), "{mitigation}");
+            assert!(mitigation["state_error"].is_null(), "{mitigation}");
+            assert_eq!(mitigation["reservations"], json!([]));
+            assert_no_action_artifacts(&data);
+        }
+    }
+
+    #[test]
+    fn daemon_mitigation_rejects_enabled_policy_without_attributed_pressure_credit() {
+        for disable_model in [true, false] {
+            let data = TempDir::new().unwrap().keep();
+            let config = TempDir::new().unwrap().keep();
+            let mut policy = write_opt_ins(&config, true, true);
+            if disable_model {
+                policy.load_aware.enabled = false;
+            } else {
+                policy.load_aware.pressure.cap_memory_relief = 0.0;
+            }
+            write_config_file(
+                &config,
+                "policy.json",
+                &serde_json::to_string_pretty(&policy).unwrap(),
+            );
+            let output = run_daemon_cli(&config, &data, &["daemon", "status"]);
+            let document = output_json(&output);
+            assert!(!output.status.success(), "{document}");
+            assert!(document["config_error"].as_str().is_some(), "{document}");
+            assert_eq!(document["auto_mitigation"]["daemon_enabled"], false);
+            assert_eq!(document["auto_mitigation"]["policy_enabled"], true);
+            assert_eq!(document["auto_mitigation"]["reservations"], json!([]));
+            assert_no_action_artifacts(&data);
+        }
+    }
+
+    #[test]
+    fn daemon_mitigation_pause_resume_are_persistent_and_preview_does_not_change_them() {
+        let data = TempDir::new().unwrap().keep();
+        let config = TempDir::new().unwrap().keep();
+        write_opt_ins(&config, false, false);
+        let flag = data.join("daemon/pause-mitigation.json");
+
+        let preview = run_daemon_cli(&config, &data, &["--dry-run", "daemon", "pause-mitigation"]);
+        assert!(preview.status.success(), "{}", output_json(&preview));
+        assert!(
+            !flag.exists(),
+            "a pause preview must not inhibit the daemon"
+        );
+
+        for _ in 0..2 {
+            let paused = run_daemon_cli(&config, &data, &["daemon", "pause-mitigation"]);
+            assert!(paused.status.success(), "{}", output_json(&paused));
+            let stored: Value = serde_json::from_slice(&fs::read(&flag).unwrap()).unwrap();
+            assert_eq!(stored["paused"], true);
+            assert_eq!(status(&config, &data)["auto_mitigation"]["paused"], true);
+        }
+        let before_preview = fs::read(&flag).unwrap();
+        let preview = run_daemon_cli(
+            &config,
+            &data,
+            &["--dry-run", "daemon", "resume-mitigation"],
+        );
+        assert!(preview.status.success(), "{}", output_json(&preview));
+        assert_eq!(fs::read(&flag).unwrap(), before_preview);
+
+        let resumed = run_daemon_cli(&config, &data, &["daemon", "resume-mitigation"]);
+        assert!(resumed.status.success(), "{}", output_json(&resumed));
+        let resumed_status = status(&config, &data);
+        let mitigation = &resumed_status["auto_mitigation"];
+        assert_eq!(mitigation["paused"], false);
+        assert_eq!(mitigation["daemon_enabled"], false);
+        assert_eq!(mitigation["policy_enabled"], false);
+        assert_eq!(mitigation["reservations"], json!([]));
+
+        fs::write(&flag, br#"{"paused":false"#).unwrap();
+        let corrupt_status = status(&config, &data);
+        let mitigation = &corrupt_status["auto_mitigation"];
+        assert_eq!(mitigation["paused"], true, "{corrupt_status}");
+        assert!(
+            mitigation["pause_error"].as_str().is_some(),
+            "{corrupt_status}"
+        );
+        assert_eq!(mitigation["reservations"], json!([]));
+        assert_no_action_artifacts(&data);
+    }
+
+    struct OwnedTarget(Child);
+
+    impl Drop for OwnedTarget {
+        fn drop(&mut self) {
+            match self.0.try_wait() {
+                Ok(None) => {
+                    self.0.kill().expect("stop owned refusal target");
+                    self.0.wait().expect("reap owned refusal target");
+                }
+                Ok(Some(_)) => {}
+                Err(error) => eprintln!("owned refusal target status unavailable: {error}"),
+            }
+        }
+    }
+
+    fn live_identity(pid: u32) -> ProcessIdentity {
+        let scan = quick_scan(&QuickScanOptions {
+            pids: vec![pid],
+            timeout: Some(Duration::from_secs(10)),
+            ..QuickScanOptions::default()
+        })
+        .expect("observe owned target");
+        let process = scan.processes.iter().find(|p| p.pid.0 == pid).unwrap();
+        ProcessIdentity::full(
+            pid,
+            process.start_id.clone(),
+            process.uid,
+            process.pgid,
+            process.sid,
+            IdentityQuality::Full,
+        )
+    }
+
+    fn refusal_plan(
+        data_dir: &Path,
+        policy: &Policy,
+        identity: &ProcessIdentity,
+        mixed: bool,
+    ) -> (String, String) {
+        // This is only an immutable parser/admission fixture. No directory or
+        // controller backs this scope, and no positive controller test uses it.
+        let cap = MemoryCapPlan {
+            target: identity.clone(),
+            scope: ReversalScope {
+                cgroup_path: "/pt-daemon-admission-refusal-fixture".into(),
+                device: 1,
+                inode: 2,
+                mount_id: 3,
+                boot_id: identity.start_id.0.split(':').next().unwrap().into(),
+                mount_namespace_device: 4,
+                mount_namespace_inode: 5,
+                cgroup_namespace_device: 6,
+                cgroup_namespace_inode: 7,
+            },
+            limit_bytes: 144 * 1024 * 1024,
+            observed_high_bytes: None,
+            observed_current_bytes: 160 * 1024 * 1024,
+            observed_low_bytes: 16 * 1024 * 1024,
+            observed_min_bytes: 8 * 1024 * 1024,
+            page_size_bytes: 4096,
+        };
+        cap.validate(identity)
+            .expect("well-formed immutable cap binding");
+        let action = PlanAction {
+            action_id: "memory-cap".into(),
+            target: identity.clone(),
+            action: Action::CapMemory,
+            order: 0,
+            stage: 0,
+            timeouts: ActionTimeouts::default(),
+            pre_checks: Vec::new(),
+            rationale: ActionRationale {
+                expected_loss: None,
+                expected_recovery: None,
+                expected_recovery_stddev: None,
+                posterior_odds_abandoned_vs_useful: None,
+                sprt_boundary: None,
+                posterior: None,
+                memory_mb: Some(160.0),
+                has_known_signature: None,
+                category: None,
+            },
+            on_success: Vec::new(),
+            on_failure: Vec::new(),
+            blocked: false,
+            routing: ActionRouting::Direct,
+            confidence: ActionConfidence::Normal,
+            original_zombie_target: None,
+            d_state_diagnostics: None,
+            supervisor_restart: None,
+            memory_cap: Some(cap.clone()),
+        };
+        let mut actions = vec![action.clone()];
+        if mixed {
+            let mut kill = action;
+            kill.action_id = "forbidden-kill".into();
+            kill.action = Action::Kill;
+            kill.order = 1;
+            kill.stage = 1;
+            kill.memory_cap = None;
+            actions.push(kill);
+        }
+        let session_id = SessionId::new();
+        let host_id = pt_core::logging::get_host_id();
+        let handle = SessionStore::at_data_dir(data_dir)
+            .create(&SessionManifest::new(
+                &session_id,
+                None,
+                SessionMode::RobotPlan,
+                None,
+            ))
+            .unwrap();
+        handle
+            .write_context(&SessionContext::new(
+                &session_id,
+                host_id.clone(),
+                "daemon-admission-refusal".into(),
+                None,
+            ))
+            .unwrap();
+        let plan = Plan {
+            plan_id: "daemon-admission-refusal".into(),
+            session_id: session_id.0.clone(),
+            generated_at: chrono::Utc::now().to_rfc3339(),
+            policy_id: None,
+            policy_version: "1.0.0".into(),
+            gates_summary: GatesSummary {
+                total_candidates: 1,
+                blocked_candidates: 0,
+                pre_toggled_actions: 0,
+            },
+            actions,
+            pre_toggled: Vec::new(),
+        };
+        let mut document = serde_json::to_value(&plan).unwrap();
+        document["command"] = json!("agent plan");
+        document["host_id"] = json!(host_id);
+        document["policy_snapshot"] = serde_json::to_value(policy).unwrap();
+        document["candidates"] = json!([{
+            "pid": identity.pid.0,
+            "start_id": identity.start_id.0,
+            "uid": identity.uid,
+            "state": "S",
+            "recommended_action": "cap_memory",
+            "policy_blocked": false,
+            "agent_kind": null,
+            "supervisor": {"status": "observed", "detected": false},
+            "memory_cap": cap,
+            "pressure_decision": {
+                "enabled": true, "applied": true, "chosen_action": "cap_memory",
+                "severity": {"memory": 1.0}, "modeled_pressure_relief": 1.0
+            }
+        }]);
+        let content = serde_json::to_vec_pretty(&document).unwrap();
+        pt_core::verify::parse_agent_plan(std::str::from_utf8(&content).unwrap())
+            .expect("fixture must reach admission after the ordinary plan parser");
+        let digest = pt_core::fleet::apply::plan_document_sha256(&document).unwrap();
+        fs::write(handle.dir.join("decision/plan.json"), content).unwrap();
+        (session_id.0, digest)
+    }
+
+    #[test]
+    fn daemon_mitigation_apply_refuses_unreserved_and_mixed_plans_before_actions() {
+        let data = TempDir::new().unwrap().keep();
+        let config = TempDir::new().unwrap().keep();
+        let policy = write_opt_ins(&config, true, true);
+        let mut target = OwnedTarget(
+            Command::new("sleep")
+                .arg("900")
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn owned refusal target"),
+        );
+        let identity = live_identity(target.0.id());
+        let nice_before = observed_priority(target.0.id());
+        assert!(nice_before["nice"].as_i64().is_some(), "{nice_before}");
+        let cgroup_path = format!("/proc/{}/cgroup", target.0.id());
+        let cgroup_before = fs::read(&cgroup_path).unwrap();
+        let host_id = pt_core::logging::get_host_id();
+        let target_arg = format!("{}:{}", identity.pid.0, identity.start_id.0);
+        let unreserved_id = uuid::Uuid::new_v4().to_string();
+
+        for mixed in [false, true] {
+            let (session_id, digest) = refusal_plan(&data, &policy, &identity, mixed);
+            let output = run_daemon_cli(
+                &config,
+                &data,
+                &[
+                    "agent",
+                    "apply",
+                    "--session",
+                    &session_id,
+                    "--targets",
+                    &target_arg,
+                    "--yes",
+                    "--settle",
+                    "0",
+                    "--max-kills",
+                    "0",
+                    "--abort-on-unknown",
+                    "--expected-host-id",
+                    &host_id,
+                    "--expected-plan-sha256",
+                    &digest,
+                    "--daemon-mitigation",
+                    &unreserved_id,
+                ],
+            );
+            let document = output_json(&output);
+            assert_eq!(
+                output.status.code(),
+                Some(pt_core::exit_codes::ExitCode::PolicyBlocked.as_i32()),
+                "{document}"
+            );
+            assert_eq!(document["status"], "blocked", "{document}");
+            assert_eq!(document["error"], "apply_scope_refused", "{document}");
+            assert_eq!(document["outcomes"], json!([]), "{document}");
+            let message = document["message"]
+                .as_str()
+                .expect("admission refusal reason");
+            assert!(
+                message.starts_with("automatic memory mitigation refused:"),
+                "{document}"
+            );
+            if mixed {
+                assert!(
+                    message.contains("single exact target") || message.contains("mixed"),
+                    "{document}"
+                );
+            } else {
+                assert!(message.contains("durable daemon admission"), "{document}");
+            }
+            assert!(
+                target.0.try_wait().unwrap().is_none(),
+                "refused target exited"
+            );
+            assert_eq!(live_identity(target.0.id()), identity);
+            assert_eq!(observed_priority(target.0.id()), nice_before);
+            assert_eq!(fs::read(&cgroup_path).unwrap(), cgroup_before);
+            let stat = fs::read_to_string(format!("/proc/{}/stat", target.0.id())).unwrap();
+            let stat = pt_core::collect::parse_proc_stat_content(&stat).unwrap();
+            assert!(!matches!(stat.state, 'T' | 't' | 'Z' | 'X'));
+            assert_no_action_artifacts(&data);
+        }
+    }
 }

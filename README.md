@@ -1212,8 +1212,10 @@ the episode but withdraw its ETA until fresh evidence supports a new estimate.
 Warnings tighten the normal sampling interval to at most 30 seconds; critical
 risks tighten it to 10 seconds, with overhead backoff taking precedence.
 `daemon status` includes the latest report and pending/delivered episode state.
-These are advisory memory-relief plans; no automatic action is authorized, and
-the plan does not guarantee relief of the particular cgroup limit.
+These forecasts request advisory memory-relief plans and do not themselves
+authorize automatic action. The optional daemon memory-cap policy requires its
+own confirmed critical host pressure and execution checks; neither path guarantees
+relief of the particular cgroup limit.
 
 These live forecasts use the separate two-dimensional calibration Kalman
 filter; the scalar Kalman/RTS model listed above remains experimental library code.
@@ -1737,7 +1739,7 @@ The daemon polls every 60 seconds by default, increasing to 30 seconds under a m
 | Memory utilization | > 85% used | 3 consecutive ticks |
 | Graded memory / PSI pressure | ≥ 80% used or memory PSI ≥ 20%; emergency at ≥ 95% used or PSI ≥ 60% | 2 consecutive observed readings |
 
-When a trigger fires, the daemon requests the normal pressure-conditioned `agent plan` and posts the result to the inbox (`pt-core agent inbox`) and as a desktop notification. Pressure, sustained-load, and graded-memory triggers request `--goal relieve` in both quick and deep planning, limiting executable suggestions to the next eligible remediation tier. An orphan-only trigger retains ordinary triage planning. Simultaneous pressure diagnoses share one planning request. Every request still respects the global action lock and the escalation cooldown (300 seconds by default). Deferred or failed pressure requests remain pending; a pressure episode is acknowledged only after its review request is stored and readable. It never acts on its own.
+When a trigger fires, the daemon requests the normal pressure-conditioned `agent plan` and posts the result to the inbox (`pt-core agent inbox`) and as a desktop notification. Pressure, sustained-load, and graded-memory triggers request `--goal relieve` in both quick and deep planning, limiting executable suggestions to the next eligible remediation tier. An orphan-only trigger retains ordinary triage planning. Simultaneous pressure diagnoses share one planning request. Every request still respects the global action lock and the escalation cooldown (300 seconds by default). Deferred or failed pressure requests remain pending; a pressure episode is acknowledged only after its review request is stored and readable. Execution remains disabled by default; the explicit automatic memory-cap policy below enables one bounded remedy.
 
 Pressure diagnoses retain their kind and severity in the inbox, including when no safe action candidates exist. A delivered warning can escalate to critical once; a deferred critical upgrade is sent only while fresh evidence still supports it. Three consecutive observed recovery readings end an episode. Missing sensors and daemon restarts interrupt confirmation and recovery streaks without declaring recovery. OOM counter increments remain known incidents until delivery, even if the next sensor read fails. Counter resets never become new OOM incidents or evidence of swap recovery.
 
@@ -1764,6 +1766,112 @@ In native `daemon.json` configuration, `triggers.load_per_cpu_threshold` sets th
 Desktop notification clients and `notifications.notify_cmd` hooks have a two-second deadline and a 16 KiB cap on each output stream. All notification commands in a tick share a five-second execution budget, so an unavailable desktop bus or stalled hook cannot suspend monitoring or automatic thaw recovery. Command completion and delivery failures appear in `daemon status`'s recent events; a zero exit status confirms command completion, not display or human receipt. The durable inbox remains available when an external notification fails.
 
 Hook arguments are passed literally, with notification metadata in `PT_NOTIFY_LEVEL`, `PT_NOTIFY_SEVERITY`, `PT_NOTIFY_TITLE`, `PT_NOTIFY_BODY`, `PT_NOTIFY_DEDUPE_KEY`, and, when present, `PT_NOTIFY_SESSION_ID`. Hooks inherit `PATH`, home/user and XDG configuration locations, and desktop bus/display variables; unrelated environment values are not forwarded. A hook requiring additional settings can load them from its own configuration. Notification text stays outside shell or AppleScript source, and hook output is never stored in the status history.
+
+### Opt-in Automatic Memory Caps (Linux)
+
+The daemon can apply an ordinary plan's `cap_memory` recommendation during
+sustained **critical memory exhaustion or memory full stalls**. This lowers
+`memory.high` in the target's existing exclusive delegated leaf cgroup. It requires
+the same Linux 6.16+ nonblocking controller support as manual memory caps and does
+not create a cgroup or move processes. Shared groups, supervised or protected
+workloads, agents, retained terminal descriptors, file locks, and incomplete live
+safety evidence prevent automatic execution. The cap may induce reclaim or
+throttling; it does not guarantee that a particular amount of RAM is freed.
+
+Both daemon and action policy must explicitly permit automation. A minimal
+`daemon.json` using the supported compact file format is:
+
+```json
+{
+  "auto_mitigate": {
+    "enabled": true,
+    "allowed_actions": ["cap_memory"]
+  }
+}
+```
+
+For an existing native `daemon.json`, set
+`escalation.allow_auto_mitigation: true` in that complete document instead; do not
+mix native and compact fields. Native pressure-regime monitoring must remain
+enabled with valid thresholds.
+
+Merge the following fields into a complete `policy.json`, preserving its existing
+guardrails and loss matrix. The loss matrix must provide `cap_memory` costs; the
+built-in Rust default policy includes them. Robot mode, built-in protection, and
+a positive pressure-loss model are required, and the ordinary planner must still
+recommend the cap after its normal gates:
+
+```json
+{
+  "guardrails": { "builtin_protection": true },
+  "robot_mode": { "enabled": true },
+  "load_aware": {
+    "enabled": true,
+    "pressure": { "kappa": 1.0, "cap_memory_relief": 0.1 }
+  },
+  "pressure": {
+    "auto_mitigation": {
+      "enabled": true,
+      "allowed_actions": ["cap_memory"],
+      "max_units_per_hour": 2,
+      "max_active": 1,
+      "max_affected_memory_bytes": 1073741824,
+      "max_affected_memory_fraction": 0.1,
+      "sustained_crit_ticks": 3,
+      "exit_ticks": 3
+    }
+  }
+}
+```
+
+The shown weights and budgets are conservative and can leave the daemon in
+observation-only operation: a cap must win the ordinary expected-loss comparison
+while fitting the affected-memory budget. Inspect
+`pt-core --format json agent plan --goal relieve` and its candidates'
+`pressure_decision` before enabling automation. Increasing `load_aware.pressure.kappa`
+increases the cost assigned to pressure; for example, `10.0` gives that modeled
+cost ten times the default weight. This can favor a reversible remedy for a
+smaller contributor, but the tradeoff depends on the posterior, loss matrix,
+measured contribution and competing actions. It does not guarantee a cap will be
+selected, and the byte/fraction limits and live safety gates still apply.
+
+These budget values are the defaults. The memory budget charges the target's
+**entire observed cgroup usage**, with both the byte and host-memory fraction
+limits enforced. A durable reservation records that charge, the exact process and
+cgroup identities, plan digests, and incident before execution. Restoring a cap
+does not refund its hourly admission. Uncertain execution continues to occupy
+active capacity; missing or corrupt admission history inhibits further actions.
+The complete action policy and the pressure thresholds used for admission must
+remain unchanged; a policy change requires a fresh plan. Only a single direct
+`cap_memory` action can use a reservation; other remedies and multi-stage action
+sets cannot use this authorization.
+
+Three consecutive fresh critical observations are required by default, in addition
+to the normal incident and planning gates. Missing readings, restart gaps and
+changed settings break the confirmation streak. Observed recovery requires
+`exit_ticks` consecutive healthy readings for the admitted pressure cause.
+Recovery, a valid automation disable, pause, or graceful daemon shutdown requests
+conditional restoration through the original action receipt. The same process,
+cgroup and controller ownership checks apply to undo; a changed control or
+unreadable receipt stays pending for review.
+
+```bash
+pt-core --format json daemon status       # Permissions, reservations, errors, undo commands
+pt-core daemon pause-mitigation           # Persist inhibition and request owned-cap restoration
+pt-core daemon resume-mitigation          # Remove inhibition; both policy opt-ins still apply
+pt-core agent undo --session <plan-id> --action-id <action-id>  # Inspect the exact receipt
+pt-core agent undo --session <plan-id> --action-id <action-id> --confirm
+```
+
+`daemon status` exposes `auto_mitigation`; incident summaries retain
+`mitigation_admissions` linking to those reservations. Each applied cap also has
+the existing fixed **30-minute recovery lease**. After expiry, the daemon or a
+later mutating invocation attempts bounded, conditional restoration; this is a
+recovery opportunity, not a kernel timer or a guarantee of immediate undo.
+`pt-core agent recover` inspects these leases, and `--confirm` attempts due
+recovery. Retry backoff and exhausted attempts remain visible. Dry-run and shadow
+execution never apply a new automatic cap; pause/resume commands are previews in
+those modes.
 
 ### Self-Limiting
 
