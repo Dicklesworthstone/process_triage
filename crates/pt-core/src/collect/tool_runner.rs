@@ -1249,6 +1249,9 @@ pub fn run_tool(
 
 /// Run `ssh` with `ToolRunner` bounds while retaining only standard OpenSSH
 /// client environment variables (HOME, SSH_AUTH_SOCK, etc.) after `env_clear`.
+/// The client and its proxy helpers share an owned group: killing only the
+/// client on a deadline leaves ProxyCommand/ProxyJump children running. Existing
+/// multiplexers live outside this group and are not cancelled with this call.
 pub fn run_ssh_tool(
     args: &[&str],
     timeout: Option<Duration>,
@@ -1264,7 +1267,8 @@ pub fn run_ssh_tool(
     if let Some(m) = max_output {
         config.max_output_bytes = m;
     }
-    let mut spec = ToolSpec::new("ssh", args.iter().map(|s| (*s).to_string()).collect());
+    let mut spec = ToolSpec::new("ssh", args.iter().map(|s| (*s).to_string()).collect())
+        .with_process_group();
     for key in [
         "HOME",
         "USER",
@@ -1928,6 +1932,149 @@ mod tests {
         output.timed_out = false;
         output.truncated = true;
         assert!(!output.success());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn ssh_available_for_test() -> bool {
+        match Command::new("ssh")
+            .arg("-V")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(status) => {
+                assert!(status.success(), "ssh -V failed: {status}");
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipping live SSH test: ssh executable is unavailable");
+                false
+            }
+            Err(error) => panic!("cannot probe the SSH executable: {error}"),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn ssh_tools_preserve_successful_exit_and_diagnostics() {
+        if !ssh_available_for_test() {
+            return;
+        }
+        let output = run_ssh_tool(&["-V"], Some(Duration::from_secs(5)), Some(8192))
+            .expect("bounded SSH version probe");
+        assert!(output.success(), "{output:?}");
+        assert!(
+            !output.stdout.is_empty() || !output.stderr.is_empty(),
+            "successful SSH output must survive group cleanup"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn ssh_limits_cancel_proxy_children_without_touching_other_workers() {
+        if !ssh_available_for_test() {
+            return;
+        }
+        let mut unrelated = ToolChildGuard(
+            Some(Command::new("sleep").arg("30").spawn().unwrap()),
+            false,
+        );
+        for (mode, timeout, max_output) in [
+            ("timeout", Duration::from_secs(2), 8192),
+            ("output", Duration::from_secs(10), 128),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("proxy.sh");
+            let marker = dir.path().join("proxy-pids");
+            std::fs::write(
+                &script,
+                r#"sleep 30 &
+printf '%s %s\n' "$$" "$!" > "$1"
+if [ "$2" = output ]; then
+    i=0
+    while [ "$i" -lt 256 ]; do
+        printf 'proxy-output-cap-evidence\n' >&2
+        i=$((i + 1))
+    done
+fi
+wait
+"#,
+            )
+            .unwrap();
+            // OpenSSH expands percent tokens before invoking the proxy shell.
+            // Quote paths for both that expansion and the subsequent shell.
+            let quote = |path: &Path| {
+                format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"))
+                    .replace('%', "%%")
+            };
+            let proxy = format!(
+                "ProxyCommand=sh {} {} {mode}",
+                quote(&script),
+                quote(&marker)
+            );
+            let started = Instant::now();
+            let output = run_ssh_tool(
+                &[
+                    "-F",
+                    "/dev/null",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=30",
+                    "-o",
+                    "ControlMaster=no",
+                    "-o",
+                    "ControlPath=none",
+                    "-o",
+                    &proxy,
+                    "pt-proxy-fixture.invalid",
+                    "true",
+                ],
+                Some(timeout),
+                Some(max_output),
+            )
+            .expect("local SSH proxy fixture");
+            assert!(
+                started.elapsed() < timeout + Duration::from_secs(3),
+                "SSH collection exceeded its bound: {output:?}"
+            );
+            if mode == "timeout" {
+                assert!(output.timed_out, "{output:?}");
+                assert!(!output.truncated, "{output:?}");
+            } else {
+                assert!(output.truncated, "{output:?}");
+                assert!(!output.timed_out, "{output:?}");
+                assert_eq!(output.stderr.len(), max_output);
+            }
+            assert!(!output.success(), "{output:?}");
+            let pids = std::fs::read_to_string(&marker)
+                .expect("the real proxy must start before collection ends")
+                .split_whitespace()
+                .map(|pid| pid.parse::<u32>().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(pids.len(), 2, "proxy shell and its child are recorded");
+            let cleanup_started = Instant::now();
+            for pid in pids {
+                loop {
+                    #[cfg(target_os = "linux")]
+                    let stat = crate::collect::proc_parsers::read_required_proc_stat(pid).ok();
+                    #[cfg(target_os = "macos")]
+                    let stat = crate::collect::macos::read_session_stat(pid);
+                    if stat.is_none_or(|stat| matches!(stat.state, 'Z' | 'X' | 'x')) {
+                        break;
+                    }
+                    assert!(
+                        cleanup_started.elapsed() < Duration::from_secs(3),
+                        "{mode} left a living SSH proxy process {pid}"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            assert!(
+                unrelated.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+                "SSH group cancellation must leave other owned workers alive"
+            );
+        }
     }
 
     /// Regression: the free `run_tool` capped every call at the default 5 s budget,
