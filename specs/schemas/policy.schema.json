@@ -65,6 +65,13 @@
     "load_aware": {
       "$ref": "#/$defs/load_aware"
     },
+    "pressure": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "auto_mitigation": { "$ref": "#/$defs/auto_mitigation" }
+      }
+    },
     "notes": {
       "type": "string",
       "description": "Freeform notes for operators"
@@ -330,6 +337,28 @@
         "reversible_min": { "type": "number", "minimum": 0 },
         "risky_max": { "type": "number", "minimum": 0 }
       }
+    },
+    "auto_mitigation": {
+      "type": "object",
+      "description": "Explicit Linux memory.high automation with fixed 30 minute recovery leases; all budget and target checks remain mandatory",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "allowed_actions": {
+          "type": "array", "maxItems": 1, "uniqueItems": true, "default": [],
+          "items": { "type": "string", "enum": ["cap_memory"] }
+        },
+        "max_units_per_hour": { "type": "integer", "minimum": 1, "maximum": 64, "default": 2 },
+        "max_active": { "type": "integer", "minimum": 1, "maximum": 16, "default": 1 },
+        "max_affected_memory_bytes": { "type": "integer", "minimum": 1, "default": 1073741824 },
+        "max_affected_memory_fraction": { "type": "number", "exclusiveMinimum": 0, "maximum": 1, "default": 0.1 },
+        "sustained_crit_ticks": { "type": "integer", "minimum": 1, "maximum": 120, "default": 3 },
+        "exit_ticks": { "type": "integer", "minimum": 1, "maximum": 120, "default": 3 }
+      },
+      "allOf": [{
+        "if": { "required": ["enabled"], "properties": { "enabled": { "const": true } } },
+        "then": { "required": ["allowed_actions"], "properties": { "allowed_actions": { "const": ["cap_memory"] } } }
+      }]
     },
     "pressure_loss": {
       "type": "object",

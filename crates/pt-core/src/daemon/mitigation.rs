@@ -1,0 +1,1748 @@
+//! Durable admission for the daemon's explicitly enabled memory.high remedy.
+//!
+//! This module never writes a process controller. A reservation is persisted
+//! before the shared apply path may act; only that path's exact reversal receipt
+//! authorizes restoration. Missing observations, missing storage and uncertain
+//! execution retain their charges instead of creating another spending allowance.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use pt_config::policy::{AutoMitigationAction, AutoMitigationPolicy};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::decision::pressure_regime::RegimeKind;
+use crate::decision::Action;
+use crate::plan::{ActionConfidence, ActionRouting, Plan, PlanAction};
+
+pub const MITIGATION_LEDGER_FILE: &str = "daemon-mitigations.json";
+const MARKER_FILE: &str = "daemon-mitigations.initialized";
+const LOCK_FILE: &str = "daemon-mitigations.lock";
+const SCHEMA_VERSION: u32 = 1;
+const MAX_LEDGER_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RECORDS: usize = 128;
+const HOUR_MS: u64 = 3_600_000;
+pub const MITIGATION_TTL_MS: u64 = crate::action::reversal::DEFAULT_FREEZE_TTL_SECS * 1000;
+pub const MAX_ADMISSION_AGE_MS: u64 = 120_000;
+const MAX_RESTORE_ATTEMPTS: u32 = 8;
+
+/// Boot-clock deadlines survive daemon restarts and system suspend. Wall time
+/// is used only to retain an hourly admission charge across a host reboot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MitigationClock {
+    pub boot_id: String,
+    pub boottime_ms: u64,
+    pub unix_ms: u64,
+    pub time_namespace_device: u64,
+    pub time_namespace_inode: u64,
+}
+
+impl MitigationClock {
+    #[cfg(target_os = "linux")]
+    pub fn read() -> Result<Self, String> {
+        use std::os::unix::fs::MetadataExt;
+        let before = std::fs::metadata("/proc/self/ns/time").map_err(|e| e.to_string())?;
+        let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map_err(|e| e.to_string())?
+            .trim()
+            .to_string();
+        let mut clock = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock points to initialized, writable timespec storage.
+        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut clock) } != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let seconds = u64::try_from(clock.tv_sec).map_err(|_| "negative boot clock")?;
+        let nanos = u64::try_from(clock.tv_nsec).map_err(|_| "negative boot clock fraction")?;
+        if nanos >= 1_000_000_000 {
+            return Err("invalid boot clock fraction".into());
+        }
+        let boottime_ms = seconds
+            .checked_mul(1000)
+            .and_then(|ms| ms.checked_add(nanos / 1_000_000))
+            .ok_or("boot clock overflow")?;
+        let after = std::fs::metadata("/proc/self/ns/time").map_err(|e| e.to_string())?;
+        if before.dev() != after.dev() || before.ino() != after.ino() {
+            return Err("time namespace changed while observing mitigation clock".into());
+        }
+        let clock = Self {
+            boot_id,
+            boottime_ms,
+            unix_ms: u64::try_from(chrono::Utc::now().timestamp_millis())
+                .map_err(|_| "wall clock precedes the epoch")?,
+            time_namespace_device: before.dev(),
+            time_namespace_inode: before.ino(),
+        };
+        clock.validate()?;
+        Ok(clock)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn read() -> Result<Self, String> {
+        Err("automatic memory mitigation requires Linux boot-clock evidence".into())
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if !uuid::Uuid::parse_str(&self.boot_id).is_ok_and(|id| id.to_string() == self.boot_id)
+            || self.time_namespace_inode == 0
+            || self.unix_ms == 0
+        {
+            return Err(
+                "mitigation clock lacks a complete boot and time-namespace identity".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn elapsed_since(&self, earlier: &Self) -> Result<Option<u64>, String> {
+        self.validate()?;
+        earlier.validate()?;
+        if self.boot_id != earlier.boot_id {
+            return Ok(None);
+        }
+        if self.time_namespace_device != earlier.time_namespace_device
+            || self.time_namespace_inode != earlier.time_namespace_inode
+        {
+            return Err("mitigation clocks belong to different time namespaces".into());
+        }
+        self.boottime_ms
+            .checked_sub(earlier.boottime_ms)
+            .map(Some)
+            .ok_or_else(|| "mitigation boot clock moved backwards".into())
+    }
+
+    fn within_hour(&self, earlier: &Self) -> Result<bool, String> {
+        Ok(match self.elapsed_since(earlier)? {
+            Some(elapsed) => elapsed < HOUR_MS,
+            // A backwards wall clock cannot release an earlier admission.
+            None => self
+                .unix_ms
+                .checked_sub(earlier.unix_ms)
+                .is_none_or(|ms| ms < HOUR_MS),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MitigationState {
+    Reserved,
+    Uncertain,
+    Active,
+    Restoring,
+    NotApplied,
+    Restored,
+    PreviousBoot,
+}
+
+impl MitigationState {
+    pub fn is_pending(self) -> bool {
+        matches!(
+            self,
+            Self::Reserved | Self::Uncertain | Self::Active | Self::Restoring
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MitigationAdmissionRequest {
+    pub incident_session_id: String,
+    pub session_id: String,
+    pub canonical_plan_sha256: String,
+    pub raw_plan_sha256: String,
+    /// Exact pressure-regime settings used to confirm the admission cause.
+    pub pressure_config_sha256: String,
+    pub action: PlanAction,
+    pub regime: RegimeKind,
+    pub affected_memory_bytes: u64,
+    pub host_memory_total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MitigationReservation {
+    pub id: String,
+    pub host_id: String,
+    pub incident_session_id: String,
+    pub session_id: String,
+    pub canonical_plan_sha256: String,
+    pub raw_plan_sha256: String,
+    pub pressure_config_sha256: String,
+    pub action: PlanAction,
+    pub regime: RegimeKind,
+    pub affected_memory_bytes: u64,
+    pub host_memory_total_bytes: u64,
+    pub clock: MitigationClock,
+    pub expires_boottime_ms: u64,
+    pub state: MitigationState,
+    pub receipt_attempt_id: Option<String>,
+    pub restoration_attempts: u32,
+    pub last_restoration_boottime_ms: Option<u64>,
+    pub last_error: Option<String>,
+}
+
+impl MitigationReservation {
+    pub fn is_pending(&self) -> bool {
+        self.state.is_pending()
+    }
+
+    fn validate(&self, host_id: &str) -> Result<(), String> {
+        self.clock.validate()?;
+        let charge = validate_cap_action(&self.action)?;
+        if self.host_id != host_id
+            || !uuid::Uuid::parse_str(&self.id).is_ok_and(|id| id.to_string() == self.id)
+            || !valid_session(&self.session_id)
+            || !valid_session(&self.incident_session_id)
+            || !valid_digest(&self.canonical_plan_sha256)
+            || !valid_digest(&self.raw_plan_sha256)
+            || !valid_digest(&self.pressure_config_sha256)
+            || !is_memory_regime(self.regime)
+            || self.affected_memory_bytes != charge
+            || self.host_memory_total_bytes == 0
+            || charge > self.host_memory_total_bytes
+            || self
+                .action
+                .memory_cap
+                .as_ref()
+                .is_none_or(|cap| cap.scope.boot_id != self.clock.boot_id)
+            || self.expires_boottime_ms.checked_sub(self.clock.boottime_ms)
+                != Some(MITIGATION_TTL_MS)
+            || self.restoration_attempts > MAX_RESTORE_ATTEMPTS
+            || self
+                .last_error
+                .as_ref()
+                .is_some_and(|error| error.len() > 2048)
+            || self
+                .receipt_attempt_id
+                .as_ref()
+                .is_some_and(|id| !valid_token(id))
+            || (self.restoration_attempts == 0) != self.last_restoration_boottime_ms.is_none()
+            || self
+                .last_restoration_boottime_ms
+                .is_some_and(|ms| ms < self.clock.boottime_ms)
+            || (self.state == MitigationState::Active && self.receipt_attempt_id.is_none())
+            || (matches!(
+                self.state,
+                MitigationState::Reserved | MitigationState::NotApplied
+            ) && self.receipt_attempt_id.is_some())
+            || (matches!(
+                self.state,
+                MitigationState::Reserved
+                    | MitigationState::Uncertain
+                    | MitigationState::Active
+                    | MitigationState::NotApplied
+            ) && self.restoration_attempts != 0)
+            || (self.state == MitigationState::Restoring
+                && (self.restoration_attempts == 0 || self.receipt_attempt_id.is_none()))
+            || (self.state == MitigationState::Restored && self.receipt_attempt_id.is_none())
+        {
+            return Err("invalid mitigation reservation or changed admission binding".into());
+        }
+        Ok(())
+    }
+
+    /// Additional authority restriction for the ordinary shared apply path.
+    /// This does not replace that path's live checks, locks or receipt writer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_for_apply(
+        &self,
+        policy: &AutoMitigationPolicy,
+        host_id: &str,
+        session_id: &str,
+        canonical_plan_sha256: &str,
+        raw_plan_sha256: &str,
+        action: &PlanAction,
+        clock: &MitigationClock,
+    ) -> Result<(), String> {
+        self.validate(host_id)?;
+        require_enabled(policy)?;
+        let age = clock
+            .elapsed_since(&self.clock)?
+            .ok_or("mitigation belongs to a previous boot")?;
+        if self.state != MitigationState::Reserved
+            || self.receipt_attempt_id.is_some()
+            || age > MAX_ADMISSION_AGE_MS
+            || self.session_id != session_id
+            || self.canonical_plan_sha256 != canonical_plan_sha256
+            || self.raw_plan_sha256 != raw_plan_sha256
+            || serde_json::to_value(&self.action).map_err(|e| e.to_string())?
+                != serde_json::to_value(action).map_err(|e| e.to_string())?
+        {
+            return Err("mitigation is stale, already attempted, or does not bind this exact action and plan".into());
+        }
+        check_memory_budget(
+            policy,
+            self.affected_memory_bytes,
+            self.host_memory_total_bytes,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MitigationLedger {
+    pub schema_version: u32,
+    pub generation: String,
+    pub host_id: String,
+    pub revision: u64,
+    pub last_clock: Option<MitigationClock>,
+    pub reservations: Vec<MitigationReservation>,
+}
+
+impl MitigationLedger {
+    fn validate(&self, marker: &InitializationMarker, host_id: &str) -> Result<(), String> {
+        if self.schema_version != SCHEMA_VERSION
+            || self.generation != marker.generation
+            || self.revision != marker.revision
+            || self.host_id != host_id
+            || marker.host_id != host_id
+            || self.reservations.len() > MAX_RECORDS
+            || (self.revision == 0 && !self.reservations.is_empty())
+            || (self.revision == 0) != self.last_clock.is_none()
+        {
+            return Err("mitigation ledger schema, generation or host identity is invalid".into());
+        }
+        if let Some(clock) = &self.last_clock {
+            clock.validate()?;
+        }
+        let mut ids = BTreeSet::new();
+        let mut targets = BTreeSet::new();
+        let mut pids = BTreeSet::new();
+        for record in &self.reservations {
+            record.validate(host_id)?;
+            if let Some(clock) = &self.last_clock {
+                if clock.elapsed_since(&record.clock)?.is_some()
+                    && record
+                        .last_restoration_boottime_ms
+                        .is_some_and(|last| last > clock.boottime_ms)
+                {
+                    return Err(
+                        "mitigation restoration is newer than the durable ledger clock".into(),
+                    );
+                }
+            }
+            if !ids.insert(&record.id) {
+                return Err("duplicate mitigation reservation identity".into());
+            }
+            if record.state.is_pending()
+                && (!targets.insert(scope_key(&record.action)?)
+                    || !pids.insert((record.clock.boot_id.clone(), record.action.target.pid.0)))
+            {
+                return Err("overlapping unresolved mitigation controls".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Only positively confirmed recovered regimes are passed here. Absence
+    /// from an unavailable assessment must never be converted into recovery.
+    pub fn records_due_for_restore(
+        &self,
+        clock: &MitigationClock,
+        recovered_regimes: &BTreeSet<RegimeKind>,
+        force: bool,
+    ) -> Result<Vec<MitigationReservation>, String> {
+        let mut due = Vec::new();
+        for record in &self.reservations {
+            if !record.state.is_pending() {
+                continue;
+            }
+            let Some(_) = clock.elapsed_since(&record.clock)? else {
+                // A host reboot removes the old process incarnation; callers
+                // may mark it PreviousBoot without performing restoration.
+                due.push(record.clone());
+                continue;
+            };
+            if record.restoration_attempts >= MAX_RESTORE_ATTEMPTS {
+                continue;
+            }
+            if let Some(last) = record.last_restoration_boottime_ms {
+                let elapsed = clock
+                    .boottime_ms
+                    .checked_sub(last)
+                    .ok_or("mitigation restoration clock moved backwards")?;
+                let backoff =
+                    (60_000u64 << record.restoration_attempts.saturating_sub(1)).min(HOUR_MS);
+                if elapsed < backoff {
+                    continue;
+                }
+            }
+            if force
+                || recovered_regimes.contains(&record.regime)
+                || clock.boottime_ms >= record.expires_boottime_ms
+            {
+                due.push(record.clone());
+            }
+        }
+        // Newest controls first, consistently with ordinary batch undo.
+        due.reverse();
+        Ok(due)
+    }
+
+    /// Apply rechecks aggregate budgets too, including tighter current limits.
+    /// The already-reserved action is included once, never charged twice.
+    pub fn validate_admission(
+        &self,
+        policy: &AutoMitigationPolicy,
+        id: &str,
+        clock: &MitigationClock,
+    ) -> Result<(), String> {
+        require_enabled(policy)?;
+        let selected = self
+            .reservations
+            .iter()
+            .find(|record| record.id == id)
+            .ok_or("mitigation reservation is absent from the ledger")?;
+        if selected.state != MitigationState::Reserved {
+            return Err("mitigation reservation is not awaiting its first execution".into());
+        }
+        let mut hourly = 0u32;
+        let mut active = 0u32;
+        let mut bytes = 0u64;
+        for record in &self.reservations {
+            if clock.within_hour(&record.clock)? {
+                hourly = hourly.saturating_add(1);
+            }
+            if record.state.is_pending() && record.clock.boot_id == clock.boot_id {
+                active = active.saturating_add(1);
+                bytes = bytes
+                    .checked_add(record.affected_memory_bytes)
+                    .ok_or("mitigation memory budget overflow")?;
+            }
+        }
+        if hourly > policy.max_units_per_hour || active > policy.max_active {
+            return Err("current mitigation policy is tighter than the retained admissions".into());
+        }
+        check_memory_budget(policy, bytes, selected.host_memory_total_bytes)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum MitigationUpdate {
+    Applied {
+        attempt_id: String,
+    },
+    Uncertain {
+        reason: String,
+        attempt_id: Option<String>,
+    },
+    NotApplied {
+        reason: String,
+    },
+    Restoring,
+    Restored,
+    /// Reconciliation independently verified normal TTL recovery or manual
+    /// undo in this exact receipt, possibly before the daemon recorded apply.
+    ObservedRestored {
+        attempt_id: String,
+    },
+    RestoreFailed {
+        reason: String,
+    },
+    PreviousBoot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InitializationMarker {
+    schema_version: u32,
+    generation: String,
+    host_id: String,
+    revision: u64,
+}
+
+/// Each operation takes a short, nonblocking file lock. No lifetime lock is
+/// held while the daemon launches the apply child that reopens this store.
+#[derive(Debug, Clone)]
+pub struct MitigationStore {
+    base_dir: PathBuf,
+    host_id: String,
+}
+
+impl MitigationStore {
+    pub fn open(base_dir: &Path, host_id: &str) -> Result<Self, String> {
+        validate_host(host_id)?;
+        #[cfg(not(target_os = "linux"))]
+        return Err("automatic memory mitigation is supported only on Linux".into());
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::create_dir_all(base_dir).map_err(|e| e.to_string())?;
+            let store = Self {
+                base_dir: base_dir.to_path_buf(),
+                host_id: host_id.to_string(),
+            };
+            let directory = open_directory(base_dir)?.ok_or("mitigation directory disappeared")?;
+            let _lock = lock_store(&directory)?;
+            match store.read_at(&directory)? {
+                Some(_) => {}
+                None => {
+                    // Publish a durable history marker first. A crash before
+                    // the empty ledger is synced fails closed on the next open.
+                    let marker = InitializationMarker {
+                        schema_version: SCHEMA_VERSION,
+                        generation: uuid::Uuid::new_v4().to_string(),
+                        host_id: host_id.to_string(),
+                        revision: 0,
+                    };
+                    write_new_marker(&directory, &marker)?;
+                    let ledger = MitigationLedger {
+                        schema_version: SCHEMA_VERSION,
+                        generation: marker.generation,
+                        host_id: host_id.to_string(),
+                        revision: 0,
+                        last_clock: None,
+                        reservations: Vec::new(),
+                    };
+                    store.write_at(&directory, &ledger)?;
+                }
+            }
+            Ok(store)
+        }
+    }
+
+    pub fn load(base_dir: &Path, host_id: &str) -> Result<Option<MitigationLedger>, String> {
+        validate_host(host_id)?;
+        #[cfg(target_os = "linux")]
+        {
+            let Some(directory) = open_directory(base_dir)? else {
+                return Ok(None);
+            };
+            Self {
+                base_dir: base_dir.to_path_buf(),
+                host_id: host_id.to_string(),
+            }
+            .read_at(&directory)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = base_dir;
+            Ok(None)
+        }
+    }
+
+    pub fn snapshot(&self) -> Result<MitigationLedger, String> {
+        Self::load(&self.base_dir, &self.host_id)?
+            .ok_or_else(|| "initialized mitigation ledger is missing".into())
+    }
+
+    pub fn find(&self, id: &str) -> Result<MitigationReservation, String> {
+        self.snapshot()?
+            .reservations
+            .into_iter()
+            .find(|record| record.id == id)
+            .ok_or_else(|| "mitigation reservation not found".into())
+    }
+
+    pub fn reserve(
+        &self,
+        policy: &AutoMitigationPolicy,
+        request: MitigationAdmissionRequest,
+        clock: &MitigationClock,
+    ) -> Result<MitigationReservation, String> {
+        require_enabled(policy)?;
+        let record = MitigationReservation {
+            id: uuid::Uuid::new_v4().to_string(),
+            host_id: self.host_id.clone(),
+            incident_session_id: request.incident_session_id,
+            session_id: request.session_id,
+            canonical_plan_sha256: request.canonical_plan_sha256,
+            raw_plan_sha256: request.raw_plan_sha256,
+            pressure_config_sha256: request.pressure_config_sha256,
+            action: request.action,
+            regime: request.regime,
+            affected_memory_bytes: request.affected_memory_bytes,
+            host_memory_total_bytes: request.host_memory_total_bytes,
+            clock: clock.clone(),
+            expires_boottime_ms: clock
+                .boottime_ms
+                .checked_add(MITIGATION_TTL_MS)
+                .ok_or("mitigation deadline overflow")?,
+            state: MitigationState::Reserved,
+            receipt_attempt_id: None,
+            restoration_attempts: 0,
+            last_restoration_boottime_ms: None,
+            last_error: None,
+        };
+        record.validate(&self.host_id)?;
+        self.change(clock, |ledger| {
+            // Only completed records outside the hour can leave the bounded
+            // ledger. Uncertain application continues to occupy its full budget.
+            let mut retained = Vec::with_capacity(ledger.reservations.len());
+            for mut previous in ledger.reservations.drain(..) {
+                if previous.clock.boot_id != clock.boot_id && previous.state.is_pending() {
+                    previous.state = MitigationState::PreviousBoot;
+                }
+                if previous.state.is_pending() || clock.within_hour(&previous.clock)? {
+                    retained.push(previous);
+                }
+            }
+            ledger.reservations = retained;
+            if ledger.reservations.len() >= MAX_RECORDS {
+                return Err("mitigation ledger is full".into());
+            }
+            let key = scope_key(&record.action)?;
+            if ledger.reservations.iter().any(|prior| {
+                prior.state.is_pending()
+                    && (prior.action.target.pid == record.action.target.pid
+                        || scope_key(&prior.action).is_ok_and(|scope| scope == key))
+            }) {
+                return Err(
+                    "target or cgroup already has an unresolved mitigation reservation".into(),
+                );
+            }
+            ledger.reservations.push(record.clone());
+            ledger.validate_admission(policy, &record.id, clock)?;
+            Ok(record)
+        })
+    }
+
+    pub fn update(
+        &self,
+        id: &str,
+        update: MitigationUpdate,
+        clock: &MitigationClock,
+    ) -> Result<MitigationReservation, String> {
+        self.change(clock, |ledger| {
+            let record = ledger.reservations.iter_mut().find(|record| record.id == id)
+                .ok_or("mitigation reservation not found")?;
+            if !record.state.is_pending() {
+                return Err("settled mitigation cannot authorize another update or restoration".into());
+            }
+            let same_boot = clock.elapsed_since(&record.clock)?.is_some();
+            if !same_boot && !matches!(update, MitigationUpdate::PreviousBoot) {
+                return Err("previous-boot mitigation cannot change a current process".into());
+            }
+            match update {
+                MitigationUpdate::Applied { attempt_id } => {
+                    if !matches!(record.state, MitigationState::Reserved | MitigationState::Uncertain)
+                        || !valid_token(&attempt_id)
+                        || record.receipt_attempt_id.as_ref().is_some_and(|id| id != &attempt_id)
+                    { return Err("invalid mitigation application transition".into()); }
+                    record.receipt_attempt_id = Some(attempt_id);
+                    record.state = MitigationState::Active;
+                    record.last_error = None;
+                },
+                MitigationUpdate::Uncertain { reason, attempt_id } => {
+                    if attempt_id.as_ref().is_some_and(|id| !valid_token(id))
+                        || record.receipt_attempt_id.as_ref().is_some_and(|old| attempt_id.as_ref() != Some(old))
+                    {
+                        return Err("uncertain application cannot discard or replace its exact receipt".into());
+                    }
+                    record.receipt_attempt_id = attempt_id;
+                    // A failed read cannot reset an existing restoration
+                    // attempt or its durable retry backoff.
+                    if record.state != MitigationState::Restoring {
+                        record.state = MitigationState::Uncertain;
+                    }
+                    record.last_error = Some(bounded_reason(reason));
+                },
+                MitigationUpdate::NotApplied { reason } => {
+                    if !matches!(record.state, MitigationState::Reserved | MitigationState::Uncertain)
+                        || record.receipt_attempt_id.is_some()
+                    { return Err("an owned controller cannot be marked never applied".into()); }
+                    record.state = MitigationState::NotApplied;
+                    record.last_error = Some(bounded_reason(reason));
+                },
+                MitigationUpdate::Restoring => {
+                    if record.receipt_attempt_id.is_none() {
+                        return Err("restoration requires the exact durable action receipt".into());
+                    }
+                    if record.restoration_attempts >= MAX_RESTORE_ATTEMPTS {
+                        return Err("automatic mitigation restoration attempt limit reached".into());
+                    }
+                    if let Some(last) = record.last_restoration_boottime_ms {
+                        let delay = (60_000u64 << record.restoration_attempts.saturating_sub(1)).min(HOUR_MS);
+                        if clock.boottime_ms.checked_sub(last).is_none_or(|age| age < delay) {
+                            return Err("mitigation restoration is in retry backoff".into());
+                        }
+                    }
+                    record.restoration_attempts += 1;
+                    record.last_restoration_boottime_ms = Some(clock.boottime_ms);
+                    record.state = MitigationState::Restoring;
+                },
+                MitigationUpdate::Restored => {
+                    if record.state != MitigationState::Restoring {
+                        return Err("restoration completion requires its durable attempt".into());
+                    }
+                    record.state = MitigationState::Restored;
+                    record.last_error = None;
+                },
+                MitigationUpdate::ObservedRestored { attempt_id } => {
+                    if !valid_token(&attempt_id)
+                        || record.receipt_attempt_id.as_ref().is_some_and(|id| id != &attempt_id)
+                    {
+                        return Err("observed restoration must retain the exact action receipt".into());
+                    }
+                    record.receipt_attempt_id = Some(attempt_id);
+                    record.state = MitigationState::Restored;
+                    record.last_error = None;
+                },
+                MitigationUpdate::RestoreFailed { reason } => {
+                    if record.state != MitigationState::Restoring {
+                        return Err("restoration failure requires its durable attempt".into());
+                    }
+                    // Stay pending, with the same receipt and retry deadline.
+                    record.last_error = Some(bounded_reason(reason));
+                },
+                MitigationUpdate::PreviousBoot => {
+                    if same_boot { return Err("current-boot mitigation cannot be dismissed as previous boot".into()); }
+                    record.state = MitigationState::PreviousBoot;
+                    record.last_error = Some("recorded process belonged to a previous boot; no current control was changed".into());
+                },
+            }
+            Ok(record.clone())
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn change<T>(
+        &self,
+        clock: &MitigationClock,
+        change: impl FnOnce(&mut MitigationLedger) -> Result<T, String>,
+    ) -> Result<T, String> {
+        clock.validate()?;
+        let directory = open_directory(&self.base_dir)?.ok_or("mitigation directory is missing")?;
+        let _lock = lock_store(&directory)?;
+        let mut ledger = self
+            .read_at(&directory)?
+            .ok_or("mitigation ledger is missing")?;
+        if let Some(last) = &ledger.last_clock {
+            clock.elapsed_since(last)?;
+        }
+        let result = change(&mut ledger)?;
+        ledger.revision = ledger
+            .revision
+            .checked_add(1)
+            .ok_or("mitigation ledger revision overflow")?;
+        ledger.last_clock = Some(clock.clone());
+        let mut marker = read_owned_json::<InitializationMarker>(&directory, MARKER_FILE, 2048)?
+            .ok_or("mitigation initialization history disappeared")?;
+        marker.revision = ledger.revision;
+        ledger.validate(&marker, &self.host_id)?;
+        self.write_at(&directory, &ledger)?;
+        // A crash between these durable publications is deliberately closed:
+        // the retained ledger and marker revisions disagree, so no fresh
+        // admission can silently forget a reservation or reuse its budget.
+        let marker_bytes = serde_json::to_vec(&marker).map_err(|e| e.to_string())?;
+        crate::session::write_serialized_json_at(
+            &self.base_dir.join(MARKER_FILE),
+            &directory,
+            &marker_bytes,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(result)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn change<T>(
+        &self,
+        _clock: &MitigationClock,
+        _change: impl FnOnce(&mut MitigationLedger) -> Result<T, String>,
+    ) -> Result<T, String> {
+        Err("automatic memory mitigation is supported only on Linux".into())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_at(&self, directory: &std::fs::File) -> Result<Option<MitigationLedger>, String> {
+        let marker = read_owned_json::<InitializationMarker>(directory, MARKER_FILE, 2048)?;
+        let ledger = read_owned_json::<MitigationLedger>(
+            directory,
+            MITIGATION_LEDGER_FILE,
+            MAX_LEDGER_BYTES,
+        )?;
+        match (marker, ledger) {
+            (None, None) => Ok(None),
+            (Some(marker), Some(ledger)) => {
+                if marker.schema_version != SCHEMA_VERSION
+                    || !uuid::Uuid::parse_str(&marker.generation)
+                        .is_ok_and(|id| id.to_string() == marker.generation)
+                {
+                    return Err("invalid mitigation initialization history".into());
+                }
+                ledger.validate(&marker, &self.host_id)?;
+                Ok(Some(ledger))
+            }
+            _ => Err(
+                "mitigation ledger or initialization history is missing; refusing to reset budgets"
+                    .into(),
+            ),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_at(&self, directory: &std::fs::File, ledger: &MitigationLedger) -> Result<(), String> {
+        let bytes = serde_json::to_vec(ledger).map_err(|e| e.to_string())?;
+        if bytes.len() > MAX_LEDGER_BYTES {
+            return Err("mitigation ledger exceeds its byte budget".into());
+        }
+        crate::session::write_serialized_json_at(
+            &self.base_dir.join(MITIGATION_LEDGER_FILE),
+            directory,
+            &bytes,
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+pub fn is_memory_regime(regime: RegimeKind) -> bool {
+    matches!(
+        regime,
+        RegimeKind::MemoryExhaustion | RegimeKind::MemoryFullStall
+    )
+}
+
+fn require_enabled(policy: &AutoMitigationPolicy) -> Result<(), String> {
+    policy.validate()?;
+    if !policy.enabled || policy.allowed_actions != [AutoMitigationAction::CapMemory] {
+        return Err("automatic memory mitigation is not explicitly enabled".into());
+    }
+    Ok(())
+}
+
+/// Check a proposed total charge without reserving it. Candidate selection uses
+/// this same exact comparison so an oversized candidate cannot hide a smaller fit.
+pub fn check_memory_budget(
+    policy: &AutoMitigationPolicy,
+    bytes: u64,
+    total: u64,
+) -> Result<(), String> {
+    policy.validate()?;
+    // Compare integer bytes against the exact finite binary fraction. Casting
+    // large byte counts to f64 could otherwise round an over-budget admission
+    // down onto the allowed boundary.
+    let bits = policy.max_affected_memory_fraction.to_bits();
+    let exponent = (bits >> 52) & 0x7ff;
+    let mantissa = (bits & ((1u64 << 52) - 1)) | if exponent == 0 { 0 } else { 1u64 << 52 };
+    let shift = if exponent == 0 { 1074 } else { 1075 - exponent };
+    let product = u128::from(total) * u128::from(mantissa);
+    let allowed = if shift >= 128 { 0 } else { product >> shift };
+    if total == 0
+        || bytes > policy.max_affected_memory_bytes
+        || bytes > total
+        || u128::from(bytes) > allowed
+    {
+        return Err("mitigation exceeds the affected-memory budget".into());
+    }
+    Ok(())
+}
+
+fn validate_cap_action(action: &PlanAction) -> Result<u64, String> {
+    if action.action != Action::CapMemory
+        || action.routing != ActionRouting::Direct
+        || action.stage != 0
+        || action.blocked
+        || action.confidence != ActionConfidence::Normal
+        || action.supervisor_restart.is_some()
+        || action.original_zombie_target.is_some()
+        || action.d_state_diagnostics.is_some()
+        || !valid_token(&action.action_id)
+        || action.timeouts.execute_ms == 0
+        || action.timeouts.verify_ms == 0
+        || action
+            .on_success
+            .iter()
+            .chain(&action.on_failure)
+            .any(|hook| hook.action != "report_failure")
+    {
+        return Err(
+            "automated mitigation requires one direct, unblocked memory cap without other effects"
+                .into(),
+        );
+    }
+    action.validate_signal_timing().map_err(str::to_string)?;
+    let cap = action
+        .memory_cap
+        .as_ref()
+        .ok_or("automated cap has no exact memory.high binding")?;
+    cap.validate(&action.target).map_err(|e| e.to_string())?;
+    if serde_json::to_vec(action).map_err(|e| e.to_string())?.len() > 64 * 1024 {
+        return Err("automated cap action exceeds its size budget".into());
+    }
+    Ok(cap.observed_current_bytes)
+}
+
+/// Validate the final public plan, not an intermediate expected-loss winner.
+/// The shared apply guard must independently recollect live safety evidence.
+pub fn validate_cap_memory_candidate(document: &Value, action: &PlanAction) -> Result<u64, String> {
+    let charge = validate_cap_action(action)?;
+    if document["command"] != "agent plan" || !document["error"].is_null() {
+        return Err("mitigation requires a successful agent plan document".into());
+    }
+    let plan: Plan = serde_json::from_value(document.clone())
+        .map_err(|e| format!("invalid mitigation plan: {e}"))?;
+    let selected: Vec<_> = plan
+        .actions
+        .iter()
+        .filter(|item| item.target.pid == action.target.pid)
+        .collect();
+    if selected.len() != 1
+        || plan
+            .actions
+            .iter()
+            .filter(|item| item.action_id == action.action_id)
+            .count()
+            != 1
+        || serde_json::to_value(selected[0]).map_err(|e| e.to_string())?
+            != serde_json::to_value(action).map_err(|e| e.to_string())?
+    {
+        return Err("mitigation PID has a changed, mixed or multistage action set".into());
+    }
+    let candidates = document["candidates"]
+        .as_array()
+        .ok_or("mitigation plan has no candidates")?;
+    let matching: Vec<_> = candidates
+        .iter()
+        .filter(|candidate| candidate["pid"] == action.target.pid.0)
+        .collect();
+    if matching.len() != 1 {
+        return Err("mitigation target candidate is missing or ambiguous".into());
+    }
+    let candidate = matching[0];
+    let pressure = &candidate["pressure_decision"];
+    if candidate["recommended_action"] != "cap_memory"
+        || candidate["policy_blocked"] != false
+        || candidate["start_id"] != action.target.start_id.0
+        || candidate["uid"] != action.target.uid
+        || !matches!(candidate["state"].as_str(), Some("R" | "S"))
+        || !candidate["agent_kind"].is_null()
+        || !candidate["supervisor_restart"].is_null()
+        || candidate["supervisor"]["status"] != "observed"
+        || candidate["supervisor"]["detected"] != false
+        || !candidate["supervisor"]["human_supervision_refusal"].is_null()
+        || !candidate["tree_safety"].is_null()
+        || candidate["memory_cap"]
+            != serde_json::to_value(&action.memory_cap).map_err(|e| e.to_string())?
+        || pressure["enabled"] != true
+        || pressure["applied"] != true
+        || pressure["chosen_action"] != "cap_memory"
+        || !pressure["severity"]["memory"]
+            .as_f64()
+            .is_some_and(|value| value.is_finite() && value > 0.0)
+        || !pressure["modeled_pressure_relief"]
+            .as_f64()
+            .is_some_and(|value| value.is_finite() && value > 0.0)
+    {
+        return Err(
+            "final candidate does not establish an eligible unsupervised memory-pressure remedy"
+                .into(),
+        );
+    }
+    Ok(charge)
+}
+
+fn scope_key(action: &PlanAction) -> Result<(String, u64, u64, u64), String> {
+    let scope = &action
+        .memory_cap
+        .as_ref()
+        .ok_or("missing mitigation cgroup")?
+        .scope;
+    Ok((
+        scope.boot_id.clone(),
+        scope.device,
+        scope.inode,
+        scope.mount_id,
+    ))
+}
+fn valid_session(id: &str) -> bool {
+    pt_common::SessionId::parse(id).is_some()
+}
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+fn valid_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+fn validate_host(host: &str) -> Result<(), String> {
+    if host.is_empty() || host.len() > 256 || host.chars().any(char::is_control) {
+        Err("invalid mitigation host identity".into())
+    } else {
+        Ok(())
+    }
+}
+fn bounded_reason(reason: String) -> String {
+    reason.chars().take(512).collect()
+}
+
+#[cfg(target_os = "linux")]
+fn open_directory(path: &Path) -> Result<Option<std::fs::File>, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let directory = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let metadata = directory.metadata().map_err(|e| e.to_string())?;
+    // SAFETY: geteuid has no arguments or pointer requirements.
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+        return Err("mitigation storage must be owned and not writable by other users".into());
+    }
+    Ok(Some(directory))
+}
+
+#[cfg(target_os = "linux")]
+fn open_owned_file(
+    directory: &std::fs::File,
+    name: &str,
+    flags: i32,
+) -> Result<Option<std::fs::File>, String> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::MetadataExt;
+    let name = std::ffi::CString::new(name).map_err(|e| e.to_string())?;
+    // SAFETY: directory is held, name is one NUL-terminated component, and a
+    // newly returned descriptor is transferred exactly once into File.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        return if error.kind() == std::io::ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            Err(error.to_string())
+        };
+    }
+    // SAFETY: openat returned a new owned descriptor, transferred exactly once.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    // SAFETY: geteuid has no arguments or pointer requirements.
+    let effective_uid = unsafe { libc::geteuid() };
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.uid() != effective_uid
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(
+            "mitigation artifacts must be private, singly linked owned regular files".into(),
+        );
+    }
+    Ok(Some(file))
+}
+
+#[cfg(target_os = "linux")]
+fn lock_store(directory: &std::fs::File) -> Result<std::fs::File, String> {
+    use std::os::fd::AsRawFd;
+    let file = open_owned_file(directory, LOCK_FILE, libc::O_RDWR | libc::O_CREAT)?
+        .ok_or("mitigation lock disappeared")?;
+    // SAFETY: flock operates on this owned descriptor; no pointers are passed.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(format!(
+            "mitigation ledger is busy: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(target_os = "linux")]
+fn read_owned_json<T: serde::de::DeserializeOwned>(
+    directory: &std::fs::File,
+    name: &str,
+    max: usize,
+) -> Result<Option<T>, String> {
+    use std::io::Read;
+    let Some(file) = open_owned_file(directory, name, libc::O_RDONLY)? else {
+        return Ok(None);
+    };
+    if file.metadata().map_err(|e| e.to_string())?.len() > max as u64 {
+        return Err(format!("{name} exceeds its storage budget"));
+    }
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > max {
+        return Err(format!("{name} grew beyond its storage budget"));
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| format!("invalid {name}: {e}; refusing to reset mitigation state"))
+}
+
+#[cfg(target_os = "linux")]
+fn write_new_marker(
+    directory: &std::fs::File,
+    marker: &InitializationMarker,
+) -> Result<(), String> {
+    use std::io::Write;
+    let mut file = open_owned_file(
+        directory,
+        MARKER_FILE,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+    )?
+    .ok_or("mitigation initialization marker disappeared")?;
+    let bytes = serde_json::to_vec(marker).map_err(|e| e.to_string())?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| e.to_string())?;
+    directory.sync_all().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pt_common::{IdentityQuality, ProcessIdentity, StartId};
+    use serde_json::json;
+
+    const HOST: &str = "test-mitigation-host";
+    const BOOT: &str = "11111111-2222-4333-8444-555555555555";
+    const MIB: u64 = 1024 * 1024;
+
+    fn clock(ms: u64) -> MitigationClock {
+        MitigationClock {
+            boot_id: BOOT.into(),
+            boottime_ms: ms,
+            unix_ms: 1_700_000_000_000 + ms,
+            time_namespace_device: 1,
+            time_namespace_inode: 2,
+        }
+    }
+
+    fn policy() -> AutoMitigationPolicy {
+        AutoMitigationPolicy {
+            enabled: true,
+            allowed_actions: vec![AutoMitigationAction::CapMemory],
+            ..AutoMitigationPolicy::default()
+        }
+    }
+
+    fn action(pid: u32) -> PlanAction {
+        let target = ProcessIdentity::full(
+            pid,
+            StartId::from_linux(BOOT, 100, pid),
+            1000,
+            Some(pid),
+            Some(pid + 100),
+            IdentityQuality::Full,
+        );
+        let cap = crate::action::memory_cap::MemoryCapPlan {
+            target: target.clone(),
+            scope: crate::action::reversal::ReversalScope {
+                cgroup_path: format!("/user.slice/owned/workload-{pid}"),
+                device: 1,
+                inode: u64::from(pid),
+                mount_id: 3,
+                boot_id: BOOT.into(),
+                mount_namespace_device: 4,
+                mount_namespace_inode: 5,
+                cgroup_namespace_device: 6,
+                cgroup_namespace_inode: 7,
+            },
+            limit_bytes: 180 * MIB,
+            observed_high_bytes: None,
+            observed_current_bytes: 200 * MIB,
+            observed_low_bytes: 0,
+            observed_min_bytes: 0,
+            page_size_bytes: 4096,
+        };
+        // Deserialize the public wire shape through the real PlanAction type;
+        // MemoryCapPlan::validate checks the real cap/identity invariants.
+        serde_json::from_value(json!({
+            "action_id": format!("act-{pid}"), "target": target, "action": "cap_memory",
+            "order": 0, "stage": 0, "timeouts": crate::plan::ActionTimeouts::default(),
+            "pre_checks": ["verify_identity", "check_not_protected", "check_session_safety", "check_supervisor", "check_agent_supervision"],
+            "rationale": {}, "on_success": [], "on_failure": [{"action":"report_failure"}],
+            "blocked": false, "memory_cap": cap,
+        })).unwrap()
+    }
+
+    fn request(pid: u32) -> MitigationAdmissionRequest {
+        MitigationAdmissionRequest {
+            incident_session_id: "pt-20260115-120000-abcd".into(),
+            session_id: "pt-20260115-120001-abcd".into(),
+            canonical_plan_sha256: "a".repeat(64),
+            raw_plan_sha256: "b".repeat(64),
+            pressure_config_sha256: "c".repeat(64),
+            action: action(pid),
+            regime: RegimeKind::MemoryExhaustion,
+            affected_memory_bytes: 200 * MIB,
+            host_memory_total_bytes: 8 * 1024 * MIB,
+        }
+    }
+
+    fn document(action: &PlanAction) -> Value {
+        json!({
+            "command": "agent plan", "host_id": HOST,
+            "plan_id": "plan-test", "session_id": "pt-20260115-120001-abcd",
+            "generated_at": "2026-01-15T12:00:01Z", "policy_id": null,
+            "policy_version": "1.0.0", "actions": [action], "pre_toggled": [],
+            "gates_summary": {"total_candidates":1,"blocked_candidates":0,"pre_toggled_actions":0},
+            "candidates": [{
+                "pid":action.target.pid.0,"start_id":action.target.start_id,"uid":action.target.uid,
+                "state":"S","recommended_action":"cap_memory","policy_blocked":false,
+                "agent_kind":null,"supervisor_restart":null,
+                "supervisor":{"status":"observed","detected":false,"human_supervision_refusal":null},
+                "memory_cap":action.memory_cap,
+                "pressure_decision":{"enabled":true,"applied":true,"chosen_action":"cap_memory","severity":{"memory":1.0},"modeled_pressure_relief":0.2}
+            }]
+        })
+    }
+
+    #[test]
+    fn pure_selection_requires_final_actionable_memory_candidate_and_exact_scope() {
+        let selected = action(42);
+        let original = document(&selected);
+        assert_eq!(
+            validate_cap_memory_candidate(&original, &selected).unwrap(),
+            200 * MIB
+        );
+        for mutation in [
+            "review",
+            "agent",
+            "supervised",
+            "unknown_supervision",
+            "pid_birth",
+            "blocked",
+            "no_pressure",
+            "zero_relief",
+            "mixed_actions",
+            "duplicate_candidate",
+            "changed_cap",
+        ] {
+            let mut changed = original.clone();
+            match mutation {
+                "review" => changed["candidates"][0]["recommended_action"] = json!("review"),
+                "agent" => changed["candidates"][0]["agent_kind"] = json!("codex"),
+                "supervised" => changed["candidates"][0]["supervisor"]["detected"] = json!(true),
+                "unknown_supervision" => {
+                    changed["candidates"][0]["supervisor"]["status"] = json!("unknown")
+                }
+                "pid_birth" => {
+                    changed["candidates"][0]["start_id"] = json!(StartId::from_linux(BOOT, 101, 42))
+                }
+                "blocked" => changed["candidates"][0]["policy_blocked"] = json!(true),
+                "no_pressure" => {
+                    changed["candidates"][0]["pressure_decision"]["applied"] = json!(false)
+                }
+                "zero_relief" => {
+                    changed["candidates"][0]["pressure_decision"]["modeled_pressure_relief"] =
+                        json!(0)
+                }
+                "mixed_actions" => {
+                    let mut kill = changed["actions"][0].clone();
+                    kill["action"] = json!("kill");
+                    changed["actions"].as_array_mut().unwrap().push(kill);
+                }
+                "duplicate_candidate" => {
+                    let duplicate = changed["candidates"][0].clone();
+                    changed["candidates"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(duplicate);
+                }
+                "changed_cap" => {
+                    changed["actions"][0]["memory_cap"]["limit_bytes"] = json!(179 * MIB)
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                validate_cap_memory_candidate(&changed, &selected).is_err(),
+                "{mutation}"
+            );
+        }
+        for forbidden in [
+            Action::Kill,
+            Action::Restart,
+            Action::Renice,
+            Action::Pause,
+            Action::Throttle,
+        ] {
+            let mut changed = selected.clone();
+            changed.action = forbidden;
+            assert!(validate_cap_action(&changed).is_err());
+        }
+    }
+
+    #[test]
+    fn fractional_budget_uses_exact_integer_bytes_at_large_boundaries() {
+        let mut settings = policy();
+        settings.max_affected_memory_bytes = u64::MAX;
+        settings.max_affected_memory_fraction = 0.5;
+        let boundary = u64::MAX / 2;
+        assert!(check_memory_budget(&settings, boundary, u64::MAX).is_ok());
+        assert!(check_memory_budget(&settings, boundary + 1, u64::MAX).is_err());
+        settings.max_affected_memory_fraction = f64::MIN_POSITIVE;
+        assert!(check_memory_budget(&settings, 1, u64::MAX).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reservation_is_durable_before_return_and_bound_to_exact_action_and_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(MitigationStore::load(dir.path(), HOST).unwrap().is_none());
+        assert!(
+            std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+            "read-only status must not initialize state"
+        );
+        let store = MitigationStore::open(dir.path(), HOST).unwrap();
+        let now = clock(10_000);
+        for invalid in [
+            String::new(),
+            "c".repeat(63),
+            "C".repeat(64),
+            "z".repeat(64),
+        ] {
+            let mut malformed = request(42);
+            malformed.pressure_config_sha256 = invalid;
+            assert!(store.reserve(&policy(), malformed, &now).is_err());
+        }
+        let mut missing = serde_json::to_value(request(42)).unwrap();
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("pressure_config_sha256");
+        assert!(serde_json::from_value::<MitigationAdmissionRequest>(missing).is_err());
+        assert!(store
+            .reserve(&AutoMitigationPolicy::default(), request(42), &now)
+            .is_err());
+        let admission = store.reserve(&policy(), request(42), &now).unwrap();
+        let restored = MitigationStore::open(dir.path(), HOST)
+            .unwrap()
+            .find(&admission.id)
+            .unwrap();
+        assert_eq!(restored.state, MitigationState::Reserved);
+        assert_eq!(restored.affected_memory_bytes, 200 * MIB);
+        assert_eq!(restored.pressure_config_sha256, "c".repeat(64));
+        assert_eq!(
+            restored.expires_boottime_ms - now.boottime_ms,
+            MITIGATION_TTL_MS
+        );
+        let validate =
+            |record: &MitigationReservation, now: &MitigationClock, action: &PlanAction| {
+                record.validate_for_apply(
+                    &policy(),
+                    HOST,
+                    &record.session_id,
+                    &record.canonical_plan_sha256,
+                    &record.raw_plan_sha256,
+                    action,
+                    now,
+                )
+            };
+        assert!(validate(&restored, &clock(10_001), &restored.action).is_ok());
+        assert!(validate(
+            &restored,
+            &clock(10_000 + MAX_ADMISSION_AGE_MS + 1),
+            &restored.action
+        )
+        .is_err());
+        let mut changed = restored.action.clone();
+        changed.target.uid += 1;
+        assert!(validate(&restored, &now, &changed).is_err());
+        let mut wrong_namespace = now.clone();
+        wrong_namespace.time_namespace_inode += 1;
+        assert!(validate(&restored, &wrong_namespace, &restored.action).is_err());
+        assert!(validate(&restored, &clock(9_999), &restored.action).is_err());
+        assert!(MitigationStore::load(dir.path(), "another-host").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restored_actions_keep_hourly_charges_and_pending_actions_keep_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MitigationStore::open(dir.path(), HOST).unwrap();
+        let mut settings = policy();
+        settings.max_units_per_hour = 1;
+        let first = store.reserve(&settings, request(42), &clock(1000)).unwrap();
+        assert!(store.reserve(&settings, request(43), &clock(1001)).is_err());
+        store
+            .update(
+                &first.id,
+                MitigationUpdate::Applied {
+                    attempt_id: "receipt-42".into(),
+                },
+                &clock(1001),
+            )
+            .unwrap();
+        store
+            .update(&first.id, MitigationUpdate::Restoring, &clock(2000))
+            .unwrap();
+        store
+            .update(&first.id, MitigationUpdate::Restored, &clock(2001))
+            .unwrap();
+        assert!(
+            store.reserve(&settings, request(43), &clock(2002)).is_err(),
+            "restoring cannot refund hourly admissions"
+        );
+        let next = store
+            .reserve(&settings, request(43), &clock(1000 + HOUR_MS))
+            .unwrap();
+        assert_eq!(store.snapshot().unwrap().reservations.len(), 1);
+        assert_eq!(store.snapshot().unwrap().reservations[0].id, next.id);
+        assert!(
+            store
+                .reserve(&settings, request(44), &clock(1000 + 2 * HOUR_MS))
+                .is_err(),
+            "TTL elapsed is not proof of restoration"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uncertain_receipts_cannot_be_rebound_discarded_or_executed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MitigationStore::open(dir.path(), HOST).unwrap();
+        let saved = store.reserve(&policy(), request(42), &clock(1000)).unwrap();
+        let uncertain = store
+            .update(
+                &saved.id,
+                MitigationUpdate::Uncertain {
+                    reason: "child stopped after receipt preparation".into(),
+                    attempt_id: Some("receipt-42".into()),
+                },
+                &clock(1001),
+            )
+            .unwrap();
+        assert_eq!(uncertain.receipt_attempt_id.as_deref(), Some("receipt-42"));
+        assert!(store
+            .update(
+                &saved.id,
+                MitigationUpdate::Uncertain {
+                    reason: "unknown".into(),
+                    attempt_id: None
+                },
+                &clock(1002)
+            )
+            .is_err());
+        assert!(store
+            .update(
+                &saved.id,
+                MitigationUpdate::NotApplied {
+                    reason: "exit code failed".into()
+                },
+                &clock(1002)
+            )
+            .is_err());
+        assert!(store
+            .update(
+                &saved.id,
+                MitigationUpdate::Applied {
+                    attempt_id: "different-receipt".into()
+                },
+                &clock(1002)
+            )
+            .is_err());
+        assert!(store
+            .snapshot()
+            .unwrap()
+            .validate_admission(&policy(), &saved.id, &clock(1002))
+            .is_err());
+        assert!(store.reserve(&policy(), request(43), &clock(1002)).is_err());
+        store
+            .update(
+                &saved.id,
+                MitigationUpdate::Applied {
+                    attempt_id: "receipt-42".into(),
+                },
+                &clock(1002),
+            )
+            .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reconciliation_preserves_restoration_backoff_and_accepts_exact_external_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MitigationStore::open(dir.path(), HOST).unwrap();
+        let saved = store.reserve(&policy(), request(42), &clock(1000)).unwrap();
+        assert!(store
+            .update(&saved.id, MitigationUpdate::Restoring, &clock(1001))
+            .is_err());
+        store
+            .update(
+                &saved.id,
+                MitigationUpdate::Applied {
+                    attempt_id: "receipt-42".into(),
+                },
+                &clock(1001),
+            )
+            .unwrap();
+        let unknown = MitigationUpdate::Uncertain {
+            reason: "receipt temporarily unreadable".into(),
+            attempt_id: Some("receipt-42".into()),
+        };
+        assert_eq!(
+            store
+                .update(&saved.id, unknown.clone(), &clock(1002))
+                .unwrap()
+                .state,
+            MitigationState::Uncertain
+        );
+        store
+            .update(&saved.id, MitigationUpdate::Restoring, &clock(1003))
+            .unwrap();
+        let uncertain = store.update(&saved.id, unknown, &clock(1004)).unwrap();
+        assert_eq!(uncertain.state, MitigationState::Restoring);
+        assert_eq!(uncertain.restoration_attempts, 1);
+        assert_eq!(uncertain.last_restoration_boottime_ms, Some(1003));
+        assert!(store
+            .update(&saved.id, MitigationUpdate::Restoring, &clock(1005))
+            .is_err());
+        assert!(store
+            .update(
+                &saved.id,
+                MitigationUpdate::ObservedRestored {
+                    attempt_id: "wrong-receipt".into()
+                },
+                &clock(1005)
+            )
+            .is_err());
+        let restored = store
+            .update(
+                &saved.id,
+                MitigationUpdate::ObservedRestored {
+                    attempt_id: "receipt-42".into(),
+                },
+                &clock(1005),
+            )
+            .unwrap();
+        assert_eq!(restored.state, MitigationState::Restored);
+        assert_eq!(restored.restoration_attempts, 1);
+        let second = store.reserve(&policy(), request(43), &clock(1006)).unwrap();
+        let restored = store
+            .update(
+                &second.id,
+                MitigationUpdate::ObservedRestored {
+                    attempt_id: "receipt-43".into(),
+                },
+                &clock(1007),
+            )
+            .unwrap();
+        assert_eq!(restored.state, MitigationState::Restored);
+        assert_eq!(
+            restored.restoration_attempts, 0,
+            "external undo does not invent a daemon restoration attempt"
+        );
+        assert!(
+            store.reserve(&policy(), request(44), &clock(1008)).is_err(),
+            "external restoration retains hourly charges"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restoration_needs_positive_recovery_or_ttl_and_attempts_back_off_durably() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MitigationStore::open(dir.path(), HOST).unwrap();
+        let saved = store.reserve(&policy(), request(42), &clock(1000)).unwrap();
+        store
+            .update(
+                &saved.id,
+                MitigationUpdate::Applied {
+                    attempt_id: "receipt-42".into(),
+                },
+                &clock(1001),
+            )
+            .unwrap();
+        let ledger = store.snapshot().unwrap();
+        assert!(ledger
+            .records_due_for_restore(&clock(2000), &BTreeSet::new(), false)
+            .unwrap()
+            .is_empty());
+        let unrelated = BTreeSet::from([RegimeKind::CpuContention]);
+        assert!(ledger
+            .records_due_for_restore(&clock(2000), &unrelated, false)
+            .unwrap()
+            .is_empty());
+        let recovered = BTreeSet::from([RegimeKind::MemoryExhaustion]);
+        assert_eq!(
+            ledger
+                .records_due_for_restore(&clock(2000), &recovered, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            ledger
+                .records_due_for_restore(&clock(2000), &BTreeSet::new(), true)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            ledger
+                .records_due_for_restore(&clock(saved.expires_boottime_ms), &BTreeSet::new(), false)
+                .unwrap()
+                .len(),
+            1
+        );
+        store
+            .update(&saved.id, MitigationUpdate::Restoring, &clock(2000))
+            .unwrap();
+        store
+            .update(
+                &saved.id,
+                MitigationUpdate::RestoreFailed {
+                    reason: "controller changed externally".into(),
+                },
+                &clock(2001),
+            )
+            .unwrap();
+        let reopened = MitigationStore::open(dir.path(), HOST).unwrap();
+        assert!(reopened
+            .snapshot()
+            .unwrap()
+            .records_due_for_restore(&clock(2002), &recovered, true)
+            .unwrap()
+            .is_empty());
+        assert!(reopened
+            .update(&saved.id, MitigationUpdate::Restoring, &clock(2002))
+            .is_err());
+        assert_eq!(
+            reopened
+                .snapshot()
+                .unwrap()
+                .records_due_for_restore(&clock(62_000), &recovered, true)
+                .unwrap()
+                .len(),
+            1
+        );
+        reopened
+            .update(&saved.id, MitigationUpdate::Restoring, &clock(62_000))
+            .unwrap();
+        reopened
+            .update(&saved.id, MitigationUpdate::Restored, &clock(62_001))
+            .unwrap();
+        assert!(
+            reopened
+                .update(&saved.id, MitigationUpdate::Restoring, &clock(122_001))
+                .is_err(),
+            "settled receipt cannot gain new authority"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn corruption_missing_history_and_replayed_empty_ledger_fail_closed() {
+        for mutation in [
+            "corrupt",
+            "missing",
+            "missing_marker",
+            "rewind",
+            "foreign_generation",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = MitigationStore::open(dir.path(), HOST).unwrap();
+            let original = std::fs::read(dir.path().join(MITIGATION_LEDGER_FILE)).unwrap();
+            store.reserve(&policy(), request(42), &clock(1000)).unwrap();
+            let path = dir.path().join(MITIGATION_LEDGER_FILE);
+            match mutation {
+                "corrupt" => std::fs::write(&path, b"{damaged").unwrap(),
+                "missing" => {
+                    std::fs::rename(&path, dir.path().join("lost-ledger.json")).unwrap();
+                }
+                "missing_marker" => {
+                    std::fs::rename(
+                        dir.path().join(MARKER_FILE),
+                        dir.path().join("lost-marker.json"),
+                    )
+                    .unwrap();
+                }
+                "rewind" => std::fs::write(&path, original).unwrap(),
+                "foreign_generation" => {
+                    let mut value: Value =
+                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    value["generation"] = json!(uuid::Uuid::new_v4().to_string());
+                    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                MitigationStore::load(dir.path(), HOST).is_err(),
+                "{mutation}"
+            );
+            assert!(
+                MitigationStore::open(dir.path(), HOST).is_err(),
+                "{mutation}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn storage_refuses_links_shared_permissions_and_parallel_admission() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let store = MitigationStore::open(dir.path(), HOST).unwrap();
+        let directory = open_directory(dir.path()).unwrap().unwrap();
+        let _held = lock_store(&directory).unwrap();
+        assert!(
+            store.reserve(&policy(), request(42), &clock(1000)).is_err(),
+            "admission never waits indefinitely for another writer"
+        );
+        drop(_held);
+        std::fs::set_permissions(
+            dir.path().join(MITIGATION_LEDGER_FILE),
+            std::fs::Permissions::from_mode(0o666),
+        )
+        .unwrap();
+        assert!(store.snapshot().is_err());
+        std::fs::set_permissions(
+            dir.path().join(MITIGATION_LEDGER_FILE),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        std::fs::rename(
+            dir.path().join(MITIGATION_LEDGER_FILE),
+            dir.path().join("real-ledger.json"),
+        )
+        .unwrap();
+        symlink("real-ledger.json", dir.path().join(MITIGATION_LEDGER_FILE)).unwrap();
+        assert!(store.snapshot().is_err());
+        assert!(MitigationStore::open(dir.path(), HOST).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn aggregate_budgets_and_same_cgroup_ownership_are_rechecked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MitigationStore::open(dir.path(), HOST).unwrap();
+        let mut settings = policy();
+        settings.max_active = 2;
+        let first = store.reserve(&settings, request(42), &clock(1000)).unwrap();
+        let mut same_group = request(43);
+        same_group.action.memory_cap.as_mut().unwrap().scope =
+            first.action.memory_cap.as_ref().unwrap().scope.clone();
+        assert!(store.reserve(&settings, same_group, &clock(1001)).is_err());
+        let second = store.reserve(&settings, request(43), &clock(1001)).unwrap();
+        let mut tighter = settings.clone();
+        tighter.max_active = 1;
+        assert!(store
+            .snapshot()
+            .unwrap()
+            .validate_admission(&tighter, &second.id, &clock(1002))
+            .is_err());
+        tighter = settings.clone();
+        tighter.max_affected_memory_bytes = 300 * MIB;
+        assert!(store
+            .snapshot()
+            .unwrap()
+            .validate_admission(&tighter, &second.id, &clock(1002))
+            .is_err());
+        assert!(store
+            .snapshot()
+            .unwrap()
+            .validate_admission(&settings, &second.id, &clock(1002))
+            .is_ok());
+    }
+}

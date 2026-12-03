@@ -247,6 +247,14 @@ pub fn validate_policy(policy: &crate::policy::Policy) -> ValidationResult<()> {
     }
 
     validate_load_aware(&policy.load_aware)?;
+    policy
+        .pressure
+        .auto_mitigation
+        .validate()
+        .map_err(|message| ValidationError::InvalidValue {
+            field: "pressure.auto_mitigation".to_string(),
+            message,
+        })?;
     crate::policy::validate_term_grace_ms(policy.signal.term_grace_ms).map_err(|message| {
         ValidationError::InvalidValue {
             field: "signal.term_grace_ms".to_string(),
@@ -907,7 +915,9 @@ mod tests {
     fn robot_policy_accepts_optional_cumulative_rss_ceiling() {
         let default = crate::policy::Policy::default();
         let mut json = serde_json::to_value(default).unwrap();
-        assert!(json["robot_mode"].get("max_total_blast_radius_mb").is_none());
+        assert!(json["robot_mode"]
+            .get("max_total_blast_radius_mb")
+            .is_none());
         for limit in [0.0, 64.5, -1.0] {
             json["robot_mode"]["max_total_blast_radius_mb"] = serde_json::json!(limit);
             let policy: crate::policy::Policy = serde_json::from_value(json.clone()).unwrap();

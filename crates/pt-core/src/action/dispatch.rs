@@ -79,6 +79,17 @@ impl CompositeActionRunner {
         }
     }
 
+    /// Attach revocable authority to the memory controller's actual write
+    /// boundary, including the second check after receipt synchronization.
+    #[cfg(target_os = "linux")]
+    pub fn with_memory_cap_prewrite_check(
+        mut self,
+        check: impl Fn(&PlanAction) -> Result<(), ActionError> + Send + Sync + 'static,
+    ) -> Self {
+        self.memory_cap = self.memory_cap.with_prewrite_check(check);
+        self
+    }
+
     /// Keep unjournaled writers from superseding an unresolved durable undo.
     /// This guard reads ownership evidence but does not create reversal receipts.
     pub fn with_reversal_ownership_guard(self, sessions_root: PathBuf) -> Self {

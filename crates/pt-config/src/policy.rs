@@ -39,8 +39,113 @@ pub struct Policy {
     #[serde(default)]
     pub decision_time_bound: DecisionTimeBound,
 
+    /// Explicit, bounded permission for unattended pressure mitigation.
+    #[serde(default)]
+    pub pressure: PressurePolicy,
+
     #[serde(default)]
     pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct PressurePolicy {
+    pub auto_mitigation: AutoMitigationPolicy,
+}
+
+/// Only the already journaled Linux memory.high action is supported initially.
+/// New action kinds require their own admission and automatic restoration proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoMitigationAction {
+    CapMemory,
+}
+
+/// Automatic execution remains disabled even when ordinary robot mode is on.
+/// Affected memory is the complete observed charge of every admitted target,
+/// not the smaller proposed reduction or an assumed amount of reclaimed RAM.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct AutoMitigationPolicy {
+    pub enabled: bool,
+    pub allowed_actions: Vec<AutoMitigationAction>,
+    #[schemars(range(min = 1, max = 64))]
+    pub max_units_per_hour: u32,
+    #[schemars(range(min = 1, max = 16))]
+    pub max_active: u32,
+    #[schemars(range(min = 1))]
+    pub max_affected_memory_bytes: u64,
+    #[schemars(range(min = 0, max = 1))]
+    pub max_affected_memory_fraction: f64,
+    #[schemars(range(min = 1, max = 120))]
+    pub sustained_crit_ticks: u32,
+    #[schemars(range(min = 1, max = 120))]
+    pub exit_ticks: u32,
+}
+
+impl Default for AutoMitigationPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allowed_actions: Vec::new(),
+            max_units_per_hour: 2,
+            max_active: 1,
+            max_affected_memory_bytes: 1024 * 1024 * 1024,
+            max_affected_memory_fraction: 0.1,
+            sustained_crit_ticks: 3,
+            exit_ticks: 3,
+        }
+    }
+}
+
+impl AutoMitigationPolicy {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.allowed_actions.len() > 1
+            || (self.enabled && self.allowed_actions != [AutoMitigationAction::CapMemory])
+        {
+            return Err("enabled auto-mitigation requires exactly [\"cap_memory\"]".into());
+        }
+        if !(1..=64).contains(&self.max_units_per_hour)
+            || !(1..=16).contains(&self.max_active)
+            || self.max_active > self.max_units_per_hour
+            || self.max_affected_memory_bytes == 0
+            || !self.max_affected_memory_fraction.is_finite()
+            || self.max_affected_memory_fraction <= 0.0
+            || self.max_affected_memory_fraction > 1.0
+            || !(1..=120).contains(&self.sustained_crit_ticks)
+            || !(1..=120).contains(&self.exit_ticks)
+        {
+            return Err("auto-mitigation requires finite positive budgets, max_active <= max_units_per_hour, and observation counts in 1..=120".into());
+        }
+        Ok(())
+    }
+
+    /// An approved policy and current policy can only narrow one another.
+    pub fn intersection(&self, recorded: &Self) -> Result<Self, String> {
+        self.validate()?;
+        recorded.validate()?;
+        let policy = Self {
+            enabled: self.enabled && recorded.enabled,
+            allowed_actions: self
+                .allowed_actions
+                .iter()
+                .copied()
+                .filter(|action| recorded.allowed_actions.contains(action))
+                .collect(),
+            max_units_per_hour: self.max_units_per_hour.min(recorded.max_units_per_hour),
+            max_active: self.max_active.min(recorded.max_active),
+            max_affected_memory_bytes: self
+                .max_affected_memory_bytes
+                .min(recorded.max_affected_memory_bytes),
+            max_affected_memory_fraction: self
+                .max_affected_memory_fraction
+                .min(recorded.max_affected_memory_fraction),
+            sustained_crit_ticks: self.sustained_crit_ticks.max(recorded.sustained_crit_ticks),
+            exit_ticks: self.exit_ticks.max(recorded.exit_ticks),
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
 }
 
 /// Default cleanup allowance after delivering SIGTERM.
@@ -759,6 +864,7 @@ impl Default for Policy {
             signal: SignalPolicy::default(),
             load_aware: LoadAwareDecision::default(),
             decision_time_bound: DecisionTimeBound::default(),
+            pressure: PressurePolicy::default(),
             notes: None,
         }
     }
@@ -894,6 +1000,115 @@ mod tests {
         assert_eq!(policy.loss("useful", "kill"), Some(100.0));
         assert_eq!(policy.loss("zombie", "kill"), Some(1.0));
         assert_eq!(policy.signal.term_grace_ms, DEFAULT_TERM_GRACE_MS);
+        assert!(!policy.pressure.auto_mitigation.enabled);
+        assert!(policy.pressure.auto_mitigation.allowed_actions.is_empty());
+    }
+
+    #[test]
+    fn automatic_mitigation_requires_explicit_action_permission_and_valid_limits() {
+        let empty: AutoMitigationPolicy = serde_json::from_str("{}").unwrap();
+        assert!(!empty.enabled);
+        assert!(empty.allowed_actions.is_empty());
+        assert!(empty.validate().is_ok());
+        let mut enabled = empty.clone();
+        enabled.enabled = true;
+        assert!(enabled.validate().is_err());
+        enabled
+            .allowed_actions
+            .push(AutoMitigationAction::CapMemory);
+        assert!(enabled.validate().is_ok());
+        assert!(serde_json::from_str::<AutoMitigationPolicy>(
+            r#"{"enabled":true,"allowed_actions":["kill"]}"#
+        )
+        .is_err());
+        assert!(
+            serde_json::from_str::<AutoMitigationPolicy>(
+                r#"{"enable":true,"allowed_actions":["cap_memory"]}"#
+            )
+            .is_err(),
+            "misspelled automation permission must not be ignored"
+        );
+        for invalid in [0.0, -0.1, 1.1, f64::NAN, f64::INFINITY] {
+            let mut settings = enabled.clone();
+            settings.max_affected_memory_fraction = invalid;
+            assert!(settings.validate().is_err());
+        }
+        for field in [
+            "hourly",
+            "active",
+            "bytes",
+            "sustain",
+            "exit",
+            "duplicate",
+            "active_exceeds_hour",
+        ] {
+            let mut settings = enabled.clone();
+            match field {
+                "hourly" => settings.max_units_per_hour = 65,
+                "active" => settings.max_active = 0,
+                "bytes" => settings.max_affected_memory_bytes = 0,
+                "sustain" => settings.sustained_crit_ticks = 121,
+                "exit" => settings.exit_ticks = 0,
+                "duplicate" => settings
+                    .allowed_actions
+                    .push(AutoMitigationAction::CapMemory),
+                "active_exceeds_hour" => settings.max_active = settings.max_units_per_hour + 1,
+                _ => unreachable!(),
+            }
+            assert!(settings.validate().is_err(), "{field}");
+            let mut full_policy = Policy::default();
+            full_policy.pressure.auto_mitigation = settings;
+            assert!(crate::validate::validate_policy(&full_policy)
+                .unwrap_err()
+                .to_string()
+                .contains("pressure.auto_mitigation"));
+        }
+    }
+
+    #[test]
+    fn current_and_recorded_mitigation_policies_can_only_narrow_permissions() {
+        let recorded = AutoMitigationPolicy {
+            enabled: true,
+            allowed_actions: vec![AutoMitigationAction::CapMemory],
+            max_units_per_hour: 5,
+            max_active: 3,
+            max_affected_memory_bytes: 1000,
+            max_affected_memory_fraction: 0.25,
+            sustained_crit_ticks: 4,
+            exit_ticks: 2,
+        };
+        let current = AutoMitigationPolicy {
+            max_units_per_hour: 4,
+            max_active: 2,
+            max_affected_memory_bytes: 2000,
+            max_affected_memory_fraction: 0.1,
+            sustained_crit_ticks: 2,
+            exit_ticks: 5,
+            ..recorded.clone()
+        };
+        let intersection = current.intersection(&recorded).unwrap();
+        assert!(intersection.enabled);
+        assert_eq!(
+            intersection.allowed_actions,
+            [AutoMitigationAction::CapMemory]
+        );
+        assert_eq!(intersection.max_units_per_hour, 4);
+        assert_eq!(intersection.max_active, 2);
+        assert_eq!(intersection.max_affected_memory_bytes, 1000);
+        assert_eq!(intersection.max_affected_memory_fraction, 0.1);
+        assert_eq!(intersection.sustained_crit_ticks, 4);
+        assert_eq!(intersection.exit_ticks, 5);
+        assert_eq!(
+            serde_json::to_value(&intersection).unwrap(),
+            serde_json::to_value(recorded.intersection(&current).unwrap()).unwrap()
+        );
+        let disabled = AutoMitigationPolicy::default();
+        let narrowed = current.intersection(&disabled).unwrap();
+        assert!(!narrowed.enabled);
+        assert!(narrowed.allowed_actions.is_empty());
+        let mut invalid = current.clone();
+        invalid.max_active = 0;
+        assert!(current.intersection(&invalid).is_err());
     }
 
     #[test]

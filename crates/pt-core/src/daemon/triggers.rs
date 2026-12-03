@@ -88,7 +88,9 @@ impl Default for PressureRegimeConfig {
 }
 
 impl PressureRegimeConfig {
-    fn valid(&self) -> bool {
+    /// Check finite, ordered threshold bands and their physical ranges.
+    /// Callers must check `enabled` separately before authorizing monitoring.
+    pub fn valid(&self) -> bool {
         let t = &self.thresholds;
         let bands = [
             t.cpu_psi,

@@ -139,6 +139,7 @@ pub fn get_preset(name: PresetName) -> Policy {
 /// - Relaxed data loss gates
 fn developer_preset() -> Policy {
     Policy {
+        pressure: crate::policy::PressurePolicy::default(),
         signal: SignalPolicy::default(),
         schema_version: "1.0.0".to_string(),
         policy_id: Some("preset:developer".to_string()),
@@ -278,6 +279,7 @@ fn developer_preset() -> Policy {
 /// - Strict data loss gates
 fn server_preset() -> Policy {
     Policy {
+        pressure: crate::policy::PressurePolicy::default(),
         signal: SignalPolicy::default(),
         schema_version: "1.0.0".to_string(),
         policy_id: Some("preset:server".to_string()),
@@ -505,6 +507,7 @@ fn server_preset() -> Policy {
 /// - Conservative to avoid breaking builds
 fn ci_preset() -> Policy {
     Policy {
+        pressure: crate::policy::PressurePolicy::default(),
         signal: SignalPolicy::default(),
         schema_version: "1.0.0".to_string(),
         policy_id: Some("preset:ci".to_string()),
@@ -664,6 +667,7 @@ fn ci_preset() -> Policy {
 /// - Detailed audit logging
 fn paranoid_preset() -> Policy {
     Policy {
+        pressure: crate::policy::PressurePolicy::default(),
         signal: SignalPolicy::default(),
         schema_version: "1.0.0".to_string(),
         policy_id: Some("preset:paranoid".to_string()),
@@ -877,7 +881,7 @@ fn paranoid_preset() -> Policy {
             min_confidence: Some(ConfidenceLevel::High),
             max_blast_radius_mb: 512.0, // Very conservative
             max_total_blast_radius_mb: None,
-            max_kills: 1,               // Only one at a time
+            max_kills: 1, // Only one at a time
             require_known_signature: true,
             require_policy_snapshot: Some(true),
             allow_categories: Vec::new(),

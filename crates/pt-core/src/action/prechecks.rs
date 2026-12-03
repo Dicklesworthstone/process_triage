@@ -2958,10 +2958,328 @@ fn read_io_sample(pid: u32) -> Result<IoSample, String> {
     })
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn automated_memory_cap_shape(action: &PlanAction) -> Result<(), String> {
+    if action.action != Action::CapMemory
+        || action.routing != crate::plan::ActionRouting::Direct
+        || action.stage != 0
+        || action.blocked
+        || action.confidence != crate::plan::ActionConfidence::Normal
+        || action.action_id.trim().is_empty()
+        || !action.target.pgid.is_some_and(|pgid| pgid > 0)
+        || !action.target.sid.is_some_and(|sid| sid > 0)
+        || action.original_zombie_target.is_some()
+        || action.d_state_diagnostics.is_some()
+        || action.supervisor_restart.is_some()
+        || !action.on_success.is_empty()
+        || action
+            .on_failure
+            .iter()
+            .any(|hook| hook.action != "report_failure")
+    {
+        return Err("only one direct, unstaged, unblocked cap_memory action is permitted".into());
+    }
+    action.validate_signal_timing().map_err(str::to_string)?;
+    if action.timeouts.preflight_ms == 0 {
+        return Err("a nonzero live preflight budget is required".into());
+    }
+    action
+        .memory_cap
+        .as_ref()
+        .ok_or_else(|| "a validated memory-cap binding is required".to_string())?
+        .validate(&action.target)
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn automated_supervision_refusal(result: &crate::supervision::CombinedResult) -> Option<String> {
+    let (Some(ancestry), Some(environ), Some(ipc)) =
+        (&result.ancestry, &result.environ, &result.ipc)
+    else {
+        return Some(
+            "complete ancestry, environment and IPC supervision evidence is required".into(),
+        );
+    };
+    if result.is_supervised
+        || ancestry.is_supervised
+        || ancestry.human_supervised
+        || environ.is_supervised
+        || environ.human_supervised
+        || ipc.is_supervised
+        || ipc.human_supervised
+    {
+        return Some(format!(
+            "supervised work requires operator review ({})",
+            result
+                .supervisor_name
+                .as_deref()
+                .unwrap_or("live supervision detected")
+        ));
+    }
+    None
+}
+
+/// Only identity and job-control facts participate in the comparison: ordinary
+/// scheduling, CPU counters and descriptor offsets can legitimately advance.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AutomatedProcessWitness {
+    pid: u32,
+    parent: u32,
+    birth: u64,
+    pgrp: i32,
+    session: i32,
+    tty: i32,
+    comm: String,
+    command: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+fn read_automated_proc_file(
+    path: &std::path::Path,
+    max_bytes: u64,
+    deadline: Instant,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+
+    descriptor_inspection_deadline(deadline, "unattended live evidence")
+        .map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(max_bytes + 1).read_to_end(&mut bytes))
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "complete bounded evidence unavailable at {}",
+            path.display()
+        ));
+    }
+    descriptor_inspection_deadline(deadline, "unattended live evidence")
+        .map_err(|error| error.to_string())?;
+    Ok(bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn automated_process_witness(
+    pid: u32,
+    deadline: Instant,
+) -> Result<AutomatedProcessWitness, String> {
+    let process = std::path::PathBuf::from(format!("/proc/{pid}"));
+    let bytes = read_automated_proc_file(&process.join("stat"), 16 * 1024, deadline)?;
+    let content = std::str::from_utf8(&bytes)
+        .map_err(|error| format!("invalid ancestry stat for PID {pid}: {error}"))?;
+    let stat = crate::collect::proc_parsers::parse_required_proc_stat_content(pid, content)
+        .map_err(|error| error.to_string())?;
+    parse_proc_tty(pid, content)?;
+    let close = content
+        .rfind(')')
+        .ok_or("ancestry stat has no comm terminator")?;
+    let fields: Vec<_> = content[close + 1..].split_whitespace().collect();
+    let job_field = |index: usize| -> Result<i32, String> {
+        fields
+            .get(index)
+            .and_then(|value| value.parse::<i32>().ok())
+            .ok_or_else(|| format!("invalid ancestry job-control identity for PID {pid}"))
+    };
+    let pgrp = job_field(2)?;
+    let session = job_field(3)?;
+    let tty = job_field(4)?;
+    if stat.comm.trim().is_empty()
+        || (pid > 1 && (stat.starttime == 0 || pgrp <= 0 || session <= 0))
+        || !matches!(
+            ProcessState::from_char(stat.state),
+            ProcessState::Running | ProcessState::Sleeping | ProcessState::Idle
+        )
+    {
+        return Err(format!(
+            "incomplete or inactive ancestry identity for PID {pid}"
+        ));
+    }
+    let command = read_automated_proc_file(&process.join("cmdline"), 1024 * 1024, deadline)?;
+    if command.is_empty() || command.last() != Some(&0) || command.first() == Some(&0) {
+        return Err(format!(
+            "complete command identity unavailable for PID {pid}"
+        ));
+    }
+    std::str::from_utf8(&command)
+        .map_err(|error| format!("unreadable command identity for PID {pid}: {error}"))?;
+    Ok(AutomatedProcessWitness {
+        pid,
+        parent: stat.ppid,
+        birth: stat.starttime,
+        pgrp,
+        session,
+        tty,
+        comm: stat.comm,
+        command,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn automated_ancestry_from(
+    pid: u32,
+    mut observe: impl FnMut(u32) -> Result<AutomatedProcessWitness, String>,
+) -> Result<Vec<AutomatedProcessWitness>, String> {
+    let mut chain = Vec::new();
+    let mut seen = HashSet::new();
+    let mut current = pid;
+    loop {
+        if current == 0 || chain.len() >= 64 || !seen.insert(current) {
+            return Err("unattended ancestry is incomplete, cyclic or exceeds 64 processes".into());
+        }
+        let witness = observe(current)?;
+        if witness.pid != current || (current != 1 && witness.parent == 0) {
+            return Err("unattended ancestry does not reach an observed namespace init".into());
+        }
+        current = witness.parent;
+        chain.push(witness);
+        if current == 0 {
+            return Ok(chain);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn automated_ancestry(pid: u32, deadline: Instant) -> Result<Vec<AutomatedProcessWitness>, String> {
+    automated_ancestry_from(pid, |pid| automated_process_witness(pid, deadline))
+}
+
+#[cfg(target_os = "linux")]
+fn automated_ancestry_refusal(chain: &[AutomatedProcessWitness]) -> Option<String> {
+    for process in chain {
+        if process.tty != 0 {
+            return Some(format!(
+                "PID {} or its ancestry is attached to a terminal",
+                process.pid
+            ));
+        }
+        let command = String::from_utf8_lossy(&process.command).replace('\0', " ");
+        if crate::collect::protected::agent_kind(&command).is_some()
+            || crate::collect::protected::builtin_force_review_match(&command).is_some()
+        {
+            return Some(format!(
+                "PID {} is an agent or agent ancestor requiring review",
+                process.pid
+            ));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn automated_policy_refusal(
+    target: &AutomatedProcessWitness,
+    review_filter: Option<&ProtectedFilter>,
+    protected_parents: &HashSet<u32>,
+    session_workload: bool,
+) -> Option<String> {
+    if protected_parents.contains(&target.parent) && !(target.parent == 1 && session_workload) {
+        return Some(format!("protected parent PID: {}", target.parent));
+    }
+    if let Some(filter) = review_filter {
+        let command = String::from_utf8_lossy(&target.command).replace('\0', " ");
+        if let Some(pattern) = filter
+            .matches_any_pattern(&target.comm)
+            .or_else(|| filter.matches_any_pattern(&command))
+        {
+            return Some(format!("matches a policy force-review pattern: {pattern}"));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn automated_terminal_path(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    let bytes = bytes.strip_suffix(b" (deleted)").unwrap_or(bytes);
+    bytes.starts_with(b"/dev/pts/")
+        || bytes.starts_with(b"/dev/tty")
+        || bytes.starts_with(b"/dev/vc/")
+        || matches!(bytes, b"/dev/console" | b"/dev/ptmx")
+}
+
+#[cfg(target_os = "linux")]
+fn automated_descriptor_evidence(
+    snapshot: &WriteFdSnapshot,
+    locks: &str,
+    mounts: &std::collections::BTreeMap<u64, crate::collect::procfs::MountInfo>,
+) -> Result<(), String> {
+    if proc_locks_mentions_target(locks, |owner| snapshot.tasks.contains_key(&owner))?
+        || snapshot.descriptors.values().any(|fd| fd.has_lock)
+    {
+        return Err("the target or one of its tasks holds or waits for a file lock".into());
+    }
+    for fd in snapshot.descriptors.values() {
+        if automated_terminal_path(&fd.target)
+            || mounts
+                .get(&fd.mount_id)
+                .is_some_and(|mount| mount.filesystem_type == "devpts")
+        {
+            return Err("the target retains an open terminal descriptor".into());
+        }
+        // An open file can outlive its mount or belong to a worker's different
+        // mount namespace. Without its native mount identity, absence of a PTY
+        // is unknown. Anonymous kernel objects are not filesystem terminals.
+        if fd.target.is_absolute() && !mounts.contains_key(&fd.mount_id) {
+            return Err("a descriptor's mount is unavailable for terminal exclusion".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn automated_descriptor_safety(pid: u32, operation_deadline: Instant) -> Result<(), String> {
+    let deadline = operation_deadline.min(Instant::now() + WRITE_FD_INSPECTION_TIMEOUT);
+    let mounts_path = std::path::PathBuf::from(format!("/proc/{pid}/mountinfo"));
+    automated_descriptor_observations(deadline, || {
+        let snapshot = write_fd_snapshot(pid, deadline).map_err(|error| error.to_string())?;
+        let mounts = read_automated_proc_file(&mounts_path, 2 * 1024 * 1024, deadline)?;
+        let mounts = crate::collect::procfs::parse_mountinfo(&mounts).map_err(str::to_string)?;
+        let locks = read_bounded_lock_table(
+            std::path::Path::new("/proc/locks"),
+            deadline,
+            MAX_LOCK_TABLE_BYTES,
+        )
+        .map_err(|error| error.to_string())?;
+        automated_descriptor_evidence(&snapshot, &locks, &mounts)?;
+        Ok((snapshot, mounts))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn automated_descriptor_observations(
+    deadline: Instant,
+    mut observe: impl FnMut() -> Result<
+        (
+            WriteFdSnapshot,
+            std::collections::BTreeMap<u64, crate::collect::procfs::MountInfo>,
+        ),
+        String,
+    >,
+) -> Result<(), String> {
+    descriptor_inspection_deadline(deadline, "unattended terminal and lock inspection")
+        .map_err(|error| error.to_string())?;
+    let before = observe()?;
+    let after = observe()?;
+    if before != after {
+        return Err(
+            "task identities, descriptors or mounts changed during unattended inspection".into(),
+        );
+    }
+    descriptor_inspection_deadline(deadline, "unattended terminal and lock inspection")
+        .map_err(|error| error.to_string())
+}
+
 /// Live pre-check provider that reads from /proc (Linux) or sysctl/lsof (macOS).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct LivePreCheckProvider {
     protected_filter: Option<ProtectedFilter>,
+    /// Extra policy rules that cannot be waived for unattended execution.
+    #[cfg(target_os = "linux")]
+    automated_review_filter: Option<ProtectedFilter>,
+    #[cfg(target_os = "linux")]
+    automated_protected_parents: HashSet<u32>,
     config: LivePreCheckConfig,
     /// Shared absolute operation budget; absent for callers without a timeout.
     deadline: Option<Instant>,
@@ -2971,10 +3289,168 @@ pub struct LivePreCheckProvider {
     recent_io: std::sync::Mutex<std::collections::HashMap<u32, RecentIoObservation>>,
     /// Ephemeral explicit row confirmations; never consulted by PID-only checks.
     confirmed_agent_children: Vec<ConfirmedAgentChildAction>,
+    /// Ephemeral executor restriction, never authority inherited from a plan.
+    automated_memory_cap_only: bool,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl LivePreCheckProvider {
+    /// Restrict this execution to unattended, direct memory caps. The caller
+    /// must also bind the selected action set to its admitted daemon attempt.
+    /// These extra live gates cannot be relaxed by saved checks or interactive
+    /// agent-child confirmations, and run at the executor's actual preflight.
+    pub fn with_automated_memory_cap_only(mut self) -> Self {
+        self.automated_memory_cap_only = true;
+        self
+    }
+
+    /// This restriction belongs to the executor, not to serialized plan flags.
+    /// In particular, an interactive agent-child exception cannot authorize an
+    /// unattended cap, and disabled optional gates do not relax this boundary.
+    fn automated_memory_cap_precheck(&self, action: &PlanAction) -> PreCheckResult {
+        let blocked = |check, reason: String| PreCheckResult::Blocked {
+            check,
+            reason: format!("automated memory cap refused: {reason}"),
+        };
+        if let Err(reason) = automated_memory_cap_shape(action) {
+            return blocked(PreCheck::CheckNotProtected, reason);
+        }
+        if !self
+            .protected_filter
+            .as_ref()
+            .is_some_and(ProtectedFilter::builtin_enabled)
+        {
+            return blocked(
+                PreCheck::CheckNotProtected,
+                "built-in process protections must be enabled".to_string(),
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            blocked(
+                PreCheck::CheckNotProtected,
+                "complete unattended memory-cap evidence requires Linux".to_string(),
+            )
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use super::executor::IdentityProvider;
+
+            let target = &action.target;
+            // SAFETY: geteuid only reads the current effective user identity.
+            if target.uid != unsafe { libc::geteuid() } {
+                return blocked(
+                    PreCheck::CheckNotProtected,
+                    "the target must belong to the current effective user".to_string(),
+                );
+            }
+            let identity = super::signal::LiveIdentityProvider::new();
+            let validate_identity = || -> Result<(), String> {
+                super::signal::ensure_action_pid_namespace().map_err(|error| error.to_string())?;
+                match identity.revalidate(target) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err("target identity changed or exited".to_string()),
+                    Err(error) => Err(format!("target identity unavailable: {error}")),
+                }
+            };
+            if let Err(reason) = validate_identity() {
+                return blocked(PreCheck::VerifyIdentity, reason);
+            }
+            let deadline = self.deadline.unwrap_or_else(|| {
+                Instant::now() + Duration::from_millis(action.timeouts.preflight_ms.min(10_000))
+            });
+            let before = match automated_ancestry(target.pid.0, deadline) {
+                Ok(before) => before,
+                Err(reason) => return blocked(PreCheck::CheckAgentSupervision, reason),
+            };
+            if let Some(reason) = automated_ancestry_refusal(&before) {
+                return blocked(PreCheck::CheckSessionSafety, reason);
+            }
+            let placement = match self.read_supervision_cgroup_path(target.pid.0) {
+                Ok(placement) => placement,
+                Err(reason) => return blocked(PreCheck::CheckNotProtected, reason),
+            };
+            let session_workload = placement.as_deref().is_some_and(|path| {
+                crate::collect::classify_live_cgroup_path(target.pid.0, path).is_user_workload()
+            });
+            if let Some(reason) = automated_policy_refusal(
+                &before[0],
+                self.automated_review_filter.as_ref(),
+                &self.automated_protected_parents,
+                session_workload,
+            ) {
+                return blocked(PreCheck::CheckNotProtected, reason);
+            }
+
+            // Preserve every ordinary policy check, including custom protected
+            // patterns and any additional saved prechecks. This call deliberately
+            // bypasses run_checks_for_plan's interactive-consent route.
+            for result in self.run_checks_for_action(
+                &crate::plan::effective_pre_checks(action),
+                target.pid.0,
+                target.sid,
+                action.action,
+            ) {
+                if let PreCheckResult::Blocked { check, reason } = result {
+                    return blocked(check, reason);
+                }
+            }
+            let session = LivePreCheckConfig::default().session_precheck(
+                target.pid.0,
+                target.sid,
+                false,
+                || self.has_active_tty(target.pid.0),
+            );
+            if let PreCheckResult::Blocked { check, reason } = session {
+                return blocked(check, reason);
+            }
+            let supervision = match detect_supervision(target.pid.0) {
+                Ok(result) => result,
+                Err(error) => {
+                    return blocked(
+                        PreCheck::CheckAgentSupervision,
+                        format!("complete live supervision evidence unavailable: {error}"),
+                    );
+                }
+            };
+            if let Some(reason) = automated_supervision_refusal(&supervision) {
+                return blocked(PreCheck::CheckAgentSupervision, reason);
+            }
+            if let Err(reason) = automated_descriptor_safety(target.pid.0, deadline) {
+                return blocked(PreCheck::CheckDataLossGate, reason);
+            }
+            match automated_ancestry(target.pid.0, deadline) {
+                Ok(after) if after == before => {}
+                Ok(_) => {
+                    return blocked(
+                        PreCheck::VerifyIdentity,
+                        "target or ancestor identity, command, parent or session changed during live checks"
+                            .to_string(),
+                    );
+                }
+                Err(reason) => return blocked(PreCheck::VerifyIdentity, reason),
+            }
+            if let Err(reason) = validate_identity() {
+                return blocked(PreCheck::VerifyIdentity, reason);
+            }
+            // The memory-cap runner repeats this scope binding immediately at
+            // mutation; no scan-time shared-cgroup assumption is authority here.
+            if let Err(error) = super::memory_cap::validate_live_scope(
+                target,
+                action.memory_cap.as_ref().expect("shape validated binding"),
+            ) {
+                return blocked(PreCheck::VerifyIdentity, error.to_string());
+            }
+            if Instant::now() >= deadline {
+                return blocked(
+                    PreCheck::VerifyIdentity,
+                    "the complete live preflight exceeded its time budget".to_string(),
+                );
+            }
+            PreCheckResult::Passed
+        }
+    }
+
     /// Attach confirmations from the current interactive selection only. These
     /// are considered exclusively by `run_checks_for_plan` for an exact action.
     pub fn with_confirmed_agent_children(
@@ -3191,6 +3667,19 @@ impl LivePreCheckProvider {
         let protected_filter = guardrails
             .map(ProtectedFilter::from_guardrails)
             .transpose()?;
+        #[cfg(target_os = "linux")]
+        let automated_review_filter = guardrails
+            .map(|guardrails| {
+                let mut review_rules = guardrails.clone();
+                review_rules.protected_patterns = guardrails.force_review_patterns.clone();
+                ProtectedFilter::from_guardrails(&review_rules)
+            })
+            .transpose()?;
+        #[cfg(target_os = "linux")]
+        let automated_protected_parents = guardrails
+            .into_iter()
+            .flat_map(|guardrails| guardrails.never_kill_ppid.iter().copied())
+            .collect();
 
         let known_supervisors: HashSet<String> = [
             "systemd",
@@ -3210,11 +3699,16 @@ impl LivePreCheckProvider {
 
         Ok(Self {
             protected_filter,
+            #[cfg(target_os = "linux")]
+            automated_review_filter,
+            #[cfg(target_os = "linux")]
+            automated_protected_parents,
             config,
             deadline: None,
             known_supervisors,
             recent_io: Default::default(),
             confirmed_agent_children: Vec::new(),
+            automated_memory_cap_only: false,
         })
     }
 
@@ -3309,7 +3803,8 @@ impl LivePreCheckProvider {
 
     /// Create with default config.
     pub fn with_defaults() -> Self {
-        let protected_filter = ProtectedFilter::from_guardrails(&Guardrails::default()).ok();
+        let guardrails = Guardrails::default();
+        let protected_filter = ProtectedFilter::from_guardrails(&guardrails).ok();
         let known_supervisors: HashSet<String> = [
             "systemd",
             "init",
@@ -3326,11 +3821,16 @@ impl LivePreCheckProvider {
         .collect();
         Self {
             protected_filter,
+            #[cfg(target_os = "linux")]
+            automated_review_filter: None,
+            #[cfg(target_os = "linux")]
+            automated_protected_parents: guardrails.never_kill_ppid.into_iter().collect(),
             config: LivePreCheckConfig::default(),
             deadline: None,
             known_supervisors,
             recent_io: Default::default(),
             confirmed_agent_children: Vec::new(),
+            automated_memory_cap_only: false,
         }
     }
 
@@ -3989,6 +4489,13 @@ impl PreCheckProvider for LivePreCheckProvider {
     }
 
     fn run_checks_for_plan(&self, action: &PlanAction) -> Vec<PreCheckResult> {
+        if self.automated_memory_cap_only {
+            return vec![precheck_with_deadline(
+                self.deadline,
+                PreCheck::CheckNotProtected,
+                || self.automated_memory_cap_precheck(action),
+            )];
+        }
         if action.routing == crate::plan::ActionRouting::Supervisor
             || action.supervisor_restart.is_some()
         {
@@ -4261,6 +4768,395 @@ mod tests {
             supervisor_restart: None,
             memory_cap: None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn automated_cap_fixture() -> PlanAction {
+        let (child, parent) = reviewed_agent_family();
+        let review = AgentChildReview::from_records(&child, &parent).unwrap();
+        let mut action = reviewed_child_action(&review);
+        action.action = Action::CapMemory;
+        action.action_id = "bounded-memory-cap".into();
+        action.memory_cap = Some(super::super::memory_cap::MemoryCapPlan {
+            target: action.target.clone(),
+            scope: super::super::reversal::ReversalScope {
+                cgroup_path: "/user.slice/owned/workload".into(),
+                device: 1,
+                inode: 2,
+                mount_id: 3,
+                boot_id: "12345678-1234-4321-8765-123456789abc".into(),
+                mount_namespace_device: 4,
+                mount_namespace_inode: 5,
+                cgroup_namespace_device: 6,
+                cgroup_namespace_inode: 7,
+            },
+            limit_bytes: 180 * 1024 * 1024,
+            observed_high_bytes: None,
+            observed_current_bytes: 200 * 1024 * 1024,
+            observed_low_bytes: 0,
+            observed_min_bytes: 0,
+            page_size_bytes: 4096,
+        });
+        action
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn automated_memory_cap_requires_exact_single_direct_stage_and_bound_request() {
+        let action = automated_cap_fixture();
+        assert!(automated_memory_cap_shape(&action).is_ok());
+        for invalid in [
+            "kill",
+            "pause",
+            "restart",
+            "renice",
+            "throttle",
+            "stage",
+            "blocked",
+            "route",
+            "confidence",
+            "missing_cap",
+            "cap_target",
+            "cap_limit",
+            "weak_identity",
+            "zombie",
+            "missing_job",
+            "signal_timing",
+            "zero_budget",
+            "success_hook",
+            "failure_hook",
+        ] {
+            let mut action = action.clone();
+            match invalid {
+                "kill" => action.action = Action::Kill,
+                "pause" => action.action = Action::Pause,
+                "restart" => action.action = Action::Restart,
+                "renice" => action.action = Action::Renice,
+                "throttle" => action.action = Action::Throttle,
+                "stage" => action.stage = 1,
+                "blocked" => action.blocked = true,
+                "route" => action.routing = crate::plan::ActionRouting::Supervisor,
+                "confidence" => action.confidence = crate::plan::ActionConfidence::Low,
+                "missing_cap" => action.memory_cap = None,
+                "cap_target" => action.memory_cap.as_mut().unwrap().target.pid.0 += 1,
+                "cap_limit" => action.memory_cap.as_mut().unwrap().limit_bytes += 4096,
+                "weak_identity" => action.target.quality = pt_common::IdentityQuality::PidOnly,
+                "zombie" => action.original_zombie_target = Some(action.target.clone()),
+                "missing_job" => action.target.sid = None,
+                "signal_timing" => action.timeouts.term_grace_ms = Some(1_000),
+                "zero_budget" => action.timeouts.preflight_ms = 0,
+                "success_hook" => action.on_success.push(crate::plan::ActionHook {
+                    action: "kill".into(),
+                    details: None,
+                }),
+                "failure_hook" => action.on_failure.push(crate::plan::ActionHook {
+                    action: "retry".into(),
+                    details: None,
+                }),
+                _ => unreachable!(),
+            }
+            assert!(automated_memory_cap_shape(&action).is_err(), "{invalid}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn automated_memory_cap_cannot_inherit_disabled_builtins_or_interactive_consent() {
+        let action = automated_cap_fixture();
+        let mut guardrails = Guardrails::default();
+        guardrails.builtin_protection = false;
+        for provider in [
+            LivePreCheckProvider::new(None, LivePreCheckConfig::default()).unwrap(),
+            LivePreCheckProvider::new(Some(&guardrails), LivePreCheckConfig::default()).unwrap(),
+        ] {
+            let results = provider
+                .with_automated_memory_cap_only()
+                .run_checks_for_plan(&action);
+            assert!(
+                matches!(&results[..], [PreCheckResult::Blocked { reason, .. }] if reason.contains("built-in process protections"))
+            );
+        }
+
+        let (child, parent) = reviewed_agent_family();
+        let review = AgentChildReview::from_records(&child, &parent).unwrap();
+        let kill = reviewed_child_action(&review);
+        let consent = review.confirm_kill(&kill).unwrap();
+        let mut provider = LivePreCheckProvider::with_defaults().with_automated_memory_cap_only();
+        provider.confirmed_agent_children.push(consent);
+        assert!(
+            matches!(&provider.run_checks_for_plan(&kill)[..], [PreCheckResult::Blocked { reason, .. }] if reason.contains("only one direct"))
+        );
+        assert!(!LivePreCheckProvider::with_defaults().automated_memory_cap_only);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn automated_memory_cap_requires_all_native_supervision_components() {
+        use crate::supervision::{CombinedResult, EnvironResult, IpcResult, SupervisionResult};
+        let mut clear = CombinedResult::not_supervised();
+        clear.ancestry = Some(SupervisionResult::not_supervised(Vec::new()));
+        clear.environ = Some(EnvironResult::not_supervised());
+        clear.ipc = Some(IpcResult::not_supervised());
+        assert!(automated_supervision_refusal(&clear).is_none());
+        for evidence in [
+            "ancestry_missing",
+            "environment_missing",
+            "ipc_missing",
+            "combined",
+            "ancestry",
+            "environment",
+            "ipc",
+            "human_ancestry",
+            "human_environment",
+            "human_ipc",
+        ] {
+            let mut observed = clear.clone();
+            match evidence {
+                "ancestry_missing" => observed.ancestry = None,
+                "environment_missing" => observed.environ = None,
+                "ipc_missing" => observed.ipc = None,
+                "combined" => observed.is_supervised = true,
+                "ancestry" => observed.ancestry.as_mut().unwrap().is_supervised = true,
+                "environment" => observed.environ.as_mut().unwrap().is_supervised = true,
+                "ipc" => observed.ipc.as_mut().unwrap().is_supervised = true,
+                "human_ancestry" => observed.ancestry.as_mut().unwrap().human_supervised = true,
+                "human_environment" => observed.environ.as_mut().unwrap().human_supervised = true,
+                "human_ipc" => observed.ipc.as_mut().unwrap().human_supervised = true,
+                _ => unreachable!(),
+            }
+            assert!(
+                automated_supervision_refusal(&observed).is_some(),
+                "{evidence}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn automated_memory_cap_honors_live_review_patterns_and_explicit_parent_policy() {
+        let mut guardrails = Guardrails::default();
+        let mut pattern = guardrails.protected_patterns[0].clone();
+        pattern.pattern = "must-review".into();
+        guardrails.force_review_patterns = vec![pattern];
+        guardrails.never_kill_ppid = vec![1, 70];
+        let provider =
+            LivePreCheckProvider::new(Some(&guardrails), LivePreCheckConfig::default()).unwrap();
+        let mut target = automated_witness(71, 2);
+        let check = |target: &AutomatedProcessWitness, workload| {
+            automated_policy_refusal(
+                target,
+                provider.automated_review_filter.as_ref(),
+                &provider.automated_protected_parents,
+                workload,
+            )
+        };
+        assert!(check(&target, false).is_none());
+        target.command = b"worker\0--must-review\0".to_vec();
+        assert!(check(&target, false).unwrap().contains("force-review"));
+        target.command = b"worker\0".to_vec();
+        target.parent = 70;
+        assert!(check(&target, true).unwrap().contains("protected parent"));
+        target.parent = 1;
+        assert!(check(&target, false).is_some());
+        assert!(
+            check(&target, true).is_none(),
+            "the built-in login-session orphan exception remains scoped to PID 1"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn automated_witness(pid: u32, parent: u32) -> AutomatedProcessWitness {
+        AutomatedProcessWitness {
+            pid,
+            parent,
+            birth: u64::from(pid),
+            pgrp: 70,
+            session: 70,
+            tty: 0,
+            comm: "worker".into(),
+            command: b"worker\0--idle\0".to_vec(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn automated_memory_cap_ancestry_requires_complete_stable_noninteractive_context() {
+        let chain = automated_ancestry_from(71, |pid| {
+            Ok(automated_witness(pid, if pid == 71 { 1 } else { 0 }))
+        })
+        .unwrap();
+        assert!(automated_ancestry_refusal(&chain).is_none());
+        for index in 0..chain.len() {
+            let mut terminal = chain.clone();
+            terminal[index].tty = 34816;
+            assert!(automated_ancestry_refusal(&terminal)
+                .unwrap()
+                .contains("terminal"));
+            let mut agent = chain.clone();
+            agent[index].command = b"codex\0exec\0review\0".to_vec();
+            assert!(automated_ancestry_refusal(&agent)
+                .unwrap()
+                .contains("agent"));
+            for changed in ["birth", "parent", "command", "session", "group"] {
+                let mut after = chain.clone();
+                match changed {
+                    "birth" => after[index].birth += 1,
+                    "parent" => after[index].parent += 1,
+                    "command" => after[index].command = b"another-worker\0".to_vec(),
+                    "session" => after[index].session += 1,
+                    "group" => after[index].pgrp += 1,
+                    _ => unreachable!(),
+                }
+                assert_ne!(chain, after, "{changed} must expire the live observation");
+            }
+        }
+        assert!(automated_ancestry_from(71, |pid| Ok(automated_witness(pid, pid))).is_err());
+        assert!(automated_ancestry_from(71, |pid| Ok(automated_witness(pid, 0))).is_err());
+        assert!(automated_ancestry_from(71, |pid| Ok(automated_witness(pid, pid + 1))).is_err());
+        assert!(automated_ancestry_from(71, |_| Err("permission denied".into())).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn automated_descriptors_fixture() -> (
+        WriteFdSnapshot,
+        std::collections::BTreeMap<u64, crate::collect::procfs::MountInfo>,
+    ) {
+        let tasks = [42, 43]
+            .into_iter()
+            .map(|tid| {
+                (
+                    tid,
+                    WriteFdTaskIdentity {
+                        device: 1,
+                        inode: u64::from(tid),
+                        birth_ticks: 100,
+                        uid: 1000,
+                    },
+                )
+            })
+            .collect();
+        let descriptors = [(
+            "43/3".into(),
+            WriteFdObservation {
+                target: "/tmp/data".into(),
+                flags: 0,
+                inode: 42,
+                mount_id: 7,
+                has_lock: false,
+            },
+        )]
+        .into_iter()
+        .collect();
+        let mounts =
+            crate::collect::procfs::parse_mountinfo(b"7 1 0:1 / / rw - tmpfs tmpfs rw\n").unwrap();
+        (WriteFdSnapshot { tasks, descriptors }, mounts)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn automated_memory_cap_covers_worker_terminal_fds_and_all_lock_owners() {
+        let (mut snapshot, mut mounts) = automated_descriptors_fixture();
+        assert!(automated_descriptor_evidence(&snapshot, "", &mounts).is_ok());
+        for terminal in [
+            "/dev/pts/3",
+            "/dev/pts/3 (deleted)",
+            "/dev/tty",
+            "/dev/ttyS1",
+            "/dev/console",
+            "/dev/ptmx",
+        ] {
+            snapshot.descriptors.get_mut("43/3").unwrap().target = terminal.into();
+            assert!(
+                automated_descriptor_evidence(&snapshot, "", &mounts)
+                    .unwrap_err()
+                    .contains("terminal"),
+                "{terminal}"
+            );
+        }
+        snapshot.descriptors.get_mut("43/3").unwrap().target = "/custom/terminal/3".into();
+        mounts.get_mut(&7).unwrap().filesystem_type = "devpts".into();
+        assert!(automated_descriptor_evidence(&snapshot, "", &mounts)
+            .unwrap_err()
+            .contains("terminal"));
+        mounts.get_mut(&7).unwrap().filesystem_type = "tmpfs".into();
+        for locks in [
+            "1: POSIX ADVISORY READ 42 00:01:42 0 EOF\n",
+            "1: -> POSIX ADVISORY WRITE 43 00:01:42 0 EOF\n",
+        ] {
+            assert!(automated_descriptor_evidence(&snapshot, locks, &mounts)
+                .unwrap_err()
+                .contains("file lock"));
+        }
+        snapshot.descriptors.get_mut("43/3").unwrap().has_lock = true;
+        assert!(automated_descriptor_evidence(
+            &snapshot,
+            "1: OFDLCK ADVISORY READ -1 00:01:42 0 EOF\n",
+            &mounts
+        )
+        .is_err());
+        snapshot.descriptors.get_mut("43/3").unwrap().has_lock = false;
+        assert!(automated_descriptor_evidence(&snapshot, "1: malformed\n", &mounts).is_err());
+        mounts.clear();
+        assert!(automated_descriptor_evidence(&snapshot, "", &mounts)
+            .unwrap_err()
+            .contains("mount"));
+        snapshot.descriptors.get_mut("43/3").unwrap().target = "pipe:[42]".into();
+        assert!(automated_descriptor_evidence(&snapshot, "", &mounts).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn automated_memory_cap_rejects_incomplete_or_changing_descriptor_observations() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(automated_descriptor_observations(
+            deadline,
+            || Ok(automated_descriptors_fixture())
+        )
+        .is_ok());
+        for change in [
+            "task_birth",
+            "new_task",
+            "reopened_fd",
+            "mount",
+            "unreadable",
+        ] {
+            let mut reads = 0;
+            assert!(
+                automated_descriptor_observations(deadline, || {
+                    let (mut snapshot, mut mounts) = automated_descriptors_fixture();
+                    reads += 1;
+                    if reads == 2 {
+                        match change {
+                            "task_birth" => snapshot.tasks.get_mut(&43).unwrap().birth_ticks += 1,
+                            "new_task" => {
+                                snapshot.tasks.insert(
+                                    44,
+                                    WriteFdTaskIdentity {
+                                        device: 1,
+                                        inode: 44,
+                                        birth_ticks: 100,
+                                        uid: 1000,
+                                    },
+                                );
+                            }
+                            "reopened_fd" => {
+                                snapshot.descriptors.get_mut("43/3").unwrap().inode += 1
+                            }
+                            "mount" => mounts.get_mut(&7).unwrap().root = "/changed".into(),
+                            "unreadable" => return Err("permission denied".into()),
+                            _ => unreachable!(),
+                        }
+                    }
+                    Ok((snapshot, mounts))
+                })
+                .is_err(),
+                "{change}"
+            );
+        }
+        assert!(automated_descriptor_observations(Instant::now(), || panic!(
+            "expired observations cannot read procfs"
+        ))
+        .is_err());
     }
 
     #[cfg(target_os = "linux")]
@@ -7649,6 +8545,81 @@ finally:
                 );
                 assert!(child.fixture.child.try_wait().unwrap().is_none());
             }
+        }
+
+        #[test]
+        fn automated_memory_cap_reads_retained_terminal_without_controlling_tty() {
+            use std::os::fd::FromRawFd;
+
+            let clean = descriptor_child(std::fs::File::open("/dev/null").unwrap(), false);
+            assert!(automated_descriptor_safety(
+                clean.child.id(),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .is_ok());
+
+            let (mut master, mut slave) = (-1, -1);
+            // SAFETY: both output pointers refer to owned integers; null optional
+            // arguments request the default settings for this disposable PTY.
+            assert_eq!(
+                unsafe {
+                    libc::openpty(
+                        &mut master,
+                        &mut slave,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                    )
+                },
+                0
+            );
+            // SAFETY: openpty returned two newly owned descriptors above.
+            let _master = unsafe { std::fs::File::from_raw_fd(master) };
+            let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+            let retained = descriptor_child(slave, false);
+            assert_eq!(
+                LivePreCheckProvider::with_defaults().has_active_tty(retained.child.id()),
+                Ok(false),
+                "setsid detached the process; the retained descriptor still connects it to a terminal",
+            );
+            assert!(automated_descriptor_safety(
+                retained.child.id(),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap_err()
+            .contains("terminal"));
+        }
+
+        #[test]
+        fn automated_memory_cap_reads_inherited_lock_without_claiming_another_open_description() {
+            use std::os::fd::AsRawFd;
+
+            let root = tempfile::tempdir().unwrap().keep();
+            let path = root.join("automated-held.lock");
+            let file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            // SAFETY: this nonblocking advisory lock belongs only to the owned file.
+            assert_eq!(
+                unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+            let unrelated = descriptor_child(std::fs::File::open(&path).unwrap(), false);
+            assert!(automated_descriptor_safety(
+                unrelated.child.id(),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .is_ok());
+            let holder = descriptor_child(file, false);
+            assert!(automated_descriptor_safety(
+                holder.child.id(),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap_err()
+            .contains("file lock"));
         }
 
         #[test]

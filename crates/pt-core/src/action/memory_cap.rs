@@ -491,7 +491,22 @@ pub(crate) fn check_restore_floor(
 #[derive(Debug, Default)]
 pub struct MemoryCapActionRunner {
     reversal_journal: Option<Arc<ReversalJournal>>,
+    prewrite_check: Option<MemoryCapPrewriteCheck>,
     applied: Mutex<Option<AppliedMemoryCap>>,
+}
+
+#[cfg(target_os = "linux")]
+type MemoryCapPrewriteFn = dyn Fn(&PlanAction) -> Result<(), ActionError> + Send + Sync;
+
+/// Execution-local authority, never deserialized from an approved plan.
+#[cfg(target_os = "linux")]
+struct MemoryCapPrewriteCheck(Arc<MemoryCapPrewriteFn>);
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for MemoryCapPrewriteCheck {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("MemoryCapPrewriteCheck(..)")
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -512,6 +527,23 @@ impl MemoryCapActionRunner {
     pub fn with_reversal_journal(mut self, journal: Arc<ReversalJournal>) -> Self {
         self.reversal_journal = Some(journal);
         self
+    }
+
+    /// Revalidate revocable execution authority at both sides of durable receipt
+    /// preparation. A pause or policy change during journal synchronization must
+    /// refuse the controller write without invalidating its recovery evidence.
+    pub fn with_prewrite_check(
+        mut self,
+        check: impl Fn(&PlanAction) -> Result<(), ActionError> + Send + Sync + 'static,
+    ) -> Self {
+        self.prewrite_check = Some(MemoryCapPrewriteCheck(Arc::new(check)));
+        self
+    }
+
+    fn check_prewrite(&self, action: &PlanAction) -> Result<(), ActionError> {
+        self.prewrite_check
+            .as_ref()
+            .map_or(Ok(()), |check| (check.0)(action))
     }
 
     fn execute_cap(
@@ -562,6 +594,7 @@ impl MemoryCapActionRunner {
                 if checked_path != plan.scope.cgroup_path {
                     return Err(failed("target cgroup changed before memory cap"));
                 }
+                self.check_prewrite(action)?;
                 deadline.check()
             },
             || {
@@ -914,6 +947,102 @@ mod tests {
             assert_eq!(read_high(temp.path()).unwrap(), None);
             assert_eq!(
                 fs::read_to_string(temp.path().join("memory.max")).unwrap(),
+                "max\n"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memory_cap_prewrite_authority_can_be_revoked_during_durable_preparation() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let plan = plan();
+        let action: PlanAction = serde_json::from_value(serde_json::json!({
+            "action_id": "revocable-memory-cap",
+            "target": plan.target,
+            "action": "cap_memory",
+            "order": 0, "stage": 0,
+            "timeouts": {"preflight_ms": 1000, "execute_ms": 1000, "verify_ms": 1000},
+            "pre_checks": [], "rationale": {},
+            "on_success": [], "on_failure": [], "blocked": false,
+            "memory_cap": plan,
+        }))
+        .unwrap();
+
+        for (initially_allowed, revoke_during_prepare) in
+            [(true, false), (false, false), (true, true)]
+        {
+            let directory = fixture(&plan).keep();
+            let prepared_path = directory.join("prepared-action.json");
+            let allowed = Arc::new(AtomicBool::new(initially_allowed));
+            let checks = Arc::new(AtomicUsize::new(0));
+            let expected = action.clone();
+            let observed_allowed = Arc::clone(&allowed);
+            let observed_checks = Arc::clone(&checks);
+            let runner =
+                MemoryCapActionRunner::with_defaults().with_prewrite_check(move |current| {
+                    assert_eq!(
+                        serde_json::to_value(current).unwrap(),
+                        serde_json::to_value(&expected).unwrap(),
+                        "each check receives the exact action whose control will be written",
+                    );
+                    observed_checks.fetch_add(1, Ordering::SeqCst);
+                    if observed_allowed.load(Ordering::SeqCst) {
+                        Ok(())
+                    } else {
+                        Err(failed("automatic admission was revoked"))
+                    }
+                });
+            let result = apply_at(
+                &directory,
+                &plan,
+                || Ok(()),
+                || runner.check_prewrite(&action),
+                || {
+                    // Fixture for the durable preparation boundary. This tests
+                    // ordering without impersonating a cgroup-v2 filesystem or
+                    // claiming to exercise a live kernel controller/undo lease.
+                    let mut prepared = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&prepared_path)
+                        .map_err(|error| failed(error.to_string()))?;
+                    prepared
+                        .write_all(&serde_json::to_vec(&action).unwrap())
+                        .and_then(|()| prepared.sync_all())
+                        .map_err(|error| failed(error.to_string()))?;
+                    if revoke_during_prepare {
+                        allowed.store(false, Ordering::SeqCst);
+                    }
+                    Ok(None)
+                },
+            );
+            if initially_allowed && !revoke_during_prepare {
+                result.unwrap();
+                assert_eq!(read_high(&directory).unwrap(), Some(plan.limit_bytes));
+            } else {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("admission was revoked"));
+                assert_eq!(read_high(&directory).unwrap(), None);
+            }
+            assert_eq!(
+                checks.load(Ordering::SeqCst),
+                if initially_allowed { 2 } else { 1 }
+            );
+            assert_eq!(prepared_path.exists(), initially_allowed);
+            if initially_allowed {
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&fs::read(&prepared_path).unwrap())
+                        .unwrap(),
+                    serde_json::to_value(&action).unwrap(),
+                    "revocation preserves the prepared evidence",
+                );
+            }
+            assert_eq!(
+                fs::read_to_string(directory.join("memory.max")).unwrap(),
                 "max\n"
             );
         }

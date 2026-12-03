@@ -123,6 +123,18 @@
     "block_if_active_tty": true,
     "block_if_recent_io_seconds": 60
   },
+  "pressure": {
+    "auto_mitigation": {
+      "enabled": false,
+      "allowed_actions": [],
+      "max_units_per_hour": 2,
+      "max_active": 1,
+      "max_affected_memory_bytes": 1073741824,
+      "max_affected_memory_fraction": 0.1,
+      "sustained_crit_ticks": 3,
+      "exit_ticks": 3
+    }
+  },
   "load_aware": {
     "enabled": false,
     "queue_high": 50,

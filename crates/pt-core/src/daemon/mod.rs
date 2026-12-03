@@ -14,6 +14,7 @@
 pub mod escalation;
 #[cfg(feature = "metrics")]
 pub mod metrics;
+pub mod mitigation;
 pub mod service;
 pub mod triggers;
 
@@ -37,6 +38,7 @@ const INCIDENT_CHECKPOINT_MAX_BYTES: usize = 1024 * 1024;
 const INCIDENT_BEFORE_SAMPLES: usize = 12;
 const INCIDENT_AFTER_SAMPLES: usize = 24;
 const INCIDENT_PLANNER_ATTEMPTS: usize = 8;
+const INCIDENT_MITIGATION_ADMISSIONS: usize = 32;
 const INCIDENT_PENDING_ARCHIVES: usize = 2;
 const INCIDENT_SAMPLE_MAX_BYTES: usize = 16 * 1024;
 const INCIDENT_SCHEMA_VERSION: u32 = 1;
@@ -97,6 +99,10 @@ pub struct IncidentRecord {
     pub before: VecDeque<IncidentSample>,
     pub after: VecDeque<IncidentSample>,
     pub planner_attempts: VecDeque<IncidentPlannerAttempt>,
+    /// Durable admission identifiers; execution and restoration outcomes live
+    /// in the mitigation ledger and its exact action receipts.
+    #[serde(default)]
+    pub mitigation_admissions: Vec<String>,
     pub samples_observed: u64,
     pub samples_dropped: u64,
     pub planner_attempts_dropped: u64,
@@ -117,6 +123,8 @@ pub struct IncidentSummary {
     pub planner_attempts_dropped: u64,
     pub latest_planner_status: Option<escalation::EscalationStatus>,
     pub latest_plan: Option<IncidentPlanRef>,
+    #[serde(default)]
+    pub mitigation_admissions: Vec<String>,
 }
 
 impl IncidentRecord {
@@ -137,6 +145,7 @@ impl IncidentRecord {
                 .iter()
                 .rev()
                 .find_map(|attempt| attempt.plan.clone()),
+            mitigation_admissions: self.mitigation_admissions.clone(),
         }
     }
 
@@ -146,6 +155,7 @@ impl IncidentRecord {
             || self.before.len() > INCIDENT_BEFORE_SAMPLES
             || self.after.len() > INCIDENT_AFTER_SAMPLES
             || self.planner_attempts.len() > INCIDENT_PLANNER_ATTEMPTS
+            || !valid_mitigation_references(&self.mitigation_admissions)
             || self.causes.len() > 11
             || (self.causes.is_empty() && !self.memory_emergency)
             || self
@@ -402,6 +412,7 @@ impl IncidentTracker {
                 before: self.recent.clone(),
                 after: VecDeque::new(),
                 planner_attempts: VecDeque::new(),
+                mitigation_admissions: Vec::new(),
                 samples_observed: 0,
                 samples_dropped: 0,
                 planner_attempts_dropped: 0,
@@ -551,6 +562,62 @@ impl IncidentTracker {
         self.generation = self.generation.saturating_add(1);
         true
     }
+
+    /// Bind a durably reserved remedy to its exact, still-active incident.
+    /// This is a reference only; it does not claim execution or restoration.
+    pub fn attach_mitigation_reference(
+        &mut self,
+        incident_session_id: &str,
+        reservation_id: &str,
+    ) -> Result<(), String> {
+        if !valid_mitigation_reference(reservation_id) {
+            return Err("invalid mitigation reservation identifier".into());
+        }
+        let record = self
+            .active
+            .as_ref()
+            .filter(|record| {
+                record.session_id == incident_session_id && record.recovered_at.is_none()
+            })
+            .ok_or("mitigation reference requires its exact active incident")?;
+        if record
+            .mitigation_admissions
+            .iter()
+            .any(|id| id == reservation_id)
+        {
+            return Ok(());
+        }
+        if record.mitigation_admissions.len() >= INCIDENT_MITIGATION_ADMISSIONS {
+            return Err("incident mitigation reference budget is exhausted".into());
+        }
+        let mut updated = record.clone();
+        updated
+            .mitigation_admissions
+            .push(reservation_id.to_string());
+        updated.revision = updated
+            .revision
+            .checked_add(1)
+            .ok_or("incident revision is exhausted")?;
+        let generation = self
+            .generation
+            .checked_add(1)
+            .ok_or("incident tracker generation is exhausted")?;
+        bound_incident_record(&mut updated);
+        updated.validate()?;
+        self.active = Some(updated);
+        self.generation = generation;
+        Ok(())
+    }
+}
+
+fn valid_mitigation_reference(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
+}
+
+fn valid_mitigation_references(ids: &[String]) -> bool {
+    ids.len() <= INCIDENT_MITIGATION_ADMISSIONS
+        && ids.iter().all(|id| valid_mitigation_reference(id))
+        && ids.iter().collect::<std::collections::BTreeSet<_>>().len() == ids.len()
 }
 
 fn bound_incident_record(record: &mut IncidentRecord) {
@@ -761,6 +828,7 @@ impl IncidentCheckpoint {
         if let Some(last) = &self.last {
             if incident_session_id(&last.session_id).is_none()
                 || last.causes.len() > 11
+                || !valid_mitigation_references(&last.mitigation_admissions)
                 || last.opened_at.len() > 128
                 || last.last_observed_at.len() > 128
                 || last
@@ -891,11 +959,17 @@ fn persist_incident_record(store: &SessionStore, record: &IncidentRecord) -> Res
 /// Descriptor-relative reads complement the session module's atomic no-follow
 /// writer. FIFOs/devices, symlink files/directories, and oversized input fail
 /// without blocking or allocating an unbounded buffer.
-pub fn read_daemon_json_bounded<T: serde::de::DeserializeOwned>(
+/// Return the original bytes so receipt digests preserve JSON whitespace and
+/// key order rather than hashing a reserialized document.
+pub fn read_daemon_bytes_bounded(
     path: &std::path::Path,
     limit: usize,
-) -> Result<Option<T>, String> {
+) -> Result<Option<Vec<u8>>, String> {
     use std::io::Read;
+    let read_limit = u64::try_from(limit)
+        .ok()
+        .and_then(|bytes| bytes.checked_add(1))
+        .ok_or("daemon artifact limit cannot be represented")?;
     let io_error = |error: std::io::Error| format!("{}: {error}", path.display());
     let parent = path.parent().ok_or("incident artifact has no parent")?;
     #[cfg(unix)]
@@ -961,15 +1035,25 @@ pub fn read_daemon_json_bounded<T: serde::de::DeserializeOwned>(
         ));
     }
     let mut bytes = Vec::new();
-    file.take(limit as u64 + 1)
+    file.take(read_limit)
         .read_to_end(&mut bytes)
         .map_err(io_error)?;
     if bytes.len() > limit {
         return Err("incident artifact grew beyond its byte budget".into());
     }
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|error| format!("{}: {error}", path.display()))
+    Ok(Some(bytes))
+}
+
+/// Parse JSON through the same bounded, no-follow artifact reader.
+pub fn read_daemon_json_bounded<T: serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+    limit: usize,
+) -> Result<Option<T>, String> {
+    read_daemon_bytes_bounded(path, limit)?
+        .map(|bytes| {
+            serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))
+        })
+        .transpose()
 }
 
 // ---------------------------------------------------------------------------
@@ -1147,6 +1231,7 @@ pub enum DaemonEventType {
     FreezeRecoveryCompleted,
     FreezeRecoveryDeferred,
     FreezeRecoveryFailed,
+    MitigationObserved,
     NotificationCommandCompleted,
     NotificationDeliveryFailed,
 }
@@ -2191,6 +2276,111 @@ mod tests {
     }
 
     #[test]
+    fn mitigation_references_bind_exact_incidents_survive_restart_and_archive() {
+        let temporary = tempfile::tempdir().unwrap();
+        let store = SessionStore::at_data_dir(temporary.path());
+        let mut config = DaemonConfig::default();
+        config.triggers.sustained_ticks = 1;
+        config.triggers.pressure_regimes.exit_after_ticks = 1;
+        let mut triggers = triggers::TriggerState::new(&config.triggers);
+        let mut tracker = IncidentTracker::default();
+        let started = std::time::Instant::now();
+        observe_incident(
+            &mut tracker,
+            &mut triggers,
+            &config,
+            &incident_metrics(started, 1, true),
+        );
+        let incident = tracker.active_summary().unwrap().session_id;
+        let reservation = uuid::Uuid::new_v4().to_string();
+        assert!(tracker
+            .attach_mitigation_reference("another-incident", &reservation)
+            .is_err());
+        assert!(tracker
+            .attach_mitigation_reference(&incident, "not-a-reservation")
+            .is_err());
+        let revision = tracker.active.as_ref().unwrap().revision;
+        tracker
+            .attach_mitigation_reference(&incident, &reservation)
+            .unwrap();
+        tracker
+            .attach_mitigation_reference(&incident, &reservation)
+            .unwrap();
+        assert_eq!(
+            tracker.active.as_ref().unwrap().revision,
+            revision + 1,
+            "attaching the same reserved action is idempotent"
+        );
+        tracker.persist(&store).unwrap();
+        let mut restarted = IncidentTracker::default();
+        restarted.recover_persisted(&store).unwrap();
+        assert_eq!(
+            restarted.active_summary().unwrap().mitigation_admissions,
+            [reservation.clone()]
+        );
+        observe_incident(
+            &mut restarted,
+            &mut triggers,
+            &config,
+            &incident_metrics(started, 2, false),
+        );
+        assert!(restarted.active_summary().is_none());
+        assert!(
+            restarted
+                .attach_mitigation_reference(&incident, &uuid::Uuid::new_v4().to_string())
+                .is_err(),
+            "a recovered incident cannot authorize a new admission"
+        );
+        restarted.persist(&store).unwrap();
+        let saved = load_incident_record(&store, &incident_session_id(&incident).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.mitigation_admissions, [reservation.clone()]);
+        assert_eq!(
+            restarted.last.as_ref().unwrap().mitigation_admissions,
+            [reservation]
+        );
+    }
+
+    #[test]
+    fn incident_mitigation_references_are_bounded_and_validate_serialized_state() {
+        let mut config = DaemonConfig::default();
+        config.triggers.sustained_ticks = 1;
+        let mut triggers = triggers::TriggerState::new(&config.triggers);
+        let mut tracker = IncidentTracker::default();
+        observe_incident(
+            &mut tracker,
+            &mut triggers,
+            &config,
+            &incident_metrics(std::time::Instant::now(), 1, true),
+        );
+        let incident = tracker.active_summary().unwrap().session_id;
+        for _ in 0..INCIDENT_MITIGATION_ADMISSIONS {
+            tracker
+                .attach_mitigation_reference(&incident, &uuid::Uuid::new_v4().to_string())
+                .unwrap();
+        }
+        assert!(tracker
+            .attach_mitigation_reference(&incident, &uuid::Uuid::new_v4().to_string())
+            .is_err());
+        tracker.checkpoint().validate().unwrap();
+        let original = tracker.active.as_ref().unwrap();
+        let mut duplicate = original.clone();
+        duplicate.mitigation_admissions[1] = duplicate.mitigation_admissions[0].clone();
+        assert!(duplicate.validate().is_err());
+        duplicate.mitigation_admissions = vec!["malformed-uuid".into()];
+        assert!(duplicate.validate().is_err());
+        let mut legacy = serde_json::to_value(original).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("mitigation_admissions");
+        let legacy: IncidentRecord = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.mitigation_admissions.is_empty());
+        legacy.validate().unwrap();
+    }
+
+    #[test]
     fn incident_is_durable_before_planner_and_records_real_deferrals_and_plan() {
         let temporary = tempfile::tempdir().unwrap();
         let store = SessionStore::at_data_dir(temporary.path());
@@ -2936,6 +3126,22 @@ mod tests {
     fn incident_persistence_rejects_symlinks_special_files_and_oversized_checkpoints() {
         use std::os::unix::fs::symlink;
         let temporary = tempfile::tempdir().unwrap();
+        let plan = temporary.path().join("plan.json");
+        let raw = b"{ \"second\": 2, \"first\": 1 }\n";
+        assert_eq!(read_daemon_bytes_bounded(&plan, raw.len()).unwrap(), None);
+        std::fs::write(&plan, raw).unwrap();
+        assert_eq!(
+            read_daemon_bytes_bounded(&plan, raw.len())
+                .unwrap()
+                .unwrap(),
+            raw,
+            "the receipt digest needs the exact saved bytes, including whitespace and key order"
+        );
+        assert!(read_daemon_bytes_bounded(&plan, raw.len() - 1).is_err());
+        let parsed = read_daemon_json_bounded::<serde_json::Value>(&plan, raw.len())
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed, serde_json::json!({"first": 1, "second": 2}));
         let store = SessionStore::at_data_dir(&temporary.path().join("linked"));
         std::fs::create_dir_all(store.sessions_root()).unwrap();
         let victim = temporary.path().join("victim.json");
@@ -2945,6 +3151,11 @@ mod tests {
             store.sessions_root().join(INCIDENT_CHECKPOINT_FILE),
         )
         .unwrap();
+        assert!(read_daemon_bytes_bounded(
+            &store.sessions_root().join(INCIDENT_CHECKPOINT_FILE),
+            4096
+        )
+        .is_err());
         let mut tracker = IncidentTracker::default();
         assert!(tracker.persist(&store).is_err());
         assert_eq!(std::fs::read(&victim).unwrap(), b"{\"untouched\":true}");
@@ -2966,6 +3177,7 @@ mod tests {
         let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
         // SAFETY: the test owns this temporary pathname and the C string is live.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(read_daemon_bytes_bounded(&fifo, 4096).is_err());
         assert!(read_daemon_json_bounded::<serde_json::Value>(&fifo, 4096).is_err());
     }
 
