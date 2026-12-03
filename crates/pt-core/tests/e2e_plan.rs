@@ -382,11 +382,12 @@ mod plan_differential {
             let data = root.join("data");
             std::fs::create_dir_all(&config).unwrap();
             eprintln!("retained {label} evidence: {}", root.display());
-            // Distinct per planner, so concurrent tests never share a prior.
-            let token = (700_000
-                + (std::process::id() % 10_000) * 10
-                + SEQ.fetch_add(1, Ordering::Relaxed) % 10)
-                .to_string();
+            // Distinct per planner within this test binary, so one planner's
+            // signature never describes another planner's orphans. Plans are
+            // also restricted to their own --pids and config.
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            assert!(seq < 100, "OrphanPlanner token space exhausted");
+            let token = (700_000 + (std::process::id() % 10_000) * 100 + seq).to_string();
 
             let argument_pattern = format!(r"(^|\s){token}$");
             let mut signatures = SignatureSchema::new();

@@ -26069,8 +26069,10 @@ mod daemon_pressure_tests {
         }
     }
 
-    /// No daemon code performs automatic mitigation, so asking for it is a
-    /// load error in both schemas rather than an accepted, ignored setting.
+    /// Automatic mitigation (only memory caps) needs the action policy's
+    /// explicit, bounded authorization as well. Without it, asking for
+    /// automation is a load error in both schemas rather than an accepted
+    /// setting that silently does nothing.
     #[test]
     fn daemon_config_requires_explicit_auto_mitigation_policy() {
         let directory = tempfile::tempdir().unwrap().keep();
@@ -48563,9 +48565,11 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
 
 /// Checks the planner evaluates on its own observation and records as a
 /// candidate's `predicted_refusal` (infrastructure protection, session safety,
-/// the data-loss gate and human supervision). Other apply refusals (FDR, rate
-/// limits, grace caps, identity revalidation) exist only at apply time, or,
-/// like the process-tree guard, leave no recorded prediction to compare with.
+/// the data-loss gate and human supervision). The suspension-lock probe also
+/// counts, but only for an action whose saved plan lists it (see
+/// `attach_plan_prediction`). Other apply refusals (FDR, rate limits, grace
+/// caps, identity revalidation) exist only at apply time, or, like the
+/// process-tree guard, leave no recorded prediction to compare with.
 const PLAN_EVALUATED_CHECKS: [&str; 4] = [
     "check_not_protected",
     "check_session_safety",

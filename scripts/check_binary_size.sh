@@ -144,6 +144,9 @@ main() {
         log_error "max_size_mb must be a whole number of MB, got: $MAX_SIZE_MB"
         exit 2
     fi
+    # Base 10: shell arithmetic would read a leading zero as octal (08 fails,
+    # 012 becomes 10), and the JSON report needs a plain number.
+    MAX_SIZE_MB=$((10#$MAX_SIZE_MB))
 
     # Under `set -e` a bare failing call would exit here and skip the analysis
     # that explains an oversized binary.

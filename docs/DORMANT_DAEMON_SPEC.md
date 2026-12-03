@@ -449,12 +449,22 @@ The daemon MAY (if explicitly configured):
 }
 ```
 
-**Status: not implemented.** The shipped daemon never acts on processes, and
-no code reads the `policy.json` `daemon` block above. The only switch is in
-`daemon.json`: `auto_mitigate.enabled` (legacy) or
-`escalation.allow_auto_mitigation` (native). `true` is refused at load with
-"automatic mitigation is not implemented", so it cannot look armed while doing
-nothing; `false` remains valid.
+**Status: only automatic memory caps are implemented**, and they are the one
+exception to the MUST NOT list above. During sustained critical memory
+exhaustion or memory full stalls (Linux 6.16+), the daemon can apply an ordinary
+plan's single `cap_memory` action, lowering cgroup v2 `memory.high` in the
+target's existing exclusive leaf. Recovery, pause or shutdown requests
+conditional restoration through that action's receipt; a changed control stays
+pending for review. Pause, renice and `cpu.max` are never automated.
+No code reads the `policy.json` `daemon` block above. Automation needs both
+opt-ins: `daemon.json` (`auto_mitigate.enabled` with
+`allowed_actions: ["cap_memory"]`, or native `escalation.allow_auto_mitigation`)
+and `policy.json` `pressure.auto_mitigation` with its budgets, plus robot mode,
+built-in protection, a positive load-aware pressure model and valid
+pressure-regime monitoring. Any other request (another action, a missing policy
+opt-in, a non-Linux host) is refused at load, so the daemon never looks armed
+while doing nothing; `--dry-run` disarms it. The full contract is in README
+"Opt-in Automatic Memory Caps (Linux)".
 
 ### Watchdog and Self-Termination
 
