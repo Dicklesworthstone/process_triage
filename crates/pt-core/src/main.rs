@@ -25077,7 +25077,7 @@ fn run_daemon_mitigation_control(global: &GlobalOpts, paused: bool) -> ExitCode 
     let preview = global.dry_run || global.shadow;
     let flag = daemon_base_dir().join("pause-mitigation.json");
     if !preview {
-        let written = std::fs::create_dir_all(daemon_base_dir())
+        let written = pt_core::daemon::mitigation::create_private_dir(&daemon_base_dir())
             .map_err(|error| error.to_string())
             .and_then(|()| {
                 pt_core::session::write_json_pretty(&flag, &MitigationPause { paused })
@@ -25142,8 +25142,12 @@ fn daemon_pid_lock_path() -> PathBuf {
     daemon_base_dir().join("daemon.pid.lock")
 }
 
+/// The daemon's first write. Its directory also holds the automatic-mitigation
+/// store, which refuses a group-writable directory, so it is created private
+/// here rather than by the lock's create_dir_all (umask-dependent).
 #[cfg(feature = "daemon")]
 fn try_acquire_daemon_pid_lock() -> std::io::Result<Option<GlobalLock>> {
+    pt_core::daemon::mitigation::create_private_dir(&daemon_base_dir())?;
     GlobalLock::try_acquire(&daemon_pid_lock_path())
 }
 

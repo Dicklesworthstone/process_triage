@@ -471,7 +471,7 @@ impl MitigationStore {
         return Err("automatic memory mitigation is supported only on Linux".into());
         #[cfg(target_os = "linux")]
         {
-            std::fs::create_dir_all(base_dir).map_err(|e| e.to_string())?;
+            create_private_dir(base_dir).map_err(|e| e.to_string())?;
             let store = Self {
                 base_dir: base_dir.to_path_buf(),
                 host_id: host_id.to_string(),
@@ -975,6 +975,20 @@ fn bounded_reason(reason: String) -> String {
     reason.chars().take(512).collect()
 }
 
+/// Create `path` and any missing parents as private (0700 on Unix)
+/// directories. The store refuses a group- or world-writable directory, and
+/// `create_dir_all` follows the umask (0775 under the common 002), so a store
+/// created that way could never initialize. The daemon directory that holds
+/// the store must be created with this too. Existing directories keep their
+/// mode; the store still checks it.
+pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
 #[cfg(target_os = "linux")]
 fn open_directory(path: &Path) -> Result<Option<std::fs::File>, String> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -1107,6 +1121,41 @@ mod tests {
     const HOST: &str = "test-mitigation-host";
     const BOOT: &str = "11111111-2222-4333-8444-555555555555";
     const MIB: u64 = 1024 * 1024;
+
+    /// A private existing directory, as `MitigationStore::open` creates one.
+    /// A plain tempdir follows the umask (0775 under 002), which the store
+    /// correctly refuses.
+    #[cfg(target_os = "linux")]
+    fn private_dir() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let private = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(private.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        private
+    }
+
+    /// The store creates its directories private whatever the umask: under
+    /// 002 the previous create_dir_all made 0775, which open then refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_creates_private_storage_whatever_the_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = private_dir();
+        let base = parent.path().join("daemon").join("mitigation");
+        MitigationStore::open(&base, HOST).unwrap();
+        for created in [base.parent().unwrap(), base.as_path()] {
+            assert_eq!(
+                std::fs::metadata(created).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "{}",
+                created.display()
+            );
+        }
+        assert!(MitigationStore::load(&base, HOST).unwrap().is_some());
+        // An existing shared directory is still refused, never silently fixed.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(MitigationStore::open(&base, HOST).is_err());
+        assert!(MitigationStore::load(&base, HOST).is_err());
+    }
 
     fn clock(ms: u64) -> MitigationClock {
         MitigationClock {
@@ -1288,7 +1337,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn reservation_is_durable_before_return_and_bound_to_exact_action_and_clock() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_dir();
         assert!(MitigationStore::load(dir.path(), HOST).unwrap().is_none());
         assert!(
             std::fs::read_dir(dir.path()).unwrap().next().is_none(),
@@ -1359,7 +1408,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn restored_actions_keep_hourly_charges_and_pending_actions_keep_capacity() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_dir();
         let store = MitigationStore::open(dir.path(), HOST).unwrap();
         let mut settings = policy();
         settings.max_units_per_hour = 1;
@@ -1400,7 +1449,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn uncertain_receipts_cannot_be_rebound_discarded_or_executed_again() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_dir();
         let store = MitigationStore::open(dir.path(), HOST).unwrap();
         let saved = store.reserve(&policy(), request(42), &clock(1000)).unwrap();
         let uncertain = store
@@ -1462,7 +1511,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn reconciliation_preserves_restoration_backoff_and_accepts_exact_external_undo() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_dir();
         let store = MitigationStore::open(dir.path(), HOST).unwrap();
         let saved = store.reserve(&policy(), request(42), &clock(1000)).unwrap();
         assert!(store
@@ -1542,7 +1591,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn restoration_needs_positive_recovery_or_ttl_and_attempts_back_off_durably() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_dir();
         let store = MitigationStore::open(dir.path(), HOST).unwrap();
         let saved = store.reserve(&policy(), request(42), &clock(1000)).unwrap();
         store
@@ -1641,7 +1690,7 @@ mod tests {
             "rewind",
             "foreign_generation",
         ] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = private_dir();
             let store = MitigationStore::open(dir.path(), HOST).unwrap();
             let original = std::fs::read(dir.path().join(MITIGATION_LEDGER_FILE)).unwrap();
             store.reserve(&policy(), request(42), &clock(1000)).unwrap();
@@ -1682,7 +1731,7 @@ mod tests {
     #[test]
     fn storage_refuses_links_shared_permissions_and_parallel_admission() {
         use std::os::unix::fs::{symlink, PermissionsExt};
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_dir();
         let store = MitigationStore::open(dir.path(), HOST).unwrap();
         let directory = open_directory(dir.path()).unwrap().unwrap();
         let _held = lock_store(&directory).unwrap();
@@ -1715,7 +1764,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn aggregate_budgets_and_same_cgroup_ownership_are_rechecked() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_dir();
         let store = MitigationStore::open(dir.path(), HOST).unwrap();
         let mut settings = policy();
         settings.max_active = 2;
