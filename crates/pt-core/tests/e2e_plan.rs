@@ -509,6 +509,37 @@ mod plan_differential {
             serde_json::from_slice(&planned.stdout).unwrap()
         }
 
+        fn pipe_plan(&self, label: &str, readers: &[u32], window_ms: &str) -> Value {
+            let pids = readers
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let output = self.run(
+                label,
+                &[
+                    "--format",
+                    "json",
+                    "agent",
+                    "plan",
+                    "--pretty",
+                    "--min-age",
+                    "0",
+                    "--min-posterior",
+                    "0",
+                    "--max-candidates",
+                    "2",
+                    "--window-ms",
+                    window_ms,
+                    "--pids",
+                    &pids,
+                ],
+            );
+            assert_eq!(output.status.code(), Some(1), "{label}: {output:?}");
+            serde_json::from_slice(&output.stdout)
+                .unwrap_or_else(|error| panic!("{label}: {error}: {output:?}"))
+        }
+
         /// A preview (`--dry-run`) apply of the plan's recommended actions: the
         /// live checks run and nothing is signalled.
         fn preview_apply(&self, plan: &Value) -> Value {
@@ -534,6 +565,352 @@ mod plan_differential {
                 )
             })
         }
+    }
+
+    /// A reader sleeping in pipe_read can be part of active work even before
+    /// its producer writes anything. Exercise the real census, activity window,
+    /// descriptor graph and final plan; no fixture action is ever applied.
+    #[test]
+    fn plan_preserves_waiting_pipe_reader_of_active_upstream_outside_pid_filter() {
+        use pt_common::{IdentityQuality, ProcessIdentity, StartId};
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::time::Instant;
+
+        fn open_pidfd(pid: u32) -> std::io::Result<OwnedFd> {
+            // SAFETY: pidfd_open observes a PID, takes no pointers and returns
+            // an owned descriptor. No signal is sent by this operation.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+            if fd < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                // SAFETY: a successful pidfd_open gives this call ownership.
+                Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+            }
+        }
+
+        // Fixture cleanup must never signal a recycled numeric PID. Check this
+        // capability before starting any detached processes.
+        match open_pidfd(std::process::id()) {
+            Ok(fd) => {
+                // SAFETY: signal zero checks access to our own process without
+                // delivering a signal. Some sandboxes allow open but not send.
+                let available = unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        fd.as_raw_fd(),
+                        0,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0,
+                    )
+                };
+                if available < 0 {
+                    eprintln!(
+                        "SKIP live pipe plan: pidfd signaling unavailable: {}",
+                        std::io::Error::last_os_error()
+                    );
+                    return;
+                }
+            }
+            Err(error) => {
+                eprintln!("SKIP live pipe plan: pidfd cleanup unavailable: {error}");
+                return;
+            }
+        }
+
+        struct PipeChild {
+            pid: u32,
+            pidfd: OwnedFd,
+        }
+        impl Drop for PipeChild {
+            fn drop(&mut self) {
+                // SAFETY: this descriptor was opened for a child created by
+                // the fixture launcher. It cannot retarget a reused PID.
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        self.pidfd.as_raw_fd(),
+                        libc::SIGKILL,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0,
+                    );
+                }
+            }
+        }
+        impl PipeChild {
+            fn pin(pid: u32) -> Self {
+                Self {
+                    pid,
+                    pidfd: open_pidfd(pid).expect("pin disposable pipe child"),
+                }
+            }
+
+            fn identity(&self) -> ProcessIdentity {
+                let stat = pt_core::collect::parse_proc_stat(self.pid)
+                    .expect("read owned pipe child's birth");
+                let status = pt_core::collect::proc_parsers::parse_proc_status(self.pid)
+                    .expect("read owned pipe child's credentials");
+                let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+                // A live pidfd and the re-observed birth must describe the same
+                // still-running child; an exited handle never supplies evidence.
+                // SAFETY: signal zero checks the exact pidfd without signalling.
+                let alive = unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        self.pidfd.as_raw_fd(),
+                        0,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0,
+                    )
+                };
+                assert_eq!(alive, 0, "owned pipe child {} exited", self.pid);
+                ProcessIdentity::full(
+                    self.pid,
+                    StartId::from_linux(boot.trim(), stat.starttime, self.pid),
+                    status.euid,
+                    Some(u32::try_from(stat.pgrp).unwrap()),
+                    Some(u32::try_from(stat.session).unwrap()),
+                    IdentityQuality::Full,
+                )
+            }
+        }
+
+        let planner = OrphanPlanner::new("active-upstream-pipe", |policy| {
+            // A per-test policy makes Renice the baseline winner regardless of
+            // host priors. Built-in protection (including pipe preservation),
+            // identity, session, supervision and data-loss checks remain on.
+            // Idle CPU utility can raise abandoned.renice to Keep, but a live
+            // reader's remaining posterior still favors Renice in this fixture.
+            for row in [
+                &mut policy.loss_matrix.useful,
+                &mut policy.loss_matrix.useful_bad,
+                &mut policy.loss_matrix.abandoned,
+                &mut policy.loss_matrix.zombie,
+            ] {
+                row.keep = 10.0;
+                row.renice = Some(0.0);
+                row.pause = Some(20.0);
+                row.throttle = Some(20.0);
+                row.cap_memory = Some(20.0);
+                row.kill = 100.0;
+                row.restart = Some(100.0);
+            }
+            // A detached workload is intentionally reparented to init. That
+            // configurable PPID exclusion must not hide the requested fixtures.
+            policy.guardrails.never_kill_ppid.clear();
+        });
+
+        let spawn_pipe = |mode: &str| {
+            let marker = planner.root.join(format!("{mode}-producer.pid"));
+            let output = std::process::Command::new("setsid")
+                .args([
+                    "sh",
+                    "-c",
+                    r#"if [ "$1" = busy ]; then
+    sh -c 'printf "%s\n" "$$" > "$1" || exit 1; while :; do :; done' pt-pipe-producer "$2" | cat >/dev/null &
+else
+    sh -c 'printf "%s\n" "$$" > "$1" || exit 1; exec sleep 300' pt-pipe-producer "$2" | cat >/dev/null &
+fi
+printf '%s\n' "$!""#,
+                    "pt-pipe-launcher",
+                    mode,
+                ])
+                .arg(&marker)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .expect("spawn detached, owned pipe pair");
+            assert!(output.status.success(), "{output:?}");
+            let reader_pid = String::from_utf8(output.stdout)
+                .unwrap()
+                .trim()
+                .parse::<u32>()
+                .expect("launcher reports the reader it created");
+            let reader = PipeChild::pin(reader_pid);
+            let started = Instant::now();
+            let producer_pid = loop {
+                if let Some(pid) = std::fs::read_to_string(&marker)
+                    .ok()
+                    .and_then(|value| value.trim().parse::<u32>().ok())
+                {
+                    break pid;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "producer never became ready"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let producer = PipeChild::pin(producer_pid);
+            loop {
+                if pt_core::collect::parse_proc_stat(reader.pid)
+                    .is_some_and(|stat| stat.state == 'S')
+                    && pt_core::collect::parse_wchan(reader.pid)
+                        .is_some_and(|wait| matches!(wait.as_str(), "pipe_read" | "anon_pipe_read"))
+                {
+                    break;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "reader never waited on its pipe"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let producer_pipe = std::fs::read_link(format!("/proc/{producer_pid}/fd/1")).unwrap();
+            let reader_pipe = std::fs::read_link(format!("/proc/{reader_pid}/fd/0")).unwrap();
+            assert_eq!(
+                producer_pipe, reader_pipe,
+                "fixture endpoints must share the same pipe"
+            );
+            let target = producer_pipe.to_str().unwrap();
+            let inode = target
+                .strip_prefix("pipe:[")
+                .and_then(|target| target.strip_suffix(']'))
+                .and_then(|target| target.parse::<u64>().ok())
+                .expect("kernel anonymous-pipe inode");
+            (producer, reader, inode)
+        };
+
+        let (busy, active_reader, active_inode) = spawn_pipe("busy");
+        let (idle, idle_reader, idle_inode) = spawn_pipe("idle");
+        let busy_identity = busy.identity();
+        let reader_identity = active_reader.identity();
+        let idle_identity = idle.identity();
+        let idle_reader_identity = idle_reader.identity();
+        std::fs::write(
+            planner.root.join("pipe-fixture.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "observed_at": chrono::Utc::now(),
+                "busy_producer": busy_identity,
+                "active_reader": reader_identity,
+                "active_pipe_inode": active_inode,
+                "idle_producer": idle_identity,
+                "idle_reader": idle_reader_identity,
+                "idle_pipe_inode": idle_inode,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let readers = [active_reader.pid, idle_reader.pid];
+        let plan = planner.pipe_plan("measured-pipe-plan", &readers, "500");
+        let candidates = plan["candidates"].as_array().expect("real plan candidates");
+        assert_eq!(candidates.len(), 2, "{plan}");
+        assert!(
+            candidates.iter().all(|row| {
+                row["pid"]
+                    .as_u64()
+                    .and_then(|pid| u32::try_from(pid).ok())
+                    .is_some_and(|pid| readers.contains(&pid))
+            }),
+            "producers must remain outside the candidate filter: {plan}"
+        );
+        let candidate = |pid: u32| candidates.iter().find(|row| row["pid"] == pid).unwrap();
+        let live = candidate(active_reader.pid);
+        let upstream = &live["pipe_liveness"]["upstream"];
+        assert!(
+            upstream.is_object(),
+            "active producer missing from reader evidence: {live}"
+        );
+        let path = upstream["path"].as_array().unwrap();
+        assert_eq!(path.len(), 1, "{upstream}");
+        assert_eq!(
+            path[0]["writer"],
+            serde_json::to_value(&busy_identity).unwrap()
+        );
+        assert_eq!(
+            path[0]["reader"],
+            serde_json::to_value(&reader_identity).unwrap()
+        );
+        assert_eq!(path[0]["writer_fd"], 1);
+        assert_eq!(path[0]["reader_fd"], 0);
+        assert_eq!(path[0]["inode"], active_inode);
+        assert_eq!(upstream["active_producer"]["pid"], busy.pid);
+        assert_eq!(
+            upstream["active_producer"]["start_id"],
+            busy_identity.start_id.0
+        );
+        assert_eq!(upstream["active_producer"]["source"], "procfs_window");
+        assert_eq!(upstream["active_producer"]["requested_window_ms"], 500);
+        assert!(
+            upstream["active_producer"]["cpu_ticks"].as_u64().unwrap() > 0,
+            "{upstream}"
+        );
+        assert!(
+            upstream["active_producer"]["cpu_window_seconds"]
+                .as_f64()
+                .unwrap()
+                >= 0.5
+        );
+        assert_eq!(upstream["waiting_readers"][0]["pid"], active_reader.pid);
+        assert_eq!(
+            upstream["waiting_readers"][0]["start_id"],
+            reader_identity.start_id.0
+        );
+        assert_eq!(
+            upstream["waiting_readers"][0]["pressure"]["leader_wait"]["state"],
+            "sleeping"
+        );
+        assert_eq!(
+            upstream["waiting_readers"][0]["pressure"]["leader_wait"]["class"],
+            "pipe_read"
+        );
+        assert_eq!(live["recommended_action"], "review", "{live}");
+        let reason = live["action_rationale"].as_str().unwrap();
+        assert!(
+            reason.contains("Observed stdin pipe dependency"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("preserve the waiting reader for review"),
+            "{reason}"
+        );
+        let recommended_actions = plan["recommended"]["actions"]
+            .as_array()
+            .expect("executable actions in the agent response");
+        assert!(
+            recommended_actions
+                .iter()
+                .all(|action| action["pid"] != active_reader.pid),
+            "a preserved reader must not remain executable: {plan}"
+        );
+
+        // The same census contains a busy process, but it is unrelated to this
+        // other reader. Merely holding a pipe open is not positive activity.
+        let control = candidate(idle_reader.pid);
+        assert!(control["pipe_liveness"]["upstream"].is_null(), "{control}");
+        assert!(
+            control["pipe_liveness"]["writers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hop| {
+                    hop["writer"] == serde_json::to_value(&idle_identity).unwrap()
+                        && hop["reader"] == serde_json::to_value(&idle_reader_identity).unwrap()
+                        && hop["inode"] == idle_inode
+                }),
+            "negative control must have an observed, idle upstream: {control}"
+        );
+        assert_eq!(control["recommended_action"], "renice", "{control}");
+        assert!(
+            recommended_actions
+                .iter()
+                .any(|action| action["pid"] == idle_reader.pid && action["action"] == "renice"),
+            "the unrelated idle reader must retain its executable action: {plan}"
+        );
+
+        // A missing window must not borrow an earlier measurement or replace
+        // it with the producer's lifetime CPU average, even while it stays busy.
+        let unmeasured = planner.pipe_plan("unmeasured-pipe-plan", &readers, "0");
+        for row in unmeasured["candidates"].as_array().unwrap() {
+            assert!(row["pipe_liveness"]["upstream"].is_null(), "{row}");
+            assert_eq!(row["recommended_action"], "renice", "{row}");
+        }
+        assert_eq!(busy.identity(), busy_identity);
+        assert_eq!(active_reader.identity(), reader_identity);
+        assert_eq!(idle.identity(), idle_identity);
+        assert_eq!(idle_reader.identity(), idle_reader_identity);
     }
 
     /// bd-37xh.11: a plan applied at once meets no refusal its planner could
@@ -3477,7 +3854,9 @@ fn plan_resolves_protected_socket_peers_outside_the_candidate_set() {
                 String::from_utf8_lossy(&output.stderr)
             )
         });
-        let candidates = document["candidates"].as_array().expect("candidate inventory");
+        let candidates = document["candidates"]
+            .as_array()
+            .expect("candidate inventory");
         let candidate = |pid| {
             candidates
                 .iter()
@@ -3505,8 +3884,10 @@ fn plan_resolves_protected_socket_peers_outside_the_candidate_set() {
             "ordinary pair acquired an infrastructure refusal: {ordinary}"
         );
         assert!(
-            !candidates.iter().any(|candidate| candidate["pid"].as_u64()
-                == Some(u64::from(protected_owner.0.id()))),
+            !candidates
+                .iter()
+                .any(|candidate| candidate["pid"].as_u64()
+                    == Some(u64::from(protected_owner.0.id()))),
             "peer owner should be outside the requested candidate set"
         );
         assert!(
