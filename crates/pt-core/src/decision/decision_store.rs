@@ -694,18 +694,32 @@ pub struct SourceWeights {
 }
 
 impl SourceWeights {
-    fn direction(&self, decay: f64) -> Option<Verdict> {
+    fn direction(&self, decay: f64, base: f64) -> Option<Verdict> {
         if !self.kill.is_finite() || !self.spare.is_finite() || self.kill < 0.0 || self.spare < 0.0
         {
             return None;
         }
         let support = (self.kill - self.spare) * decay;
-        if support >= MIN_SOURCE_SUPPORT_FOR_GENERALIZATION {
-            Some(Verdict::Kill)
+        let direction = if support >= MIN_SOURCE_SUPPORT_FOR_GENERALIZATION {
+            Verdict::Kill
         } else if support <= -MIN_SOURCE_SUPPORT_FOR_GENERALIZATION {
-            Some(Verdict::Spare)
+            Verdict::Spare
         } else {
+            return None;
+        };
+        // Agreement must support the actual workload prior, not just a raw
+        // majority. At an 80% base, two kills and one spare lower the prior;
+        // that source cannot corroborate another job's increase for unseen jobs.
+        let prior_shift = reviewed_probability(self.kill * decay, self.spare * decay, base) - base;
+        if !prior_shift.is_finite()
+            || match direction {
+                Verdict::Kill => prior_shift <= 0.0,
+                Verdict::Spare => prior_shift >= 0.0,
+            }
+        {
             None
+        } else {
+            Some(direction)
         }
     }
 }
@@ -781,24 +795,13 @@ impl PatternCounts {
 
     fn supports_generalization(&self, now: chrono::DateTime<chrono::Utc>, base: f64) -> bool {
         let (kill, spare) = self.weights_at(now);
-        let Some(direction) = (SourceWeights { kill, spare }).direction(1.0) else {
+        let Some(direction) = (SourceWeights { kill, spare }).direction(1.0, base) else {
             return false;
         };
-        // The aggregate must actually move the prior in the agreed direction.
-        // For example, a narrow spare majority can still raise a low workload prior.
-        let prior_shift = reviewed_probability(kill, spare, base) - base;
-        if !prior_shift.is_finite()
-            || match direction {
-                Verdict::Kill => prior_shift <= 0.0,
-                Verdict::Spare => prior_shift >= 0.0,
-            }
-        {
-            return false;
-        }
         let decay = decay_weight(self.updated_at.as_deref(), now);
         self.source_weights
             .values()
-            .filter(|source| source.direction(decay) == Some(direction))
+            .filter(|source| source.direction(decay, base) == Some(direction))
             .take(MIN_SOURCES_FOR_GENERALIZATION)
             .count()
             >= MIN_SOURCES_FOR_GENERALIZATION
@@ -3519,8 +3522,11 @@ mod tests {
         );
 
         let mut store = DecisionStore::load(dir.path()).unwrap();
+        g.classes.useful.prior_prob = 0.01;
+        g.classes.useful_bad.prior_prob = 0.01;
         g.classes.abandoned.prior_prob = 0.88;
         g.classes.zombie.prior_prob = 0.10;
+        assert!((abandonment_base(&g).unwrap() - 0.98).abs() < 1e-12);
         for cmd in ["node /srv/a.js", "node /srv/b.js"] {
             store.record_at("node", cmd, Verdict::Kill, now);
         }
@@ -3530,6 +3536,67 @@ mod tests {
                 .is_none(),
             "the 95% cap must not turn kill agreement into a reduction from 98%"
         );
+    }
+
+    #[test]
+    fn generalized_prior_needs_independent_support_for_its_actual_direction() {
+        for (comm, first, second, unseen, specificity) in [
+            (
+                "node",
+                "node /srv/a.js",
+                "node /srv/b.js",
+                "node /srv/unseen.js",
+                "broad",
+            ),
+            (
+                "cargo",
+                "cargo test -p first_job",
+                "cargo test -p second_job",
+                "cargo test -p unseen_job",
+                "standard",
+            ),
+        ] {
+            for (base, verdict, opposing) in [
+                (0.8, Verdict::Kill, Verdict::Spare),
+                (0.2, Verdict::Spare, Verdict::Kill),
+            ] {
+                let directory = tempfile::tempdir().unwrap();
+                let mut store = DecisionStore::load(directory.path()).unwrap();
+                let now = test_time();
+                let mut g = global();
+                g.classes.useful.prior_prob = (1.0 - base) * 0.8;
+                g.classes.useful_bad.prior_prob = (1.0 - base) * 0.2;
+                g.classes.abandoned.prior_prob = base * 0.9;
+                g.classes.zombie.prior_prob = base * 0.1;
+                for _ in 0..100 {
+                    store.record_at(comm, first, verdict, now);
+                }
+                for _ in 0..2 {
+                    store.record_at(comm, second, verdict, now);
+                }
+                store.record_at(comm, second, opposing, now);
+
+                // The second job has a raw majority in the first job's
+                // direction, but its own observed rate opposes the prior shift.
+                let second_prior = store.learned_prior_at(comm, second, &g, now).unwrap();
+                assert_eq!(second_prior.specificity, "exact");
+                let direction = if verdict == Verdict::Kill { 1.0 } else { -1.0 };
+                assert!((second_prior.abandonment_prior - base) * direction < 0.0);
+                assert!(store.learned_prior_at(comm, unseen, &g, now).is_none());
+                store.save().unwrap();
+                let mut store = DecisionStore::load(directory.path()).unwrap();
+                assert!(store.learned_prior_at(comm, unseen, &g, now).is_none());
+
+                // Independent evidence can still unlock transfer once both
+                // sources individually support the same workload-prior shift.
+                for _ in 0..4 {
+                    store.record_at(comm, second, verdict, now);
+                }
+                let learned = store.learned_prior_at(comm, unseen, &g, now).unwrap();
+                assert_eq!(learned.specificity, specificity);
+                assert!((learned.abandonment_prior - base) * direction > 0.0);
+            }
+        }
     }
 
     /// A file written before decayed weights and sources existed still loads: raw
@@ -3575,7 +3642,7 @@ mod tests {
     }
 
     #[test]
-    fn spares_lower_the_prior_and_path_details_generalize() {
+    fn spares_lower_the_prior_and_port_transfer_needs_consensus() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = DecisionStore::load(dir.path()).unwrap();
         store.record(
@@ -3583,16 +3650,38 @@ mod tests {
             "python3 -m http.server 8080 --bind 127.0.0.1",
             Verdict::Spare,
         );
-        // Different port: the port is normalized away, so the decision applies.
+        let g = global();
+        let base = abandonment_base(&g).unwrap();
+        let exact = store
+            .learned_prior(
+                "python3",
+                "python3 -m http.server 8080 --bind 127.0.0.1",
+                &g,
+            )
+            .expect("the explicit spare applies immediately");
+        assert!(exact.abandonment_prior < base, "spare lowers the prior");
+        assert!(store
+            .learned_prior(
+                "python3",
+                "python3 -m http.server 9090 --bind 127.0.0.1",
+                &g,
+            )
+            .is_none());
+        // A different port may serve unrelated work. Transfer only after two
+        // independent invocations agree, even if their standard key is shared.
+        store.record(
+            "python3",
+            "python3 -m http.server 8081 --bind 127.0.0.1",
+            Verdict::Spare,
+        );
         let learned = store
             .learned_prior(
                 "python3",
                 "python3 -m http.server 9090 --bind 127.0.0.1",
-                &global(),
+                &g,
             )
-            .expect("generalizes across ports");
-        let g = global();
-        let base = g.classes.abandoned.prior_prob + g.classes.zombie.prior_prob;
+            .expect("two independent spares generalize across ports");
+        assert_eq!(learned.specificity, "standard");
         assert!(learned.abandonment_prior < base, "spare lowers the prior");
     }
 }
