@@ -1281,9 +1281,11 @@ mod tests {
             let checker = ConstraintChecker::new(constraints);
             checker.record_action(32 * 1024 * 1024, true);
             let candidate = RobotCandidate::new().with_posterior(0.99);
-            assert!(checker
-                .check_candidate(&candidate.clone().with_memory_mb(expected - 32.0))
-                .allowed);
+            assert!(
+                checker
+                    .check_candidate(&candidate.clone().with_memory_mb(expected - 32.0))
+                    .allowed
+            );
             for memory in [
                 None,
                 Some(-1.0),

@@ -229,7 +229,8 @@ pub fn select_relief_plan_with_swap_target(
             // Both inputs are finite and nonnegative. The denominator keeps
             // zero-loss actions well-defined without claiming a probability.
             let priority = |step: &ReliefStep| {
-                step.observed_swap_bytes.map_or(step.modeled_relief, |bytes| bytes as f64)
+                step.observed_swap_bytes
+                    .map_or(step.modeled_relief, |bytes| bytes as f64)
                     / (1.0 + step.expected_loss)
             };
             priority(b)
@@ -251,7 +252,8 @@ pub fn select_relief_plan_with_swap_target(
     for (tier, steps) in tiers {
         let mut remaining = Vec::new();
         for step in steps {
-            if Some(tier) == selected_tier && remediation_ladder.len() < budget
+            if Some(tier) == selected_tier
+                && remediation_ladder.len() < budget
                 && remaining_swap_bytes != Some(0)
             {
                 let next_total = total_modeled_relief + step.modeled_relief;
@@ -456,9 +458,12 @@ fn candidate_step(
         if reading["source"] != "proc_status_vmswap" || identity.as_ref() != Some(&primary.target) {
             return Err("swap_footprint_not_bound_to_target");
         }
-        Some(reading["bytes"].as_u64()
-            .filter(|bytes| *bytes > 0 && *bytes < 1u64 << 53)
-            .ok_or("positive_process_swap_unobserved")?)
+        Some(
+            reading["bytes"]
+                .as_u64()
+                .filter(|bytes| *bytes > 0 && *bytes < 1u64 << 53)
+                .ok_or("positive_process_swap_unobserved")?,
+        )
     } else {
         None
     };
@@ -1050,7 +1055,8 @@ mod tests {
         ]);
         let holder = |pid, action, costs, bytes| {
             let mut c = candidate(pid, action, costs, 1.0);
-            c["swap_footprint"] = json!({"source":"proc_status_vmswap","identity":identity(pid),"bytes":bytes});
+            c["swap_footprint"] =
+                json!({"source":"proc_status_vmswap","identity":identity(pid),"bytes":bytes});
             c
         };
         let mut swapped = vec![
@@ -1061,11 +1067,20 @@ mod tests {
         ];
         swapped[0]["swap_footprint"]["identity"] = json!(identity(99));
         let select = |rows: &[Value], needed| {
-            select_relief_plan_with_swap_target(ReliefGoal::Swap, rows, &actions, None, Some(needed))
+            select_relief_plan_with_swap_target(
+                ReliefGoal::Swap,
+                rows,
+                &actions,
+                None,
+                Some(needed),
+            )
         };
         assert_eq!(select(&swapped, 800).selected_pids, [200]);
         assert_eq!(select(&swapped, 801).selected_pids, [200, 300]);
-        assert_eq!(select(&swapped, 801).remediation_ladder[0].observed_swap_bytes, Some(800));
+        assert_eq!(
+            select(&swapped, 801).remediation_ladder[0].observed_swap_bytes,
+            Some(800)
+        );
         swapped[1]["swap_footprint"] = Value::Null;
         swapped[2]["swap_footprint"]["bytes"] = json!(0);
         assert!(select(&swapped, 1).selected_pids.is_empty());

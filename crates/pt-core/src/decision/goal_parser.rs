@@ -79,7 +79,11 @@ impl PressureTarget {
         let Self::SwapUsed { bytes, inclusive } = self else {
             return None;
         };
-        let ceiling = if inclusive { bytes } else { bytes.checked_sub(1)? };
+        let ceiling = if inclusive {
+            bytes
+        } else {
+            bytes.checked_sub(1)?
+        };
         Some((before as u64).saturating_sub(ceiling))
     }
 
@@ -305,7 +309,10 @@ pub fn parse_goal(input: &str) -> Result<Goal, GoalParseError> {
                 if bytes == 0 && !inclusive {
                     return Err(GoalParseError::InvalidNumber(value.trim().into()));
                 }
-                return Ok(Goal::PressureBelow(PressureTarget::SwapUsed { bytes, inclusive }));
+                return Ok(Goal::PressureBelow(PressureTarget::SwapUsed {
+                    bytes,
+                    inclusive,
+                }));
             }
             if scope == ReliefGoal::Load {
                 let ratio = value
@@ -644,17 +651,22 @@ fn parse_cpu_fraction(amount: &str) -> Result<f64, GoalParseError> {
 /// Parse an exact byte threshold representable in saved host metric windows.
 fn parse_swap_bytes(input: &str) -> Result<u64, GoalParseError> {
     let invalid = || GoalParseError::InvalidNumber(input.to_owned());
-    let end = input.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(input.len());
+    let end = input
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(input.len());
     let (number, unit) = input.split_at(end);
     if number.is_empty() || !unit.trim().bytes().all(|b| b.is_ascii_alphabetic()) {
         return Err(invalid());
     }
     let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
     let fraction = fraction.trim_end_matches('0');
-    let scale = 10u128.checked_pow(fraction.len().try_into().map_err(|_| invalid())?)
+    let scale = 10u128
+        .checked_pow(fraction.len().try_into().map_err(|_| invalid())?)
         .ok_or_else(invalid)?;
     let units = parse_memory_amount(&format!("1{}", unit.trim()))? as u128;
-    let digits = format!("{whole}{fraction}").parse::<u128>().map_err(|_| invalid())?;
+    let digits = format!("{whole}{fraction}")
+        .parse::<u128>()
+        .map_err(|_| invalid())?;
     let scaled = digits.checked_mul(units).ok_or_else(invalid)?;
     if scaled % scale != 0 || scaled / scale >= 1u128 << 53 {
         return Err(invalid());
@@ -852,7 +864,8 @@ mod tests {
             };
             assert_eq!(target.meets(target.limit()), equal);
         }
-        let legacy = serde_json::json!({"PressureBelow":{"scope":"cpu","percent":5.0,"inclusive":false}});
+        let legacy =
+            serde_json::json!({"PressureBelow":{"scope":"cpu","percent":5.0,"inclusive":false}});
         let psi = parse_goal("cpu-pressure < 5%").unwrap();
         assert_eq!(serde_json::from_value::<Goal>(legacy.clone()).unwrap(), psi);
         assert_eq!(serde_json::to_value(psi).unwrap(), legacy);
@@ -874,13 +887,25 @@ mod tests {
         let goal = parse_goal("SWAP < 0.5 KiB").unwrap();
         assert_eq!(goal.canonical(), "swap < 512B");
         assert_eq!(parse_goal(&goal.canonical()).unwrap(), goal);
-        let Goal::PressureBelow(target) = goal else { unreachable!() };
+        let Goal::PressureBelow(target) = goal else {
+            unreachable!()
+        };
         assert_eq!(target.required_swap_reduction(512.0), Some(1));
         assert_eq!(target.required_swap_reduction(511.0), Some(0));
-        let Goal::PressureBelow(zero) = parse_goal("swap <= 0B").unwrap() else { unreachable!() };
+        let Goal::PressureBelow(zero) = parse_goal("swap <= 0B").unwrap() else {
+            unreachable!()
+        };
         assert!(zero.meets(0.0));
-        for invalid in ["swap", "swap < 0B", "swap < 3%", "swap < 1 2", "swap < -3B",
-                        "swap < .5B", "swap < NaN", "swap < 9007199254740992B"] {
+        for invalid in [
+            "swap",
+            "swap < 0B",
+            "swap < 3%",
+            "swap < 1 2",
+            "swap < -3B",
+            "swap < .5B",
+            "swap < NaN",
+            "swap < 9007199254740992B",
+        ] {
             assert!(parse_goal(invalid).is_err(), "{invalid}");
         }
     }

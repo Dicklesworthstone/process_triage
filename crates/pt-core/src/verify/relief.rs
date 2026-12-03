@@ -537,7 +537,10 @@ fn parse_process_storage_io(content: &str) -> Result<ProcessStorageIoCounters, S
             || value.is_empty()
             || !value.bytes().all(|byte| byte.is_ascii_digit())
         {
-            return Err(format!("duplicate or invalid process {} counter", name.trim()));
+            return Err(format!(
+                "duplicate or invalid process {} counter",
+                name.trim()
+            ));
         }
         counters[index] = Some(
             value
@@ -553,7 +556,9 @@ fn parse_process_storage_io(content: &str) -> Result<ProcessStorageIoCounters, S
                 cancelled_write_bytes,
             })
         }
-        _ => Err("process read_bytes, write_bytes and cancelled_write_bytes are all required".into()),
+        _ => {
+            Err("process read_bytes, write_bytes and cancelled_write_bytes are all required".into())
+        }
     }
 }
 
@@ -2327,7 +2332,13 @@ mod tests {
     #[test]
     fn missing_denied_or_regressed_storage_io_does_not_erase_cpu_or_rss() {
         let target = ProcessIdentity::new(42, StartId::from_linux(BOOT, 10, 42), 1000);
-        for bad in ["missing", "denied", "read_reset", "write_reset", "cancel_reset"] {
+        for bad in [
+            "missing",
+            "denied",
+            "read_reset",
+            "write_reset",
+            "cancel_reset",
+        ] {
             let mut measured = process_window(&target);
             for (index, sample) in measured.samples.iter_mut().enumerate() {
                 let count = 100 + index as u64 * 100;
@@ -2873,9 +2884,18 @@ mod tests {
         assert_eq!(row.cpu_cores.before, None);
         assert_eq!(row.cpu_cores.after, None);
         assert_eq!(row.cpu_cores.delta, None);
-        assert_eq!(row.storage_read_bytes_per_second, ObservedMetricDelta::default());
-        assert_eq!(row.storage_write_bytes_per_second, ObservedMetricDelta::default());
-        assert_eq!(row.cancelled_write_bytes_per_second, ObservedMetricDelta::default());
+        assert_eq!(
+            row.storage_read_bytes_per_second,
+            ObservedMetricDelta::default()
+        );
+        assert_eq!(
+            row.storage_write_bytes_per_second,
+            ObservedMetricDelta::default()
+        );
+        assert_eq!(
+            row.cancelled_write_bytes_per_second,
+            ObservedMetricDelta::default()
+        );
         assert_eq!(row.rss_bytes.delta, Some(-1_048_576.0));
         assert!(row
             .unavailable
@@ -2917,7 +2937,10 @@ mod tests {
         let row = &report.processes[0];
         assert_eq!(row.target, plan.actions[0].target);
         assert_eq!(row.action_ids, ["renice-42"]);
-        assert_eq!(row.storage_io_scope.as_deref(), Some("process_and_waited_children"));
+        assert_eq!(
+            row.storage_io_scope.as_deref(),
+            Some("process_and_waited_children")
+        );
         assert_eq!(
             row.storage_read_bytes_per_second,
             ObservedMetricDelta {
@@ -2937,25 +2960,18 @@ mod tests {
         for sample in &mut reset.after.samples {
             sample.processes[0].storage_io.as_mut().unwrap().read_bytes -= 10_000;
         }
-        let reset_report = replay_resource_artifact(
-            &reset,
-            &plan,
-            &reset.plan_sha256,
-            &saved,
-            &current,
-            None,
-        )
-        .unwrap();
+        let reset_report =
+            replay_resource_artifact(&reset, &plan, &reset.plan_sha256, &saved, &current, None)
+                .unwrap();
         let reset_row = &reset_report.processes[0];
         assert_eq!(reset_row.storage_read_bytes_per_second.before, Some(8192.0));
         assert_eq!(reset_row.storage_read_bytes_per_second.after, Some(1024.0));
         assert_eq!(reset_row.storage_read_bytes_per_second.delta, None);
         assert_eq!(reset_row.storage_write_bytes_per_second.delta, None);
         assert_eq!(reset_row.rss_bytes.delta, Some(-1_048_576.0));
-        assert!(reset_row
-            .unavailable
-            .iter()
-            .any(|error| error.reason.contains("between the before and after windows")));
+        assert!(reset_row.unavailable.iter().any(|error| error
+            .reason
+            .contains("between the before and after windows")));
 
         // An exited process is still unknown, never measured zero I/O.
         for sample in &mut artifact.after.samples {
@@ -2989,7 +3005,10 @@ mod tests {
             for sample in serialized[phase]["samples"].as_array_mut().unwrap() {
                 for process in sample["processes"].as_array_mut().unwrap() {
                     process.as_object_mut().unwrap().remove("storage_io");
-                    process.as_object_mut().unwrap().remove("storage_io_unavailable");
+                    process
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("storage_io_unavailable");
                 }
             }
         }
@@ -3019,7 +3038,10 @@ mod tests {
 
         // Saved reports from before the sensor was added also deserialize.
         let mut old_report = serde_json::to_value(row).unwrap();
-        old_report.as_object_mut().unwrap().remove("storage_io_scope");
+        old_report
+            .as_object_mut()
+            .unwrap()
+            .remove("storage_io_scope");
         for name in [
             "storage_read_bytes_per_second",
             "storage_write_bytes_per_second",

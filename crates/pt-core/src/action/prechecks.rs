@@ -5900,13 +5900,16 @@ mod tests {
             Action::Kill,
         ] {
             for evidence in [Some(true), None] {
-                assert!(!fuse_target_precheck_with_peer_refusal(evidence, action, || {
-                    panic!("a refused FUSE device must not start a peer observation")
-                })
-                .is_passed());
+                assert!(
+                    !fuse_target_precheck_with_peer_refusal(evidence, action, || {
+                        panic!("a refused FUSE device must not start a peer observation")
+                    })
+                    .is_passed()
+                );
             }
-            assert!(fuse_target_precheck_with_peer_refusal(Some(false), action, || None)
-                .is_passed());
+            assert!(
+                fuse_target_precheck_with_peer_refusal(Some(false), action, || None).is_passed()
+            );
             assert!(matches!(
                 fuse_target_precheck_with_peer_refusal(Some(false), action, || {
                     Some("protected peer from this planning observation".to_string())
@@ -5922,10 +5925,12 @@ mod tests {
             Action::Unquarantine,
         ] {
             for evidence in [Some(true), Some(false), None] {
-                assert!(fuse_target_precheck_with_peer_refusal(evidence, action, || {
-                    panic!("recovery must not depend on peer observation availability")
-                })
-                .is_passed());
+                assert!(
+                    fuse_target_precheck_with_peer_refusal(evidence, action, || {
+                        panic!("recovery must not depend on peer observation availability")
+                    })
+                    .is_passed()
+                );
             }
         }
     }

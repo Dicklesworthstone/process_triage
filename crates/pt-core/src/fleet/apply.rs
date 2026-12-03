@@ -9,8 +9,7 @@ use super::dependencies::{
     assess_scan_dependencies, dependency_aware_host_inputs, FleetDependencyReport,
 };
 use super::ssh_scan::{
-    build_ssh_command_args, parse_remote_plan, FleetScanResult,
-    HostScanResult, SshScanConfig,
+    build_ssh_command_args, parse_remote_plan, FleetScanResult, HostScanResult, SshScanConfig,
 };
 use crate::collect::tool_runner::ToolOutput;
 use crate::decision::Action;
@@ -187,7 +186,8 @@ fn approved_pressure_remedies(
             return Err("Saved pressure baseline and selected remedies disagree".into());
         }
     }
-    let relief = select_relief_plan_with_swap_target(scope, candidates, plan, None, required_swap_bytes);
+    let relief =
+        select_relief_plan_with_swap_target(scope, candidates, plan, None, required_swap_bytes);
     let selected_ids: HashSet<&str> = relief
         .selected_action_ids
         .iter()
@@ -445,8 +445,12 @@ fn restrict_dependency_request(
 ) -> HostApplyRequest {
     // The remote --targets selector chooses every stage for an incarnation.
     // Withhold the whole target, including reversible pressure remedies.
-    request.targets.retain(|target| !dependencies.protects(&request.host, target));
-    request.actions.retain(|action| !dependencies.protects(&request.host, &action.target));
+    request
+        .targets
+        .retain(|target| !dependencies.protects(&request.host, target));
+    request
+        .actions
+        .retain(|action| !dependencies.protects(&request.host, &action.target));
     request
 }
 
@@ -473,7 +477,8 @@ pub fn bind_fleet_execution(
                     document,
                     &host.selected_kill_pids,
                     fleet.safety_budget.max_fdr,
-                ).map(|request| restrict_dependency_request(request, &dependencies))
+                )
+                .map(|request| restrict_dependency_request(request, &dependencies))
             });
             let request = prepared.as_ref().and_then(|result| result.as_ref().ok());
             FleetHostBinding {
@@ -504,7 +509,8 @@ pub fn bind_fleet_execution(
         transport: transport.clone(),
         hosts,
         ssh_dependencies: (transport.plan_options.capture_ssh_dependencies
-            || dependencies.has_observations()).then_some(dependencies),
+            || dependencies.has_observations())
+        .then_some(dependencies),
     }
 }
 
@@ -576,7 +582,11 @@ pub fn prepare_fleet_apply(fleet: &FleetSession) -> Result<Vec<PreparedHostApply
         });
     }
     let (reconstructed, dependencies) = dependency_aware_host_inputs(&observed);
-    if execution.ssh_dependencies.as_ref().is_some_and(|cached| cached != &dependencies) {
+    if execution
+        .ssh_dependencies
+        .as_ref()
+        .is_some_and(|cached| cached != &dependencies)
+    {
         return Err("cached SSH dependency report differs from retained host evidence".into());
     }
     let expected = create_fleet_session(
@@ -607,7 +617,8 @@ pub fn prepare_fleet_apply(fleet: &FleetSession) -> Result<Vec<PreparedHostApply
                 document,
                 &host.selected_kill_pids,
                 fleet.safety_budget.max_fdr,
-            ).map(|request| restrict_dependency_request(request, &dependencies))
+            )
+            .map(|request| restrict_dependency_request(request, &dependencies))
         });
         match request {
             Some(Ok(request)) => {
@@ -1043,7 +1054,8 @@ fn interpret_remote_result(prepared: &PreparedHostApply, output: ToolOutput) -> 
         let success = outcome["status"].as_str() == Some("success");
         let signaled = outcome["kill_signal_delivered"].as_bool() == Some(true);
         if signaled && action.action != Action::Kill {
-            result.error = Some("remote receipt reports a kill signal for a non-kill action".into());
+            result.error =
+                Some("remote receipt reports a kill signal for a non-kill action".into());
             return result;
         }
         if success || signaled {
@@ -1194,8 +1206,7 @@ where
             }
             if batch_stopped {
                 let mut result = HostApplyResult::new(host, HostApplyStatus::NotStarted);
-                result.error =
-                    Some("not started after an earlier host or receipt failure".into());
+                result.error = Some("not started after an earlier host or receipt failure".into());
                 return result;
             }
             let Some(request) = &host.request else {
@@ -1237,16 +1248,18 @@ where
                 let send = send.clone();
                 let run_host = &run_host;
                 scope.spawn(move || {
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        run_host(host)
-                    }))
-                    .unwrap_or_else(|_| {
-                        let mut result = HostApplyResult::new(host, HostApplyStatus::Unknown);
-                        result.attempted = execute;
-                        result.error =
-                            Some("transport worker panicked; remote completion is unknown".into());
-                        result
-                    });
+                    let result =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_host(host)))
+                            .unwrap_or_else(|_| {
+                                let mut result =
+                                    HostApplyResult::new(host, HostApplyStatus::Unknown);
+                                result.attempted = execute;
+                                result.error = Some(
+                                    "transport worker panicked; remote completion is unknown"
+                                        .into(),
+                                );
+                                result
+                            });
                     let _ = send.send((index, result));
                 });
             }
@@ -2363,7 +2376,8 @@ mod tests {
         use crate::fleet::dependencies::{SshConnection, SshDependencySnapshot, SshRole};
         let boot = "11111111-2222-4333-8444-555555555555";
         let mut client = remote_relief_document("dev", &[(101, Action::Kill), (102, Action::Kill)]);
-        let mut server = remote_relief_document("worker", &[(201, Action::Renice), (202, Action::Renice)]);
+        let mut server =
+            remote_relief_document("worker", &[(201, Action::Renice), (202, Action::Renice)]);
         let client_owner: ProcessIdentity =
             serde_json::from_value(client["actions"][0]["target"].clone()).unwrap();
         let server_child: ProcessIdentity =
@@ -2371,19 +2385,36 @@ mod tests {
         let server_owner = ProcessIdentity::new(900, StartId::from_linux(boot, 20, 900), 1000);
         let capture = |process, role, local: &str, remote: &str, descendants| {
             serde_json::to_value(SshDependencySnapshot {
-                version: 1, observed_at: "2026-12-01T00:00:00Z".into(), complete: true,
-                eligible_processes: 1, inspected_processes: 1,
+                version: 1,
+                observed_at: "2026-12-01T00:00:00Z".into(),
+                complete: true,
+                eligible_processes: 1,
+                inspected_processes: 1,
                 connections: vec![SshConnection {
-                    process, role, local: local.parse().unwrap(), remote: remote.parse().unwrap(),
+                    process,
+                    role,
+                    local: local.parse().unwrap(),
+                    remote: remote.parse().unwrap(),
                     descendants,
                 }],
                 unavailable: Vec::new(),
-            }).unwrap()
+            })
+            .unwrap()
         };
-        client["ssh_dependencies"] = capture(client_owner, SshRole::SshClient,
-            "192.0.2.10:41000", "192.0.2.20:22", Vec::new());
-        server["ssh_dependencies"] = capture(server_owner, SshRole::SshdSession,
-            "192.0.2.20:22", "192.0.2.10:41000", vec![server_child]);
+        client["ssh_dependencies"] = capture(
+            client_owner,
+            SshRole::SshClient,
+            "192.0.2.10:41000",
+            "192.0.2.20:22",
+            Vec::new(),
+        );
+        server["ssh_dependencies"] = capture(
+            server_owner,
+            SshRole::SshdSession,
+            "192.0.2.20:22",
+            "192.0.2.10:41000",
+            vec![server_child],
+        );
         let original_client = client.clone();
         let original_server = server.clone();
         let fleet = retained_fleet(vec![("dev", client), ("worker", server)]);
@@ -2393,41 +2424,87 @@ mod tests {
         let prepared = prepare_fleet_apply(&restored).unwrap();
         let client_request = prepared[0].request.as_ref().unwrap();
         let server_request = prepared[1].request.as_ref().unwrap();
-        assert_eq!(client_request.targets.iter().map(|target| target.pid.0).collect::<Vec<_>>(), [102]);
-        assert_eq!(server_request.targets.iter().map(|target| target.pid.0).collect::<Vec<_>>(), [202]);
+        assert_eq!(
+            client_request
+                .targets
+                .iter()
+                .map(|target| target.pid.0)
+                .collect::<Vec<_>>(),
+            [102]
+        );
+        assert_eq!(
+            server_request
+                .targets
+                .iter()
+                .map(|target| target.pid.0)
+                .collect::<Vec<_>>(),
+            [202]
+        );
         assert_eq!(client_request.actions[0].action, Action::Kill);
         assert_eq!(server_request.actions[0].action, Action::Renice);
-        assert_eq!(client_request.binding.plan_sha256, plan_document_sha256(&original_client).unwrap());
-        assert_eq!(server_request.binding.plan_sha256, plan_document_sha256(&original_server).unwrap());
+        assert_eq!(
+            client_request.binding.plan_sha256,
+            plan_document_sha256(&original_client).unwrap()
+        );
+        assert_eq!(
+            server_request.binding.plan_sha256,
+            plan_document_sha256(&original_server).unwrap()
+        );
         let execution = restored.execution.as_ref().unwrap();
         assert_eq!(execution.ssh_dependencies.as_ref().unwrap().pairs.len(), 1);
         let calls = AtomicUsize::new(0);
         let report = execute_fleet_apply_with(
-            &prepared, &execution.transport, &config(),
+            &prepared,
+            &execution.transport,
+            &config(),
             |request, _, _| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(request.targets.len(), 1);
                 assert!(matches!(request.targets[0].pid.0, 102 | 202));
-                assert!(request.actions.iter().all(|action| matches!(action.target.pid.0, 102 | 202)));
+                assert!(request
+                    .actions
+                    .iter()
+                    .all(|action| matches!(action.target.pid.0, 102 | 202)));
                 Ok(result_output(request, "success", 2))
             },
             |_| Ok(()),
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert!(report.hosts.iter().all(|host| host.status == HostApplyStatus::Applied));
+        assert!(report
+            .hosts
+            .iter()
+            .all(|host| host.status == HostApplyStatus::Applied));
 
         // Removing the explanatory cache never removes the safety decision.
         let mut no_cache = restored.clone();
         no_cache.execution.as_mut().unwrap().ssh_dependencies = None;
         let recomputed = prepare_fleet_apply(&no_cache).unwrap();
-        assert_eq!(recomputed[0].request.as_ref().unwrap().targets, client_request.targets);
-        assert_eq!(recomputed[1].request.as_ref().unwrap().targets, server_request.targets);
+        assert_eq!(
+            recomputed[0].request.as_ref().unwrap().targets,
+            client_request.targets
+        );
+        assert_eq!(
+            recomputed[1].request.as_ref().unwrap().targets,
+            server_request.targets
+        );
         let mut forged_selection = no_cache;
         forged_selection.hosts[0].selected_kill_pids.push(101);
-        assert!(prepare_fleet_apply(&forged_selection).unwrap_err().contains("pooled-approved selection changed"));
+        assert!(prepare_fleet_apply(&forged_selection)
+            .unwrap_err()
+            .contains("pooled-approved selection changed"));
         let mut forged_cache = restored;
-        forged_cache.execution.as_mut().unwrap().ssh_dependencies.as_mut().unwrap().protected.clear();
-        assert!(prepare_fleet_apply(&forged_cache).unwrap_err().contains("cached SSH dependency report"));
+        forged_cache
+            .execution
+            .as_mut()
+            .unwrap()
+            .ssh_dependencies
+            .as_mut()
+            .unwrap()
+            .protected
+            .clear();
+        assert!(prepare_fleet_apply(&forged_cache)
+            .unwrap_err()
+            .contains("cached SSH dependency report"));
     }
 
     #[test]
@@ -3104,7 +3181,10 @@ mod tests {
             output.stdout = serde_json::to_vec(&response).unwrap();
             let host = interpret_remote_result(&prepared[0], output);
             assert_eq!(host.successful_actions, 0);
-            assert_eq!(host.kill_signals_delivered, usize::from(remedy == Action::Kill));
+            assert_eq!(
+                host.kill_signals_delivered,
+                usize::from(remedy == Action::Kill)
+            );
             let report = FleetApplyReport {
                 hosts: vec![host],
                 persistence_error: None,
@@ -3269,12 +3349,18 @@ mod tests {
                     if hosts.contains(&"gamma") {
                         return Err("could not sync admission".into());
                     }
-                    admitted.lock().unwrap().extend(hosts.iter().map(|s| s.to_string()));
+                    admitted
+                        .lock()
+                        .unwrap()
+                        .extend(hosts.iter().map(|s| s.to_string()));
                 }
                 Ok(())
             },
         );
-        assert_eq!(report.persistence_error.as_deref(), Some("could not sync admission"));
+        assert_eq!(
+            report.persistence_error.as_deref(),
+            Some("could not sync admission")
+        );
         assert_eq!(report.hosts[0].status, HostApplyStatus::Applied);
         assert_eq!(report.hosts[1].status, HostApplyStatus::Applied);
         assert_eq!(report.hosts[2].status, HostApplyStatus::NotStarted);

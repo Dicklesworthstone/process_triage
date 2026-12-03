@@ -140,7 +140,9 @@ pub fn remote_verify_args(
         let key = option.split('=').next().unwrap_or_default();
         !key.eq_ignore_ascii_case("StrictHostKeyChecking") && !key.eq_ignore_ascii_case("BatchMode")
     });
-    transport.ssh_options.insert(0, "StrictHostKeyChecking=yes".into());
+    transport
+        .ssh_options
+        .insert(0, "StrictHostKeyChecking=yes".into());
     transport.ssh_options.insert(1, "BatchMode=yes".into());
     transport.connect_timeout = transport.connect_timeout.min(config.timeout_secs).max(1);
     let mut command = vec![
@@ -172,13 +174,24 @@ fn confirmed_outcome(action: Action, outcome: &str) -> bool {
         "confirmed_stopped" => action == Action::Pause,
         "confirmed_effect" => matches!(
             action,
-            Action::Resume | Action::Renice | Action::Freeze | Action::Unfreeze
-                | Action::Throttle | Action::CapMemory | Action::Quarantine | Action::Restart
+            Action::Resume
+                | Action::Renice
+                | Action::Freeze
+                | Action::Unfreeze
+                | Action::Throttle
+                | Action::CapMemory
+                | Action::Quarantine
+                | Action::Restart
         ),
         "confirmed_restored" => matches!(
             action,
-            Action::Pause | Action::Renice | Action::Freeze | Action::Unfreeze
-                | Action::Throttle | Action::CapMemory | Action::Quarantine
+            Action::Pause
+                | Action::Renice
+                | Action::Freeze
+                | Action::Unfreeze
+                | Action::Throttle
+                | Action::CapMemory
+                | Action::Quarantine
         ),
         _ => false,
     }
@@ -191,7 +204,9 @@ fn validate_observation(
 ) -> Result<bool, String> {
     let action: Action = serde_json::from_value(record["action"].clone())
         .map_err(|_| "remote verification has an unknown action")?;
-    let outcome = record["outcome"].as_str().ok_or("missing verification outcome")?;
+    let outcome = record["outcome"]
+        .as_str()
+        .ok_or("missing verification outcome")?;
     let verified = confirmed_outcome(action, outcome);
     if verified {
         if record["verified"].as_bool() != Some(true) {
@@ -203,20 +218,28 @@ fn validate_observation(
         }
     } else if !matches!(
         outcome,
-        "restoration_unverified" | "effect_not_observed" | "still_running"
-            | "respawned" | "pid_reused" | "unsupported"
+        "restoration_unverified"
+            | "effect_not_observed"
+            | "still_running"
+            | "respawned"
+            | "pid_reused"
+            | "unsupported"
     ) || record["verified"].as_bool() != Some(false)
     {
         return Err("unknown, contradictory or action-incompatible verification outcome".into());
     }
     if outcome == "confirmed_restored" {
-        let restoration: RestorationObservation = serde_json::from_value(record["restoration"].clone())
-            .map_err(|_| "confirmed restoration lacks its typed observation")?;
+        let restoration: RestorationObservation =
+            serde_json::from_value(record["restoration"].clone())
+                .map_err(|_| "confirmed restoration lacks its typed observation")?;
         let control_matches = matches!(
             (action, &restoration.original_value),
             (Action::Pause, RestorationValue::JobControl { .. })
                 | (Action::Renice, RestorationValue::ThreadPriorities { .. })
-                | (Action::Freeze | Action::Unfreeze, RestorationValue::Freeze { .. })
+                | (
+                    Action::Freeze | Action::Unfreeze,
+                    RestorationValue::Freeze { .. }
+                )
                 | (Action::Throttle, RestorationValue::CpuMax { .. })
                 | (Action::CapMemory, RestorationValue::MemoryHigh { .. })
                 | (Action::Quarantine, RestorationValue::Cpuset { .. })
@@ -233,7 +256,9 @@ fn validate_observation(
             || observed_at < requested_at
             || observed_at > completed_at
         {
-            return Err("restoration does not bind this action, control and observation window".into());
+            return Err(
+                "restoration does not bind this action, control and observation window".into(),
+            );
         }
     } else if !record["restoration"].is_null() {
         return Err("non-restored outcome contains a restoration claim".into());
@@ -242,7 +267,8 @@ fn validate_observation(
 }
 
 fn parse_output(request: &HostApplyRequest, output: &ToolOutput) -> HostVerification {
-    let mut result = HostVerification::unavailable(&request.host, Some(request), "invalid response");
+    let mut result =
+        HostVerification::unavailable(&request.host, Some(request), "invalid response");
     result.attempted = true;
     result.exit_code = output.exit_code;
     result.timed_out = output.timed_out;
@@ -251,12 +277,15 @@ fn parse_output(request: &HostApplyRequest, output: &ToolOutput) -> HostVerifica
     result.duration_ms = output.duration.as_millis() as u64;
     let parsed = (|| {
         if output.timed_out || output.truncated || !matches!(output.exit_code, Some(0 | 3)) {
-            return Err("remote verification did not finish with a complete usable response".into());
+            return Err(
+                "remote verification did not finish with a complete usable response".into(),
+            );
         }
         let document: Value = serde_json::from_slice(&output.stdout)
             .map_err(|error| format!("remote verification is not valid JSON: {error}"))?;
-        let binding: ApplyBindingReceipt = serde_json::from_value(document["verification_binding"].clone())
-            .map_err(|_| "remote verification has no checked host/plan binding")?;
+        let binding: ApplyBindingReceipt =
+            serde_json::from_value(document["verification_binding"].clone())
+                .map_err(|_| "remote verification has no checked host/plan binding")?;
         if binding != request.binding
             || document["schema_version"].as_str() != Some(pt_common::SCHEMA_VERSION)
             || document["command"].as_str() != Some("agent verify")
@@ -265,11 +294,14 @@ fn parse_output(request: &HostApplyRequest, output: &ToolOutput) -> HostVerifica
             || document["pt_version"].as_str().is_none_or(str::is_empty)
             || !document["error"].is_null()
         {
-            return Err("remote verification does not match the retained host, session and plan".into());
+            return Err(
+                "remote verification does not match the retained host, session and plan".into(),
+            );
         }
         let window = &document["verification"];
         let timestamp = |key: &str| {
-            window[key].as_str()
+            window[key]
+                .as_str()
                 .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
                 .ok_or_else(|| format!("remote verification has no valid {key} timestamp"))
         };
@@ -278,12 +310,15 @@ fn parse_output(request: &HostApplyRequest, output: &ToolOutput) -> HostVerifica
         if completed_at < requested_at {
             return Err("remote verification observation window runs backwards".into());
         }
-        let records = document["action_outcomes"].as_array()
+        let records = document["action_outcomes"]
+            .as_array()
             .ok_or("remote verification has no action observations")?;
         let mut by_id = HashMap::new();
         let mut successes = 0;
         for record in records {
-            let id = record["action_id"].as_str().filter(|id| !id.is_empty())
+            let id = record["action_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
                 .ok_or("remote observation lacks an action ID")?;
             if by_id.insert(id, record).is_some() {
                 return Err("remote verification repeats an action ID".into());
@@ -301,18 +336,24 @@ fn parse_output(request: &HostApplyRequest, output: &ToolOutput) -> HostVerifica
         if window["overall_status"].as_str() != Some(expected_status)
             || output.exit_code != Some(expected_exit)
         {
-            return Err("remote verification summary disagrees with its outcomes or exit status".into());
+            return Err(
+                "remote verification summary disagrees with its outcomes or exit status".into(),
+            );
         }
         let mut actions = Vec::with_capacity(request.actions.len());
         for action in &request.actions {
             let observation = by_id.get(action.action_id.as_str()).copied();
             let status = if let Some(record) = observation {
                 if record["target"]["pid"].as_u64() != Some(u64::from(action.target.pid.0))
-                    || record["target"]["start_id"].as_str() != Some(action.target.start_id.0.as_str())
+                    || record["target"]["start_id"].as_str()
+                        != Some(action.target.start_id.0.as_str())
                     || record["target"]["uid"].as_u64() != Some(u64::from(action.target.uid))
                     || record["action"].as_str() != Some(action.action.as_str())
                 {
-                    return Err("remote observation changed an approved action or process incarnation".into());
+                    return Err(
+                        "remote observation changed an approved action or process incarnation"
+                            .into(),
+                    );
                 }
                 if record["verified"].as_bool() == Some(true) {
                     ActionVerificationStatus::Verified
@@ -330,11 +371,17 @@ fn parse_output(request: &HostApplyRequest, output: &ToolOutput) -> HostVerifica
                 observation: observation.cloned(),
             });
         }
-        let selected_recorded = actions.iter().filter(|action| action.observation.is_some()).count();
+        let selected_recorded = actions
+            .iter()
+            .filter(|action| action.observation.is_some())
+            .count();
         result.unselected_actions = records.len().saturating_sub(selected_recorded);
         result.observed_at = window["completed_at"].as_str().map(str::to_string);
         result.remote_session_status = Some(expected_status.into());
-        result.status = if actions.iter().all(|action| action.status == ActionVerificationStatus::Verified) {
+        result.status = if actions
+            .iter()
+            .all(|action| action.status == ActionVerificationStatus::Verified)
+        {
             HostVerificationStatus::Verified
         } else {
             HostVerificationStatus::Incomplete
@@ -357,10 +404,15 @@ fn verify_host(
         Err(error) => return HostVerification::unavailable(&request.host, Some(request), error),
     };
     let args_ref: Vec<_> = args.iter().map(String::as_str).collect();
-    match run_ssh_tool(&args_ref, Some(Duration::from_secs(config.timeout_secs)), None) {
+    match run_ssh_tool(
+        &args_ref,
+        Some(Duration::from_secs(config.timeout_secs)),
+        None,
+    ) {
         Ok(output) => parse_output(request, &output),
         Err(error) => {
-            let mut result = HostVerification::unavailable(&request.host, Some(request), error.to_string());
+            let mut result =
+                HostVerification::unavailable(&request.host, Some(request), error.to_string());
             result.attempted = true;
             result.duration_ms = started.elapsed().as_millis() as u64;
             match error {
@@ -408,7 +460,11 @@ where
                 return Err("verification request host differs from its prepared host".into());
             }
             let mut ids = HashSet::new();
-            if request.actions.iter().any(|action| !ids.insert(&action.action_id)) {
+            if request
+                .actions
+                .iter()
+                .any(|action| !ids.insert(&action.action_id))
+            {
                 return Err("duplicate approved action in fleet verification".into());
             }
         }
@@ -423,7 +479,11 @@ where
             if let Some(error) = &prepared.error {
                 return HostVerification::unavailable(host, prepared.request.as_ref(), error);
             }
-            if let Some(request) = prepared.request.as_ref().filter(|request| !request.actions.is_empty()) {
+            if let Some(request) = prepared
+                .request
+                .as_ref()
+                .filter(|request| !request.actions.is_empty())
+            {
                 return verify(request, transport, config);
             }
             let mut result = HostVerification::unavailable(host, prepared.request.as_ref(), "");
@@ -434,7 +494,9 @@ where
         |result| result.status != HostVerificationStatus::Unavailable,
         |host, duration_ms| {
             let mut result = HostVerification::unavailable(
-                host, requests[host].request.as_ref(), "fleet verification worker panicked",
+                host,
+                requests[host].request.as_ref(),
+                "fleet verification worker panicked",
             );
             result.attempted = true;
             result.duration_ms = duration_ms;
@@ -442,16 +504,36 @@ where
         },
     );
     let mut collected: HashMap<_, _> = collected.into_iter().collect();
-    let hosts: Vec<_> = prepared.iter().enumerate().map(|(index, host)| {
-        collected.remove(&index).unwrap_or_else(|| HostVerification::unavailable(
-            &host.host, host.request.as_ref(), "verification worker returned no result",
-        ))
-    }).collect();
+    let hosts: Vec<_> = prepared
+        .iter()
+        .enumerate()
+        .map(|(index, host)| {
+            collected.remove(&index).unwrap_or_else(|| {
+                HostVerification::unavailable(
+                    &host.host,
+                    host.request.as_ref(),
+                    "verification worker returned no result",
+                )
+            })
+        })
+        .collect();
     Ok(FleetVerificationReport {
-        verified_hosts: hosts.iter().filter(|host| host.status == HostVerificationStatus::Verified).count(),
-        incomplete_hosts: hosts.iter().filter(|host| host.status == HostVerificationStatus::Incomplete).count(),
-        unavailable_hosts: hosts.iter().filter(|host| host.status == HostVerificationStatus::Unavailable).count(),
-        no_action_hosts: hosts.iter().filter(|host| host.status == HostVerificationStatus::NoActions).count(),
+        verified_hosts: hosts
+            .iter()
+            .filter(|host| host.status == HostVerificationStatus::Verified)
+            .count(),
+        incomplete_hosts: hosts
+            .iter()
+            .filter(|host| host.status == HostVerificationStatus::Incomplete)
+            .count(),
+        unavailable_hosts: hosts
+            .iter()
+            .filter(|host| host.status == HostVerificationStatus::Unavailable)
+            .count(),
+        no_action_hosts: hosts
+            .iter()
+            .filter(|host| host.status == HostVerificationStatus::NoActions)
+            .count(),
         hosts,
         duration_ms: started.elapsed().as_millis() as u64,
     })
@@ -467,7 +549,8 @@ mod tests {
     use std::sync::{mpsc, Mutex};
 
     fn request(host: &str) -> HostApplyRequest {
-        let target = ProcessIdentity::new(1001, StartId::from_linux("fixture-boot", 42, 1001), 1000);
+        let target =
+            ProcessIdentity::new(1001, StartId::from_linux("fixture-boot", 42, 1001), 1000);
         HostApplyRequest {
             host: host.into(),
             binding: ApplyBindingReceipt {
@@ -487,7 +570,8 @@ mod tests {
                 "on_success": [],
                 "on_failure": [],
                 "blocked": false,
-            })).unwrap()],
+            }))
+            .unwrap()],
             targets: vec![target],
         }
     }
@@ -534,11 +618,20 @@ mod tests {
     }
 
     fn config() -> FleetVerifyConfig {
-        FleetVerifyConfig { parallel: 2, timeout_secs: 30, wait_secs: 0, check_respawn: true }
+        FleetVerifyConfig {
+            parallel: 2,
+            timeout_secs: 30,
+            wait_secs: 0,
+            check_respawn: true,
+        }
     }
 
     fn prepared(host: &str) -> PreparedHostApply {
-        PreparedHostApply { host: host.into(), request: Some(request(host)), error: None }
+        PreparedHostApply {
+            host: host.into(),
+            request: Some(request(host)),
+            error: None,
+        }
     }
 
     #[test]
@@ -547,14 +640,20 @@ mod tests {
         let mut document = response(&request);
         let verified = parse_output(&request, &output(&document, 0));
         assert_eq!(verified.status, HostVerificationStatus::Verified);
-        assert_eq!(verified.actions[0].status, ActionVerificationStatus::Verified);
+        assert_eq!(
+            verified.actions[0].status,
+            ActionVerificationStatus::Verified
+        );
         assert!(verified.error.is_none());
 
         document["action_outcomes"] = json!([]);
         let missing = parse_output(&request, &output(&document, 0));
         assert_eq!(missing.status, HostVerificationStatus::Incomplete);
         assert_eq!(missing.selected_actions, 1);
-        assert_eq!(missing.actions[0].status, ActionVerificationStatus::MissingExecutionEvidence);
+        assert_eq!(
+            missing.actions[0].status,
+            ActionVerificationStatus::MissingExecutionEvidence
+        );
         assert!(missing.actions[0].observation.is_none());
     }
 
@@ -564,7 +663,10 @@ mod tests {
         for (pointer, replacement) in [
             ("/verification_binding/host_id", json!("machine-beta")),
             ("/verification_binding/plan_sha256", json!("b".repeat(64))),
-            ("/verification_binding/session_id", json!(SessionId::new().0)),
+            (
+                "/verification_binding/session_id",
+                json!(SessionId::new().0),
+            ),
             ("/host_id", json!("machine-beta")),
             ("/session_id", json!(SessionId::new().0)),
             ("/schema_version", json!("unsupported")),
@@ -579,7 +681,11 @@ mod tests {
             let mut document = response(&request);
             *document.pointer_mut(pointer).unwrap() = replacement;
             let result = parse_output(&request, &output(&document, 0));
-            assert_eq!(result.status, HostVerificationStatus::Unavailable, "{pointer}");
+            assert_eq!(
+                result.status,
+                HostVerificationStatus::Unavailable,
+                "{pointer}"
+            );
             assert!(result.actions.is_empty(), "{pointer}");
             assert!(result.error.is_some(), "{pointer}");
         }
@@ -599,9 +705,19 @@ mod tests {
             document["action_outcomes"][0]["outcome"] = json!(outcome);
             document["action_outcomes"][0]["verified"] = verified;
             let result = parse_output(&request, &output(&document, 3));
-            assert_eq!(result.status, HostVerificationStatus::Incomplete, "{outcome}");
-            assert_eq!(result.actions[0].status, ActionVerificationStatus::Unverified);
-            assert_eq!(result.actions[0].observation.as_ref().unwrap()["outcome"], outcome);
+            assert_eq!(
+                result.status,
+                HostVerificationStatus::Incomplete,
+                "{outcome}"
+            );
+            assert_eq!(
+                result.actions[0].status,
+                ActionVerificationStatus::Unverified
+            );
+            assert_eq!(
+                result.actions[0].observation.as_ref().unwrap()["outcome"],
+                outcome
+            );
         }
     }
 
@@ -610,7 +726,10 @@ mod tests {
         let request = request("alpha");
         let document = response(&request);
         for (timed_out, truncated, exit) in [
-            (true, false, 0), (false, true, 0), (false, false, 255), (false, false, 3),
+            (true, false, 0),
+            (false, true, 0),
+            (false, false, 255),
+            (false, false, 3),
         ] {
             let mut child = output(&document, exit);
             child.timed_out = timed_out;
@@ -630,8 +749,10 @@ mod tests {
         ] {
             let mut document = document.clone();
             document["verification"][field] = value;
-            assert_eq!(parse_output(&request, &output(&document, 0)).status,
-                HostVerificationStatus::Unavailable);
+            assert_eq!(
+                parse_output(&request, &output(&document, 0)).status,
+                HostVerificationStatus::Unavailable
+            );
         }
     }
 
@@ -640,16 +761,24 @@ mod tests {
         let request = request("alpha");
         let mut document = response(&request);
         let record = document["action_outcomes"][0].clone();
-        document["action_outcomes"].as_array_mut().unwrap().push(record);
-        assert_eq!(parse_output(&request, &output(&document, 0)).status,
-            HostVerificationStatus::Unavailable);
+        document["action_outcomes"]
+            .as_array_mut()
+            .unwrap()
+            .push(record);
+        assert_eq!(
+            parse_output(&request, &output(&document, 0)).status,
+            HostVerificationStatus::Unavailable
+        );
 
         document = response(&request);
         document["action_outcomes"][0]["action_id"] = json!("unselected-action");
         let result = parse_output(&request, &output(&document, 0));
         assert_eq!(result.status, HostVerificationStatus::Incomplete);
         assert_eq!(result.unselected_actions, 1);
-        assert_eq!(result.actions[0].status, ActionVerificationStatus::MissingExecutionEvidence);
+        assert_eq!(
+            result.actions[0].status,
+            ActionVerificationStatus::MissingExecutionEvidence
+        );
     }
 
     #[test]
@@ -661,47 +790,78 @@ mod tests {
         let arguments = remote_verify_args(&request, &transport, &config()).unwrap();
         let command = arguments.last().unwrap();
         assert!(command.contains("agent") && command.contains("verify"));
-        assert!(command.contains("--expected-host-id") && command.contains(&request.binding.host_id));
-        assert!(command.contains("--expected-plan-sha256") && command.contains(&request.binding.plan_sha256));
+        assert!(
+            command.contains("--expected-host-id") && command.contains(&request.binding.host_id)
+        );
+        assert!(
+            command.contains("--expected-plan-sha256")
+                && command.contains(&request.binding.plan_sha256)
+        );
         assert!(command.contains("--check-respawn"));
         for flag in ["--yes", "--resume", "--recommended", "--targets", " apply "] {
             assert!(!command.contains(flag), "{flag}");
         }
-        assert!(arguments.iter().any(|arg| arg == "StrictHostKeyChecking=yes"));
+        assert!(arguments
+            .iter()
+            .any(|arg| arg == "StrictHostKeyChecking=yes"));
         assert!(arguments.iter().any(|arg| arg == "BatchMode=yes"));
-        assert!(!arguments.iter().any(|arg| arg == "StrictHostKeyChecking=no" || arg == "BatchMode=no"));
+        assert!(!arguments
+            .iter()
+            .any(|arg| arg == "StrictHostKeyChecking=no" || arg == "BatchMode=no"));
     }
 
     #[test]
     fn bounded_pool_preserves_hosts_and_continues_after_failure_without_retries() {
-        let hosts = [prepared("slow"), prepared("fast"), prepared("third"), prepared("bad"), prepared("last")];
+        let hosts = [
+            prepared("slow"),
+            prepared("fast"),
+            prepared("third"),
+            prepared("bad"),
+            prepared("last"),
+        ];
         let (released, receiver) = mpsc::channel();
         let receiver = Mutex::new(receiver);
         let active = AtomicUsize::new(0);
         let peak = AtomicUsize::new(0);
         let attempted = Mutex::new(Vec::new());
-        let report = verify_fleet_with(&hosts, &SshScanConfig::default(), &config(), |request, _, _| {
-            attempted.lock().unwrap().push(request.host.clone());
-            let count = active.fetch_add(1, Ordering::SeqCst) + 1;
-            peak.fetch_max(count, Ordering::SeqCst);
-            if request.host == "slow" {
-                receiver.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
-            } else if request.host == "third" {
-                released.send(()).unwrap();
-            }
-            let result = if request.host == "bad" {
-                HostVerification::unavailable(&request.host, Some(request), "unreachable")
-            } else {
-                parse_output(request, &output(&response(request), 0))
-            };
-            active.fetch_sub(1, Ordering::SeqCst);
-            result
-        }).unwrap();
+        let report = verify_fleet_with(
+            &hosts,
+            &SshScanConfig::default(),
+            &config(),
+            |request, _, _| {
+                attempted.lock().unwrap().push(request.host.clone());
+                let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(count, Ordering::SeqCst);
+                if request.host == "slow" {
+                    receiver
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap();
+                } else if request.host == "third" {
+                    released.send(()).unwrap();
+                }
+                let result = if request.host == "bad" {
+                    HostVerification::unavailable(&request.host, Some(request), "unreachable")
+                } else {
+                    parse_output(request, &output(&response(request), 0))
+                };
+                active.fetch_sub(1, Ordering::SeqCst);
+                result
+            },
+        )
+        .unwrap();
         assert!(!report.complete());
         assert_eq!(report.verified_hosts, 4);
         assert_eq!(report.unavailable_hosts, 1);
-        assert_eq!(report.hosts.iter().map(|host| host.host.as_str()).collect::<Vec<_>>(),
-            ["slow", "fast", "third", "bad", "last"]);
+        assert_eq!(
+            report
+                .hosts
+                .iter()
+                .map(|host| host.host.as_str())
+                .collect::<Vec<_>>(),
+            ["slow", "fast", "third", "bad", "last"]
+        );
         assert_eq!(attempted.lock().unwrap().len(), 5);
         assert!(peak.load(Ordering::SeqCst) <= 2);
     }
@@ -711,14 +871,26 @@ mod tests {
         let mut empty = prepared("empty");
         empty.request.as_mut().unwrap().actions.clear();
         empty.request.as_mut().unwrap().targets.clear();
-        let unavailable = PreparedHostApply { host: "no-plan".into(), request: None, error: Some("no retained plan".into()) };
+        let unavailable = PreparedHostApply {
+            host: "no-plan".into(),
+            request: None,
+            error: Some("no retained plan".into()),
+        };
         let hosts = [empty, unavailable, prepared("panic"), prepared("last")];
         let calls = AtomicUsize::new(0);
-        let report = verify_fleet_with(&hosts, &SshScanConfig::default(), &config(), |request, _, _| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            if request.host == "panic" { panic!("worker fault"); }
-            parse_output(request, &output(&response(request), 0))
-        }).unwrap();
+        let report = verify_fleet_with(
+            &hosts,
+            &SshScanConfig::default(),
+            &config(),
+            |request, _, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if request.host == "panic" {
+                    panic!("worker fault");
+                }
+                parse_output(request, &output(&response(request), 0))
+            },
+        )
+        .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(report.no_action_hosts, 1);
         assert_eq!(report.unavailable_hosts, 2);
@@ -728,7 +900,6 @@ mod tests {
         assert!(report.hosts[2].attempted);
     }
 
-
     #[test]
     fn restored_controls_require_bound_typed_observations_in_the_current_window() {
         let mut request = request("alpha");
@@ -736,8 +907,10 @@ mod tests {
         let mut document = response(&request);
         document["action_outcomes"][0]["action"] = json!("pause");
         document["action_outcomes"][0]["outcome"] = json!("confirmed_restored");
-        assert_eq!(parse_output(&request, &output(&document, 0)).status,
-            HostVerificationStatus::Unavailable);
+        assert_eq!(
+            parse_output(&request, &output(&document, 0)).status,
+            HostVerificationStatus::Unavailable
+        );
         document["action_outcomes"][0]["restoration"] = json!({
             "action_id": request.actions[0].action_id,
             "attempt_id": uuid::Uuid::new_v4().to_string(),
@@ -746,20 +919,28 @@ mod tests {
             "recorded_restored_at": "2026-11-05T11:59:59Z",
             "observed_at": "2026-11-05T12:00:01Z",
         });
-        assert_eq!(parse_output(&request, &output(&document, 0)).status,
-            HostVerificationStatus::Verified);
+        assert_eq!(
+            parse_output(&request, &output(&document, 0)).status,
+            HostVerificationStatus::Verified
+        );
         for (field, replacement) in [
             ("action_id", json!("another-action")),
             ("attempt_id", json!("invalid")),
-            ("original_value", json!({"control": "memory_high", "limit_bytes": null})),
+            (
+                "original_value",
+                json!({"control": "memory_high", "limit_bytes": null}),
+            ),
             ("observed_at", json!("2026-11-05T11:59:59Z")),
             ("observed_at", json!("2026-11-05T12:00:03Z")),
             ("recorded_restored_at", json!("2026-11-05T12:00:02Z")),
         ] {
             let mut changed = document.clone();
             changed["action_outcomes"][0]["restoration"][field] = replacement;
-            assert_eq!(parse_output(&request, &output(&changed, 0)).status,
-                HostVerificationStatus::Unavailable, "{field}");
+            assert_eq!(
+                parse_output(&request, &output(&changed, 0)).status,
+                HostVerificationStatus::Unavailable,
+                "{field}"
+            );
         }
     }
 
@@ -770,10 +951,23 @@ mod tests {
             panic!("invalid configuration must not invoke transport")
         };
         let transport = SshScanConfig::default();
-        for (parallel, timeout_secs, wait_secs) in [(0, 30, 0), (33, 30, 0), (1, 0, 0), (1, 30, 30), (1, 3601, 0)] {
-            let config = FleetVerifyConfig { parallel, timeout_secs, wait_secs, check_respawn: false };
+        for (parallel, timeout_secs, wait_secs) in [
+            (0, 30, 0),
+            (33, 30, 0),
+            (1, 0, 0),
+            (1, 30, 30),
+            (1, 3601, 0),
+        ] {
+            let config = FleetVerifyConfig {
+                parallel,
+                timeout_secs,
+                wait_secs,
+                check_respawn: false,
+            };
             assert!(verify_fleet_with(&[host.clone()], &transport, &config, unreachable).is_err());
         }
-        assert!(verify_fleet_with(&[host.clone(), host], &transport, &config(), unreachable).is_err());
+        assert!(
+            verify_fleet_with(&[host.clone(), host], &transport, &config(), unreachable).is_err()
+        );
     }
 }

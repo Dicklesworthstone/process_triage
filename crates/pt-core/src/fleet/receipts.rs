@@ -235,14 +235,17 @@ fn read_attempt(path: &Path, attempt_id: &str, session: &str) -> AttemptStatus {
                     expected = names;
                     attempt.created_at = Some(created_at);
                 }
-                Event::BatchAdmitted { attempt_id: id, hosts }
-                    if id == attempt_id && tracks_admission && attempt.created_at.is_some() =>
-                {
+                Event::BatchAdmitted {
+                    attempt_id: id,
+                    hosts,
+                } if id == attempt_id && tracks_admission && attempt.created_at.is_some() => {
                     if hosts.is_empty() {
                         return Err("empty fleet batch admission".into());
                     }
                     for host in hosts {
-                        if !expected.get(&host).and_then(Option::as_ref)
+                        if !expected
+                            .get(&host)
+                            .and_then(Option::as_ref)
                             .is_some_and(|r| !r.targets.is_empty())
                             || seen.contains_key(&host)
                             || !admitted.insert(host)
@@ -258,7 +261,9 @@ fn read_attempt(path: &Path, attempt_id: &str, session: &str) -> AttemptStatus {
                     if !expected
                         .get(&result.host)
                         .is_some_and(|r| record_matches(r.as_ref(), &result))
-                        || (tracks_admission && result.attempted && !admitted.contains(&result.host))
+                        || (tracks_admission
+                            && result.attempted
+                            && !admitted.contains(&result.host))
                         || seen.contains_key(&result.host)
                     {
                         seen.remove(&result.host);
@@ -278,7 +283,9 @@ fn read_attempt(path: &Path, attempt_id: &str, session: &str) -> AttemptStatus {
                             || seen
                                 .get(&result.host)
                                 .is_some_and(|earlier| earlier != &result)
-                            || (tracks_admission && result.attempted && !admitted.contains(&result.host))
+                            || (tracks_admission
+                                && result.attempted
+                                && !admitted.contains(&result.host))
                             || terminal.contains_key(&result.host)
                         {
                             seen.remove(&result.host);
@@ -313,7 +320,8 @@ fn read_attempt(path: &Path, attempt_id: &str, session: &str) -> AttemptStatus {
         let result = seen.get(&host);
         // Legacy intents predate the admission barrier. A torn or invalid
         // record also prevents proving that a missing host was never admitted.
-        let never_admitted = tracks_admission && !admitted.contains(&host) && attempt.receipt_error.is_none();
+        let never_admitted =
+            tracks_admission && !admitted.contains(&host) && attempt.receipt_error.is_none();
         attempt.hosts.push(HostStatus {
             remote_session_id: request.map(|r| r.binding.session_id),
             status: result.map(|r| r.status).unwrap_or(if never_admitted {
@@ -321,10 +329,18 @@ fn read_attempt(path: &Path, attempt_id: &str, session: &str) -> AttemptStatus {
             } else {
                 HostApplyStatus::Unknown
             }),
-            attempted: result.map(|r| r.attempted).or(never_admitted.then_some(false)),
-            successful_actions: result.map(|r| r.successful_actions).or(never_admitted.then_some(0)),
-            already_completed_actions: result.map(|r| r.already_completed_actions).or(never_admitted.then_some(0)),
-            kill_signals_delivered: result.map(|r| r.kill_signals_delivered).or(never_admitted.then_some(0)),
+            attempted: result
+                .map(|r| r.attempted)
+                .or(never_admitted.then_some(false)),
+            successful_actions: result
+                .map(|r| r.successful_actions)
+                .or(never_admitted.then_some(0)),
+            already_completed_actions: result
+                .map(|r| r.already_completed_actions)
+                .or(never_admitted.then_some(0)),
+            kill_signals_delivered: result
+                .map(|r| r.kill_signals_delivered)
+                .or(never_admitted.then_some(0)),
             host,
         });
     }

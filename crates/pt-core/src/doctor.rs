@@ -1010,8 +1010,16 @@ fn read_proc_table(root: &Path, clk_tck: u64) -> ProcTable {
             sample_pids,
         })
         .collect();
-    wait_channels.sort_by(|a, b| b.processes.cmp(&a.processes).then(a.channel.cmp(&b.channel)));
-    table.dstate_other_waits = wait_channels.iter().skip(5).map(|wait| wait.processes).sum();
+    wait_channels.sort_by(|a, b| {
+        b.processes
+            .cmp(&a.processes)
+            .then(a.channel.cmp(&b.channel))
+    });
+    table.dstate_other_waits = wait_channels
+        .iter()
+        .skip(5)
+        .map(|wait| wait.processes)
+        .sum();
     wait_channels.truncate(5);
     table.dstate_wait_channels = wait_channels;
     let mut deleted: Vec<_> = by_inode.into_values().collect();

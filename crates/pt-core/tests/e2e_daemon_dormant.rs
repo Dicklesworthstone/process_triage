@@ -1992,7 +1992,7 @@ mod automatic_mitigation_cli {
     use pt_common::{IdentityQuality, ProcessIdentity, SessionId};
     use pt_core::action::memory_cap::MemoryCapPlan;
     use pt_core::action::reversal::ReversalScope;
-    use pt_core::collect::{QuickScanOptions, quick_scan};
+    use pt_core::collect::{quick_scan, QuickScanOptions};
     use pt_core::config::Policy;
     use pt_core::decision::Action;
     use pt_core::plan::{

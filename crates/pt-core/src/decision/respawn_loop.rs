@@ -322,8 +322,20 @@ impl RespawnSpawnerRole {
             // do not establish that the helper is an agent session.
             if !matches!(
                 program,
-                "claude" | "codex" | "cod" | "cursor-agent" | "agy" | "gemini" | "aider"
-                    | "opencode" | "goose" | "amp" | "crush" | "qwen" | "droid" | "pi"
+                "claude"
+                    | "codex"
+                    | "cod"
+                    | "cursor-agent"
+                    | "agy"
+                    | "gemini"
+                    | "aider"
+                    | "opencode"
+                    | "goose"
+                    | "amp"
+                    | "crush"
+                    | "qwen"
+                    | "droid"
+                    | "pi"
             ) {
                 return None;
             }
@@ -687,7 +699,9 @@ impl RespawnHistorySnapshot {
     ) -> Vec<RespawnLoopSummary> {
         let mut reviews = Vec::new();
         for (key, events) in &self.events {
-            let Some(first) = events.first() else { continue };
+            let Some(first) = events.first() else {
+                continue;
+            };
             let Some(parent) = lookup(first.parent.pid.0) else {
                 continue;
             };
@@ -976,7 +990,12 @@ impl RespawnHistoryStore {
         };
         let snapshot = RespawnHistorySnapshot::from_history(history);
         Ok(snapshot
-            .summarize(&key, observed_at, Some(&parent_command), supervisor.as_ref())
+            .summarize(
+                &key,
+                observed_at,
+                Some(&parent_command),
+                supervisor.as_ref(),
+            )
             .map(|summary| RecordedRespawn { inserted, summary }))
     }
 
@@ -1712,9 +1731,24 @@ mod tests {
         #[test]
         fn next_plan_reviews_only_the_live_spawning_shell_or_agent() {
             for (command, role) in [
-                ("bash respawner.sh", Some(RespawnSpawnerRole::Shell { shell: "bash".into() })),
-                ("/opt/bin/codex exec task", Some(RespawnSpawnerRole::AgentSession { agent: "codex".into() })),
-                ("/usr/bin/node /opt/@anthropic-ai/claude-code/cli.js task", Some(RespawnSpawnerRole::AgentSession { agent: "claude".into() })),
+                (
+                    "bash respawner.sh",
+                    Some(RespawnSpawnerRole::Shell {
+                        shell: "bash".into(),
+                    }),
+                ),
+                (
+                    "/opt/bin/codex exec task",
+                    Some(RespawnSpawnerRole::AgentSession {
+                        agent: "codex".into(),
+                    }),
+                ),
+                (
+                    "/usr/bin/node /opt/@anthropic-ai/claude-code/cli.js task",
+                    Some(RespawnSpawnerRole::AgentSession {
+                        agent: "claude".into(),
+                    }),
+                ),
                 ("worker --agent codex", None),
                 ("codex-helper", None),
             ] {
@@ -1724,13 +1758,22 @@ mod tests {
                     let (action, execution, mut current, now) = fixture(attempt);
                     current[1].cmd = command.to_string();
                     store
-                        .ingest_verified_respawn_with(&action, &execution, &current, "test", now, |_| None)
+                        .ingest_verified_respawn_with(
+                            &action,
+                            &execution,
+                            &current,
+                            "test",
+                            now,
+                            |_| None,
+                        )
                         .unwrap()
                         .unwrap();
-                    let snapshot = RespawnHistorySnapshot::from_history(store.read_history().unwrap());
+                    let snapshot =
+                        RespawnHistorySnapshot::from_history(store.read_history().unwrap());
                     let parent = &current[1];
                     // Only the parent survives to the next census.
-                    let reviews = snapshot.review_spawners(now, |pid| (pid == parent.pid.0).then_some(parent));
+                    let reviews = snapshot
+                        .review_spawners(now, |pid| (pid == parent.pid.0).then_some(parent));
                     if attempt == 0 || role.is_none() {
                         assert!(reviews.is_empty(), "{command}");
                         continue;
@@ -1741,7 +1784,9 @@ mod tests {
                     assert_eq!(reviews[0].command, "sleep 1000");
                     assert_eq!(reviews[0].detection.loop_count, 2);
                     assert!(snapshot.review_spawners(now, |_| None).is_empty());
-                    assert!(snapshot.review_spawners(at(8000), |_| Some(parent)).is_empty());
+                    assert!(snapshot
+                        .review_spawners(at(8000), |_| Some(parent))
+                        .is_empty());
                     let mut changed = parent.clone();
                     changed.cmd.push_str(" other-job");
                     assert!(snapshot.review_spawners(now, |_| Some(&changed)).is_empty());

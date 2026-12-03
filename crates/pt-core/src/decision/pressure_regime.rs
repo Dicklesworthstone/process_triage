@@ -638,12 +638,10 @@ pub fn regime_evidence_available(
         RegimeKind::IoFullStall => {
             psi_full_stall_percent(snapshot.io, window, window.and_then(|w| w.io?.full)).is_some()
         }
-        RegimeKind::MemoryFullStall => psi_full_stall_percent(
-            snapshot.memory,
-            window,
-            window.and_then(|w| w.memory?.full),
-        )
-        .is_some(),
+        RegimeKind::MemoryFullStall => {
+            psi_full_stall_percent(snapshot.memory, window, window.and_then(|w| w.memory?.full))
+                .is_some()
+        }
         RegimeKind::MemoryExhaustion => {
             // PSI proves memory stalls even when available-RAM accounting is
             // absent. The latter refines the diagnosis into cache bloat; it is
@@ -860,12 +858,18 @@ mod tests {
         let t = PressureThresholds::default();
         let a = assess(&snap, None, None, &t);
         assert_eq!(a.worst, Severity::Warn);
-        assert_eq!(kinds(&a), vec![RegimeKind::IoFullStall, RegimeKind::MemoryFullStall]);
+        assert_eq!(
+            kinds(&a),
+            vec![RegimeKind::IoFullStall, RegimeKind::MemoryFullStall]
+        );
         assert_eq!(a.severity.cpu, 0.0, "host CPU full is undefined");
         assert_eq!(a.severity.io, 0.25);
         assert_eq!(a.severity.memory, 0.25);
         assert!(a.regimes.iter().all(|regime| regime.sustained));
-        assert!(a.regimes.iter().all(|regime| regime.explanation.contains("all non-idle")));
+        assert!(a
+            .regimes
+            .iter()
+            .all(|regime| regime.explanation.contains("all non-idle")));
         assert_eq!(a.io_some, Some(4.0));
         assert_eq!(a.memory_some, Some(4.0));
 
@@ -877,7 +881,11 @@ mod tests {
         assert_eq!(a.severity.memory, 1.0);
         for kind in [RegimeKind::IoFullStall, RegimeKind::MemoryFullStall] {
             assert_eq!(
-                a.regimes.iter().find(|regime| regime.kind == kind).unwrap().severity,
+                a.regimes
+                    .iter()
+                    .find(|regime| regime.kind == kind)
+                    .unwrap()
+                    .severity,
                 Severity::Crit
             );
         }
@@ -894,11 +902,16 @@ mod tests {
         let t = PressureThresholds::default();
         let a = assess(&snap, None, None, &t);
         assert_eq!(a.worst, Severity::Crit);
-        assert_eq!(kinds(&a), vec![RegimeKind::IoFullStall, RegimeKind::MemoryFullStall]);
+        assert_eq!(
+            kinds(&a),
+            vec![RegimeKind::IoFullStall, RegimeKind::MemoryFullStall]
+        );
         assert_eq!(a.io_some, None);
         assert_eq!(a.memory_some, None);
         for kind in [RegimeKind::IoFullStall, RegimeKind::MemoryFullStall] {
-            assert!(regime_evidence_available(kind, &snap, None, None, false, false));
+            assert!(regime_evidence_available(
+                kind, &snap, None, None, false, false
+            ));
         }
 
         snap.io = psi(20.0, 20.0);
@@ -908,7 +921,9 @@ mod tests {
         assert!(kinds(&a).contains(&RegimeKind::MemoryExhaustion));
         for kind in [RegimeKind::IoFullStall, RegimeKind::MemoryFullStall] {
             assert!(!kinds(&a).contains(&kind));
-            assert!(!regime_evidence_available(kind, &snap, None, None, false, false));
+            assert!(!regime_evidence_available(
+                kind, &snap, None, None, false, false
+            ));
         }
     }
 
@@ -921,7 +936,13 @@ mod tests {
         before.memory = before.io;
         let hot = assess(&before, None, None, &t);
         assert_eq!(hot.worst, Severity::Crit);
-        for invalid in ["reset", "missing", "invalid_line", "invalid_fraction", "invalid_interval"] {
+        for invalid in [
+            "reset",
+            "missing",
+            "invalid_line",
+            "invalid_fraction",
+            "invalid_interval",
+        ] {
             let mut after = before.clone();
             after.sampled_at_ms = 1000;
             for resource in [&mut after.io, &mut after.memory] {
@@ -961,9 +982,11 @@ mod tests {
         assert!(quiet.regimes.is_empty());
         let mut tracker = RegimeTracker::new(1, 1);
         tracker.update(&hot);
-        assert!(tracker.update_observed(Some(&quiet), |kind| {
-            regime_evidence_available(kind, &after, Some(&quiet_window), None, false, false)
-        }).is_empty());
+        assert!(tracker
+            .update_observed(Some(&quiet), |kind| {
+                regime_evidence_available(kind, &after, Some(&quiet_window), None, false, false)
+            })
+            .is_empty());
 
         // Fresh interval totals can also detect full stalls before rolling
         // averages rise. The some-stall interval remains below its warn band.
@@ -971,7 +994,11 @@ mod tests {
         after.io = psi_with_full(0.0, 0.0, 20_000);
         let window = crate::collect::pressure::pressure_window(&before, &after).unwrap();
         let measured = assess(&after, Some(&window), None, &t);
-        let io = measured.regimes.iter().find(|r| r.kind == RegimeKind::IoFullStall).unwrap();
+        let io = measured
+            .regimes
+            .iter()
+            .find(|r| r.kind == RegimeKind::IoFullStall)
+            .unwrap();
         assert_eq!(io.severity, Severity::Warn);
         assert!(!io.sustained);
         assert_eq!(measured.severity.io, 0.25);
@@ -988,7 +1015,8 @@ mod tests {
         let custom: PressureThresholds = serde_json::from_value(serde_json::json!({
             "io_full_psi": {"warn": 3.0, "crit": 10.0},
             "memory_full_psi": {"warn": 4.0, "crit": 12.0}
-        })).unwrap();
+        }))
+        .unwrap();
         let mut snap = snapshot(8, 0.0);
         snap.io = psi_with_full(4.0, 2.0, 0);
         snap.memory = snap.io;

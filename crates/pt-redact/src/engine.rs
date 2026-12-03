@@ -869,8 +869,14 @@ mod tests {
         for profile in [crate::ExportProfile::Safe, crate::ExportProfile::Forensic] {
             let output = engine.redact_json_for_export(&input, profile);
             let regimes = &output["system_state"]["assessment"]["regimes"];
-            assert_eq!(regimes[0], input["system_state"]["assessment"]["regimes"][0]);
-            assert_eq!(regimes[1], input["system_state"]["assessment"]["regimes"][1]);
+            assert_eq!(
+                regimes[0],
+                input["system_state"]["assessment"]["regimes"][0]
+            );
+            assert_eq!(
+                regimes[1],
+                input["system_state"]["assessment"]["regimes"][1]
+            );
             assert!(regimes[2]["kind"].as_str().unwrap().starts_with("[HASH:"));
             assert!(!output.to_string().contains("private-customer-kind"));
         }

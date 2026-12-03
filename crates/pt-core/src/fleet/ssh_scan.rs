@@ -1548,9 +1548,15 @@ mod tests {
             capture_ssh_dependencies: true,
             ..RemotePlanOptions::default()
         };
-        let config = SshScanConfig { plan_options: options.clone(), ..SshScanConfig::default() };
+        let config = SshScanConfig {
+            plan_options: options.clone(),
+            ..SshScanConfig::default()
+        };
         let args = build_ssh_args("worker", &config).unwrap();
-        assert!(args.last().unwrap().ends_with("agent plan --capture-ssh-dependencies"));
+        assert!(args
+            .last()
+            .unwrap()
+            .ends_with("agent plan --capture-ssh-dependencies"));
         let mut document = serde_json::json!({
             "args": {"capture_ssh_dependencies": true},
             "ssh_dependencies": {

@@ -1343,14 +1343,21 @@ impl DecisionStore {
         let mut parts = identity.start_id.0.split(':');
         let valid = identity.quality == pt_common::IdentityQuality::Full
             && identity.pid.0 > 0
-            && parts.next().is_some_and(|boot| !matches!(boot, "" | "unknown" | "synthetic" | "unverified"))
-            && parts.next().and_then(|birth| birth.parse::<u64>().ok()).is_some_and(|birth| birth > 0)
+            && parts
+                .next()
+                .is_some_and(|boot| !matches!(boot, "" | "unknown" | "synthetic" | "unverified"))
+            && parts
+                .next()
+                .and_then(|birth| birth.parse::<u64>().ok())
+                .is_some_and(|birth| birth > 0)
             && parts.next().and_then(|pid| pid.parse::<u32>().ok()) == Some(identity.pid.0)
             && parts.next().is_none();
         if valid {
             Ok(())
         } else {
-            Err(DecisionStoreError::UnverifiedProcess { pid: identity.pid.0 })
+            Err(DecisionStoreError::UnverifiedProcess {
+                pid: identity.pid.0,
+            })
         }
     }
 
@@ -1363,7 +1370,13 @@ impl DecisionStore {
         cmdline: &str,
         verdict: Verdict,
     ) -> Result<(), DecisionStoreError> {
-        self.record_process_for_host(identity, comm, cmdline, verdict, crate::logging::host_identity())
+        self.record_process_for_host(
+            identity,
+            comm,
+            cmdline,
+            verdict,
+            crate::logging::host_identity(),
+        )
     }
 
     fn record_process_for_host(
@@ -2315,11 +2328,22 @@ mod tests {
     fn ephemeral_log_host_ids_do_not_split_one_verified_process_vote() {
         use crate::logging::HostIdentity;
         let directory = tempfile::tempdir().unwrap();
-        let target = pt_common::ProcessIdentity::new(14, pt_common::StartId::from_linux("boot", 300, 14), 1000);
+        let target = pt_common::ProcessIdentity::new(
+            14,
+            pt_common::StartId::from_linux("boot", 300, 14),
+            1000,
+        );
         for run_id in ["host-run-a", "host-run-b"] {
             let mut store = DecisionStore::load(directory.path()).unwrap();
-            store.record_process_for_host(&target, "sleep", "sleep 120", Verdict::Kill,
-                &HostIdentity::ProcessLocal(run_id.to_owned())).unwrap();
+            store
+                .record_process_for_host(
+                    &target,
+                    "sleep",
+                    "sleep 120",
+                    Verdict::Kill,
+                    &HostIdentity::ProcessLocal(run_id.to_owned()),
+                )
+                .unwrap();
             store.save().unwrap();
         }
         let store = DecisionStore::load(directory.path()).unwrap();
@@ -2332,15 +2356,34 @@ mod tests {
     fn weak_or_malformed_births_cannot_issue_a_process_verdict() {
         let directory = tempfile::tempdir().unwrap();
         let mut store = DecisionStore::load(directory.path()).unwrap();
-        for start in ["", "unknown:3:14", "synthetic:3:14", "unverified:nonce:14",
-                      "boot:3:15", "boot:0:14", "boot:3:14:extra"] {
-            let identity = pt_common::ProcessIdentity::new(14, pt_common::StartId(start.into()), 1000);
-            assert!(store.record_process(&identity, "sleep", "sleep 120", Verdict::Kill).is_err());
+        for start in [
+            "",
+            "unknown:3:14",
+            "synthetic:3:14",
+            "unverified:nonce:14",
+            "boot:3:15",
+            "boot:0:14",
+            "boot:3:14:extra",
+        ] {
+            let identity =
+                pt_common::ProcessIdentity::new(14, pt_common::StartId(start.into()), 1000);
+            assert!(store
+                .record_process(&identity, "sleep", "sleep 120", Verdict::Kill)
+                .is_err());
         }
-        let mut weak = pt_common::ProcessIdentity::new(14, pt_common::StartId::from_linux("boot", 3, 14), 1000);
-        for quality in [pt_common::IdentityQuality::PidOnly, pt_common::IdentityQuality::NoBootId] {
+        let mut weak = pt_common::ProcessIdentity::new(
+            14,
+            pt_common::StartId::from_linux("boot", 3, 14),
+            1000,
+        );
+        for quality in [
+            pt_common::IdentityQuality::PidOnly,
+            pt_common::IdentityQuality::NoBootId,
+        ] {
             weak.quality = quality;
-            assert!(store.record_process(&weak, "sleep", "sleep 120", Verdict::Kill).is_err());
+            assert!(store
+                .record_process(&weak, "sleep", "sleep 120", Verdict::Kill)
+                .is_err());
         }
         store.save().unwrap();
         assert!(!directory.path().join(DECISIONS_FILE).exists());
@@ -2366,12 +2409,16 @@ mod tests {
         let mut a = open();
         let mut stale = open();
         let mut b = open();
-        a.record_process(&first, "node", "node worker.js", Verdict::Kill).unwrap();
+        a.record_process(&first, "node", "node worker.js", Verdict::Kill)
+            .unwrap();
         a.save().unwrap();
         let key = DecisionStore::pattern_keys("node", "node worker.js").remove(0);
         let before = open().entries[&key].clone();
-        stale.record_process(&first, "node", "node worker.js", Verdict::Spare).unwrap();
-        b.record_process(&first, "node", "node worker.js", Verdict::Kill).unwrap();
+        stale
+            .record_process(&first, "node", "node worker.js", Verdict::Spare)
+            .unwrap();
+        b.record_process(&first, "node", "node worker.js", Verdict::Kill)
+            .unwrap();
         b.save().unwrap();
         assert_eq!(
             open().entries[&key],
@@ -2386,10 +2433,14 @@ mod tests {
         );
 
         let mut different = open();
-        different.record_process(&reused, "node", "node worker.js", Verdict::Kill).unwrap();
+        different
+            .record_process(&reused, "node", "node worker.js", Verdict::Kill)
+            .unwrap();
         different.save().unwrap();
         let mut correction = open();
-        correction.record_process(&first, "node", "node worker.js", Verdict::Spare).unwrap();
+        correction
+            .record_process(&first, "node", "node worker.js", Verdict::Spare)
+            .unwrap();
         correction.save().unwrap();
         let counts = &correction.entries[&key];
         assert_eq!(
@@ -2401,7 +2452,9 @@ mod tests {
         assert!(!raw.contains("boot:100:14"));
         assert!(!raw.contains("boot:200:14"));
 
-        correction.record_process(&first, "node", "node different.js", Verdict::Spare).unwrap();
+        correction
+            .record_process(&first, "node", "node different.js", Verdict::Spare)
+            .unwrap();
         correction.save().unwrap();
         assert_eq!(
             (

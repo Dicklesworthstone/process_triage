@@ -204,7 +204,9 @@ pub(crate) fn host_identity() -> &'static HostIdentity {
             environment_hostname.as_deref(),
         )
         .map(HostIdentity::Stable)
-        .unwrap_or_else(|| HostIdentity::ProcessLocal(format!("host-{}", uuid::Uuid::new_v4().simple())))
+        .unwrap_or_else(|| {
+            HostIdentity::ProcessLocal(format!("host-{}", uuid::Uuid::new_v4().simple()))
+        })
     })
 }
 

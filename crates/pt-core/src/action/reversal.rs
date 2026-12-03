@@ -246,9 +246,9 @@ fn action_digest(action: &PlanAction) -> Result<String, ActionError> {
 impl FreezeLease {
     fn validate(&self, record: &ReversalRecord) -> Result<(), ActionError> {
         let owns_control = match &record.operation {
-            ReversalOperation::CgroupV2 { before, applied, .. } => {
-                owns_automatic_cgroup_recovery(record.action, before, applied)
-            }
+            ReversalOperation::CgroupV2 {
+                before, applied, ..
+            } => owns_automatic_cgroup_recovery(record.action, before, applied),
             ReversalOperation::SignalStop { was_stopped, .. } => {
                 record.action == Action::Pause && !was_stopped
             }
@@ -298,7 +298,9 @@ fn owns_automatic_cgroup_recovery(
         ) => true,
         (
             Action::CapMemory,
-            ReversalValue::MemoryHigh { limit_bytes: before },
+            ReversalValue::MemoryHigh {
+                limit_bytes: before,
+            },
             ReversalValue::MemoryHigh {
                 limit_bytes: Some(applied),
             },
@@ -937,7 +939,8 @@ impl ReversalJournal {
         #[cfg(not(target_os = "linux"))]
         {
             self.observe_restoration(action).map(|restored| {
-                restored.map(|observation| crate::verify::ActionPostcondition::Restored { observation })
+                restored
+                    .map(|observation| crate::verify::ActionPostcondition::Restored { observation })
             })
         }
     }
@@ -991,11 +994,15 @@ impl ReversalJournal {
                             detail: format!("{detail}. Verified the recorded setting and scope"),
                         },
                         Ok(false) => ActionPostcondition::NotSatisfied {
-                            detail: format!("{detail}. The live controller differs from that setting"),
+                            detail: format!(
+                                "{detail}. The live controller differs from that setting"
+                            ),
                         },
                         Err(ActionError::IdentityMismatch) => ActionPostcondition::IdentityChanged,
                         Err(error) => ActionPostcondition::Unavailable {
-                            reason: format!("{detail}. Cannot verify the recorded control: {error}"),
+                            reason: format!(
+                                "{detail}. Cannot verify the recorded control: {error}"
+                            ),
                         },
                     }));
                 }
@@ -1500,7 +1507,9 @@ pub fn recover_expired_controls_page(
     _sessions_root: &Path,
     _after_session: Option<&str>,
 ) -> Result<FreezeRecoveryReport, ActionError> {
-    Err(failed("automatic control recovery is supported only on Linux"))
+    Err(failed(
+        "automatic control recovery is supported only on Linux",
+    ))
 }
 
 /// Inspect retained leases without changing process controls or receipt bytes.
@@ -1529,7 +1538,9 @@ pub fn inspect_recovery_leases(
     _sessions_root: &Path,
     _after_session: Option<&str>,
 ) -> Result<RecoveryInspectionReport, ActionError> {
-    Err(failed("automatic control recovery is supported only on Linux"))
+    Err(failed(
+        "automatic control recovery is supported only on Linux",
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -3069,7 +3080,9 @@ fn observe_restored_control(record: &ReversalRecord) -> Result<(), ActionError> 
     if observe_recorded_cgroup(record, scope, before)? {
         Ok(())
     } else {
-        Err(failed("current cgroup control differs from the recorded original"))
+        Err(failed(
+            "current cgroup control differs from the recorded original",
+        ))
     }
 }
 
@@ -4968,13 +4981,20 @@ mod tests {
                             Some(attempt),
                             Some((clock, deadline)),
                             |record, deadline| {
-                                let ReversalOperation::CgroupV2 { before, applied, .. } =
-                                    &record.operation
+                                let ReversalOperation::CgroupV2 {
+                                    before, applied, ..
+                                } = &record.operation
                                 else {
                                     unreachable!()
                                 };
                                 restore_control_before(
-                                    &control, before, applied, 0, true, deadline, || Ok(()),
+                                    &control,
+                                    before,
+                                    applied,
+                                    0,
+                                    true,
+                                    deadline,
+                                    || Ok(()),
                                 )
                             },
                         )
@@ -5098,12 +5118,22 @@ mod tests {
         let legacy_directory = JournalDirectory::open(legacy.directory(), false)
             .unwrap()
             .unwrap();
-        legacy.write_record(&legacy_directory, &legacy_record, false).unwrap();
+        legacy
+            .write_record(&legacy_directory, &legacy_record, false)
+            .unwrap();
         let paths = [
-            freeze.directory().join(format!("{}.json", frozen.attempt_id)),
-            pause.directory().join(format!("{}.json", paused.attempt_id)),
-            memory.directory().join(format!("{}.json", capped.attempt_id)),
-            legacy.directory().join(format!("{}.json", legacy_record.attempt_id)),
+            freeze
+                .directory()
+                .join(format!("{}.json", frozen.attempt_id)),
+            pause
+                .directory()
+                .join(format!("{}.json", paused.attempt_id)),
+            memory
+                .directory()
+                .join(format!("{}.json", capped.attempt_id)),
+            legacy
+                .directory()
+                .join(format!("{}.json", legacy_record.attempt_id)),
         ];
         let before: Vec<_> = paths.iter().map(|path| fs::read(path).unwrap()).collect();
         let expires = frozen.freeze_lease.as_ref().unwrap().expires_boottime_ms;
@@ -5112,19 +5142,21 @@ mod tests {
             actions: 0,
             ..FreezeRecoveryLimits::default()
         };
-        let waiting = inspect_recovery_leases_with(
-            &sessions, None, &freeze_clock(expires - 1), &limits,
-        )
-        .unwrap();
+        let waiting =
+            inspect_recovery_leases_with(&sessions, None, &freeze_clock(expires - 1), &limits)
+                .unwrap();
         assert_eq!(waiting.leases.len(), 3);
-        assert!(waiting.leases.iter().all(|lease| lease.state == RecoveryLeaseState::Waiting));
+        assert!(waiting
+            .leases
+            .iter()
+            .all(|lease| lease.state == RecoveryLeaseState::Waiting));
         assert!(waiting.scan.candidates.is_empty());
         assert!(waiting.scan.outcomes.is_empty());
         assert!(!waiting.scan.budget_exhausted);
         assert_eq!(waiting.scan.receipts_inspected, 4);
 
-        let due = inspect_recovery_leases_with(&sessions, None, &freeze_clock(expires), &limits)
-            .unwrap();
+        let due =
+            inspect_recovery_leases_with(&sessions, None, &freeze_clock(expires), &limits).unwrap();
         assert_eq!(due.leases.len(), 3);
         assert_eq!(due.scan.candidates.len(), 3);
         assert!(due.scan.outcomes.is_empty());
@@ -5135,12 +5167,19 @@ mod tests {
                 && lease.last_recovery_boottime_ms.is_none()
         }));
         assert_eq!(
-            due.leases.iter().map(|lease| lease.action).collect::<Vec<_>>(),
+            due.leases
+                .iter()
+                .map(|lease| lease.action)
+                .collect::<Vec<_>>(),
             vec![Action::Freeze, Action::Pause, Action::CapMemory]
         );
         let after: Vec<_> = paths.iter().map(|path| fs::read(path).unwrap()).collect();
         assert_eq!(before, after, "inspection must retain exact receipt bytes");
-        assert!(!sessions.parent().unwrap().join("freeze_recovery_cursor.json").exists());
+        assert!(!sessions
+            .parent()
+            .unwrap()
+            .join("freeze_recovery_cursor.json")
+            .exists());
     }
 
     #[test]
@@ -5158,10 +5197,17 @@ mod tests {
             )
             .unwrap();
         assert_eq!(outcome.status, RestorationStatus::Failed);
-        let before = fs::read(journal.directory().join(format!("{}.json", original.attempt_id)))
-            .unwrap();
+        let before = fs::read(
+            journal
+                .directory()
+                .join(format!("{}.json", original.attempt_id)),
+        )
+        .unwrap();
         let report = inspect_recovery_leases_with(
-            &journal.sessions_root, None, &expired, &FreezeRecoveryLimits::default(),
+            &journal.sessions_root,
+            None,
+            &expired,
+            &FreezeRecoveryLimits::default(),
         )
         .unwrap();
         assert_eq!(report.leases[0].state, RecoveryLeaseState::RetryBackoff);
@@ -5173,13 +5219,16 @@ mod tests {
         rebooted.boot_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into();
         assert_eq!(
             inspect_lease(&record, &rebooted, &freeze_lease_due(&record, &rebooted))
-                .unwrap().state,
+                .unwrap()
+                .state,
             RecoveryLeaseState::PreviousBoot
         );
         let mut other_namespace = expired.clone();
         other_namespace.time_namespace_inode += 1;
         let blocked = inspect_lease(
-            &record, &other_namespace, &freeze_lease_due(&record, &other_namespace),
+            &record,
+            &other_namespace,
+            &freeze_lease_due(&record, &other_namespace),
         )
         .unwrap();
         assert_eq!(blocked.state, RecoveryLeaseState::Blocked);
@@ -5187,12 +5236,18 @@ mod tests {
         record.restorations.push(restored_outcome(&record));
         assert_eq!(
             inspect_lease(&record, &expired, &freeze_lease_due(&record, &expired))
-                .unwrap().state,
+                .unwrap()
+                .state,
             RecoveryLeaseState::Restored
         );
         assert_eq!(
             before,
-            fs::read(journal.directory().join(format!("{}.json", original.attempt_id))).unwrap()
+            fs::read(
+                journal
+                    .directory()
+                    .join(format!("{}.json", original.attempt_id))
+            )
+            .unwrap()
         );
     }
 
@@ -5217,13 +5272,19 @@ mod tests {
         assert!(first.scan.budget_exhausted);
         assert_eq!(first.scan.next_session.as_deref(), Some("first"));
         let second = inspect_recovery_leases_with(
-            &sessions, first.scan.next_session.as_deref(), &clock, &limits,
+            &sessions,
+            first.scan.next_session.as_deref(),
+            &clock,
+            &limits,
         )
         .unwrap();
         assert_eq!(second.leases[0].session_id, "second");
         assert!(second.scan.outcomes.is_empty());
         let third = inspect_recovery_leases_with(
-            &sessions, second.scan.next_session.as_deref(), &clock, &limits,
+            &sessions,
+            second.scan.next_session.as_deref(),
+            &clock,
+            &limits,
         )
         .unwrap();
         assert_eq!(third.leases[0].session_id, "third");
@@ -5234,15 +5295,26 @@ mod tests {
         assert!(end.scan.next_session.is_none());
         assert!(!end.scan.budget_exhausted);
         let damaged = journal_in_sessions(&sessions, "third");
-        let path = fs::read_dir(damaged.directory()).unwrap().next().unwrap().unwrap().path();
+        let path = fs::read_dir(damaged.directory())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
         fs::write(&path, b"corrupt retained receipt").unwrap();
         let corrupt = inspect_recovery_leases_with(
-            &sessions, second.scan.next_session.as_deref(), &clock, &limits,
+            &sessions,
+            second.scan.next_session.as_deref(),
+            &clock,
+            &limits,
         )
         .unwrap();
         assert!(corrupt.leases.is_empty());
         assert!(!corrupt.scan.errors.is_empty());
-        assert_eq!(fs::read(&path).unwrap(), b"corrupt retained receipt".to_vec());
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"corrupt retained receipt".to_vec()
+        );
         assert!(corrupt.scan.outcomes.is_empty());
     }
 
@@ -5278,7 +5350,13 @@ mod tests {
                 )
             };
             let first = scan_recovery_leases_with(
-                &sessions, None, &clock, &limits, false, Some(&mut restore), None,
+                &sessions,
+                None,
+                &clock,
+                &limits,
+                false,
+                Some(&mut restore),
+                None,
             )
             .unwrap();
             assert!(first.budget_exhausted);
@@ -5306,13 +5384,15 @@ mod tests {
             assert_eq!(second.outcomes.len(), 1);
             assert_ne!(first.outcomes[0].attempt_id, second.outcomes[0].attempt_id);
             let inventory = inspect_recovery_leases_with(
-                &sessions, None, &clock, &FreezeRecoveryLimits::default(),
+                &sessions,
+                None,
+                &clock,
+                &FreezeRecoveryLimits::default(),
             )
             .unwrap();
             assert_eq!(inventory.leases.len(), 2);
             assert!(inventory.leases.iter().all(|lease| {
-                lease.state == RecoveryLeaseState::RetryBackoff
-                    && lease.recovery_attempts == 1
+                lease.state == RecoveryLeaseState::RetryBackoff && lease.recovery_attempts == 1
             }));
         }
     }
@@ -5333,10 +5413,7 @@ mod tests {
                 receipts: 1,
                 ..FreezeRecoveryLimits::default()
             };
-            let partial = inspect_recovery_leases_with(
-                &sessions, None, &clock, &limited,
-            )
-            .unwrap();
+            let partial = inspect_recovery_leases_with(&sessions, None, &clock, &limited).unwrap();
             assert!(partial.scan.budget_exhausted);
             assert_eq!(
                 partial.scan.next_session.as_deref(),
@@ -5352,7 +5429,10 @@ mod tests {
             )
             .unwrap();
             assert_eq!(complete.leases.len(), 2);
-            assert!(complete.leases.iter().all(|lease| lease.recovery_attempts == 0));
+            assert!(complete
+                .leases
+                .iter()
+                .all(|lease| lease.recovery_attempts == 0));
             assert!(!complete.scan.budget_exhausted);
             assert!(complete.scan.next_session.is_none());
         }
@@ -6724,7 +6804,10 @@ mod tests {
         ] {
             fs::write(&path, text).unwrap();
             assert_eq!(
-                matches!(observe_control_at(directory.path(), &original, || Ok(())), Ok(true)),
+                matches!(
+                    observe_control_at(directory.path(), &original, || Ok(())),
+                    Ok(true)
+                ),
                 matches
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
@@ -6841,7 +6924,14 @@ mod tests {
         };
         let recorded = capture(&open_directory(&leaf).unwrap()).unwrap();
         let observe = |directory: &Path| {
-            observe_scoped_control(directory, &recorded, &applied, || Ok(()), capture, |_| Ok(()))
+            observe_scoped_control(
+                directory,
+                &recorded,
+                &applied,
+                || Ok(()),
+                capture,
+                |_| Ok(()),
+            )
         };
         assert!(observe(&leaf).unwrap());
         assert!(observe(&sibling).is_err());

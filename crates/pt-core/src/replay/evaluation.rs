@@ -214,7 +214,8 @@ impl ReviewLabels {
             }
             if process.must_not_act && process.should_kill == Some(true) {
                 return Err(ReplayEvaluationError::InvalidReview(format!(
-                    "PID {} cannot be marked both must_not_act and should_kill", process.pid
+                    "PID {} cannot be marked both must_not_act and should_kill",
+                    process.pid
                 )));
             }
             if process.should_route_parent.is_some() && process.should_kill == Some(true) {
@@ -370,9 +371,9 @@ fn validate_labels<'a>(
                 || process.ppid != parent.pid
                 || parent.pid.0 <= 1
                 || parent.pid == process.pid
-                || !by_pid.get(&parent.pid.0).is_some_and(|row| {
-                    census_identity_matches(parent, row) && !row.must_not_act
-                })
+                || !by_pid
+                    .get(&parent.pid.0)
+                    .is_some_and(|row| census_identity_matches(parent, row) && !row.must_not_act)
             {
                 return Err(ReplayEvaluationError::InvalidReview(format!(
                     "PID {} requires a zombie census row and its eligible recorded parent identity for should_route_parent",
@@ -419,9 +420,7 @@ pub struct PlannedKillMetrics {
     pub precision_bounds: Option<[f64; 2]>,
 }
 
-fn planned_kill_metrics(
-    rows: impl Iterator<Item = (bool, Option<bool>)>,
-) -> PlannedKillMetrics {
+fn planned_kill_metrics(rows: impl Iterator<Item = (bool, Option<bool>)>) -> PlannedKillMetrics {
     let mut metrics = PlannedKillMetrics::default();
     for (selected, expected) in rows {
         metrics.reviewed_expected += usize::from(expected == Some(true));
@@ -495,7 +494,10 @@ fn parent_routing_metrics(
         recorded_zombies,
         unreviewed_routed: routed_sources
             .iter()
-            .filter(|pid| rows.get(*pid).is_none_or(|row| row.should_route_parent.is_none()))
+            .filter(|pid| {
+                rows.get(*pid)
+                    .is_none_or(|row| row.should_route_parent.is_none())
+            })
             .count(),
         ..Default::default()
     };
@@ -510,7 +512,9 @@ fn parent_routing_metrics(
             ParentRoutingOutcome::Missing
         } else if actions.iter().all(|step| {
             step.routing == ActionRouting::ZombieToParent && step.target.matches(parent)
-        }) && actions.iter().any(|step| step.action == crate::decision::Action::Restart)
+        }) && actions
+            .iter()
+            .any(|step| step.action == crate::decision::Action::Restart)
         {
             metrics.correctly_routed += 1;
             ParentRoutingOutcome::Correct
@@ -609,10 +613,12 @@ pub fn audit_recorded_plan(
         let row = rows
             .get(&target.pid.0)
             .filter(|row| census_identity_matches(target, row))
-            .ok_or_else(|| ReplayEvaluationError::InvalidEvaluation(format!(
-                "action {} has no matching census identity for target PID {}",
-                step.action_id, target.pid.0
-            )))?;
+            .ok_or_else(|| {
+                ReplayEvaluationError::InvalidEvaluation(format!(
+                    "action {} has no matching census identity for target PID {}",
+                    step.action_id, target.pid.0
+                ))
+            })?;
         let routed = matches!(
             step.routing,
             crate::plan::ActionRouting::ZombieToParent
@@ -622,16 +628,20 @@ pub fn audit_recorded_plan(
             Some(source)
                 if routed
                     && zombies.contains(&source.pid.0)
-                    && rows.get(&source.pid.0).is_some_and(|row| census_identity_matches(source, row)) =>
+                    && rows
+                        .get(&source.pid.0)
+                        .is_some_and(|row| census_identity_matches(source, row)) =>
             {
                 routed_sources.insert(source.pid.0);
                 source.pid.0
             }
             None if !routed => target.pid.0,
-            _ => return Err(ReplayEvaluationError::InvalidEvaluation(format!(
-                "action {} has no matching zombie census identity for its routing source",
-                step.action_id
-            ))),
+            _ => {
+                return Err(ReplayEvaluationError::InvalidEvaluation(format!(
+                    "action {} has no matching zombie census identity for its routing source",
+                    step.action_id
+                )))
+            }
         };
         if zombies.contains(&source_pid) {
             remedies.entry(source_pid).or_default().push(step);
@@ -646,7 +656,10 @@ pub fn audit_recorded_plan(
                 action: step.action,
                 target: target.clone(),
                 comm: row.comm.clone(),
-                routed_from_pid: step.original_zombie_target.as_ref().map(|child| child.pid.0),
+                routed_from_pid: step
+                    .original_zombie_target
+                    .as_ref()
+                    .map(|child| child.pid.0),
             });
         }
     }
@@ -660,7 +673,11 @@ pub fn audit_recorded_plan(
         actionable_steps,
         blocked_steps,
         planned_kills: planned_kill_metrics(rows.values().map(|row| {
-            let expected = if row.must_not_act { Some(false) } else { row.should_kill };
+            let expected = if row.must_not_act {
+                Some(false)
+            } else {
+                row.should_kill
+            };
             (kill_targets.contains(&row.pid), expected)
         })),
         parent_routing: parent_routing_metrics(&rows, &remedies, &routed_sources, zombies.len()),
@@ -2437,10 +2454,16 @@ mod tests {
 
     #[test]
     fn selected_kill_metrics_preserve_unreviewed_targets_and_missed_positives() {
-        let metrics = planned_kill_metrics([
-            (true, Some(true)), (true, Some(false)), (true, None),
-            (false, Some(true)), (false, None),
-        ].into_iter());
+        let metrics = planned_kill_metrics(
+            [
+                (true, Some(true)),
+                (true, Some(false)),
+                (true, None),
+                (false, Some(true)),
+                (false, None),
+            ]
+            .into_iter(),
+        );
         assert_eq!(metrics.selected_identities, 3);
         assert_eq!(metrics.reviewed_recall, Some(0.5));
         assert_eq!(metrics.precision, None);
@@ -2473,7 +2496,8 @@ mod tests {
             "gates_summary": {"total_candidates": 2, "blocked_candidates": 1, "pre_toggled_actions": 0}
         })).unwrap();
         snapshot.recorded_plan = Some(super::super::snapshot::RecordedPlan {
-            plan, skipped_decisions: 0,
+            plan,
+            skipped_decisions: 0,
         });
         let mut labels = make_review_template(&snapshot, "host", ReviewSplit::Holdout).unwrap();
         assert!(audit_recorded_plan(&snapshot, &labels).is_err());
@@ -2535,27 +2559,54 @@ mod tests {
                 direct, routed(9, 4, "unreviewed", "restart", false)],
             "pre_toggled": [], "gates_summary": {"total_candidates": 12, "blocked_candidates": 1, "pre_toggled_actions": 0}
         })).unwrap();
-        snapshot.recorded_plan = Some(super::super::snapshot::RecordedPlan { plan, skipped_decisions: 0 });
+        snapshot.recorded_plan = Some(super::super::snapshot::RecordedPlan {
+            plan,
+            skipped_decisions: 0,
+        });
         let mut labels = make_review_template(&snapshot, "host", ReviewSplit::Holdout).unwrap();
         review(&mut labels.processes[10], ReviewVerdict::Useful);
         labels.processes[10].must_not_act = true;
         for (child, parent) in [(5, 0), (6, 1), (7, 2), (8, 3), (11, 1)] {
             review(&mut labels.processes[child], ReviewVerdict::Abandoned);
-            labels.processes[child].should_route_parent = Some(snapshot.processes[parent].identity());
+            labels.processes[child].should_route_parent =
+                Some(snapshot.processes[parent].identity());
         }
         let audit = audit_recorded_plan(&snapshot, &labels).unwrap();
         let metrics = &audit.parent_routing;
-        assert_eq!((metrics.recorded_zombies, metrics.reviewed_expected), (6, 5));
-        assert_eq!((metrics.correctly_routed, metrics.missing, metrics.incorrectly_routed), (1, 2, 2));
+        assert_eq!(
+            (metrics.recorded_zombies, metrics.reviewed_expected),
+            (6, 5)
+        );
+        assert_eq!(
+            (
+                metrics.correctly_routed,
+                metrics.missing,
+                metrics.incorrectly_routed
+            ),
+            (1, 2, 2)
+        );
         assert_eq!(metrics.unreviewed_routed, 1);
         assert_eq!(metrics.reviewed_recall, Some(0.2));
         assert_eq!(metrics.processes[0].action_ids, ["prepare", "restart"]);
         assert_eq!(metrics.processes[1].outcome, ParentRoutingOutcome::Missing);
-        assert_eq!(metrics.processes[2].outcome, ParentRoutingOutcome::Incorrect);
-        assert_eq!(metrics.processes[3].outcome, ParentRoutingOutcome::Incorrect);
+        assert_eq!(
+            metrics.processes[2].outcome,
+            ParentRoutingOutcome::Incorrect
+        );
+        assert_eq!(
+            metrics.processes[3].outcome,
+            ParentRoutingOutcome::Incorrect
+        );
         assert_eq!(metrics.processes[4].outcome, ParentRoutingOutcome::Missing);
 
-        for change in ["birth", "uid", "pgid", "quality", "missing-source", "not-zombie"] {
+        for change in [
+            "birth",
+            "uid",
+            "pgid",
+            "quality",
+            "missing-source",
+            "not-zombie",
+        ] {
             let mut broken = snapshot.clone();
             let step = &mut broken.recorded_plan.as_mut().unwrap().plan.actions[1];
             let source = step.original_zombie_target.as_mut().unwrap();
@@ -2565,7 +2616,9 @@ mod tests {
                 "pgid" => source.pgid = Some(999),
                 "quality" => source.quality = pt_common::IdentityQuality::PidOnly,
                 "missing-source" => step.original_zombie_target = None,
-                "not-zombie" => step.original_zombie_target = Some(snapshot.processes[0].identity()),
+                "not-zombie" => {
+                    step.original_zombie_target = Some(snapshot.processes[0].identity())
+                }
                 _ => unreachable!(),
             }
             let mut rebound = labels.clone();
@@ -2586,7 +2639,14 @@ mod tests {
         review(&mut labels.processes[1], ReviewVerdict::Abandoned);
         labels.processes[1].verdict = None; // A routing judgment does not train probability priors.
         assert!(validate_labels(&snapshot, &labels).is_ok());
-        for change in ["unobserved", "wrong-parent", "birth", "protected-parent", "unverified", "direct-kill"] {
+        for change in [
+            "unobserved",
+            "wrong-parent",
+            "birth",
+            "protected-parent",
+            "unverified",
+            "direct-kill",
+        ] {
             let mut invalid = labels.clone();
             let expected = invalid.processes[1].should_route_parent.as_mut().unwrap();
             match change {

@@ -92,7 +92,9 @@ impl PressureTarget {
             ReliefGoal::Io => snapshot.io,
             ReliefGoal::Load => return snapshot.load_ratio(),
             ReliefGoal::Swap => {
-                return snapshot.meminfo?.swap_used()
+                return snapshot
+                    .meminfo?
+                    .swap_used()
                     .filter(|bytes| *bytes < 1u64 << 53)
                     .map(|bytes| bytes as f64);
             }

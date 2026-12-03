@@ -584,16 +584,12 @@ impl PolicyEnforcer {
         evidence: Option<bool>,
         action: Action,
     ) -> crate::action::prechecks::PreCheckResult {
-        crate::action::prechecks::fuse_target_precheck_with_peer_refusal(
-            evidence,
-            action,
-            || {
-                self.planning_fuse_scan
-                    .get()
-                    .and_then(|scan| scan.try_refusal(pid, comm))
-                    .unwrap_or_else(|| self.planning_fuse_peers.refusal(pid, comm))
-            },
-        )
+        crate::action::prechecks::fuse_target_precheck_with_peer_refusal(evidence, action, || {
+            self.planning_fuse_scan
+                .get()
+                .and_then(|scan| scan.try_refusal(pid, comm))
+                .unwrap_or_else(|| self.planning_fuse_peers.refusal(pid, comm))
+        })
     }
 
     /// Retrieve the effective credential group for either applicable policy.

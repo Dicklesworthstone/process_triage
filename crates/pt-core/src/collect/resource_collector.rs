@@ -174,7 +174,13 @@ fn build_pidfile_evidence(
 
     RawResourceEvidence {
         kind: ResourceKind::Pidfile,
-        key: marker_key("pidfile", marker.as_ref(), owner_pid, open_file.fd, observed_at),
+        key: marker_key(
+            "pidfile",
+            marker.as_ref(),
+            owner_pid,
+            open_file.fd,
+            observed_at,
+        ),
         owner_pid,
         collection_method: ResourceCollectionMethod::ProcFd,
         state,
@@ -205,7 +211,13 @@ fn build_lockfile_evidence(
 
     RawResourceEvidence {
         kind: ResourceKind::Lockfile,
-        key: marker_key("lockfile", marker.as_ref(), owner_pid, open_file.fd, observed_at),
+        key: marker_key(
+            "lockfile",
+            marker.as_ref(),
+            owner_pid,
+            open_file.fd,
+            observed_at,
+        ),
         owner_pid,
         collection_method: ResourceCollectionMethod::ProcFd,
         state,
@@ -519,7 +531,10 @@ mod tests {
         };
         let collect = |pid| {
             collect_resource_evidence_with_path_probes(
-                pid, &info, || false, &resource_probe_runner(),
+                pid,
+                &info,
+                || false,
+                &resource_probe_runner(),
             )
         };
         let first = collect(100);

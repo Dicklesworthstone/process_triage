@@ -22410,7 +22410,9 @@ fn run_daemon_status(global: &GlobalOpts) -> ExitCode {
                     reservation["id"].as_str().unwrap_or("unknown"),
                     reservation["pid"],
                     reservation["state"].as_str().unwrap_or("unknown"),
-                    reservation["undo_command"].as_str().unwrap_or("unavailable"),
+                    reservation["undo_command"]
+                        .as_str()
+                        .unwrap_or("unavailable"),
                 );
             }
             if let Some(state) = &state {
@@ -26095,7 +26097,10 @@ mod daemon_pressure_tests {
             std::fs::write(&config_path, &content).unwrap();
             match load_daemon_config(&cli.global) {
                 Err(ConfigError::SchemaError { message, .. }) => {
-                    assert!(message.contains("automatic") || message.contains("Linux"), "{message}");
+                    assert!(
+                        message.contains("automatic") || message.contains("Linux"),
+                        "{message}"
+                    );
                 }
                 other => panic!("{content}: {other:?}"),
             }
@@ -28021,9 +28026,10 @@ fn load_daemon_config(
     }
     if let Some(auto) = file_cfg.auto_mitigate {
         if auto.enabled == Some(true)
-            && auto.allowed_actions.as_ref().is_some_and(|actions| {
-                actions.len() != 1 || actions[0] != "cap_memory"
-            })
+            && auto
+                .allowed_actions
+                .as_ref()
+                .is_some_and(|actions| actions.len() != 1 || actions[0] != "cap_memory")
         {
             return Err(ConfigError::SchemaError {
                 path,
@@ -28067,7 +28073,10 @@ fn validate_daemon_auto_mitigation(
                 return Err("automatic mitigation also requires policy.pressure.auto_mitigation.enabled and explicit bounded cap_memory policy".into());
             }
             if !policy.guardrails.builtin_protection || !policy.robot_mode.enabled {
-                return Err("automatic memory mitigation requires built-in protection and robot mode".into());
+                return Err(
+                    "automatic memory mitigation requires built-in protection and robot mode"
+                        .into(),
+                );
             }
             if !policy.load_aware.enabled
                 || policy.load_aware.pressure.kappa <= 0.0
@@ -28075,8 +28084,13 @@ fn validate_daemon_auto_mitigation(
             {
                 return Err("automatic memory mitigation requires load_aware.enabled and positive pressure.kappa and cap_memory_relief; ordinary planning must recommend the cap".into());
             }
-            if !config.triggers.pressure_regimes.enabled || !config.triggers.pressure_regimes.valid() {
-                return Err("automatic memory mitigation requires valid native pressure-regime monitoring".into());
+            if !config.triggers.pressure_regimes.enabled
+                || !config.triggers.pressure_regimes.valid()
+            {
+                return Err(
+                    "automatic memory mitigation requires valid native pressure-regime monitoring"
+                        .into(),
+                );
             }
             Ok(())
         };
@@ -47062,24 +47076,38 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                 let callback_recorded = recorded_policy.clone();
                 action_runner.with_memory_cap_prewrite_check(move |action| {
                     use pt_core::action::{ActionError, LivePreCheckConfig, LivePreCheckProvider};
-                    if apply_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                    if apply_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                    {
                         return Err(ActionError::Timeout);
                     }
-                    let approved_action = callback_plan.actions.iter().find(|approved| {
-                        approved.action_id == action.action_id
-                            && callback_selection.contains(&approved.action_id)
-                    }).ok_or_else(|| ActionError::Failed("automatic writer received an unselected action".into()))?;
-                    if serde_json::to_value(approved_action).map_err(|error| ActionError::Failed(error.to_string()))?
-                        != serde_json::to_value(action).map_err(|error| ActionError::Failed(error.to_string()))?
+                    let approved_action = callback_plan
+                        .actions
+                        .iter()
+                        .find(|approved| {
+                            approved.action_id == action.action_id
+                                && callback_selection.contains(&approved.action_id)
+                        })
+                        .ok_or_else(|| {
+                            ActionError::Failed(
+                                "automatic writer received an unselected action".into(),
+                            )
+                        })?;
+                    if serde_json::to_value(approved_action)
+                        .map_err(|error| ActionError::Failed(error.to_string()))?
+                        != serde_json::to_value(action)
+                            .map_err(|error| ActionError::Failed(error.to_string()))?
                     {
-                        return Err(ActionError::Failed("automatic writer action differs from its approved plan".into()));
+                        return Err(ActionError::Failed(
+                            "automatic writer action differs from its approved plan".into(),
+                        ));
                     }
                     let provider = LivePreCheckProvider::new(
                         Some(&callback_policy.guardrails),
                         LivePreCheckConfig::from(&callback_policy.data_loss_gates),
-                    ).map_err(|error| ActionError::Failed(error.to_string()))?
-                        .with_deadline(apply_deadline)
-                        .with_automated_memory_cap_only();
+                    )
+                    .map_err(|error| ActionError::Failed(error.to_string()))?
+                    .with_deadline(apply_deadline)
+                    .with_automated_memory_cap_only();
                     if let Some((_, reason)) = first_precheck_block(&provider, action) {
                         return Err(ActionError::Failed(reason));
                     }
@@ -47087,9 +47115,16 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                     // preparation. A slow fsync cannot preserve revoked policy,
                     // expired authority, a new lock/TTY or recovered pressure.
                     validate_daemon_apply_admission(
-                        &callback_global, &callback_args, &callback_document, &callback_content,
-                        &callback_plan, &callback_selection, &callback_policy, callback_recorded.as_ref(),
-                    ).map_err(ActionError::Failed)
+                        &callback_global,
+                        &callback_args,
+                        &callback_document,
+                        &callback_content,
+                        &callback_plan,
+                        &callback_selection,
+                        &callback_policy,
+                        callback_recorded.as_ref(),
+                    )
+                    .map_err(ActionError::Failed)
                 })
             } else {
                 action_runner
@@ -47863,8 +47898,14 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                     continue;
                 }
                 if let Err(reason) = validate_daemon_apply_admission(
-                    global, args, &saved_document, &plan_content, &plan, &selected_ids,
-                    &config.policy, recorded_policy.as_ref(),
+                    global,
+                    args,
+                    &saved_document,
+                    &plan_content,
+                    &plan,
+                    &selected_ids,
+                    &config.policy,
+                    recorded_policy.as_ref(),
                 ) {
                     blocked_by_prechecks += 1;
                     let mut outcome = serde_json::json!({
@@ -47875,7 +47916,9 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                         "reason": reason,
                         "control_started": false,
                     });
-                    if let (Some(fields), Some(evidence)) = (outcome.as_object_mut(), execution_evidence.as_object()) {
+                    if let (Some(fields), Some(evidence)) =
+                        (outcome.as_object_mut(), execution_evidence.as_object())
+                    {
                         fields.extend(evidence.clone());
                     }
                     checkpoint_outcome!(outcome);
