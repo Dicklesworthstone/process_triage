@@ -2417,7 +2417,7 @@ mod tests {
                 first_pid,
                 "pt-helper-a",
                 Duration::from_secs(5),
-                &read,
+                read,
                 protected_peer,
             ),
             Some(None)
@@ -2439,7 +2439,7 @@ mod tests {
                 second_pid,
                 "pt-helper-b",
                 Duration::from_secs(5),
-                &read,
+                read,
                 protected_peer,
             ),
             Some(None)
@@ -2458,7 +2458,7 @@ mod tests {
                 second_pid,
                 "pt-helper-b",
                 Duration::from_secs(5),
-                &read,
+                read,
                 protected_peer,
             ),
             Some(None)

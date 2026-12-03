@@ -2316,7 +2316,7 @@ mod tests {
         restarted.recover_persisted(&store).unwrap();
         assert_eq!(
             restarted.active_summary().unwrap().mitigation_admissions,
-            [reservation.clone()]
+            std::slice::from_ref(&reservation)
         );
         observe_incident(
             &mut restarted,
@@ -2335,7 +2335,10 @@ mod tests {
         let saved = load_incident_record(&store, &incident_session_id(&incident).unwrap())
             .unwrap()
             .unwrap();
-        assert_eq!(saved.mitigation_admissions, [reservation.clone()]);
+        assert_eq!(
+            saved.mitigation_admissions,
+            std::slice::from_ref(&reservation)
+        );
         assert_eq!(
             restarted.last.as_ref().unwrap().mitigation_admissions,
             [reservation]

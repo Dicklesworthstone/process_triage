@@ -784,9 +784,11 @@ mod tests {
     #[test]
     fn verification_command_uses_bound_observer_and_known_host_key_without_execution_flags() {
         let request = request("alpha");
-        let mut transport = SshScanConfig::default();
-        transport.remote_binary = "/opt/pt tools/pt-core".into();
-        transport.ssh_options = vec!["StrictHostKeyChecking=no".into(), "BatchMode=no".into()];
+        let transport = SshScanConfig {
+            remote_binary: "/opt/pt tools/pt-core".into(),
+            ssh_options: vec!["StrictHostKeyChecking=no".into(), "BatchMode=no".into()],
+            ..Default::default()
+        };
         let arguments = remote_verify_args(&request, &transport, &config()).unwrap();
         let command = arguments.last().unwrap();
         assert!(command.contains("agent") && command.contains("verify"));
@@ -964,7 +966,13 @@ mod tests {
                 wait_secs,
                 check_respawn: false,
             };
-            assert!(verify_fleet_with(&[host.clone()], &transport, &config, unreachable).is_err());
+            assert!(verify_fleet_with(
+                std::slice::from_ref(&host),
+                &transport,
+                &config,
+                unreachable
+            )
+            .is_err());
         }
         assert!(
             verify_fleet_with(&[host.clone(), host], &transport, &config(), unreachable).is_err()

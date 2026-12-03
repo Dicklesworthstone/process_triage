@@ -639,7 +639,7 @@ fn abandonment_base(priors: &Priors) -> Option<f64> {
     let abandoned = classes.abandoned.prior_prob + classes.zombie.prior_prob;
     let useful = classes.useful.prior_prob + classes.useful_bad.prior_prob;
     let total = abandoned + useful;
-    (abandoned > 0.0 && useful > 0.0 && total.is_finite()).then(|| abandoned / total)
+    (abandoned > 0.0 && useful > 0.0 && total.is_finite()).then_some(abandoned / total)
 }
 
 fn reviewed_probability(kill: f64, spare: f64, base: f64) -> f64 {

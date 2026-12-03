@@ -24693,7 +24693,7 @@ fn run_daemon_memory_apply(
         ..ToolConfig::default()
     });
     let output = runner
-        .run_with_cancellation(&spec, &|| {
+        .run_with_cancellation(&spec, || {
             DAEMON_SIGNALS.should_stop() || daemon_mitigation_paused().unwrap_or(true)
         })
         .map_err(|error| error.to_string())?;

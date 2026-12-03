@@ -4863,8 +4863,10 @@ mod tests {
     #[test]
     fn automated_memory_cap_cannot_inherit_disabled_builtins_or_interactive_consent() {
         let action = automated_cap_fixture();
-        let mut guardrails = Guardrails::default();
-        guardrails.builtin_protection = false;
+        let guardrails = Guardrails {
+            builtin_protection: false,
+            ..Default::default()
+        };
         for provider in [
             LivePreCheckProvider::new(None, LivePreCheckConfig::default()).unwrap(),
             LivePreCheckProvider::new(Some(&guardrails), LivePreCheckConfig::default()).unwrap(),
