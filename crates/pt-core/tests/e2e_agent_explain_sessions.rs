@@ -1795,6 +1795,7 @@ fn verify_cli_confirms_fresh_all_thread_renice_without_claiming_resource_relief(
             time_ms: None,
             supervisor_restart: None,
             preview: None,
+            control_started: None,
         };
         fs::create_dir_all(handle.dir.join("action")).unwrap();
         fs::write(

@@ -20,7 +20,8 @@ use pt_core::collect::pressure::{pressure_window, PressureSnapshot, PressureWind
 use pt_core::collect::protected::ProtectedFilter;
 use pt_core::collect::responsible_units::{
     attribute_responsible_units, collect_cgroup_memberships, collect_cgroup_usage,
-    AttributionResource, CgroupCpuSampler, CgroupCpuWindow, ResponsibleUnit, ResponsibleUnitTable,
+    collect_process_cgroup_usage_batch, AttributionResource, CgroupCpuSampler, CgroupCpuWindow,
+    CgroupResourceUsage, ResponsibleUnit, ResponsibleUnitTable,
 };
 #[cfg(target_os = "linux")]
 use pt_core::collect::ContainerRuntime;
@@ -29,6 +30,7 @@ use pt_core::config::{
 };
 #[cfg(feature = "daemon")]
 use pt_core::daemon::escalation::DaemonEscalationResult;
+use pt_core::decision::mem_pressure::{CgroupMemoryPlanningScope, CgroupMemoryRisk};
 use pt_core::decision::pressure_regime::{
     assess as assess_pressure, psi_evidence_available as watch_psi_available,
     regime_evidence_available as watch_regime_evidence_available, PressureThresholds,
@@ -1446,6 +1448,10 @@ struct AgentPlanArgs {
         help = "Resource goal (e.g. 'free 4GB RAM') or pressure relief: relieve, cpu-pressure, mem-pressure, io-pressure"
     )]
     goal: Option<String>,
+
+    /// Bind a daemon memory review to one observed physical cgroup control.
+    #[arg(long, hide = true, requires = "goal", conflicts_with = "sample_size")]
+    memory_scope_json: Option<String>,
 
     /// Minimal JSON output (PIDs, scores, and recommendations only)
     #[arg(long)]
@@ -4084,10 +4090,14 @@ fn session_has_apply_scope(handle: &SessionHandle) -> Result<bool, String> {
 
 fn session_replan_block_reason(handle: &SessionHandle) -> Result<Option<&'static str>, String> {
     if session_has_apply_scope(handle)? {
-        return Ok(Some("execution has a saved approval; omit --session to create a new plan and retain the original approval binding"));
+        return Ok(Some(
+            "execution has a saved approval; omit --session to create a new plan and retain the original approval binding",
+        ));
     }
     if session_has_control_receipts(handle)? {
-        return Ok(Some("this session has durable control receipts; omit --session to create a new plan and retain the original undo binding"));
+        return Ok(Some(
+            "this session has durable control receipts; omit --session to create a new plan and retain the original undo binding",
+        ));
     }
     let manifest = handle.read_manifest().map_err(|error| error.to_string())?;
     if manifest.state == SessionState::Executing
@@ -4096,14 +4106,20 @@ fn session_replan_block_reason(handle: &SessionHandle) -> Result<Option<&'static
             .iter()
             .any(|entry| entry.state == SessionState::Executing)
     {
-        return Ok(Some("execution started in this session; omit --session to retain the original plan for verification and recovery"));
+        return Ok(Some(
+            "execution started in this session; omit --session to retain the original plan for verification and recovery",
+        ));
     }
     let journal = handle.dir.join("action/outcomes.jsonl");
     match fs::symlink_metadata(&journal) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("cannot inspect the saved execution journal: {error}")),
+        Err(error) => Err(format!(
+            "cannot inspect the saved execution journal: {error}"
+        )),
         Ok(metadata) if metadata.is_file() && metadata.len() == 0 => Ok(None),
-        Ok(_) => Ok(Some("this session has an execution journal; omit --session to create a new plan and preserve the recorded action bindings")),
+        Ok(_) => Ok(Some(
+            "this session has an execution journal; omit --session to create a new plan and preserve the recorded action bindings",
+        )),
     }
 }
 
@@ -6475,7 +6491,9 @@ mod tui_undo_backend {
             ));
         }
         let blocked_reason = if pending > MAX_BATCH_RESTORATIONS {
-            Some(format!("More than {MAX_BATCH_RESTORATIONS} pending controls; inspect individual actions with agent undo"))
+            Some(format!(
+                "More than {MAX_BATCH_RESTORATIONS} pending controls; inspect individual actions with agent undo"
+            ))
         } else if pending == 0 {
             Some(if unsupported > 0 {
                 "No pending supported controls; unsupported receipts remain visible".to_string()
@@ -6515,7 +6533,9 @@ mod tui_undo_backend {
         {
             // Count all entries before filtering or allocating an unbounded list.
             if index >= MAX_REFERENCES {
-                return Err(format!("interactive undo exceeds {MAX_REFERENCES} reference entries; inspect an individual saved control session with agent undo"));
+                return Err(format!(
+                    "interactive undo exceeds {MAX_REFERENCES} reference entries; inspect an individual saved control session with agent undo"
+                ));
             }
             let entry = entry.map_err(|error| format!("cannot read control reference: {error}"))?;
             let name = entry.file_name();
@@ -7811,7 +7831,7 @@ fn observe_saved_tui_respawns(handle: &SessionHandle, scan: &ScanResult) -> Resu
         Err(error) => {
             return Err(format!(
                 "cannot read interactive execution outcomes: {error}"
-            ))
+            ));
         }
     };
     let saved = parse_action_outcomes(&content)
@@ -9820,8 +9840,7 @@ fn build_tui_rows(
         if pressure_decision.idle_cpu_utility.is_some() {
             let summary = format!(
                 "No CPU use was observed during the sampling window, so reversible actions receive no assumed CPU-relief benefit for abandonment; activity-only recommendation {:?} instead of {:?} before safety checks",
-                pressure_decision.activity_only_action,
-                pressure_decision.evidence_only_action,
+                pressure_decision.activity_only_action, pressure_decision.evidence_only_action,
             );
             ledger.top_evidence.insert(0, summary.clone());
             ledger.why_summary = format!("{} {}", ledger.why_summary, summary);
@@ -11569,8 +11588,12 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
                 };
             let mut summary = format!(
                 "Plan {}: {status}. Checked {} actionable steps against {} must_not_act identities. {} blocked steps, {} skipped decisions, {} scan warnings.",
-                audit.plan_id, audit.actionable_steps, audit.must_not_act_count, audit.blocked_steps,
-                audit.skipped_decisions, audit.scan_warnings.len(),
+                audit.plan_id,
+                audit.actionable_steps,
+                audit.must_not_act_count,
+                audit.blocked_steps,
+                audit.skipped_decisions,
+                audit.scan_warnings.len(),
             );
             let metrics = &audit.planned_kills;
             summary.push_str(&format!(
@@ -12065,7 +12088,8 @@ fn build_resource_goals(
         Goal::Relieve(_) | Goal::PressureBelow(_) => {
             return Err(format!(
                 "pressure relief requires an executable plan; use agent plan --goal {} or run --goal {}",
-                goal.canonical(), goal.canonical()
+                goal.canonical(),
+                goal.canonical()
             ));
         }
         Goal::Target(t) => {
@@ -16458,9 +16482,13 @@ fn run_query_actions(global: &GlobalOpts, session: Option<&str>, limit: u32) -> 
                 );
             }
             if history.truncated {
-                println!("Output is bounded by --limit and 16 MiB of journal records; select --session to narrow the history.");
+                println!(
+                    "Output is bounded by --limit and 16 MiB of journal records; select --session to narrow the history."
+                );
             }
-            println!("Saved outcomes describe past attempts. Use `agent verify --session <id>` to check current effects.");
+            println!(
+                "Saved outcomes describe past attempts. Use `agent verify --session <id>` to check current effects."
+            );
         }
     }
     ExitCode::Clean
@@ -16530,7 +16558,10 @@ fn run_bundle_create(
             OutputFormat::Md => eprintln!(
                 "Error: Encryption requested but no passphrase provided (use --passphrase or PT_BUNDLE_PASSPHRASE)"
             ),
-            OutputFormat::Jsonl => println!("{}", serde_json::to_string(&error_output).unwrap_or_else(|_| "{}".to_string())),
+            OutputFormat::Jsonl => println!(
+                "{}",
+                serde_json::to_string(&error_output).unwrap_or_else(|_| "{}".to_string())
+            ),
             _ => println!("{}", serde_json::to_string_pretty(&error_output).unwrap()),
         }
         return ExitCode::ArgsError;
@@ -16946,7 +16977,11 @@ fn run_bundle_create(
                         "Error: Encryption requested but no passphrase provided (use --passphrase or PT_BUNDLE_PASSPHRASE)"
                     ),
                     OutputFormat::Jsonl => {
-                        println!("{}", serde_json::to_string(&error_output).unwrap_or_else(|_| "{}".to_string()))
+                        println!(
+                            "{}",
+                            serde_json::to_string(&error_output)
+                                .unwrap_or_else(|_| "{}".to_string())
+                        )
                     }
                     _ => println!("{}", serde_json::to_string_pretty(&error_output).unwrap()),
                 }
@@ -18548,8 +18583,14 @@ fn run_agent_fleet_inspection(
             println!("# pt-core {}", kind.command());
             println!(
                 "{} complete and {} partial inspections across {} hosts; {} critical, {} warning, {} unknown; {} failed, {} skipped.",
-                report.completed, report.partial, report.total_hosts, report.critical_hosts, report.warning_hosts,
-                report.unknown_hosts, report.failed, report.skipped,
+                report.completed,
+                report.partial,
+                report.total_hosts,
+                report.critical_hosts,
+                report.warning_hosts,
+                report.unknown_hosts,
+                report.failed,
+                report.skipped,
             );
             for host in &report.results {
                 println!(
@@ -18647,7 +18688,9 @@ fn run_agent_fleet_inspection(
                 }
             }
             if report.circuit_open {
-                println!("\nThe consecutive-failure limit stopped new connections; running hosts were retained.");
+                println!(
+                    "\nThe consecutive-failure limit stopped new connections; running hosts were retained."
+                );
             }
         }
     }
@@ -18903,7 +18946,9 @@ fn run_agent_fleet_plan(global: &GlobalOpts, args: &AgentFleetPlanArgs) -> ExitC
                         pids(&pair.server.owners)
                     );
                 }
-                println!("Missing peers remain unknown; observations do not establish a distributed consistent cut.");
+                println!(
+                    "Missing peers remain unknown; observations do not establish a distributed consistent cut."
+                );
             }
             print_fleet_health_summary(fleet_session.aggregate.health.as_ref());
             for host in &fleet_session.hosts {
@@ -19751,7 +19796,10 @@ fn run_agent_fleet_report(global: &GlobalOpts, args: &AgentFleetReportArgs) -> E
                     host["candidate_count"].as_u64().unwrap_or(0),
                     host["process_count"].as_u64().unwrap_or(0),
                     host["risk_tier"].as_str().unwrap_or("?"),
-                    host["risk_index"].as_f64().map(|value| format!("{value:.2}")).unwrap_or_else(|| "unknown".into()),
+                    host["risk_index"]
+                        .as_f64()
+                        .map(|value| format!("{value:.2}"))
+                        .unwrap_or_else(|| "unknown".into()),
                     host["health"]["status"].as_str().unwrap_or("unknown"),
                     host["health"]["coverage"].as_str().unwrap_or("unavailable"),
                 );
@@ -19906,7 +19954,7 @@ fn run_agent_fleet_status(global: &GlobalOpts, args: &AgentFleetStatusArgs) -> E
                     global,
                     "fleet status",
                     &format!("read apply receipts: {error}"),
-                )
+                );
             }
         };
     let receipt_errors = attempts
@@ -20007,8 +20055,12 @@ fn run_agent_fleet_status(global: &GlobalOpts, args: &AgentFleetStatusArgs) -> E
                         .kill_signals_delivered
                         .map(|n| n.to_string())
                         .unwrap_or_else(|| "unknown".into());
-                    println!("    {}: {:?}, new successful actions {successes}, already completed actions {completed}, new kill signals {signals}, remote session {}",
-                        host.host, host.status, host.remote_session_id.as_deref().unwrap_or("unavailable"));
+                    println!(
+                        "    {}: {:?}, new successful actions {successes}, already completed actions {completed}, new kill signals {signals}, remote session {}",
+                        host.host,
+                        host.status,
+                        host.remote_session_id.as_deref().unwrap_or("unavailable")
+                    );
                 }
             }
             print_fleet_health_summary(fleet.aggregate.health.as_ref());
@@ -21448,7 +21500,10 @@ fn run_config_show_preset(global: &GlobalOpts, preset_name: &str) -> ExitCode {
                     eprintln!("{}", format_structured_output(global, response));
                 }
                 _ => {
-                    eprintln!("Error: Unknown preset '{}'. Available presets: developer, server, ci, paranoid", preset_name);
+                    eprintln!(
+                        "Error: Unknown preset '{}'. Available presets: developer, server, ci, paranoid",
+                        preset_name
+                    );
                 }
             }
             return ExitCode::ArgsError;
@@ -21500,7 +21555,10 @@ fn run_config_diff_preset(global: &GlobalOpts, preset_name: &str) -> ExitCode {
                     eprintln!("{}", format_structured_output(global, response));
                 }
                 _ => {
-                    eprintln!("Error: Unknown preset '{}'. Available presets: developer, server, ci, paranoid", preset_name);
+                    eprintln!(
+                        "Error: Unknown preset '{}'. Available presets: developer, server, ci, paranoid",
+                        preset_name
+                    );
                 }
             }
             return ExitCode::ArgsError;
@@ -21642,7 +21700,10 @@ fn run_config_export_preset(
                     eprintln!("{}", format_structured_output(global, response));
                 }
                 _ => {
-                    eprintln!("Error: Unknown preset '{}'. Available presets: developer, server, ci, paranoid", preset_name);
+                    eprintln!(
+                        "Error: Unknown preset '{}'. Available presets: developer, server, ci, paranoid",
+                        preset_name
+                    );
                 }
             }
             return ExitCode::ArgsError;
@@ -22221,6 +22282,7 @@ fn run_daemon_foreground(global: &GlobalOpts, config: &pt_core::daemon::DaemonCo
                             );
                             item.incident_session_id = incident_session_id.borrow().clone();
                             item.disk_pressure = daemon_recorded_disk_pressure(fired);
+                            item.memory_forecasts = daemon_recorded_memory_forecasts(fired);
                             let _ = store.add(&item);
                         }
                     }
@@ -22452,6 +22514,20 @@ fn daemon_recorded_disk_pressure(
 }
 
 #[cfg(feature = "daemon")]
+fn daemon_recorded_memory_forecasts(
+    fired: &[pt_core::daemon::triggers::FiredTrigger],
+) -> Vec<CgroupMemoryRisk> {
+    fired
+        .iter()
+        .filter_map(|trigger| trigger.memory_forecast.clone())
+        .map(|mut risk| {
+            risk.interrupt_observations();
+            risk
+        })
+        .collect()
+}
+
+#[cfg(feature = "daemon")]
 fn persist_daemon_review_request(
     store: Option<&pt_core::inbox::InboxStore>,
     result: &DaemonEscalationResult,
@@ -22480,14 +22556,11 @@ fn persist_daemon_review_request(
         .iter()
         .filter_map(|trigger| trigger.pressure_regime.clone())
         .collect();
-    item.memory_forecasts = fired
-        .iter()
-        .filter_map(|trigger| trigger.memory_forecast.clone())
-        .collect();
+    item.memory_forecasts = daemon_recorded_memory_forecasts(fired);
     item.disk_pressure = daemon_recorded_disk_pressure(fired);
     if !item.memory_forecasts.is_empty() {
         item.message = Some(
-            "General memory-relief review: the forecast identifies a cgroup limit, but this plan does not establish which actions relieve that scope. Check the affected workload and expected relief before applying.".into(),
+            "Cgroup memory-relief review: the saved plan binds the affected physical control and finite limit, and admits only freshly checked members. Modeled relief is not guaranteed recovered memory; application rechecks scope membership and all action protections.".into(),
         );
     }
     store.add(&item).map_err(|error| {
@@ -23261,7 +23334,10 @@ fn run_daemon_status(global: &GlobalOpts) -> ExitCode {
                             "Recorded disk pressure: {} ({:?}); {} bytes available; requires a fresh observation.",
                             fleet_inspection_text(&pressure.mount.mount_point),
                             pressure.severity,
-                            pressure.mount.available_bytes.map(|bytes| bytes.to_string())
+                            pressure
+                                .mount
+                                .available_bytes
+                                .map(|bytes| bytes.to_string())
                                 .unwrap_or_else(|| "unavailable".into()),
                         );
                     }
@@ -25403,9 +25479,13 @@ fn daemon_try_memory_mitigation(
     let publication = (|| -> Result<(), String> {
         incidents.attach_mitigation_reference(&incident.session_id, &reservation.id)?;
         incidents.persist(sessions)?;
-        let mut item = InboxItem::new(InboxItemType::DormantEscalation, format!(
-            "Automatic memory cap admitted for PID {}; inspect its receipt for the execution outcome", reservation.action.target.pid.0,
-        ));
+        let mut item = InboxItem::new(
+            InboxItemType::DormantEscalation,
+            format!(
+                "Automatic memory cap admitted for PID {}; inspect its receipt for the execution outcome",
+                reservation.action.target.pid.0,
+            ),
+        );
         item.id = format!("mitigation-{}", reservation.id);
         item.session_id = Some(reservation.session_id.clone());
         item.incident_session_id = Some(reservation.incident_session_id.clone());
@@ -26211,6 +26291,9 @@ fn run_daemon_escalation(
     let disk_scope = triggers
         .iter()
         .find_map(|trigger| trigger.disk_pressure.as_ref());
+    let memory_scope = triggers
+        .iter()
+        .find_map(|trigger| trigger.memory_forecast.as_ref());
     if let Some(disk) = disk_scope {
         validate_daemon_disk_mount(
             &disk.mount,
@@ -26223,10 +26306,11 @@ fn run_daemon_escalation(
         false,
         esc_config.max_deep_scan_targets,
         goal.as_deref(),
+        memory_scope,
     )?;
     check_daemon_planning_cancellation()?;
     if let Some(disk) = disk_scope {
-        validate_daemon_plan_publication(&quick, Some(disk))?;
+        validate_daemon_plan_publication(&quick, Some(disk), memory_scope)?;
         validate_daemon_disk_mount(
             &disk.mount,
             &pt_core::collect::disk::observe_mount(&disk.mount.identity)?,
@@ -26242,6 +26326,7 @@ fn run_daemon_escalation(
         true,
         esc_config.max_deep_scan_targets,
         goal.as_deref(),
+        memory_scope,
     ) {
         Ok(deep) => deep,
         Err(err) => {
@@ -26251,7 +26336,7 @@ fn run_daemon_escalation(
             // A deep replan shares this session and may replace its canonical
             // plan before a later error. Revalidate the quick publication so
             // failure cannot acknowledge a stale or unfinished review plan.
-            validate_daemon_plan_publication(&quick, disk_scope).map_err(|fallback_error| {
+            validate_daemon_plan_publication(&quick, disk_scope, memory_scope).map_err(|fallback_error| {
                 format!(
                     "daemon deep plan failed ({err}); quick fallback is unavailable: {fallback_error}"
                 )
@@ -26266,7 +26351,7 @@ fn run_daemon_escalation(
     };
     check_daemon_planning_cancellation()?;
     if let Some(disk) = disk_scope {
-        validate_daemon_plan_publication(&completed, Some(disk))?;
+        validate_daemon_plan_publication(&completed, Some(disk), memory_scope)?;
         validate_daemon_disk_mount(
             &disk.mount,
             &pt_core::collect::disk::observe_mount(&disk.mount.identity)?,
@@ -26284,6 +26369,35 @@ fn daemon_planning_goal(
         .iter()
         .filter(|trigger| trigger.kind == TriggerKind::DiskExhaustion)
         .collect();
+    let memories: Vec<_> = triggers
+        .iter()
+        .filter(|trigger| trigger.kind == TriggerKind::MemoryForecast)
+        .collect();
+    if !memories.is_empty() {
+        if triggers.len() != 1 || memories.len() != 1 {
+            return Err(
+                "cgroup memory pressure requires a separate review plan for each physical control"
+                    .into(),
+            );
+        }
+        let risk = memories[0]
+            .memory_forecast
+            .as_ref()
+            .ok_or("memory forecast has no affected control")?;
+        risk.validate()?;
+        if !risk.evidence_current {
+            return Err("memory forecast is historical; a fresh observation is required".into());
+        }
+        return Ok(Some(
+            if risk.control == "memory.swap.max" {
+                ReliefGoal::Swap
+            } else {
+                ReliefGoal::Memory
+            }
+            .canonical()
+            .into(),
+        ));
+    }
     if disks.is_empty() {
         return Ok(daemon_relief_goal(triggers).map(|goal| goal.canonical().to_string()));
     }
@@ -26375,13 +26489,15 @@ fn run_daemon_plan(
     deep: bool,
     max_candidates: u32,
     goal: Option<&str>,
+    memory_scope: Option<&CgroupMemoryRisk>,
 ) -> Result<DaemonEscalationResult, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let spec = daemon_planner_spec(global, &exe, session_id, deep, max_candidates, goal)?;
+    let mut spec = daemon_planner_spec(global, &exe, session_id, deep, max_candidates, goal)?;
+    bind_daemon_memory_scope(&mut spec, memory_scope)?;
     let result = pt_core::daemon::escalation::run_planner(&spec, session_id, || {
         DAEMON_SIGNALS.should_stop()
     })?;
-    validate_daemon_plan_publication(&result, None)?;
+    validate_daemon_plan_publication(&result, None, memory_scope)?;
     check_daemon_planning_cancellation()?;
     Ok(result)
 }
@@ -26398,6 +26514,7 @@ fn check_daemon_planning_cancellation() -> Result<(), String> {
 fn validate_daemon_plan_publication(
     result: &DaemonEscalationResult,
     disk: Option<&pt_core::decision::pressure_regime::DiskPressure>,
+    memory: Option<&CgroupMemoryRisk>,
 ) -> Result<(), String> {
     let store = SessionStore::from_env().map_err(|error| error.to_string())?;
     let session_id = SessionId::parse(&result.session_id)
@@ -26408,7 +26525,46 @@ fn validate_daemon_plan_publication(
     if let Some(disk) = disk {
         validate_daemon_disk_plan_document(&document, disk)?;
     }
+    if let Some(risk) = memory {
+        let scope = validate_daemon_memory_plan_document(&document, risk)?;
+        // The accepted canonical document must preserve the intended scope,
+        // and its control must still exist unchanged after the child exits.
+        scope.refresh()?;
+    }
     Ok(())
+}
+
+#[cfg(feature = "daemon")]
+fn bind_daemon_memory_scope(
+    spec: &mut pt_core::collect::tool_runner::ToolSpec,
+    risk: Option<&CgroupMemoryRisk>,
+) -> Result<(), String> {
+    if let Some(risk) = risk {
+        risk.validate()?;
+        spec.args.push("--memory-scope-json".into());
+        spec.args
+            .push(serde_json::to_string(risk).map_err(|error| error.to_string())?);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "daemon")]
+fn validate_daemon_memory_plan_document(
+    document: &serde_json::Value,
+    risk: &CgroupMemoryRisk,
+) -> Result<CgroupMemoryPlanningScope, String> {
+    risk.validate()?;
+    let scope = saved_memory_planning_scope(document)?
+        .ok_or("published memory plan has no bound cgroup observation")?;
+    if scope.scope_id != risk.scope_id
+        || scope.path != risk.path
+        || scope.control != risk.control
+        || scope.limit_bytes != risk.limit_bytes
+        || document.pointer("/args/memory_scope") != Some(&serde_json::json!(risk))
+    {
+        return Err("published memory plan did not preserve the requested physical control and finite limit".into());
+    }
+    Ok(scope)
 }
 
 #[cfg(feature = "daemon")]
@@ -27675,6 +27831,127 @@ mod daemon_pressure_tests {
     }
 
     #[test]
+    fn daemon_memory_goal_carries_exact_control_through_quick_and_deep_cli() {
+        let cli = Cli::try_parse_from(["pt-core", "daemon"]).unwrap();
+        for control in ["memory.high", "memory.max", "memory.swap.max"] {
+            let mut trigger = memory_forecast_trigger();
+            let risk = trigger.memory_forecast.as_mut().unwrap();
+            risk.control = control.into();
+            risk.scope_id = format!("test-boot:1:2:1:3:2:10:{control}");
+            risk.path = "/user.slice/worker \"a\" AND $(literal).scope".into();
+            let expected = risk.clone();
+            let goal = daemon_planning_goal(std::slice::from_ref(&trigger))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                goal,
+                if control == "memory.swap.max" {
+                    "swap"
+                } else {
+                    "mem-pressure"
+                }
+            );
+            for deep in [false, true] {
+                let mut spec = daemon_planner_spec(
+                    &cli.global,
+                    Path::new("/tmp/pt-core"),
+                    None,
+                    deep,
+                    10,
+                    Some(&goal),
+                )
+                .unwrap();
+                bind_daemon_memory_scope(&mut spec, Some(&expected)).unwrap();
+                let child = Cli::try_parse_from(
+                    std::iter::once(spec.command.as_str())
+                        .chain(spec.args.iter().map(String::as_str)),
+                )
+                .unwrap();
+                let Some(Commands::Agent(AgentArgs {
+                    command: AgentCommands::Plan(mut args),
+                })) = child.command
+                else {
+                    panic!("expected the real agent planner");
+                };
+                assert_eq!(
+                    requested_memory_scope(&args).unwrap(),
+                    Some(expected.clone())
+                );
+                assert_eq!(args.deep, deep);
+                args.goal = Some("relieve".into());
+                assert!(requested_memory_scope(&args).is_err());
+                args.goal = Some(goal.clone());
+                args.sample_size = Some(1);
+                assert!(requested_memory_scope(&args).is_err());
+            }
+            assert!(daemon_planning_goal(&[trigger.clone(), trigger.clone()]).is_err());
+            assert!(daemon_planning_goal(&[trigger.clone(), critical_io_trigger()]).is_err());
+            assert!(daemon_planning_goal(&[
+                trigger,
+                disk_pressure_trigger("/data", PressureSeverity::Crit)
+            ])
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn published_memory_plan_must_retain_one_physical_control_and_its_goal() {
+        let risk = memory_forecast_trigger().memory_forecast.unwrap();
+        let scope = CgroupMemoryPlanningScope {
+            scope_id: risk.scope_id.clone(),
+            path: risk.path.clone(),
+            control: risk.control.clone(),
+            limit_bytes: risk.limit_bytes,
+            current_bytes: risk.current_bytes,
+            observed_at_ms: risk.observed_at_ms,
+            witness: ProcessIdentity::new(
+                42,
+                pt_common::StartId::from_linux("test-boot", 100, 42),
+                1000,
+            ),
+            evidence_current: true,
+        };
+        let document = serde_json::json!({
+            "memory_scope": scope,
+            "args": {"memory_scope": risk},
+            "goal_summary": {"goal": "mem-pressure", "memory_scope": scope},
+        });
+        let restored = validate_daemon_memory_plan_document(&document, &risk).unwrap();
+        assert!(
+            !restored.evidence_current,
+            "saved observations are historical"
+        );
+        for pointer in [
+            "/memory_scope/scope_id",
+            "/memory_scope/control",
+            "/memory_scope/path",
+            "/memory_scope/limit_bytes",
+            "/memory_scope/witness/start_id",
+            "/args/memory_scope/limit_bytes",
+            "/goal_summary/goal",
+            "/goal_summary/memory_scope",
+            "/memory_scope",
+        ] {
+            let mut changed = document.clone();
+            *changed.pointer_mut(pointer).unwrap() = serde_json::Value::Null;
+            assert!(
+                validate_daemon_memory_plan_document(&changed, &risk).is_err(),
+                "{pointer}"
+            );
+        }
+        let mut other = document.clone();
+        other["memory_scope"]["scope_id"] = serde_json::json!("test-boot:1:2:1:3:2:11:memory.max");
+        other["goal_summary"]["memory_scope"] = other["memory_scope"].clone();
+        other["args"]["memory_scope"]["scope_id"] = other["memory_scope"]["scope_id"].clone();
+        assert!(validate_daemon_memory_plan_document(&other, &risk).is_err());
+        assert!(
+            saved_memory_planning_scope(&serde_json::json!({"goal": "mem-pressure"}))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn daemon_disk_review_retains_scope_and_urgency_without_candidates() {
         use pt_core::decision::escalation::{EscalationManager, Severity};
         use pt_core::inbox::{InboxItem, InboxStore};
@@ -27740,8 +28017,9 @@ mod daemon_pressure_tests {
         assert_eq!(persisted[0].id, item.id);
         assert_eq!(
             persisted[0].memory_forecasts,
-            vec![trigger.memory_forecast.unwrap()]
+            daemon_recorded_memory_forecasts(std::slice::from_ref(&trigger))
         );
+        assert!(!persisted[0].memory_forecasts[0].evidence_current);
         assert_eq!(persisted[0].candidates, Some(0));
         assert!(persisted[0].memory_pressure.is_none());
         assert!(persisted[0].pressure_regimes.is_empty());
@@ -27749,7 +28027,7 @@ mod daemon_pressure_tests {
             .message
             .as_ref()
             .unwrap()
-            .contains("General memory-relief review"));
+            .contains("Cgroup memory-relief review"));
         let config = DaemonConfig::default();
         let mut manager = EscalationManager::new(config.notification_ladder.clone());
         let now = daemon_now_secs();
@@ -28263,10 +28541,12 @@ mod daemon_pressure_tests {
         .unwrap()
         .unwrap();
         assert_eq!(record.recovered_at.as_deref(), Some("budget-sample-6"));
-        assert!(record.after.iter().any(|sample| sample
-            .pressure
-            .as_ref()
-            .is_some_and(|pressure| pressure.cpu.is_none())));
+        assert!(record.after.iter().any(|sample| {
+            sample
+                .pressure
+                .as_ref()
+                .is_some_and(|pressure| pressure.cpu.is_none())
+        }));
         let manifest: pt_core::session::SessionManifest =
             pt_core::daemon::read_daemon_json_bounded(
                 &store.session_dir(&id).join("manifest.json"),
@@ -31218,6 +31498,7 @@ mod process_tree_safety_tests {
             }),
             time_ms: Some(1),
             preview: None,
+            control_started: None,
         };
         let mut replacement = rec(200, 10, "sleep 600", ProcessState::Sleeping);
         replacement.start_id = StartId::from_linux("b", 1001, 200);
@@ -31322,6 +31603,7 @@ mod process_tree_safety_tests {
             time_ms: Some(1),
             supervisor_restart: None,
             preview: None,
+            control_started: None,
         };
         let plan = pt_core::plan::Plan {
             plan_id: "tui-respawn-fixture".to_string(),
@@ -39045,8 +39327,195 @@ fn process_cpu_percent(
     activity.map_or(Some(proc.cpu_percent), |activity| activity.cpu_percent)
 }
 
-/// One observed host context shared by decisions and their value-of-information
-/// calculations. Coarse display gauges and lifetime CPU are not attribution.
+/// A local memory review retains a fresh membership observation for each exact
+/// candidate. The complete process census still supplies every safety check.
+struct ScopedMemoryPlanning {
+    scope: CgroupMemoryPlanningScope,
+    members: BTreeMap<u32, CgroupResourceUsage>,
+    complete: bool,
+    unavailable: Vec<String>,
+}
+
+impl ScopedMemoryPlanning {
+    fn collect(risk: &CgroupMemoryRisk, processes: &[ProcessRecord]) -> Result<Self, String> {
+        let identities: Vec<_> = processes.iter().map(process_identity_from_record).collect();
+        let observations = collect_process_cgroup_usage_batch(&identities);
+        let scope = observations
+            .observations
+            .iter()
+            .find_map(|usage| CgroupMemoryPlanningScope::from_risk(risk, usage).ok())
+            .ok_or_else(|| {
+                format!(
+                    "affected memory control has no current matching observation: {}",
+                    observations.unavailable.join("; ")
+                )
+            })?;
+        let by_pid: HashMap<_, _> = identities
+            .iter()
+            .map(|target| (target.pid.0, target))
+            .collect();
+        let members = observations
+            .observations
+            .into_iter()
+            .filter_map(|usage| {
+                let pid = usage.binding.as_ref()?.witness.pid;
+                let target = by_pid.get(&pid)?;
+                scope
+                    .matches_process(target, &usage)
+                    .ok()?
+                    .then_some((pid, usage))
+            })
+            .collect();
+        Ok(Self {
+            scope,
+            members,
+            complete: observations.complete,
+            unavailable: observations.unavailable,
+        })
+    }
+
+    fn contains(&self, process: &ProcessRecord) -> bool {
+        self.members.get(&process.pid.0).is_some_and(|usage| {
+            self.scope
+                .matches_process(&process_identity_from_record(process), usage)
+                == Ok(true)
+        })
+    }
+
+    fn for_process(
+        &self,
+        process: &ProcessRecord,
+        activity: Option<&pt_core::collect::ProcessActivity>,
+    ) -> PressureContext {
+        let observed_memory = activity
+            .filter(|sample| {
+                sample.pid == process.pid.0
+                    && sample.uid == process.uid
+                    && sample.start_id == process.start_id
+            })
+            .and_then(|sample| sample.pressure.as_ref())
+            .filter(|pressure| pressure.memory_error.is_none())
+            .and_then(|pressure| pressure.memory.as_ref());
+        let context = self
+            .members
+            .get(&process.pid.0)
+            .ok_or_else(|| "process membership in the affected memory scope is unavailable".into())
+            .and_then(|usage| {
+                self.scope.pressure_context_for(
+                    &process_identity_from_record(process),
+                    usage,
+                    Some(observed_memory.map_or(process.rss_bytes, |memory| memory.rss_bytes)),
+                    observed_memory.map(|memory| memory.swap_bytes),
+                )
+            });
+        context.unwrap_or_else(|reason| PressureContext {
+            unavailable: vec![reason],
+            ..Default::default()
+        })
+    }
+}
+
+/// Read the recorded binding as history; only a fresh collector may turn it
+/// into current scope evidence. Every saved surface must name the same control.
+fn saved_memory_planning_scope(
+    document: &serde_json::Value,
+) -> Result<Option<CgroupMemoryPlanningScope>, String> {
+    let raw = document
+        .get("memory_scope")
+        .filter(|value| !value.is_null());
+    let request = document
+        .pointer("/args/memory_scope")
+        .filter(|value| !value.is_null());
+    let Some(raw) = raw else {
+        if request.is_some()
+            || document
+                .pointer("/goal_summary/memory_scope")
+                .is_some_and(|value| !value.is_null())
+        {
+            return Err("saved memory review is missing its physical scope binding".into());
+        }
+        return Ok(None);
+    };
+    let scope: CgroupMemoryPlanningScope = serde_json::from_value(raw.clone())
+        .map_err(|error| format!("invalid saved memory scope: {error}"))?;
+    scope.validate()?;
+    let request: CgroupMemoryRisk = serde_json::from_value(
+        request
+            .ok_or("saved memory review is missing its original control request")?
+            .clone(),
+    )
+    .map_err(|error| format!("invalid saved memory request: {error}"))?;
+    request.validate()?;
+    if request.scope_id != scope.scope_id
+        || request.path != scope.path
+        || request.control != scope.control
+        || request.limit_bytes != scope.limit_bytes
+        || document.pointer("/goal_summary/memory_scope") != Some(raw)
+        || document
+            .pointer("/goal_summary/goal")
+            .and_then(serde_json::Value::as_str)
+            != Some(scope.relief_goal().canonical())
+    {
+        return Err(
+            "saved memory review disagrees about its goal, physical control or finite limit".into(),
+        );
+    }
+    Ok(Some(scope))
+}
+
+/// Revalidate every selected incarnation, including its current ancestor
+/// membership. Observing another member never proves this target's placement.
+fn refresh_memory_action_scope(
+    scope: &CgroupMemoryPlanningScope,
+    targets: &[ProcessIdentity],
+) -> Result<CgroupMemoryPlanningScope, String> {
+    if targets.is_empty() {
+        return scope.refresh();
+    }
+    let targets = unique_memory_action_targets(targets)?;
+    let observations = collect_process_cgroup_usage_batch(&targets);
+    let mut refreshed = None;
+    for target in &targets {
+        let usage = observations
+            .observations
+            .iter()
+            .find(|usage| scope.matches_process(target, usage) == Ok(true))
+            .ok_or_else(|| {
+                format!(
+            "PID {} no longer has a current identity-bound membership in the planned memory scope",
+            target.pid.0
+        )
+            })?;
+        if refreshed.is_none() {
+            refreshed = Some(scope.refresh_from_usage(usage)?);
+        }
+    }
+    refreshed.ok_or_else(|| "memory action scope could not be refreshed".into())
+}
+
+fn unique_memory_action_targets(
+    targets: &[ProcessIdentity],
+) -> Result<Vec<ProcessIdentity>, String> {
+    let mut unique = BTreeMap::<u32, ProcessIdentity>::new();
+    for target in targets {
+        if let Some(existing) = unique.get(&target.pid.0) {
+            if existing.start_id != target.start_id || existing.uid != target.uid {
+                return Err(
+                    "memory action selection contains conflicting process incarnations".into(),
+                );
+            }
+        } else {
+            if unique.len() >= pt_core::collect::responsible_units::MAX_CGROUP_PID_SELECTORS {
+                return Err("memory action selection exceeds its observation budget".into());
+            }
+            unique.insert(target.pid.0, target.clone());
+        }
+    }
+    Ok(unique.into_values().collect())
+}
+
+/// One observed context shared by decisions and their value-of-information
+/// calculations. A scoped review never borrows unrelated host pressure credit.
 #[derive(Default)]
 struct PlanningPressure {
     snapshot: Option<pt_core::collect::pressure::PressureSnapshot>,
@@ -39054,6 +39523,7 @@ struct PlanningPressure {
     io_accounting: Option<pt_core::collect::pressure::ProcessIoWindow>,
     severity: pt_core::decision::pressure_regime::ResourceSeverity,
     unavailable: Vec<String>,
+    memory_scope: Option<ScopedMemoryPlanning>,
 }
 
 impl PlanningPressure {
@@ -39138,6 +39608,7 @@ impl PlanningPressure {
             io_accounting,
             severity,
             unavailable,
+            memory_scope: None,
         }
     }
 
@@ -39174,6 +39645,9 @@ impl PlanningPressure {
         process: &ProcessRecord,
         activity: Option<&pt_core::collect::ProcessActivity>,
     ) -> PressureContext {
+        if let Some(scope) = &self.memory_scope {
+            return scope.for_process(process, activity);
+        }
         let mut unavailable = self.unavailable.clone();
         let activity = activity.filter(|sample| {
             sample.pid == process.pid.0
@@ -39352,6 +39826,7 @@ mod planning_pressure_tests {
             cpu_usage: None,
             io_accounting: None,
             unavailable: Vec::new(),
+            memory_scope: None,
         }
     }
 
@@ -39687,10 +40162,11 @@ mod planning_pressure_tests {
         let mut mixed = samples.clone();
         mixed[1].requested_window_ms = 1000;
         let refused = project(&population, &mixed);
-        assert!(refused.units.iter().all(|unit| unit
-            .details
-            .iter()
-            .any(|line| line == "CPU: unknown (measured 0/1)")));
+        assert!(refused.units.iter().all(|unit| {
+            unit.details
+                .iter()
+                .any(|line| line == "CPU: unknown (measured 0/1)")
+        }));
         assert!(refused
             .details
             .iter()
@@ -40857,8 +41333,10 @@ fn planning_pressure_window(
             elapsed.as_secs_f64() * 1000.0,
             requested.as_millis(),
         ),
-        None => "no process sampling interval was observed (empty population or unsupported platform)"
-            .to_string(),
+        None => {
+            "no process sampling interval was observed (empty population or unsupported platform)"
+                .to_string()
+        }
     };
     snapshot.unavailable.push(Unavailable {
         source: "pressure_window".to_string(),
@@ -41447,7 +41925,9 @@ fn print_oomd_policy(report: &serde_json::Value) {
             monitored.len() - 8
         );
     }
-    println!("  Live oomd global thresholds and custom-rule evaluation are unavailable; ancestor selection remains possible. This is policy context, not a prediction of an oomd action.");
+    println!(
+        "  Live oomd global thresholds and custom-rule evaluation are unavailable; ancestor selection remains possible. This is policy context, not a prediction of an oomd action."
+    );
 }
 
 fn print_memory_limit_report(report: &serde_json::Value) {
@@ -41476,13 +41956,17 @@ fn print_memory_limit_report(report: &serde_json::Value) {
         }
     }
     if report["complete"].as_bool() != Some(true) {
-        println!("  Memory-limit coverage is incomplete; unobserved ancestors or workloads remain unknown.");
+        println!(
+            "  Memory-limit coverage is incomplete; unobserved ancestors or workloads remain unknown."
+        );
     }
 }
 
 fn print_responsible_units(table: &ResponsibleUnitTable) {
     println!("\n## Responsible Workloads\n");
-    println!("Process totals use observed census members; cgroup measurements cover whole subtrees. Neither authorizes a group action.");
+    println!(
+        "Process totals use observed census members; cgroup measurements cover whole subtrees. Neither authorizes a group action."
+    );
     for unit in table.units.iter().take(8) {
         let cpu = unit
             .usage
@@ -41516,7 +42000,11 @@ fn print_responsible_units(table: &ResponsibleUnitTable) {
                 None => println!(
                     "  Cgroup CPU rate unavailable: {}",
                     fleet_inspection_text(
-                        rates.unavailable.first().map(String::as_str).unwrap_or("incomplete sampling evidence")
+                        rates
+                            .unavailable
+                            .first()
+                            .map(String::as_str)
+                            .unwrap_or("incomplete sampling evidence")
                     )
                 ),
             }
@@ -42594,9 +43082,18 @@ fn agent_plan_differential_summary(differential: &serde_json::Value) -> String {
     let summary = &differential["summary"];
     format!(
         "Compared with {}: {} new, {} changed, {} unchanged, {} absent from current candidate observations (absence does not establish exit). {} fresh plan retained.",
-        differential["baseline"]["session_id"].as_str().unwrap_or("?"),
-        summary["new_count"], summary["changed_count"], summary["unchanged_count"], summary["resolved_count"],
-        if differential["plan_scope"] == "partial_fresh_plan" { "Partial" } else { "Complete" }
+        differential["baseline"]["session_id"]
+            .as_str()
+            .unwrap_or("?"),
+        summary["new_count"],
+        summary["changed_count"],
+        summary["unchanged_count"],
+        summary["resolved_count"],
+        if differential["plan_scope"] == "partial_fresh_plan" {
+            "Partial"
+        } else {
+            "Complete"
+        }
     )
 }
 
@@ -42649,7 +43146,44 @@ fn plan_decision_exit(skipped: &[SkippedDecision], empty: bool) -> ExitCode {
     }
 }
 
+fn requested_memory_scope(args: &AgentPlanArgs) -> Result<Option<CgroupMemoryRisk>, String> {
+    let Some(raw) = &args.memory_scope_json else {
+        return Ok(None);
+    };
+    if raw.len() > 16 * 1024 {
+        return Err("memory scope request exceeds its byte limit".into());
+    }
+    let risk: CgroupMemoryRisk = serde_json::from_str(raw)
+        .map_err(|error| format!("invalid memory scope request: {error}"))?;
+    risk.validate()?;
+    if !risk.evidence_current {
+        return Err("a historical memory alarm cannot supply current planning evidence".into());
+    }
+    let goal = if risk.control == "memory.swap.max" {
+        ReliefGoal::Swap
+    } else {
+        ReliefGoal::Memory
+    };
+    if args.goal.as_deref().and_then(|goal| parse_goal(goal).ok()) != Some(Goal::Relieve(goal)) {
+        return Err(format!(
+            "this memory scope requires the {} relief goal",
+            goal.canonical()
+        ));
+    }
+    if args.sample_size.is_some() {
+        return Err("a scoped memory review cannot sample a random subset of its workload".into());
+    }
+    Ok(Some(risk))
+}
+
 fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
+    let requested_memory_scope = match requested_memory_scope(args) {
+        Ok(scope) => scope,
+        Err(error) => {
+            eprintln!("agent plan: {error}");
+            return ExitCode::ArgsError;
+        }
+    };
     let _lock = match acquire_global_lock(global, "agent plan") {
         Ok(lock) => lock,
         Err(code) => return code,
@@ -42902,7 +43436,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         .collect();
 
     // Apply sampling if requested (for testing)
-    let processes_to_infer: Vec<_> = if let Some(sample_size) = args.sample_size {
+    let mut processes_to_infer: Vec<_> = if let Some(sample_size) = args.sample_size {
         use rand::seq::SliceRandom;
         let mut rng = rand::rng();
         let mut sampled: Vec<_> = eligible_processes;
@@ -42945,7 +43479,19 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             activity_observed_at_ms,
         )
     });
-    let pressure = PlanningPressure::from_system_state(&system_state);
+    let mut pressure = PlanningPressure::from_system_state(&system_state);
+    if let Some(risk) = &requested_memory_scope {
+        match ScopedMemoryPlanning::collect(risk, &scan_result.processes) {
+            Ok(scope) => {
+                processes_to_infer.retain(|process| scope.contains(process));
+                pressure.memory_scope = Some(scope);
+            }
+            Err(error) => {
+                eprintln!("agent plan: cannot plan relief for the affected cgroup: {error}");
+                return ExitCode::PolicyBlocked;
+            }
+        }
+    }
     let responsible_units =
         collect_responsible_units(&scan_result, &scorer, &pressure, &cgroup_cpu);
     let oomd_policy = pt_core::collect::systemd::collect_oomd_policy(
@@ -43794,6 +44340,17 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         persisted_inventory_records.push(proc_rec);
         persisted_inference_records.push(inf_rec);
     }
+    if let Some(scoped) = &pressure.memory_scope {
+        for candidate in &mut candidates {
+            candidate["memory_scope_id"] = serde_json::json!(scoped.scope.scope_id);
+            candidate["pressure_decision"]["memory_observation_basis"] =
+                serde_json::json!(if scoped.scope.control == "memory.swap.max" {
+                    "process_vmswap_share_of_affected_cgroup_swap_charge"
+                } else {
+                    "process_rss_share_of_affected_cgroup_memory_charge"
+                });
+        }
+    }
 
     let mut goal_summary: Option<serde_json::Value> = None;
     let mut goal_selected: Option<HashSet<u32>> = None;
@@ -43963,6 +44520,14 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             }
         }
         if let Some(summary) = goal_summary.as_mut() {
+            if let Some(scoped) = &pressure.memory_scope {
+                summary["memory_scope"] = serde_json::json!(scoped.scope);
+                summary["memory_membership_complete"] = serde_json::json!(scoped.complete);
+                summary["memory_membership_unavailable"] = serde_json::json!(scoped.unavailable);
+                summary["memory_relief_basis"] = serde_json::json!(
+                    "finite_limit_utilization_and_identity_bound_member_footprints; modeled costs are not promised cgroup bytes"
+                );
+            }
             summary["execution_scope"] =
                 serde_json::json!(
                     if parsed_goal.as_ref().and_then(Goal::relief_scope).is_some() {
@@ -44320,6 +44885,13 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         .unwrap_or_else(|| serde_json::json!([]));
 
     // Build complete plan output with structured JSON format
+    if let Some(scoped) = &pressure.memory_scope {
+        let targets = resource_observation_targets(&action_plan.actions.iter().collect::<Vec<_>>());
+        if let Err(error) = refresh_memory_action_scope(&scoped.scope, &targets) {
+            eprintln!("agent plan: memory scope changed before publication: {error}");
+            return ExitCode::PolicyBlocked;
+        }
+    }
     let mut plan_output = serde_json::json!({
         "pt_version": env!("CARGO_PKG_VERSION"),
         "schema_version": SCHEMA_VERSION,
@@ -44374,6 +44946,10 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         "recommended": recommended,
         "session_created": created,
     });
+    if let Some(scoped) = &pressure.memory_scope {
+        plan_output["memory_scope"] = serde_json::json!(scoped.scope);
+        plan_output["args"]["memory_scope"] = serde_json::json!(requested_memory_scope);
+    }
     if let Some(dependencies) = ssh_dependencies {
         plan_output["ssh_dependencies"] = serde_json::json!(dependencies);
     }
@@ -44439,9 +45015,9 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         Ok(Some(lock)) => lock,
         Ok(None) => {
             eprintln!(
-                    "agent plan: another command was still executing or restoring actions after {}s; retry when it finishes",
-                    PLAN_PUBLICATION_LOCK_WAIT.as_secs()
-                );
+                "agent plan: another command was still executing or restoring actions after {}s; retry when it finishes",
+                PLAN_PUBLICATION_LOCK_WAIT.as_secs()
+            );
             return ExitCode::LockError;
         }
         Err(error) => {
@@ -45901,7 +46477,7 @@ fn historical_goal_attainment(
         Err(error) => {
             return Some(serde_json::json!({
                 "goal": text, "runs": [], "unavailable_reason": error.to_string()
-            }))
+            }));
         }
     };
     let mut runs = Vec::new();
@@ -46354,6 +46930,22 @@ fn resource_observation_targets(actions: &[&PlanAction]) -> Vec<ProcessIdentity>
 #[cfg(test)]
 mod resource_observation_selection_tests {
     use super::*;
+
+    #[test]
+    fn staged_memory_actions_share_one_witness_but_conflicting_incarnations_are_refused() {
+        let target =
+            ProcessIdentity::new(123, pt_common::StartId::from_linux("test", 100, 123), 1000);
+        assert_eq!(
+            unique_memory_action_targets(&[target.clone(), target.clone()]).unwrap(),
+            vec![target.clone()]
+        );
+        let mut changed = target.clone();
+        changed.start_id = pt_common::StartId::from_linux("test", 200, 123);
+        assert!(unique_memory_action_targets(&[target.clone(), changed]).is_err());
+        let mut changed = target.clone();
+        changed.uid = 1001;
+        assert!(unique_memory_action_targets(&[target, changed]).is_err());
+    }
 
     #[test]
     fn only_selected_executable_incarnations_are_observed_once() {
@@ -47208,6 +47800,14 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
         return ExitCode::InternalError;
     }
 
+    let memory_scope = match saved_memory_planning_scope(&saved_document) {
+        Ok(scope) => scope,
+        Err(error) => {
+            eprintln!("agent apply: cannot validate the saved memory review: {error}");
+            return ExitCode::PolicyBlocked;
+        }
+    };
+
     let (resource_predictions, resource_prediction_error) =
         match saved_resource_predictions(&saved_document, &plan) {
             Ok(predictions) => (predictions, None),
@@ -47392,7 +47992,7 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
     let scope_snapshot = match pt_core::session::read_jsonl(&scope_path) {
         Ok(bytes) => bytes,
         Err(error) => {
-            return refuse_scope(format!("cannot inspect the saved apply scope: {error}"))
+            return refuse_scope(format!("cannot inspect the saved apply scope: {error}"));
         }
     };
     let host_id = pt_core::logging::get_host_id();
@@ -48044,7 +48644,9 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
             match fs::read(&plan_path) {
                 Ok(current) if current.as_slice() == plan_content.as_bytes() => {}
                 Ok(_) => {
-                    eprintln!("agent apply: the canonical plan changed before preview; retry against the current saved plan");
+                    eprintln!(
+                        "agent apply: the canonical plan changed before preview; retry against the current saved plan"
+                    );
                     return ExitCode::PolicyBlocked;
                 }
                 Err(error) => {
@@ -48058,20 +48660,24 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                         Ok(content) => content,
                         Err(error) => {
                             eprintln!(
-                            "agent apply: cannot revalidate preview execution evidence: {error}"
-                        );
+                                "agent apply: cannot revalidate preview execution evidence: {error}"
+                            );
                             return ExitCode::IoError;
                         }
                     };
                 if current != outcomes_snapshot {
-                    eprintln!("agent apply: execution outcomes changed before preview acquired the lock; inspect the current saved evidence");
+                    eprintln!(
+                        "agent apply: execution outcomes changed before preview acquired the lock; inspect the current saved evidence"
+                    );
                     return ExitCode::PolicyBlocked;
                 }
                 match execution_history_is_missing(&handle, current.as_deref()) {
                     Ok(false) => {}
                     Ok(true) => {
                         return output_apply_incomplete_execution(
-                            global, &sid, execution_binding.as_ref(),
+                            global,
+                            &sid,
+                            execution_binding.as_ref(),
                             "this session entered execution but its action history is missing or empty; inspect live state and create a fresh plan",
                         );
                     }
@@ -48162,6 +48768,25 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                     &[("resume", serde_json::json!(true))],
                 );
                 continue;
+            }
+
+            if let Some(scope) = &memory_scope {
+                if let Err(reason) =
+                    refresh_memory_action_scope(scope, std::slice::from_ref(&action.target))
+                {
+                    blocked_by_prechecks += 1;
+                    checkpoint_outcome!(serde_json::json!({
+                        "action_id": action.action_id,
+                        "pid": action.target.pid.0,
+                        "status": "precheck_blocked",
+                        "check": "memory_scope_membership",
+                        "reason": reason,
+                    }));
+                    if args.abort_on_unknown {
+                        break;
+                    }
+                    continue;
+                }
             }
 
             if action.blocked {
@@ -48549,11 +49174,15 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
             match fs::read(&plan_path) {
                 Ok(current) if current.as_slice() == plan_content.as_bytes() => {}
                 Ok(_) => {
-                    eprintln!("agent apply: the canonical plan changed before execution; review and apply the current saved plan");
+                    eprintln!(
+                        "agent apply: the canonical plan changed before execution; review and apply the current saved plan"
+                    );
                     return ExitCode::PolicyBlocked;
                 }
                 Err(error) => {
-                    eprintln!("agent apply: cannot revalidate the canonical plan before execution: {error}");
+                    eprintln!(
+                        "agent apply: cannot revalidate the canonical plan before execution: {error}"
+                    );
                     return ExitCode::IoError;
                 }
             }
@@ -48567,14 +49196,18 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                     }
                 };
                 if current != outcomes_snapshot {
-                    eprintln!("agent apply: execution outcomes changed before acquiring the action lock; inspect the current saved evidence");
+                    eprintln!(
+                        "agent apply: execution outcomes changed before acquiring the action lock; inspect the current saved evidence"
+                    );
                     return ExitCode::PolicyBlocked;
                 }
                 match execution_history_is_missing(&handle, current.as_deref()) {
                     Ok(false) => {}
                     Ok(true) => {
                         return output_apply_incomplete_execution(
-                            global, &sid, execution_binding.as_ref(),
+                            global,
+                            &sid,
+                            execution_binding.as_ref(),
                             "this session entered execution but its action history is missing or empty; inspect live state and create a fresh plan",
                         );
                     }
@@ -48608,6 +49241,20 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
             }
             // Persist exactly what was selected before any control is admitted.
             // A confirmed, narrower resume becomes the maximum scope of its successor.
+            if let Some(scope) = &memory_scope {
+                let targets: Vec<_> = actions_to_apply
+                    .iter()
+                    .filter(|action| !completed_action_ids.contains(&action.action_id))
+                    .map(|action| action.target.clone())
+                    .collect();
+                if !targets.is_empty() {
+                    if let Err(error) = refresh_memory_action_scope(scope, &targets) {
+                        return refuse_scope(format!(
+                            "memory scope changed before execution: {error}"
+                        ));
+                    }
+                }
+            }
             let approved = ApplyScope {
                 version: 1,
                 session_id: sid.0.clone(),
@@ -48640,7 +49287,7 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
             let action_runner = pt_core::action::CompositeActionRunner::with_defaults()
                 .with_reversal_journal(Arc::clone(&reversal_journal));
             #[cfg(target_os = "linux")]
-            let action_runner = if args.daemon_mitigation.is_some() {
+            let action_runner = if args.daemon_mitigation.is_some() || memory_scope.is_some() {
                 let callback_global = (*global).clone();
                 let callback_args = (*args).clone();
                 let callback_document = saved_document.clone();
@@ -48649,11 +49296,24 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                 let callback_selection = selected_ids.clone();
                 let callback_policy = config.policy.clone();
                 let callback_recorded = recorded_policy.clone();
+                let callback_memory_scope = memory_scope.clone();
                 action_runner.with_memory_cap_prewrite_check(move |action| {
                     use pt_core::action::{ActionError, LivePreCheckConfig, LivePreCheckProvider};
                     if apply_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
                     {
                         return Err(ActionError::Timeout);
+                    }
+                    if let Some(scope) = &callback_memory_scope {
+                        refresh_memory_action_scope(scope, std::slice::from_ref(&action.target))
+                            .map_err(ActionError::Failed)?;
+                        if apply_deadline
+                            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                        {
+                            return Err(ActionError::Timeout);
+                        }
+                    }
+                    if callback_args.daemon_mitigation.is_none() {
+                        return Ok(());
                     }
                     let approved_action = callback_plan
                         .actions
@@ -49274,6 +49934,24 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                     ));
                     break;
                 }
+                if let Some(scope) = &memory_scope {
+                    if let Err(reason) =
+                        refresh_memory_action_scope(scope, std::slice::from_ref(&action.target))
+                    {
+                        blocked_by_prechecks += 1;
+                        checkpoint_outcome!(serde_json::json!({
+                            "action_id": action.action_id,
+                            "pid": action.target.pid.0,
+                            "status": "precheck_blocked",
+                            "check": "memory_scope_membership",
+                            "reason": reason,
+                        }));
+                        if args.abort_on_unknown {
+                            break;
+                        }
+                        continue;
+                    }
+                }
                 if action_uses_kill_budget(action) {
                     if let Err(error) = enforcer.begin_kill_accounting() {
                         accounting_error = Some(error.to_string());
@@ -49391,7 +50069,9 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                     operation_timed_out = true;
                     failed += 1;
                     let mut outcome = apply_timeout_outcome(action, start.elapsed());
-                    outcome["error"] = serde_json::json!("operation deadline expired while synchronizing execution admission; control was not started");
+                    outcome["error"] = serde_json::json!(
+                        "operation deadline expired while synchronizing execution admission; control was not started"
+                    );
                     outcome["control_started"] = serde_json::json!(false);
                     outcome["accounting_error"] = serde_json::json!(accounting_error);
                     if let (Some(fields), Some(evidence)) =
@@ -49401,6 +50081,44 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                     }
                     checkpoint_outcome!(outcome);
                     break;
+                }
+                if let Some(scope) = &memory_scope {
+                    if let Err(reason) =
+                        refresh_memory_action_scope(scope, std::slice::from_ref(&action.target))
+                            .and_then(|observed| {
+                                if deadline_expired() {
+                                    Err(
+                                "operation deadline expired while revalidating the memory scope"
+                                    .into(),
+                            )
+                                } else {
+                                    Ok(observed)
+                                }
+                            })
+                    {
+                        if action_uses_kill_budget(action) {
+                            if let Err(error) = enforcer.finish_kill_accounting(false) {
+                                accounting_error = Some(error.to_string());
+                            }
+                        }
+                        blocked_by_prechecks += 1;
+                        let mut outcome = serde_json::json!({
+                            "action_id": action.action_id,
+                            "pid": action.target.pid.0,
+                            "status": "precheck_blocked",
+                            "check": "memory_scope_membership",
+                            "reason": reason,
+                            "control_started": false,
+                            "accounting_error": accounting_error,
+                        });
+                        if let (Some(fields), Some(evidence)) =
+                            (outcome.as_object_mut(), execution_evidence.as_object())
+                        {
+                            fields.extend(evidence.clone());
+                        }
+                        checkpoint_outcome!(outcome);
+                        break;
+                    }
                 }
                 if parallel {
                     let preflight_ms = start.elapsed().as_millis();
@@ -49642,7 +50360,9 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
     // Outcomes are already checkpointed. A failed append may have written some
     // bytes, so retrying the batch here would duplicate earlier execution records.
     if let Some(error) = &persistence_error {
-        eprintln!("agent apply: {error}; stopped before later actions; actual action outcomes remain in this response");
+        eprintln!(
+            "agent apply: {error}; stopped before later actions; actual action outcomes remain in this response"
+        );
     }
     let resource_outcomes = outcomes
         .iter()
@@ -50037,7 +50757,9 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
         })
         .err();
     if let Some(error) = &goal_progress_persistence_error {
-        eprintln!("agent apply: cannot save goal observations: {error}; measurements remain in this response");
+        eprintln!(
+            "agent apply: cannot save goal observations: {error}; measurements remain in this response"
+        );
     }
     let final_state = if failed > 0
         || operation_timed_out
@@ -50135,7 +50857,9 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                 );
             }
             if operation_timed_out {
-                println!("Operation timeout reached; no later actions were admitted. Started actions retained their approved completion windows.");
+                println!(
+                    "Operation timeout reached; no later actions were admitted. Started actions retained their approved completion windows."
+                );
             }
         }
         _ => {
@@ -51324,7 +52048,13 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
             };
             println!(
                 "[{}] agent verify: {} verified ({} restored), {} failed (saved private-memory forecast {}){}, {} historical resource runs",
-                sid, verified_count, restored_count, failed_count, forecast, respawn_info, resource_runs.reports.len()
+                sid,
+                verified_count,
+                restored_count,
+                failed_count,
+                forecast,
+                respawn_info,
+                resource_runs.reports.len()
             );
         }
         OutputFormat::Exitcode => {}
@@ -51345,7 +52075,9 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
                 verified_count, restored_count, failed_count
             );
             if restored_count > 0 {
-                println!("- Restored controls match their recorded original values; restoration earns no resource-relief credit.");
+                println!(
+                    "- Restored controls match their recorded original values; restoration earns no resource-relief credit."
+                );
             }
             if let Some(summary) = &report.resource_summary {
                 println!(
@@ -51353,7 +52085,9 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
                     summary.expected_freed_mb, summary.expected_mb
                 );
             } else {
-                println!("- Saved private-memory footprint forecast: unavailable (no complete saved Kill forecast).");
+                println!(
+                    "- Saved private-memory footprint forecast: unavailable (no complete saved Kill forecast)."
+                );
             }
             println!("\n## Resource Observations\n");
             println!("Saved apply windows; current action postconditions are checked separately.");
@@ -51731,10 +52465,14 @@ fn report_incomplete_diff(global: &GlobalOpts, unverified: usize, skipped: usize
         return;
     }
     if unverified > 0 {
-        eprintln!("Birth identity unavailable for {unverified} PID(s); their changes could not be determined.");
+        eprintln!(
+            "Birth identity unavailable for {unverified} PID(s); their changes could not be determined."
+        );
     }
     if skipped > 0 {
-        eprintln!("Decision unavailable for {skipped} PID(s) in one or both sessions; their changes could not be determined.");
+        eprintln!(
+            "Decision unavailable for {skipped} PID(s) in one or both sessions; their changes could not be determined."
+        );
     }
 }
 
@@ -59075,7 +59813,7 @@ fn prepare_report_from_session(
             return Err(pt_report::ReportError::MissingData(format!(
                 "context: {}",
                 err
-            )))
+            )));
         }
     };
 
@@ -61249,7 +61987,10 @@ mod daemon_memory_mitigation_tests {
                 spec.isolate_process_group,
                 "cancellation must own the child and its descendants"
             );
-            assert!(!spec.env.contains_key("PT_SKIP_GLOBAL_LOCK"), "the runner clears inherited env; its explicit env must never restore the planner bypass");
+            assert!(
+                !spec.env.contains_key("PT_SKIP_GLOBAL_LOCK"),
+                "the runner clears inherited env; its explicit env must never restore the planner bypass"
+            );
             let child = Cli::try_parse_from(
                 std::iter::once(spec.command.as_str()).chain(spec.args.iter().map(String::as_str)),
             )

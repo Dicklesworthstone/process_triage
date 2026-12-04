@@ -987,10 +987,13 @@ pub fn assess_agent_liveness(
         AgentLivenessState::Live => format!("Keep: AI agent CLI {}", reasons.join("; ")),
         AgentLivenessState::NoActivityObservedInWindow => format!(
             "No activity observed in the {}ms sampling window; a quiet sampling window does not establish abandonment",
-            sampled_activity.and_then(|unit| unit.sampling_window_ms).unwrap_or(0)
+            sampled_activity
+                .and_then(|unit| unit.sampling_window_ms)
+                .unwrap_or(0)
         ),
-        AgentLivenessState::Unknown =>
-            "Agent liveness is unknown because recent activity evidence is incomplete".to_string(),
+        AgentLivenessState::Unknown => {
+            "Agent liveness is unknown because recent activity evidence is incomplete".to_string()
+        }
     };
     let mut unavailable = activity.map_or_else(
         || vec!["identity-bound agent activity census is unavailable".to_string()],
@@ -5170,6 +5173,7 @@ int main(int argc, char **argv) {
                 time_ms: Some(1),
                 supervisor_restart: None,
                 preview: None,
+                control_started: None,
             };
             let replacement_pid = 6000 + index;
             let mut replacement = record(replacement_pid, "sleep", "sleep 600", FOUR_DAYS);

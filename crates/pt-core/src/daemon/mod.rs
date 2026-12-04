@@ -1577,6 +1577,74 @@ pub struct TickOutcome {
     pub next_tick_interval_secs: u64,
 }
 
+fn review_trigger_severity(trigger: &triggers::FiredTrigger) -> Severity {
+    use triggers::TriggerKind;
+
+    match trigger.kind {
+        TriggerKind::MemoryForecast => trigger
+            .memory_forecast
+            .as_ref()
+            .map_or(Severity::Warn, |risk| risk.severity),
+        TriggerKind::DiskExhaustion => trigger
+            .disk_pressure
+            .as_ref()
+            .map_or(Severity::Warn, |pressure| pressure.severity),
+        TriggerKind::PressureRegime => trigger
+            .pressure_regime
+            .as_ref()
+            .map_or(Severity::Warn, |regime| regime.severity),
+        TriggerKind::MemoryPressure
+            if trigger
+                .memory_pressure
+                .as_ref()
+                .is_some_and(|pressure| pressure.mode == PressureMode::Emergency) =>
+        {
+            Severity::Crit
+        }
+        // Legacy scalar alarms establish a threshold breach, not a separate
+        // critical severity. Typed host emergencies still outrank scoped warnings.
+        _ => Severity::Warn,
+    }
+}
+
+/// A scoped review binds one physical cgroup control or one filesystem. It
+/// cannot consume a sibling episode or be merged into a generic host plan.
+/// Selection leaves the trackers intact; only completed publication below
+/// acknowledges the selected request. At equal severity, scoped work precedes
+/// repeating scalar alarms, then memory precedes disk. The trackers preserve
+/// their deterministic order within each class.
+fn select_review_triggers(fired: &mut Vec<triggers::FiredTrigger>) {
+    use triggers::TriggerKind;
+
+    let scoped_priority = |kind| match kind {
+        TriggerKind::MemoryForecast => Some(1_u8),
+        TriggerKind::DiskExhaustion => Some(0_u8),
+        _ => None,
+    };
+    let mut selected = None;
+    let mut host_severity = Severity::Ok;
+    for (index, trigger) in fired.iter().enumerate() {
+        let severity = review_trigger_severity(trigger);
+        if let Some(priority) = scoped_priority(trigger.kind) {
+            let rank = (severity, priority);
+            if selected.is_none_or(|(_, previous_rank)| rank > previous_rank) {
+                selected = Some((index, rank));
+            }
+        } else {
+            host_severity = host_severity.max(severity);
+        }
+    }
+    if let Some((index, (severity, _))) = selected {
+        if severity >= host_severity {
+            let trigger = fired.swap_remove(index);
+            fired.clear();
+            fired.push(trigger);
+        } else {
+            fired.retain(|trigger| scoped_priority(trigger.kind).is_none());
+        }
+    }
+}
+
 /// Process one daemon tick.
 ///
 /// This is the core testable unit — it takes metrics, evaluates triggers,
@@ -1677,18 +1745,7 @@ where
     }
 
     fired.extend(state.memory_forecast.pending_triggers());
-
-    // A free-disk goal applies to exactly one filesystem. Other pressure plans
-    // take precedence, and each disk episode stays pending until its own plan
-    // is actually published. DiskPressureTracker already orders by severity.
-    if fired
-        .iter()
-        .any(|trigger| trigger.kind != triggers::TriggerKind::DiskExhaustion)
-    {
-        fired.retain(|trigger| trigger.kind != triggers::TriggerKind::DiskExhaustion);
-    } else {
-        fired.truncate(1);
-    }
+    select_review_triggers(&mut fired);
 
     for t in &fired {
         state.record_event(DaemonEventType::TriggerFired, &t.description);
@@ -2068,35 +2125,21 @@ mod tests {
     }
 
     #[test]
-    fn disk_plans_yield_to_other_pressure_and_publish_one_filesystem_at_a_time() {
+    fn disk_plans_precede_repeating_host_warnings_and_publish_one_filesystem_at_a_time() {
         let mut config = DaemonConfig::default();
         config.triggers.sustained_ticks = 1;
+        config.triggers.cooldown_ticks = 0;
         config.triggers.load_threshold = Some(2.0);
         let mut state = DaemonState::new();
         let mut triggers = triggers::TriggerState::new(&config.triggers);
         let started = std::time::Instant::now();
         let capacities = [(1, 90_000), (2, 10_000)];
-        let mut first = disk_metrics(started, 0, &capacities);
-        first.load_avg_1 = 10.0;
-        process_tick(
-            &config,
-            &mut state,
-            &mut triggers,
-            &first,
-            &mut |_, fired| {
-                assert_eq!(fired.len(), 1);
-                assert_eq!(fired[0].kind, self::triggers::TriggerKind::SustainedLoad);
-                assert!(fired[0].disk_pressure.is_none());
-                disk_review_outcome(escalation::EscalationStatus::Completed)
-            },
-        );
-        assert_eq!(triggers.disk_pressure.pending().len(), 2);
-
         for (tick, expected_mount, expected_severity) in [
-            (1, "/disk-2", Severity::Crit),
-            (2, "/disk-1", Severity::Warn),
+            (0, "/disk-2", Severity::Crit),
+            (1, "/disk-1", Severity::Warn),
         ] {
-            let metrics = disk_metrics(started, tick, &capacities);
+            let mut metrics = disk_metrics(started, tick, &capacities);
+            metrics.load_avg_1 = 10.0;
             let outcome = process_tick(
                 &config,
                 &mut state,
@@ -2111,13 +2154,27 @@ mod tests {
                 },
             );
             assert_eq!(outcome.triggers_fired.len(), 1);
-            assert_eq!(triggers.disk_pressure.pending().len(), 2 - tick as usize);
+            assert_eq!(triggers.disk_pressure.pending().len(), 1 - tick as usize);
         }
+        let mut metrics = disk_metrics(started, 2, &capacities);
+        metrics.load_avg_1 = 10.0;
+        process_tick(
+            &config,
+            &mut state,
+            &mut triggers,
+            &metrics,
+            &mut |_, fired| {
+                assert_eq!(fired.len(), 1);
+                assert_eq!(fired[0].kind, self::triggers::TriggerKind::SustainedLoad);
+                assert!(fired[0].disk_pressure.is_none());
+                disk_review_outcome(escalation::EscalationStatus::Completed)
+            },
+        );
         assert_eq!(state.escalation_count, 3);
     }
 
     #[test]
-    fn disk_plans_also_yield_to_memory_forecasts_added_after_basic_triggers() {
+    fn equal_severity_disk_plans_yield_to_one_memory_forecast() {
         let mut config = DaemonConfig::default();
         config.triggers.sustained_ticks = 1;
         let mut state = DaemonState::new();
@@ -3668,6 +3725,253 @@ mod tests {
             transitions: Vec::new(),
             unavailable: Vec::new(),
         }
+    }
+
+    fn cgroup_forecast_reports(
+        tick: u64,
+        controls: &[(u64, &str, Severity)],
+    ) -> CgroupMemoryRiskReport {
+        let mut report = cgroup_forecast_report(tick, Severity::Warn);
+        report.active_risks = controls
+            .iter()
+            .map(|(inode, control, severity)| {
+                let mut risk = cgroup_forecast_report(tick, *severity)
+                    .active_risks
+                    .remove(0);
+                risk.scope_id = format!("test-boot:1:2:1:3:2:{inode}:{control}");
+                risk.path = format!("/user.slice/workload-{inode}");
+                risk.control = (*control).into();
+                risk
+            })
+            .collect();
+        report.observed_controls = controls.len();
+        report.tracked_controls = controls.len();
+        report
+    }
+
+    #[test]
+    fn cgroup_forecast_reviews_bind_one_control_and_acknowledge_only_published_siblings() {
+        use escalation::EscalationStatus::{Completed, Deferred, Failed};
+
+        let config = DaemonConfig::default();
+        let mut state = DaemonState::new();
+        let mut triggers = triggers::TriggerState::new(&config.triggers);
+        let metrics = test_metrics(0.1, 100, 0);
+        // The first two controls share a directory and still require separate
+        // reviews. The critical sibling sorts after both in the tracker map.
+        let controls = [
+            (10, "memory.high", Severity::Warn),
+            (10, "memory.max", Severity::Warn),
+            (11, "memory.max", Severity::Crit),
+        ];
+        let attempts = [
+            (11, "memory.max", Deferred),
+            (11, "memory.max", Failed),
+            (11, "memory.max", Completed),
+            (10, "memory.high", Completed),
+            (10, "memory.max", Completed),
+        ];
+        let mut delivered = std::collections::BTreeSet::new();
+        for (tick, (inode, control, status)) in attempts.into_iter().enumerate() {
+            state.observe_memory_forecast(cgroup_forecast_reports(tick as u64, &controls));
+            let expected_scope = format!("test-boot:1:2:1:3:2:{inode}:{control}");
+            let outcome = process_tick(
+                &config,
+                &mut state,
+                &mut triggers,
+                &metrics,
+                &mut |_, fired| {
+                    assert_eq!(fired.len(), 1, "a review has one physical control");
+                    assert_eq!(fired[0].kind, triggers::TriggerKind::MemoryForecast);
+                    let risk = fired[0].memory_forecast.as_ref().unwrap();
+                    assert_eq!(risk.scope_id, expected_scope);
+                    assert_eq!(risk.control, control);
+                    assert_eq!(risk.observed_at_ms, 1001 + tick as u64 * 60_000);
+                    disk_review_outcome(status)
+                },
+            );
+            assert_eq!(outcome.escalation.unwrap().status, status);
+            if status == Completed {
+                delivered.insert(expected_scope);
+            }
+            assert_eq!(
+                state.memory_forecast.pending_triggers().len(),
+                3 - delivered.len()
+            );
+            for (scope, episode) in &state.memory_forecast.episodes {
+                assert_eq!(
+                    episode.announced_severity.is_some(),
+                    delivered.contains(scope),
+                    "an unrelated or undelivered control must not be acknowledged",
+                );
+            }
+        }
+        state.observe_memory_forecast(cgroup_forecast_reports(5, &controls));
+        let completed = process_tick(&config, &mut state, &mut triggers, &metrics, &mut |_, _| {
+            panic!("published active controls must not be delivered again")
+        });
+        assert!(completed.escalation.is_none());
+        assert_eq!(state.escalation_count, 3);
+        assert_eq!(state.deferred_count, 1);
+    }
+
+    #[test]
+    fn memory_disk_and_host_reviews_keep_independent_pending_delivery() {
+        use escalation::EscalationStatus::{Completed, Deferred, Failed};
+        use triggers::TriggerKind::{DiskExhaustion, MemoryForecast, SustainedLoad};
+
+        let mut config = DaemonConfig::default();
+        config.triggers.sustained_ticks = 1;
+        config.triggers.cooldown_ticks = 0;
+        config.triggers.load_threshold = Some(2.0);
+        let mut state = DaemonState::new();
+        let mut triggers = triggers::TriggerState::new(&config.triggers);
+        let started = std::time::Instant::now();
+        let controls = [
+            (10, "memory.max", Severity::Warn),
+            (11, "memory.max", Severity::Crit),
+        ];
+        let attempts = [
+            (
+                MemoryForecast,
+                Severity::Crit,
+                "/user.slice/workload-11",
+                Deferred,
+                2,
+                2,
+            ),
+            (
+                MemoryForecast,
+                Severity::Crit,
+                "/user.slice/workload-11",
+                Failed,
+                2,
+                2,
+            ),
+            (
+                MemoryForecast,
+                Severity::Crit,
+                "/user.slice/workload-11",
+                Completed,
+                1,
+                2,
+            ),
+            (DiskExhaustion, Severity::Crit, "/disk-2", Completed, 1, 1),
+            (
+                MemoryForecast,
+                Severity::Warn,
+                "/user.slice/workload-10",
+                Completed,
+                0,
+                1,
+            ),
+            (DiskExhaustion, Severity::Warn, "/disk-1", Completed, 0, 0),
+            (SustainedLoad, Severity::Warn, "", Completed, 0, 0),
+        ];
+        for (tick, (kind, severity, path, status, memory_pending, disk_pending)) in
+            attempts.into_iter().enumerate()
+        {
+            state.observe_memory_forecast(cgroup_forecast_reports(tick as u64, &controls));
+            let mut metrics = disk_metrics(started, tick as u64, &[(1, 90_000), (2, 10_000)]);
+            metrics.load_avg_1 = 10.0;
+            let outcome = process_tick(
+                &config,
+                &mut state,
+                &mut triggers,
+                &metrics,
+                &mut |_, fired| {
+                    assert_eq!(fired.len(), 1, "scoped work never joins another review");
+                    assert_eq!(fired[0].kind, kind);
+                    assert_eq!(review_trigger_severity(&fired[0]), severity);
+                    match kind {
+                        MemoryForecast => {
+                            assert_eq!(fired[0].memory_forecast.as_ref().unwrap().path, path);
+                            assert!(fired[0].disk_pressure.is_none());
+                        }
+                        DiskExhaustion => {
+                            assert_eq!(
+                                fired[0].disk_pressure.as_ref().unwrap().mount.mount_point,
+                                path
+                            );
+                            assert!(fired[0].memory_forecast.is_none());
+                        }
+                        SustainedLoad => {
+                            assert!(fired[0].disk_pressure.is_none());
+                            assert!(fired[0].memory_forecast.is_none());
+                        }
+                        _ => unreachable!(),
+                    }
+                    disk_review_outcome(status)
+                },
+            );
+            assert_eq!(outcome.escalation.unwrap().status, status);
+            assert_eq!(
+                state.memory_forecast.pending_triggers().len(),
+                memory_pending
+            );
+            assert_eq!(triggers.disk_pressure.pending().len(), disk_pending);
+        }
+        assert_eq!(state.escalation_count, 5);
+        assert_eq!(state.deferred_count, 1);
+    }
+
+    #[test]
+    fn critical_host_reviews_precede_scoped_warnings_without_consuming_them() {
+        let mut config = DaemonConfig::default();
+        config.triggers.sustained_ticks = 1;
+        let mut state = DaemonState::new();
+        let mut triggers = triggers::TriggerState::new(&config.triggers);
+        let started = std::time::Instant::now();
+        for tick in 0..3 {
+            state.observe_memory_forecast(cgroup_forecast_report(tick, Severity::Warn));
+            let mut metrics = typed_pressure_metrics(
+                started,
+                tick,
+                (40.0, 1_000_000 + tick * 400_000),
+                (20.0, 1_000_000 + tick * 200_000),
+            );
+            let disks = disk_metrics(started, tick, &[(1, 90_000)]);
+            metrics.disk_capacity = disks.disk_capacity;
+            metrics.disk_observed_at = disks.disk_observed_at;
+            process_tick(
+                &config,
+                &mut state,
+                &mut triggers,
+                &metrics,
+                &mut |_, fired| {
+                    if tick == 0 {
+                        assert_eq!(fired.len(), 2, "host regimes may share a host review");
+                        assert!(fired.iter().all(|trigger| {
+                            trigger.kind == triggers::TriggerKind::PressureRegime
+                                && review_trigger_severity(trigger) == Severity::Crit
+                                && trigger.memory_forecast.is_none()
+                                && trigger.disk_pressure.is_none()
+                        }));
+                    } else {
+                        assert_eq!(fired.len(), 1);
+                        assert_eq!(
+                            fired[0].kind,
+                            if tick == 1 {
+                                triggers::TriggerKind::MemoryForecast
+                            } else {
+                                triggers::TriggerKind::DiskExhaustion
+                            },
+                        );
+                    }
+                    disk_review_outcome(escalation::EscalationStatus::Completed)
+                },
+            );
+            assert_eq!(
+                state.memory_forecast.pending_triggers().len(),
+                usize::from(tick == 0)
+            );
+            assert_eq!(
+                triggers.disk_pressure.pending().len(),
+                usize::from(tick < 2)
+            );
+            assert!(triggers.pressure.pending.is_empty());
+        }
+        assert_eq!(state.escalation_count, 3);
     }
 
     #[test]

@@ -237,7 +237,11 @@ impl std::fmt::Display for GoalParseError {
         match self {
             Self::EmptyInput => write!(f, "Empty goal string"),
             Self::UnrecognizedFormat(s) => {
-                write!(f, "Unrecognized goal format: \"{}\". Try: \"relieve\", \"cpu-pressure\", \"mem-pressure\", \"io-pressure\", \"free 4GB RAM\", \"free-disk 4GB on /data\", \"reduce CPU below 50%\", \"release port 3000\", \"free 100 FDs\", \"free 10 processes\", \"processes < 100\"", s)
+                write!(
+                    f,
+                    "Unrecognized goal format: \"{}\". Try: \"relieve\", \"cpu-pressure\", \"mem-pressure\", \"io-pressure\", \"free 4GB RAM\", \"free-disk 4GB on /data\", \"reduce CPU below 50%\", \"release port 3000\", \"free 100 FDs\", \"free 10 processes\", \"processes < 100\"",
+                    s
+                )
             }
             Self::InvalidUnit(u) => write!(f, "Invalid unit: \"{}\". Use: B, KB, MB, GB, TB", u),
             Self::InvalidNumber(n) => write!(f, "Invalid number: \"{}\"", n),
@@ -254,7 +258,7 @@ impl std::fmt::Display for GoalParseError {
 /// Parse a goal string into a structured Goal.
 ///
 /// Supported formats:
-/// - "relieve", "cpu-pressure", "mem-pressure", "io-pressure"
+/// - "relieve", "cpu-pressure", "mem-pressure", "io-pressure", "swap"
 /// - "cpu-pressure < 5%", "mem-pressure <= 2.5%", "io-pressure < 10%"
 /// - "load-ratio < 1" (one-minute host load divided by online logical CPUs)
 /// - "swap < 512MiB" or "swap <= 0B" (whole-host used swap)
@@ -296,7 +300,7 @@ pub fn parse_goal(input: &str) -> Result<Goal, GoalParseError> {
     ] {
         if let Some(rest) = lower.strip_prefix(scope.canonical()) {
             let rest = rest.trim_start();
-            if rest.is_empty() && !matches!(scope, ReliefGoal::Load | ReliefGoal::Swap) {
+            if rest.is_empty() && scope != ReliefGoal::Load {
                 return Ok(Goal::Relieve(scope));
             }
             let (value, inclusive) = rest
@@ -884,6 +888,9 @@ mod tests {
 
     #[test]
     fn swap_limits_round_trip_as_exact_bytes_and_respect_equality() {
+        let relief = parse_goal("swap").unwrap();
+        assert_eq!(relief, Goal::Relieve(ReliefGoal::Swap));
+        assert_eq!(parse_goal(&relief.canonical()).unwrap(), relief);
         let goal = parse_goal("SWAP < 0.5 KiB").unwrap();
         assert_eq!(goal.canonical(), "swap < 512B");
         assert_eq!(parse_goal(&goal.canonical()).unwrap(), goal);
@@ -897,7 +904,6 @@ mod tests {
         };
         assert!(zero.meets(0.0));
         for invalid in [
-            "swap",
             "swap < 0B",
             "swap < 3%",
             "swap < 1 2",

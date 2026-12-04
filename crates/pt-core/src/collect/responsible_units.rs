@@ -8,7 +8,7 @@
 
 use super::protected::{agent_kind, builtin_protection_match};
 use super::{ProcessActivity, ProcessRecord};
-use pt_common::StartId;
+use pt_common::{ProcessIdentity, StartId};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -753,6 +753,32 @@ pub fn collect_pid_cgroup_usage_batch(pids: &[u32]) -> PidCgroupUsageCollection 
     {
         let mut result = PidCgroupUsageCollection {
             omitted_processes: pids.len(),
+            ..PidCgroupUsageCollection::default()
+        };
+        result.note("cgroup-v2 accounting requires Linux");
+        result
+    }
+}
+
+/// Observe cgroup accounting for exact process incarnations under one budget.
+/// Unlike the PID-selector batch, every returned observation has its own checked
+/// witness. Sharing a counter read never turns one member into evidence for a
+/// different process. The full census remains the caller's safety input.
+pub fn collect_process_cgroup_usage_batch(targets: &[ProcessIdentity]) -> PidCgroupUsageCollection {
+    #[cfg(target_os = "linux")]
+    {
+        linux_cgroup_usage::collect_targets_from(
+            targets,
+            Path::new("/proc"),
+            linux_cgroup_usage::verify_filesystem,
+            MAX_CGROUP_SAMPLES,
+            MEMORY_CGROUP_BATCH_BUDGET,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut result = PidCgroupUsageCollection {
+            omitted_processes: targets.len(),
             ..PidCgroupUsageCollection::default()
         };
         result.note("cgroup-v2 accounting requires Linux");
@@ -1931,6 +1957,156 @@ mod linux_cgroup_usage {
         }
         if result.observations.is_empty() {
             result.note("no live workload cgroup observations available");
+        }
+        result
+    }
+
+    pub(super) fn collect_targets_from(
+        targets: &[ProcessIdentity],
+        proc_root: &Path,
+        verify: impl Fn(&File) -> Result<(), String>,
+        max_groups: usize,
+        budget: std::time::Duration,
+    ) -> PidCgroupUsageCollection {
+        let mut result = PidCgroupUsageCollection {
+            complete: true,
+            ..PidCgroupUsageCollection::default()
+        };
+        let mut memory_observations = MemoryObservations::new(MAX_MEMORY_SCOPE_SAMPLES);
+        let before = match context(proc_root) {
+            Ok(context) => context,
+            Err(reason) => {
+                result.omitted_processes = targets.len();
+                result.note(reason);
+                return result;
+            }
+        };
+        let mut counts = BTreeMap::new();
+        for target in targets.iter().take(MAX_CGROUP_PID_SELECTORS) {
+            *counts.entry(target.pid.0).or_insert(0_usize) += 1;
+        }
+        let mut groups: BTreeMap<String, Vec<Witness>> = BTreeMap::new();
+        // Check all candidate identities before reading shared accounting, then
+        // check each again afterward. A later-arriving member cannot borrow an
+        // earlier representative's accounting or namespace provenance. Reserve
+        // half the soft budget for accounting so a large census still yields
+        // useful partial evidence instead of spending everything on selectors.
+        for (index, target) in targets.iter().enumerate() {
+            if index >= MAX_CGROUP_PID_SELECTORS
+                || memory_observations.started.elapsed() >= budget / 2
+            {
+                result.omitted_processes += targets.len() - index;
+                result.note("exact process cgroup observation budget exhausted");
+                break;
+            }
+            let pid = target.pid.0;
+            let observed = (|| -> Result<Witness, String> {
+                if pid == 0
+                    || target.quality != pt_common::IdentityQuality::Full
+                    || counts.get(&pid) != Some(&1)
+                {
+                    return Err("process identity is incomplete or duplicated".into());
+                }
+                let binding = live_binding(proc_root, pid)?;
+                if target.uid != binding.uid
+                    || target.start_id != StartId::from_linux(&before.boot, binding.birth, pid)
+                {
+                    return Err("process birth or owner changed since the census".into());
+                }
+                let witness = Witness {
+                    identity: AttributionIdentity {
+                        pid,
+                        start_id: target.start_id.clone(),
+                        uid: target.uid,
+                    },
+                    binding,
+                    membership: live_membership(proc_root, pid)?,
+                };
+                validate_witness(proc_root, &witness, &before)?;
+                if !groups.contains_key(&witness.membership)
+                    && groups.len() >= max_groups.min(MAX_CGROUP_SAMPLES)
+                {
+                    return Err("distinct cgroup observation limit reached".into());
+                }
+                Ok(witness)
+            })();
+            match observed {
+                Ok(witness) => groups
+                    .entry(witness.membership.clone())
+                    .or_default()
+                    .push(witness),
+                Err(reason) => {
+                    result.omitted_processes += 1;
+                    result.note(format!("PID {pid}: {reason}"));
+                }
+            }
+        }
+        let mut readings = Vec::new();
+        for (path, witnesses) in groups {
+            if memory_observations.started.elapsed() >= budget {
+                result.omitted_processes += witnesses.len();
+                result.note("exact process cgroup accounting budget exhausted");
+                continue;
+            }
+            let observed = (|| -> Result<(CgroupResourceUsage, File, PathBuf), String> {
+                let witness = witnesses.first().ok_or("cgroup has no witnesses")?;
+                let mount = resolve_cgroup_mount(&path, &before.mountinfo, "cgroup2", None)?;
+                let observed = read_usage(
+                    &path,
+                    &mount,
+                    witness,
+                    &before,
+                    proc_root,
+                    &verify,
+                    &mut memory_observations,
+                )?;
+                let pin = open_directory(&mount.directory)?;
+                let metadata = pin.metadata().map_err(|error| error.to_string())?;
+                let binding = observed
+                    .binding
+                    .as_ref()
+                    .ok_or("cgroup binding unavailable")?;
+                if metadata.dev() != binding.directory_device
+                    || metadata.ino() != binding.directory_inode
+                {
+                    return Err("cgroup directory changed after accounting".into());
+                }
+                Ok((observed, pin, mount.directory))
+            })();
+            match observed {
+                Ok((observed, pin, directory)) => {
+                    readings.push((path, witnesses, observed, pin, directory));
+                }
+                Err(reason) => {
+                    result.omitted_processes += witnesses.len();
+                    result.note(format!("cgroup {path}: {reason}"));
+                }
+            }
+        }
+        let memory_validation = memory_observations.validate();
+        let after = context(proc_root);
+        for (path, witnesses, mut observed, pin, directory) in readings {
+            validate_memory_headroom(&mut observed, &memory_validation);
+            for witness in witnesses {
+                let valid = after.as_ref().map_err(Clone::clone).and_then(|after| {
+                    validate_context(&before, after, &path)?;
+                    same_directory(&pin, &directory)?;
+                    validate_witness(proc_root, &witness, after)
+                });
+                if let Err(reason) = valid {
+                    result.omitted_processes += 1;
+                    result.note(format!("PID {}: {reason}", witness.identity.pid));
+                    continue;
+                }
+                let mut member = observed.clone();
+                if let Some(binding) = &mut member.binding {
+                    binding.witness = witness.identity;
+                }
+                result.observations.push(member);
+            }
+        }
+        if result.observations.is_empty() {
+            result.note("no exact process cgroup observations available");
         }
         result
     }
@@ -3557,6 +3733,170 @@ mod tests {
     fn telemetry_table(root: &Path, processes: &[ProcessRecord]) -> ResponsibleUnitTable {
         let groups = collect_cgroup_memberships_from(processes, &root.join("proc"));
         table(processes, &[], &groups)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn exact_process_cgroup_batch_shares_accounting_but_checks_each_incarnation() {
+        let processes = [
+            process(100, 1, "parent", 100),
+            process(200, 100, "child", 200),
+        ];
+        let fixture = telemetry_fixture(&processes);
+        let targets: Vec<_> = processes
+            .iter()
+            .map(|process| {
+                ProcessIdentity::new(process.pid.0, process.start_id.clone(), process.uid)
+            })
+            .collect();
+        let root = fixture.path().join("proc");
+        let single_reads = std::cell::Cell::new(0);
+        let single = linux_cgroup_usage::collect_targets_from(
+            &targets[..1],
+            &root,
+            |_| {
+                single_reads.set(single_reads.get() + 1);
+                Ok(())
+            },
+            256,
+            std::time::Duration::from_secs(2),
+        );
+        let shared_reads = std::cell::Cell::new(0);
+        let shared = linux_cgroup_usage::collect_targets_from(
+            &targets,
+            &root,
+            |_| {
+                shared_reads.set(shared_reads.get() + 1);
+                Ok(())
+            },
+            256,
+            std::time::Duration::from_secs(2),
+        );
+        assert!(single.complete && shared.complete);
+        assert_eq!(single.observations.len(), 1);
+        assert_eq!(shared.observations.len(), 2);
+        assert_eq!(
+            single_reads.get(),
+            shared_reads.get(),
+            "siblings share pinned accounting reads"
+        );
+        for (observed, target) in shared.observations.iter().zip(&targets) {
+            let witness = &observed.binding.as_ref().unwrap().witness;
+            assert_eq!(witness.pid, target.pid.0);
+            assert_eq!(witness.start_id, target.start_id);
+            assert_eq!(witness.uid, target.uid);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn exact_process_cgroup_batch_rejects_member_migration_during_shared_reads() {
+        let processes = [
+            process(100, 1, "parent", 100),
+            process(200, 100, "child", 200),
+        ];
+        let fixture = telemetry_fixture(&processes);
+        let root = fixture.path().join("proc");
+        let targets: Vec<_> = processes
+            .iter()
+            .map(|process| {
+                ProcessIdentity::new(process.pid.0, process.start_id.clone(), process.uid)
+            })
+            .collect();
+        let changed = std::cell::Cell::new(false);
+        let observed = linux_cgroup_usage::collect_targets_from(
+            &targets,
+            &root,
+            |_| {
+                if !changed.replace(true) {
+                    std::fs::write(root.join("200/cgroup"), "0::/unrelated.scope\n").unwrap();
+                }
+                Ok(())
+            },
+            256,
+            std::time::Duration::from_secs(2),
+        );
+        assert!(!observed.complete);
+        assert_eq!(observed.omitted_processes, 1);
+        assert_eq!(observed.observations.len(), 1);
+        assert_eq!(
+            observed.observations[0]
+                .binding
+                .as_ref()
+                .unwrap()
+                .witness
+                .pid,
+            100
+        );
+        assert!(observed
+            .unavailable
+            .iter()
+            .any(|reason| reason.contains("PID 200") && reason.contains("placement changed")));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn exact_process_cgroup_batch_rejects_reuse_ambiguity_and_exhausted_budgets() {
+        let processes = [
+            process(100, 1, "parent", 100),
+            process(200, 100, "child", 200),
+        ];
+        let fixture = telemetry_fixture(&processes);
+        let root = fixture.path().join("proc");
+        let targets: Vec<_> = processes
+            .iter()
+            .map(|process| {
+                ProcessIdentity::new(process.pid.0, process.start_id.clone(), process.uid)
+            })
+            .collect();
+        write_proc_fixture(&root, &processes[1], 201, 1000);
+        let observed = linux_cgroup_usage::collect_targets_from(
+            &targets,
+            &root,
+            |_| Ok(()),
+            256,
+            std::time::Duration::from_secs(2),
+        );
+        assert!(!observed.complete);
+        assert_eq!(observed.observations.len(), 1);
+        assert_eq!(
+            observed.observations[0]
+                .binding
+                .as_ref()
+                .unwrap()
+                .witness
+                .pid,
+            100
+        );
+        assert!(observed
+            .unavailable
+            .iter()
+            .any(|reason| reason.contains("birth or owner changed")));
+        let duplicates = [targets[0].clone(), targets[0].clone()];
+        let observed = linux_cgroup_usage::collect_targets_from(
+            &duplicates,
+            &root,
+            |_| Ok(()),
+            256,
+            std::time::Duration::from_secs(2),
+        );
+        assert!(observed.observations.is_empty());
+        assert_eq!(observed.omitted_processes, 2);
+        for (groups, budget) in [
+            (0, std::time::Duration::from_secs(2)),
+            (256, std::time::Duration::ZERO),
+        ] {
+            let observed = linux_cgroup_usage::collect_targets_from(
+                &targets,
+                &root,
+                |_| Ok(()),
+                groups,
+                budget,
+            );
+            assert!(observed.observations.is_empty());
+            assert!(!observed.complete);
+            assert_eq!(observed.omitted_processes, 2);
+        }
     }
 
     #[test]

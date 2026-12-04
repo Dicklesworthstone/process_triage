@@ -1209,8 +1209,22 @@ once. Each result requires a live process witness and stable namespace and cgrou
 identities. Partial census or collection coverage remains explicit, and missing
 groups retain their risks with the current ETA withdrawn. A single blocked kernel
 read cannot be preempted by this cooperative budget. Fresh warning or critical
-episodes request a `mem-pressure` review plan and retain the exact cgroup/control
-evidence in the inbox, even when there are no safe candidates. The request stays
+episodes request a review plan bound to one physical cgroup and finite control:
+`mem-pressure` for resident limits, or `swap` for `memory.swap.max`. The planner
+freshly checks each candidate's birth identity, owner, namespaces and physical
+ancestor membership. It retains the complete process census for protection and
+tree checks. Unrelated workloads receive no scope relief credit. Local occupied
+capacity and member footprints supply the memory cost even when host PSI is
+quiet; RSS and VmSwap remain demand heuristics, not guaranteed reclaimable bytes.
+Existing candidate thresholds, policy opt-ins and the evidence-only kill gate
+still apply. The exact control and observation are saved in `memory_scope` and
+`goal_summary.memory_scope`; apply rechecks every selected member and the finite
+limit before admitting controls. A changed limit, replaced directory, migrated
+process or missing observation refuses the affected operation.
+
+The inbox retains the alarm as historical evidence, even when there are no safe
+candidates. Distinct memory controls and filesystems receive separate reviews,
+with critical alarms preceding warnings. The request stays
 pending through locks, cooldowns, overhead backoff and failed publication, and is
 acknowledged only after the plan and durable inbox entry are verified. Escalating
 severity requests another review. Restart, reload and missing observations retain
@@ -1220,8 +1234,8 @@ risks tighten it to 10 seconds, with overhead backoff taking precedence.
 `daemon status` includes the latest report and pending/delivered episode state.
 These forecasts request advisory memory-relief plans and do not themselves
 authorize automatic action. The optional daemon memory-cap policy requires its
-own confirmed critical host pressure and execution checks; neither path guarantees
-relief of the particular cgroup limit.
+own confirmed critical host pressure and execution checks. A scoped review still
+cannot guarantee that an action will reduce the affected cgroup's charge.
 
 These live forecasts use the separate two-dimensional calibration Kalman
 filter; the scalar Kalman/RTS model listed above remains experimental library code.
@@ -2138,6 +2152,7 @@ pt agent plan --goal relieve --format json
 pt agent plan --goal cpu-pressure --format json
 pt agent plan --goal mem-pressure --format json
 pt agent plan --goal io-pressure --format json
+pt agent plan --goal swap --format json
 pt agent plan --goal 'cpu-pressure < 5%' --format json
 pt agent plan --goal 'load-ratio < 1.5' --format json
 pt agent plan --goal 'swap < 512MiB' --format json

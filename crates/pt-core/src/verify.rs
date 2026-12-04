@@ -54,6 +54,10 @@ pub struct SavedActionOutcome {
     /// apply would hit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
+    /// Explicitly false when admission was recorded but its control never
+    /// started. Such terminal records cannot support intervention measurements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_started: Option<bool>,
 }
 
 /// Linux boot-relative execution cutoff, in the same units as /proc starttime.
@@ -204,12 +208,17 @@ pub fn observe_live_postcondition(action: &PlanAction) -> ActionPostcondition {
         if let Some(zombie) = &action.original_zombie_target {
             return match crate::action::signal::observe_zombie_reaped(zombie) {
                 Ok(true) => ActionPostcondition::Satisfied {
-                    detail: format!("Recorded zombie {} is absent or its PID now has a different birth identity", zombie.start_id),
+                    detail: format!(
+                        "Recorded zombie {} is absent or its PID now has a different birth identity",
+                        zombie.start_id
+                    ),
                 },
                 Ok(false) => ActionPostcondition::NotSatisfied {
                     detail: format!("Recorded zombie {} is still present", zombie.start_id),
                 },
-                Err(error) => ActionPostcondition::Unavailable { reason: error.to_string() },
+                Err(error) => ActionPostcondition::Unavailable {
+                    reason: error.to_string(),
+                },
             };
         }
         return ActionPostcondition::Unavailable { reason: "Cannot observe the recorded zombie incarnation on this platform or without a child identity".to_string() };
@@ -238,8 +247,12 @@ pub fn observe_live_postcondition(action: &PlanAction) -> ActionPostcondition {
                     plan.limit_bytes,
                 ),
             },
-            Err(crate::action::ActionError::IdentityMismatch) => ActionPostcondition::IdentityChanged,
-            Err(error) => ActionPostcondition::Unavailable { reason: error.to_string() },
+            Err(crate::action::ActionError::IdentityMismatch) => {
+                ActionPostcondition::IdentityChanged
+            }
+            Err(error) => ActionPostcondition::Unavailable {
+                reason: error.to_string(),
+            },
         };
     }
     if action.action == Action::Restart && action.routing == crate::plan::ActionRouting::Supervisor
@@ -1755,15 +1768,40 @@ pub fn verify_plan_with_postconditions(
             )
         } else {
             match (action.action, current_target) {
-                (Action::Restart, _) if action.routing == crate::plan::ActionRouting::ZombieToParent => {
+                (Action::Restart, _)
+                    if action.routing == crate::plan::ActionRouting::ZombieToParent =>
+                {
                     if execution.original_zombie_target.is_none() {
-                        (VerifyOutcome::Unsupported, "zombie_execution_identity_missing", Some("The saved execution identifies the parent only".into()))
+                        (
+                            VerifyOutcome::Unsupported,
+                            "zombie_execution_identity_missing",
+                            Some("The saved execution identifies the parent only".into()),
+                        )
                     } else {
                         match observe(action) {
-                            ActionPostcondition::Satisfied { detail } => (VerifyOutcome::ConfirmedEffect, "original_zombie_reaped", Some(detail)),
-                            ActionPostcondition::NotSatisfied { detail } => (VerifyOutcome::EffectNotObserved, "original_zombie_still_present", Some(detail)),
-                            ActionPostcondition::Unavailable { reason } => (VerifyOutcome::Unsupported, "observation_unavailable", Some(reason)),
-                            _ => (VerifyOutcome::Unsupported, "observation_unavailable", Some("The observation does not establish the recorded child's state".into())),
+                            ActionPostcondition::Satisfied { detail } => (
+                                VerifyOutcome::ConfirmedEffect,
+                                "original_zombie_reaped",
+                                Some(detail),
+                            ),
+                            ActionPostcondition::NotSatisfied { detail } => (
+                                VerifyOutcome::EffectNotObserved,
+                                "original_zombie_still_present",
+                                Some(detail),
+                            ),
+                            ActionPostcondition::Unavailable { reason } => (
+                                VerifyOutcome::Unsupported,
+                                "observation_unavailable",
+                                Some(reason),
+                            ),
+                            _ => (
+                                VerifyOutcome::Unsupported,
+                                "observation_unavailable",
+                                Some(
+                                    "The observation does not establish the recorded child's state"
+                                        .into(),
+                                ),
+                            ),
                         }
                     }
                 }
@@ -1819,8 +1857,7 @@ pub fn verify_plan_with_postconditions(
                     | Action::CapMemory
                     | Action::Quarantine,
                     Some(process),
-                ) if !process.matches_saved_identity(&action.target) =>
-                {
+                ) if !process.matches_saved_identity(&action.target) => {
                     (VerifyOutcome::PidReused, "pid_reused", None)
                 }
                 (Action::Kill, None) => (VerifyOutcome::ConfirmedDead, "not_found", None),
@@ -2421,6 +2458,7 @@ mod tests {
             }),
             time_ms: Some(50),
             preview: None,
+            control_started: None,
         }
     }
 

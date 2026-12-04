@@ -1706,6 +1706,7 @@ mod tests {
                 time_ms: Some(50),
                 supervisor_restart: None,
                 preview: None,
+                control_started: None,
             };
             (
                 action,

@@ -10,9 +10,13 @@ use std::time::{Duration, Instant};
 
 use crate::calibrate::kalman::{KalmanConfig, KalmanFilter};
 use crate::collect::responsible_units::{
-    CgroupMemoryLimit, CgroupResourceUsage, ResponsibleUnitTable,
+    collect_process_cgroup_usage_batch, CgroupMemoryLimit, CgroupMemoryScope, CgroupResourceUsage,
+    ResponsibleUnitTable,
 };
-use crate::decision::pressure_regime::Severity;
+use crate::decision::load_aware::{PressureContext, ResourceShares};
+use crate::decision::pressure_regime::{ResourceSeverity, Severity};
+use crate::decision::relief::ReliefGoal;
+use pt_common::{IdentityQuality, ProcessIdentity, StartId};
 
 /// Memory pressure state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -557,52 +561,7 @@ type MemoryScopeKey = (String, u64, u64, u64, u64, u64, u64, &'static str);
 
 impl CgroupMemoryRisk {
     fn scope_key(&self) -> Result<MemoryScopeKey, String> {
-        let invalid = || "memory forecast has an invalid physical control identity".to_string();
-        let mut fields = self.scope_id.rsplitn(8, ':');
-        let control = match fields.next() {
-            Some("memory.high") => "memory.high",
-            Some("memory.max") => "memory.max",
-            Some("memory.swap.max") => "memory.swap.max",
-            _ => return Err(invalid()),
-        };
-        let mut number = || {
-            fields
-                .next()
-                .ok_or_else(invalid)?
-                .parse::<u64>()
-                .map_err(|_| invalid())
-        };
-        let directory_inode = number()?;
-        let directory_device = number()?;
-        let cgroup_inode = number()?;
-        let cgroup_device = number()?;
-        let mount_inode = number()?;
-        let mount_device = number()?;
-        let boot = fields.next().ok_or_else(invalid)?;
-        if boot.is_empty()
-            || boot == "unknown"
-            || boot.len() > 128
-            || directory_inode == 0
-            || cgroup_inode == 0
-            || mount_inode == 0
-            || self.control != control
-            || self.scope_id
-                != format!(
-                    "{boot}:{mount_device}:{mount_inode}:{cgroup_device}:{cgroup_inode}:{directory_device}:{directory_inode}:{control}"
-                )
-        {
-            return Err(invalid());
-        }
-        Ok((
-            boot.into(),
-            mount_device,
-            mount_inode,
-            cgroup_device,
-            cgroup_inode,
-            directory_device,
-            directory_inode,
-            control,
-        ))
+        memory_scope_key(&self.scope_id, &self.control)
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -647,6 +606,445 @@ impl CgroupMemoryRisk {
         self.forecast = None;
     }
 }
+
+fn memory_scope_key(scope_id: &str, expected_control: &str) -> Result<MemoryScopeKey, String> {
+    let invalid = || "memory forecast has an invalid physical control identity".to_string();
+    let mut fields = scope_id.rsplitn(8, ':');
+    let control = match fields.next() {
+        Some("memory.high") => "memory.high",
+        Some("memory.max") => "memory.max",
+        Some("memory.swap.max") => "memory.swap.max",
+        _ => return Err(invalid()),
+    };
+    let mut number = || {
+        fields
+            .next()
+            .ok_or_else(invalid)?
+            .parse::<u64>()
+            .map_err(|_| invalid())
+    };
+    let directory_inode = number()?;
+    let directory_device = number()?;
+    let cgroup_inode = number()?;
+    let cgroup_device = number()?;
+    let mount_inode = number()?;
+    let mount_device = number()?;
+    let boot = fields.next().ok_or_else(invalid)?;
+    let canonical = format!(
+        "{boot}:{mount_device}:{mount_inode}:{cgroup_device}:{cgroup_inode}:{directory_device}:{directory_inode}:{control}"
+    );
+    if boot.is_empty()
+        || boot == "unknown"
+        || boot.len() > 128
+        || directory_inode == 0
+        || cgroup_inode == 0
+        || mount_inode == 0
+        || expected_control != control
+        || scope_id != canonical
+    {
+        return Err(invalid());
+    }
+    Ok((
+        boot.into(),
+        mount_device,
+        mount_inode,
+        cgroup_device,
+        cgroup_inode,
+        directory_device,
+        directory_inode,
+        control,
+    ))
+}
+
+/// One memory controller selected for a review plan. The identity and finite
+/// limit are immutable; charge and witness may change after fresh observation.
+/// Deserialization preserves a reference to the scope, never live evidence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CgroupMemoryPlanningScope {
+    pub scope_id: String,
+    pub path: String,
+    pub control: String,
+    pub limit_bytes: u64,
+    pub current_bytes: u64,
+    pub observed_at_ms: u64,
+    pub witness: ProcessIdentity,
+    #[serde(default, skip_deserializing)]
+    pub evidence_current: bool,
+}
+
+const MEMORY_PLANNING_MAX_AGE_MS: u64 = 120_000;
+
+fn memory_planning_now_ms() -> Result<u64, String> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .ok_or_else(|| "memory planning clock is unavailable".into())
+}
+
+fn memory_planning_fresh(timestamp_ms: u64, now_ms: u64) -> Result<(), String> {
+    if timestamp_ms == 0
+        || timestamp_ms > now_ms
+        || now_ms - timestamp_ms > MEMORY_PLANNING_MAX_AGE_MS
+    {
+        return Err("memory planning observation is stale or its clock moved backwards".into());
+    }
+    Ok(())
+}
+
+impl CgroupMemoryPlanningScope {
+    pub fn from_risk(risk: &CgroupMemoryRisk, usage: &CgroupResourceUsage) -> Result<Self, String> {
+        Self::from_risk_at(risk, usage, memory_planning_now_ms()?)
+    }
+
+    /// The explicit clock supports deterministic replay without treating saved
+    /// evidence as live. Production callers use `from_risk`.
+    pub fn from_risk_at(
+        risk: &CgroupMemoryRisk,
+        usage: &CgroupResourceUsage,
+        now_ms: u64,
+    ) -> Result<Self, String> {
+        risk.validate()?;
+        memory_planning_fresh(risk.observed_at_ms, now_ms)?;
+        if !risk.evidence_current
+            || risk.headroom_bytes != risk.limit_bytes.saturating_sub(risk.current_bytes)
+        {
+            return Err("memory forecast lacks current, consistent limit evidence".into());
+        }
+        let at_limit = risk.current_bytes > 0 && risk.current_bytes >= risk.limit_bytes;
+        let projected = risk.forecast.as_ref().is_some_and(|forecast| {
+            risk.limit_bytes > 0
+                && risk.samples >= MEMORY_FORECAST_MIN_SAMPLES
+                && risk.span_seconds >= MEMORY_FORECAST_MIN_SPAN_SECS as f64
+                && forecast.nominal_interval_bytes_at_horizon[0] >= risk.limit_bytes as f64
+                && forecast.predicted_bytes_at_horizon
+                    >= forecast.nominal_interval_bytes_at_horizon[0]
+                && forecast.predicted_bytes_at_horizon
+                    <= forecast.nominal_interval_bytes_at_horizon[1]
+        });
+        if !(at_limit || (risk.source == "forecast" && projected)) {
+            return Err("memory episode no longer establishes a current limit risk".into());
+        }
+        let binding = usage
+            .binding
+            .as_ref()
+            .ok_or("memory scope witness unavailable")?;
+        let scope = Self {
+            scope_id: risk.scope_id.clone(),
+            path: risk.path.clone(),
+            control: risk.control.clone(),
+            limit_bytes: risk.limit_bytes,
+            current_bytes: risk.current_bytes,
+            observed_at_ms: risk.observed_at_ms,
+            witness: ProcessIdentity::new(
+                binding.witness.pid,
+                binding.witness.start_id.clone(),
+                binding.witness.uid,
+            ),
+            evidence_current: false,
+        };
+        let refreshed = scope.refresh_from_usage_at(usage, now_ms)?;
+        let below_recovery_band = if refreshed.limit_bytes == 0 {
+            refreshed.current_bytes == 0
+        } else {
+            u128::from(refreshed.current_bytes) * 100 < u128::from(refreshed.limit_bytes) * 85
+        };
+        if below_recovery_band && (!projected || refreshed.current_bytes < risk.current_bytes) {
+            return Err("fresh scope usage no longer supports the recorded memory risk".into());
+        }
+        Ok(refreshed)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let key = memory_scope_key(&self.scope_id, &self.control)?;
+        let path = &self.path;
+        let target = &self.witness;
+        let birth = target.start_id.0.rsplitn(3, ':').collect::<Vec<_>>();
+        if self.scope_id.len() > 320
+            || path.len() > 4096
+            || !path.starts_with('/')
+            || path.chars().any(char::is_control)
+            || (path != "/"
+                && path[1..]
+                    .split('/')
+                    .any(|part| part.is_empty() || matches!(part, "." | "..")))
+            || target.quality != IdentityQuality::Full
+            || target.pid.0 == 0
+            || birth.len() != 3
+            || birth.first().and_then(|value| value.parse::<u32>().ok()) != Some(target.pid.0)
+            || !birth
+                .get(1)
+                .is_some_and(|value| value.parse::<u64>().is_ok_and(|ticks| ticks > 0))
+            || birth.get(2).copied() != Some(key.0.as_str())
+            || StartId::parse(&target.start_id.0).is_none()
+        {
+            return Err("memory planning scope has invalid path or witness identity".into());
+        }
+        Ok(())
+    }
+
+    /// Swap limits are a separate objective: a resident-memory cap cannot be
+    /// credited as releasing existing swap merely because both are memory.
+    pub fn relief_goal(&self) -> ReliefGoal {
+        if self.control == "memory.swap.max" {
+            ReliefGoal::Swap
+        } else {
+            ReliefGoal::Memory
+        }
+    }
+
+    fn observed_scope<'a>(
+        &self,
+        usage: &'a CgroupResourceUsage,
+    ) -> Result<Option<&'a CgroupMemoryScope>, String> {
+        self.validate()?;
+        if !usage.available || usage.scope != "cgroup_subtree" {
+            return Err("candidate cgroup accounting is unavailable".into());
+        }
+        let key = memory_scope_key(&self.scope_id, &self.control)?;
+        let binding = usage
+            .binding
+            .as_ref()
+            .ok_or("memory scope binding unavailable")?;
+        if binding.boot_id != key.0
+            || binding.mount_namespace.device != key.1
+            || binding.mount_namespace.inode != key.2
+            || binding.cgroup_namespace.device != key.3
+            || binding.cgroup_namespace.inode != key.4
+        {
+            return Ok(None);
+        }
+        let headroom = usage
+            .memory_headroom
+            .as_ref()
+            .ok_or("memory ancestry unavailable")?;
+        if headroom.scopes.len() > MAX_PLANNING_MEMORY_SCOPES {
+            return Err("memory ancestry exceeds the planning observation bound".into());
+        }
+        if !headroom.scopes.first().is_some_and(|leaf| {
+            leaf.path == usage.path
+                && leaf.directory_device == binding.directory_device
+                && leaf.directory_inode == binding.directory_inode
+        }) {
+            return Err("candidate leaf directory does not bind its observed ancestry".into());
+        }
+        let mut matching = headroom
+            .scopes
+            .iter()
+            .filter(|scope| scope.directory_device == key.5 && scope.directory_inode == key.6);
+        let Some(scope) = matching.next() else {
+            return Ok(None);
+        };
+        if matching.next().is_some() || scope.path != self.path {
+            return Err("memory scope has an ambiguous or changed ancestor path".into());
+        }
+        Ok(Some(scope))
+    }
+
+    fn current_charge(&self, scope: &CgroupMemoryScope) -> Result<u64, String> {
+        let (limit, current) = match self.control.as_str() {
+            "memory.high" => (scope.memory_high, scope.memory_current_bytes),
+            "memory.max" => (scope.memory_max, scope.memory_current_bytes),
+            "memory.swap.max" => (scope.swap_max, scope.swap_current_bytes),
+            _ => return Err("unsupported memory planning control".into()),
+        };
+        match limit {
+            Some(CgroupMemoryLimit::Finite { bytes }) if bytes == self.limit_bytes => {}
+            Some(CgroupMemoryLimit::Finite { .. }) => {
+                return Err("memory planning finite limit changed".into());
+            }
+            Some(CgroupMemoryLimit::Unlimited) => {
+                return Err("memory planning control is no longer finite".into());
+            }
+            None => return Err("memory planning control is unavailable".into()),
+        }
+        current.ok_or_else(|| "memory planning usage is unavailable".into())
+    }
+
+    pub fn refresh_from_usage(&self, usage: &CgroupResourceUsage) -> Result<Self, String> {
+        self.refresh_from_usage_at(usage, memory_planning_now_ms()?)
+    }
+
+    pub fn refresh_from_usage_at(
+        &self,
+        usage: &CgroupResourceUsage,
+        now_ms: u64,
+    ) -> Result<Self, String> {
+        let scope = self
+            .observed_scope(usage)?
+            .ok_or("memory planning physical scope changed or was not observed")?;
+        let observed_at_ms = usage
+            .observed_at_ms
+            .ok_or("memory sample timestamp unavailable")?;
+        memory_planning_fresh(observed_at_ms, now_ms)?;
+        let current_bytes = self.current_charge(scope)?;
+        let binding = usage
+            .binding
+            .as_ref()
+            .ok_or("memory scope witness unavailable")?;
+        let mut refreshed = self.clone();
+        refreshed.current_bytes = current_bytes;
+        refreshed.observed_at_ms = observed_at_ms;
+        refreshed.witness = ProcessIdentity::new(
+            binding.witness.pid,
+            binding.witness.start_id.clone(),
+            binding.witness.uid,
+        );
+        refreshed.evidence_current = true;
+        refreshed.validate()?;
+        Ok(refreshed)
+    }
+
+    pub fn refresh(&self) -> Result<Self, String> {
+        self.refresh_with_candidates(&[])
+    }
+
+    /// A terminated original witness is not recovery. A surviving, independently
+    /// verified member may witness the same ancestor, while changed limits,
+    /// replaced directories and unavailable remaining members stay unknown.
+    pub fn refresh_with_candidates(&self, candidates: &[ProcessIdentity]) -> Result<Self, String> {
+        self.validate()?;
+        let targets: Vec<_> = std::iter::once(self.witness.clone())
+            .chain(
+                candidates
+                    .iter()
+                    .filter(|target| !target.matches(&self.witness))
+                    .take(4095)
+                    .cloned(),
+            )
+            .collect();
+        let observations = collect_process_cgroup_usage_batch(&targets);
+        let now_ms = memory_planning_now_ms()?;
+        let mut failure =
+            "no surviving process could establish the memory planning scope".to_string();
+        for usage in &observations.observations {
+            match self.refresh_from_usage_at(usage, now_ms) {
+                Ok(scope) => return Ok(scope),
+                Err(reason) => failure = reason,
+            }
+        }
+        Err(failure)
+    }
+
+    pub fn matches_process(
+        &self,
+        target: &ProcessIdentity,
+        usage: &CgroupResourceUsage,
+    ) -> Result<bool, String> {
+        self.matches_process_at(target, usage, memory_planning_now_ms()?)
+    }
+
+    pub fn matches_process_at(
+        &self,
+        target: &ProcessIdentity,
+        usage: &CgroupResourceUsage,
+        now_ms: u64,
+    ) -> Result<bool, String> {
+        let binding = usage
+            .binding
+            .as_ref()
+            .ok_or("candidate cgroup binding unavailable")?;
+        if target.quality != IdentityQuality::Full
+            || binding.witness.pid != target.pid.0
+            || binding.witness.start_id != target.start_id
+            || binding.witness.uid != target.uid
+        {
+            return Ok(false);
+        }
+        let Some(scope) = self.observed_scope(usage)? else {
+            return Ok(false);
+        };
+        memory_planning_fresh(
+            usage
+                .observed_at_ms
+                .ok_or("candidate cgroup timestamp unavailable")?,
+            now_ms,
+        )?;
+        self.current_charge(scope)?;
+        Ok(true)
+    }
+
+    /// A local limit can be full while host PSI is quiet. Its observed occupied
+    /// fraction supplies a bounded decision cost only for this exact member.
+    /// RSS/VmSwap are demand footprints, not guaranteed reclaimable charges;
+    /// the existing evidence-only destructive-action gate remains mandatory.
+    pub fn pressure_context_for(
+        &self,
+        target: &ProcessIdentity,
+        usage: &CgroupResourceUsage,
+        resident_bytes: Option<u64>,
+        swap_bytes: Option<u64>,
+    ) -> Result<PressureContext, String> {
+        self.pressure_context_for_at(
+            target,
+            usage,
+            resident_bytes,
+            swap_bytes,
+            memory_planning_now_ms()?,
+        )
+    }
+
+    pub fn pressure_context_for_at(
+        &self,
+        target: &ProcessIdentity,
+        usage: &CgroupResourceUsage,
+        resident_bytes: Option<u64>,
+        swap_bytes: Option<u64>,
+        now_ms: u64,
+    ) -> Result<PressureContext, String> {
+        if !self.evidence_current || !self.matches_process_at(target, usage, now_ms)? {
+            return Err("local memory pressure requires a fresh scope and exact member".into());
+        }
+        memory_planning_fresh(self.observed_at_ms, now_ms)?;
+        let scope = self
+            .observed_scope(usage)?
+            .ok_or("memory scope is unavailable")?;
+        let current = self.current_charge(scope)?;
+        let fraction = if self.limit_bytes == 0 {
+            if current > 0 {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            (current as f64 / self.limit_bytes as f64).clamp(0.0, 1.0)
+        };
+        let footprint = if self.relief_goal() == ReliefGoal::Swap {
+            swap_bytes
+        } else {
+            resident_bytes
+        };
+        let memory = footprint
+            .filter(|_| current > 0)
+            .map(|bytes| (bytes as f64 / current as f64).clamp(0.0, 1.0));
+        let mut unavailable = vec![
+            "local memory cost uses finite-limit utilization and the exact process footprint; neither is uniquely charged or guaranteed recoverable memory".into(),
+        ];
+        if memory.is_none() {
+            unavailable.push(
+                "matching process memory footprint or nonzero scope usage unavailable".into(),
+            );
+        }
+        Ok(PressureContext {
+            severity: ResourceSeverity {
+                cpu: 0.0,
+                memory: fraction,
+                io: 0.0,
+                fd: 0.0,
+            },
+            shares: ResourceShares {
+                cpu: None,
+                memory,
+                io: None,
+            },
+            observed_cpu_percent: None,
+            unavailable,
+        })
+    }
+}
+
+const MAX_PLANNING_MEMORY_SCOPES: usize = 32;
 
 #[derive(Clone)]
 struct MemoryLimitSample {
@@ -1609,6 +2007,237 @@ mod cgroup_memory_forecast_tests {
         }
         assert_eq!(report.active_risks.len(), 1);
         (tracker, table, report)
+    }
+
+    fn planning_fixture() -> (CgroupMemoryRisk, CgroupResourceUsage, ProcessIdentity) {
+        let table = fixture_table(vec![unit(10, 100)]);
+        let report = CgroupMemoryRiskTracker::default().observe(&table, Instant::now());
+        let usage = table.units[0].cgroup_usage.clone().unwrap();
+        let witness = &usage.binding.as_ref().unwrap().witness;
+        let target = ProcessIdentity::new(witness.pid, witness.start_id.clone(), witness.uid);
+        (report.active_risks[0].clone(), usage, target)
+    }
+
+    #[test]
+    fn scoped_memory_planning_uses_local_limit_on_a_healthy_host() {
+        let (_, table, report) = growing_episode(Instant::now());
+        let usage = table.units[0].cgroup_usage.as_ref().unwrap();
+        let now = usage.observed_at_ms.unwrap();
+        let scope =
+            CgroupMemoryPlanningScope::from_risk_at(&report.active_risks[0], usage, now).unwrap();
+        let context = scope
+            .pressure_context_for_at(&scope.witness, usage, Some(15 * MIB), None, now)
+            .unwrap();
+        assert_eq!(scope.relief_goal(), ReliefGoal::Memory);
+        assert_eq!(context.severity.memory, 0.75);
+        assert_eq!(context.shares.memory, Some(0.2));
+        assert_eq!(context.severity.cpu, 0.0);
+        assert_eq!(context.severity.io, 0.0);
+        assert_eq!(context.shares.cpu, None);
+        assert_eq!(context.shares.io, None);
+    }
+
+    #[test]
+    fn scoped_memory_planning_binds_each_incarnation_and_physical_ancestor() {
+        let (risk, mut usage, target) = planning_fixture();
+        let ancestor = usage.memory_headroom.as_ref().unwrap().scopes[0].clone();
+        let mut leaf = ancestor.clone();
+        leaf.path.push_str("/child.scope");
+        leaf.directory_inode = 20;
+        leaf.memory_current_bytes = Some(10 * MIB);
+        usage.path = leaf.path.clone();
+        usage.binding.as_mut().unwrap().directory_inode = 20;
+        usage.memory_headroom.as_mut().unwrap().scopes = vec![leaf, ancestor];
+        let scope = CgroupMemoryPlanningScope::from_risk_at(&risk, &usage, 1).unwrap();
+        assert!(scope.matches_process_at(&target, &usage, 1).unwrap());
+        assert_eq!(
+            scope.current_bytes,
+            100 * MIB,
+            "an ancestor owns its full charge"
+        );
+        let mut another_pid = target.clone();
+        another_pid.pid.0 += 1;
+        assert!(!scope.matches_process_at(&another_pid, &usage, 1).unwrap());
+        let mut reused = target.clone();
+        reused.start_id = StartId::from_linux("forecast-test", 101, target.pid.0);
+        assert!(!scope.matches_process_at(&reused, &usage, 1).unwrap());
+        let mut owner = target.clone();
+        owner.uid += 1;
+        assert!(!scope.matches_process_at(&owner, &usage, 1).unwrap());
+        for changed in ["inode", "boot", "mount_namespace", "cgroup_namespace"] {
+            let mut changed_usage = usage.clone();
+            match changed {
+                "inode" => {
+                    changed_usage.memory_headroom.as_mut().unwrap().scopes[1].directory_inode += 1
+                }
+                "boot" => changed_usage.binding.as_mut().unwrap().boot_id = "different".into(),
+                "mount_namespace" => {
+                    changed_usage
+                        .binding
+                        .as_mut()
+                        .unwrap()
+                        .mount_namespace
+                        .inode += 1
+                }
+                _ => {
+                    changed_usage
+                        .binding
+                        .as_mut()
+                        .unwrap()
+                        .cgroup_namespace
+                        .inode += 1
+                }
+            }
+            assert!(
+                !scope
+                    .matches_process_at(&target, &changed_usage, 1)
+                    .unwrap(),
+                "{changed}"
+            );
+            assert!(
+                scope.refresh_from_usage_at(&changed_usage, 1).is_err(),
+                "{changed}"
+            );
+        }
+        let mut forged_leaf = usage.clone();
+        forged_leaf.binding.as_mut().unwrap().directory_inode += 1;
+        assert!(scope.matches_process_at(&target, &forged_leaf, 1).is_err());
+        usage.available = false;
+        assert!(scope.matches_process_at(&target, &usage, 1).is_err());
+    }
+
+    #[test]
+    fn scoped_memory_planning_separates_recovery_from_control_changes() {
+        let (risk, mut usage, _) = planning_fixture();
+        let scope = CgroupMemoryPlanningScope::from_risk_at(&risk, &usage, 1).unwrap();
+        usage.memory_headroom.as_mut().unwrap().scopes[0].memory_current_bytes = Some(10 * MIB);
+        let refreshed = scope.refresh_from_usage_at(&usage, 1).unwrap();
+        assert_eq!(refreshed.current_bytes, 10 * MIB);
+        assert_eq!(refreshed.limit_bytes, scope.limit_bytes);
+        assert!(
+            CgroupMemoryPlanningScope::from_risk_at(&risk, &usage, 1).is_err(),
+            "old at-limit evidence cannot revive a now-quiet scope"
+        );
+        for changed in [
+            Some(CgroupMemoryLimit::Finite { bytes: 101 * MIB }),
+            Some(CgroupMemoryLimit::Unlimited),
+            None,
+        ] {
+            usage.memory_headroom.as_mut().unwrap().scopes[0].memory_max = changed;
+            assert!(scope.refresh_from_usage_at(&usage, 1).is_err());
+        }
+        usage.memory_headroom.as_mut().unwrap().scopes[0].memory_max =
+            Some(CgroupMemoryLimit::Finite { bytes: 100 * MIB });
+        usage.memory_headroom.as_mut().unwrap().scopes[0].memory_current_bytes = None;
+        assert!(scope.refresh_from_usage_at(&usage, 1).is_err());
+    }
+
+    #[test]
+    fn scoped_memory_planning_rejects_historical_inconsistent_and_stale_risks() {
+        let (risk, usage, _) = planning_fixture();
+        let mut historical = risk.clone();
+        historical.interrupt_observations();
+        assert!(CgroupMemoryPlanningScope::from_risk_at(&historical, &usage, 1).is_err());
+        let mut inconsistent = risk.clone();
+        inconsistent.headroom_bytes = 1;
+        assert!(CgroupMemoryPlanningScope::from_risk_at(&inconsistent, &usage, 1).is_err());
+        assert!(CgroupMemoryPlanningScope::from_risk_at(
+            &risk,
+            &usage,
+            MEMORY_PLANNING_MAX_AGE_MS + 2
+        )
+        .is_err());
+        assert!(CgroupMemoryPlanningScope::from_risk_at(&risk, &usage, 0).is_err());
+        let (_, table, report) = growing_episode(Instant::now());
+        let usage = table.units[0].cgroup_usage.as_ref().unwrap();
+        let mut inconsistent = report.active_risks[0].clone();
+        inconsistent
+            .forecast
+            .as_mut()
+            .unwrap()
+            .predicted_bytes_at_horizon = 0.0;
+        assert!(CgroupMemoryPlanningScope::from_risk_at(
+            &inconsistent,
+            usage,
+            usage.observed_at_ms.unwrap()
+        )
+        .is_err());
+        let mut unconfirmed = report.active_risks[0].clone();
+        unconfirmed.samples = 1;
+        assert!(CgroupMemoryPlanningScope::from_risk_at(
+            &unconfirmed,
+            usage,
+            usage.observed_at_ms.unwrap()
+        )
+        .is_err());
+        unconfirmed.samples = MEMORY_FORECAST_MIN_SAMPLES;
+        unconfirmed.span_seconds = 0.0;
+        assert!(CgroupMemoryPlanningScope::from_risk_at(
+            &unconfirmed,
+            usage,
+            usage.observed_at_ms.unwrap()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn scoped_memory_planning_serialized_scope_requires_a_fresh_observation() {
+        let (risk, usage, target) = planning_fixture();
+        let scope = CgroupMemoryPlanningScope::from_risk_at(&risk, &usage, 1).unwrap();
+        let saved: CgroupMemoryPlanningScope =
+            serde_json::from_value(serde_json::to_value(&scope).unwrap()).unwrap();
+        assert!(!saved.evidence_current);
+        assert!(saved
+            .pressure_context_for_at(&target, &usage, Some(MIB), None, 1)
+            .is_err());
+        let refreshed = saved.refresh_from_usage_at(&usage, 1).unwrap();
+        assert!(refreshed
+            .pressure_context_for_at(&target, &usage, Some(MIB), None, 1)
+            .is_ok());
+        let mut replacement_witness = usage.clone();
+        replacement_witness.binding.as_mut().unwrap().witness.pid = 42;
+        replacement_witness
+            .binding
+            .as_mut()
+            .unwrap()
+            .witness
+            .start_id = StartId::from_linux("forecast-test", 200, 42);
+        let replacement = saved
+            .refresh_from_usage_at(&replacement_witness, 1)
+            .unwrap();
+        assert_eq!(replacement.witness.pid.0, 42);
+        assert_eq!(replacement.scope_id, saved.scope_id);
+    }
+
+    #[test]
+    fn scoped_memory_planning_uses_swap_charge_without_resident_memory_credit() {
+        let (mut risk, mut usage, target) = planning_fixture();
+        risk.control = "memory.swap.max".into();
+        risk.scope_id = risk.scope_id.replace("memory.max", "memory.swap.max");
+        let leaf = &mut usage.memory_headroom.as_mut().unwrap().scopes[0];
+        leaf.swap_max = Some(CgroupMemoryLimit::Finite { bytes: 100 * MIB });
+        leaf.swap_current_bytes = Some(100 * MIB);
+        let scope = CgroupMemoryPlanningScope::from_risk_at(&risk, &usage, 1).unwrap();
+        assert_eq!(scope.relief_goal(), ReliefGoal::Swap);
+        let missing = scope
+            .pressure_context_for_at(&target, &usage, Some(90 * MIB), None, 1)
+            .unwrap();
+        assert_eq!(missing.shares.memory, None);
+        let observed = scope
+            .pressure_context_for_at(&target, &usage, Some(90 * MIB), Some(5 * MIB), 1)
+            .unwrap();
+        assert_eq!(observed.shares.memory, Some(0.05));
+        usage.memory_headroom.as_mut().unwrap().scopes[0].swap_current_bytes = Some(0);
+        let recovered = scope.refresh_from_usage_at(&usage, 1).unwrap();
+        assert_eq!(recovered.current_bytes, 0);
+        assert_eq!(
+            recovered
+                .pressure_context_for_at(&target, &usage, Some(90 * MIB), Some(0), 1)
+                .unwrap()
+                .severity
+                .memory,
+            0.0
+        );
     }
 
     #[test]
