@@ -505,6 +505,18 @@ fn launchd_supervision(
     }))
 }
 
+/// The supervisor refusal shared by planning and live admission. An observed
+/// absence is safe; an unavailable observation never becomes absence.
+pub fn observed_supervisor_refusal(
+    observation: Result<Option<SupervisorInfo>, String>,
+) -> Option<String> {
+    match observation {
+        Ok(Some(supervisor)) => Some(supervisor.to_block_reason()),
+        Ok(None) => None,
+        Err(error) => Some(format!("supervisor evidence unavailable: {error}")),
+    }
+}
+
 /// Trait for providing pre-check validations.
 ///
 /// All checks read current process state from /proc for TOCTOU safety.
@@ -4050,6 +4062,33 @@ impl LivePreCheckProvider {
     }
 
     /// Check if process is managed by a known supervisor.
+    /// Predict the same manager refusal as apply, bound to the scanned process
+    /// incarnation. A supported supervisor restart is exempted by the planner,
+    /// only after its separate identity-bound adapter has been selected.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn planned_supervisor_refusal(&self, target: &pt_common::ProcessIdentity) -> Option<String> {
+        use super::executor::IdentityProvider;
+
+        let provider = super::signal::LiveIdentityProvider::new();
+        let identity_refusal = |stage: &str| match provider.revalidate(target) {
+            Ok(true) => None,
+            Ok(false) => Some(format!(
+                "supervisor evidence unavailable: process identity changed {stage} observation"
+            )),
+            Err(error) => Some(format!(
+                "supervisor evidence unavailable: cannot revalidate identity {stage} observation: {error}"
+            )),
+        };
+        if let Some(reason) = identity_refusal("before") {
+            return Some(reason);
+        }
+        let refusal = observed_supervisor_refusal(self.is_supervisor_managed(target.pid.0));
+        if let Some(reason) = identity_refusal("during") {
+            return Some(reason);
+        }
+        refusal
+    }
+
     fn is_supervisor_managed(&self, pid: u32) -> Result<Option<SupervisorInfo>, String> {
         // First check for non-systemd supervisors via parent comm
         if let Some(ppid_comm) = self.get_ppid_comm(pid)? {
@@ -4594,31 +4633,16 @@ impl PreCheckProvider for LivePreCheckProvider {
     fn check_supervisor(&self, pid: u32) -> PreCheckResult {
         trace!(pid, "checking supervisor status");
 
-        let supervisor_info = match self.is_supervisor_managed(pid) {
-            Ok(info) => info,
-            Err(error) => {
-                return PreCheckResult::Blocked {
+        match observed_supervisor_refusal(self.is_supervisor_managed(pid)) {
+            Some(reason) => {
+                debug!(pid, %reason, "supervisor precheck refused");
+                PreCheckResult::Blocked {
                     check: PreCheck::CheckSupervisor,
-                    reason: format!("supervisor evidence unavailable: {error}"),
+                    reason,
                 }
             }
-        };
-        if let Some(supervisor_info) = supervisor_info {
-            let supervisor_name = supervisor_info.supervisor.as_str();
-            debug!(
-                pid,
-                supervisor = supervisor_name,
-                unit = ?supervisor_info.unit_name,
-                action = %supervisor_info.recommended_action,
-                "process is supervisor-managed"
-            );
-            return PreCheckResult::Blocked {
-                check: PreCheck::CheckSupervisor,
-                reason: supervisor_info.to_block_reason(),
-            };
+            None => PreCheckResult::Passed,
         }
-
-        PreCheckResult::Passed
     }
 
     fn check_agent_supervision(&self, pid: u32) -> PreCheckResult {
@@ -5770,6 +5794,22 @@ mod tests {
             Err(PreCheckResult::Blocked { check: PreCheck::CheckNotProtected, reason })
                 if reason.contains("process owner")
         ));
+    }
+
+    #[test]
+    fn supervisor_refusal_preserves_observed_managers_absence_and_unknown_evidence() {
+        assert_eq!(observed_supervisor_refusal(Ok(None)), None);
+        for name in ["supervisord", "runsv", "s6-supervise"] {
+            let manager = SupervisorInfo::from_parent_supervisor(name);
+            assert_eq!(
+                observed_supervisor_refusal(Ok(Some(manager))),
+                Some(format!("managed by {name} - may respawn after kill")),
+            );
+        }
+        assert_eq!(
+            observed_supervisor_refusal(Err("parent identity changed".to_string())),
+            Some("supervisor evidence unavailable: parent identity changed".to_string()),
+        );
     }
 
     #[test]
@@ -9876,6 +9916,41 @@ while True:
                         matches!(&result, PreCheckResult::Blocked { check: PreCheck::CheckSupervisor, reason } if reason.contains("supervisord")),
                         "{result:?}"
                     );
+                    let target = crate::collect::quick_scan(&crate::collect::QuickScanOptions {
+                        pids: vec![pid],
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .processes
+                    .into_iter()
+                    .find(|process| process.pid.0 == pid)
+                    .unwrap()
+                    .identity();
+                    let predicted = provider
+                        .planned_supervisor_refusal(&target)
+                        .expect("planning must predict the live supervisor refusal");
+                    assert!(
+                        matches!(&result, PreCheckResult::Blocked { reason, .. } if *reason == predicted),
+                        "planned={predicted:?}, live={result:?}",
+                    );
+                    let mut wrong_owner = target.clone();
+                    wrong_owner.uid = target.uid.checked_add(1).unwrap();
+                    assert!(provider
+                        .planned_supervisor_refusal(&wrong_owner)
+                        .unwrap()
+                        .contains("identity changed"));
+                    let mut wrong_birth = target.clone();
+                    let (prefix, _) = target.start_id.0.rsplit_once(':').unwrap();
+                    let (boot, ticks) = prefix.rsplit_once(':').unwrap();
+                    wrong_birth.start_id = pt_common::StartId::from_linux(
+                        boot,
+                        ticks.parse::<u64>().unwrap().checked_add(1).unwrap(),
+                        pid,
+                    );
+                    assert!(provider
+                        .planned_supervisor_refusal(&wrong_birth)
+                        .unwrap()
+                        .contains("identity changed"));
                     eprintln!(
                         "owned supervision pid={pid} parent={} mode={mode} result={result:?}",
                         before.ppid
