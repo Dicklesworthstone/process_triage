@@ -105,6 +105,10 @@ pub struct InboxItem {
     /// advisory estimates, not calibrated confidence or permission to act.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory_forecasts: Vec<crate::decision::mem_pressure::CgroupMemoryRisk>,
+    /// Historical capacity evidence for the filesystem that prompted review.
+    /// Reloading an inbox item never makes this a current observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_pressure: Option<crate::decision::pressure_regime::DiskPressure>,
     /// Whether the item has been acknowledged.
     pub acknowledged: bool,
     /// When the item was acknowledged.
@@ -142,6 +146,7 @@ impl InboxItem {
             memory_pressure: None,
             pressure_regimes: Vec::new(),
             memory_forecasts: Vec::new(),
+            disk_pressure: None,
             acknowledged: false,
             acknowledged_at: None,
             review_command: None,
@@ -465,6 +470,69 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, item.id);
         assert!(!items[0].acknowledged);
+    }
+
+    #[test]
+    fn test_legacy_inbox_item_has_no_disk_pressure() {
+        let item = InboxItem::new(InboxItemType::Manual, "Legacy review".to_string());
+        assert!(item.disk_pressure.is_none());
+        let json = serde_json::to_value(&item).unwrap();
+        assert!(json.get("disk_pressure").is_none());
+        let loaded: InboxItem = serde_json::from_value(json).unwrap();
+        assert!(loaded.disk_pressure.is_none());
+    }
+
+    #[test]
+    fn test_disk_pressure_roundtrip_preserves_history_without_replaying_live_goal() {
+        use crate::collect::disk::{DiskMountIdentity, DiskMountObservation};
+        use crate::decision::pressure_regime::{DiskPressure, Severity};
+
+        let (store, _tmp) = test_store();
+        let mut item = InboxItem::dormant_escalation(
+            "disk-session".to_string(),
+            "disk_exhaustion".to_string(),
+            "Critical disk pressure on /data".to_string(),
+            0,
+        );
+        let pressure = DiskPressure {
+            mount: DiskMountObservation {
+                identity: DiskMountIdentity {
+                    boot_id: "inbox-disk-test-boot".to_string(),
+                    mount_namespace_device: 1,
+                    mount_namespace_inode: 2,
+                    mount_id: 3,
+                    device_major: 8,
+                    device_minor: 1,
+                    filesystem_type: "ext4".to_string(),
+                    mount_root_sha256: "a".repeat(64),
+                    mount_source_sha256: "b".repeat(64),
+                    mount_options_sha256: "c".repeat(64),
+                },
+                mount_point: "/data".to_string(),
+                total_bytes: Some(1_000_000),
+                free_bytes: Some(20_000),
+                available_bytes: Some(10_000),
+                ..DiskMountObservation::default()
+            },
+            severity: Severity::Crit,
+            target_available_bytes: 100_001,
+            evidence_current: true,
+        };
+        assert_eq!(
+            pressure.recovery_goal().as_deref(),
+            Some("free-disk 90001B on \"/data\"")
+        );
+        item.disk_pressure = Some(pressure.clone());
+        store.add(&item).unwrap();
+
+        let items = store.list().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, item.id);
+        let loaded = items[0].disk_pressure.as_ref().unwrap();
+        let mut historical = pressure;
+        historical.evidence_current = false;
+        assert_eq!(loaded, &historical);
+        assert!(loaded.recovery_goal().is_none());
     }
 
     #[test]

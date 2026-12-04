@@ -10389,7 +10389,6 @@ impl ScanActivityAccumulator {
     }
 }
 
-
 /// Requested censuses and measured resource windows share one admission deadline.
 /// The latest inventory keeps the established scan schema; rate coverage is
 /// reported separately and never filled from lifetime CPU percentages.
@@ -10624,7 +10623,6 @@ fn structured_scan_output(
     Some(format_structured_output(global, output))
 }
 
-
 fn run_scan(global: &GlobalOpts, args: &ScanArgs) -> ExitCode {
     if let Some(path) = &args.replay_scores {
         return run_replay_scores(global, path);
@@ -10727,7 +10725,10 @@ fn run_scan(global: &GlobalOpts, args: &ScanArgs) -> ExitCode {
                                     Ok(()) => replay_saved = true,
                                     Err(error) => sampled.fail(
                                         ExitCode::IoError,
-                                        format!("replay recording failed at {}: {error}", path.display()),
+                                        format!(
+                                            "replay recording failed at {}: {error}",
+                                            path.display()
+                                        ),
                                     ),
                                 }
                                 sampled.check_deadline();
@@ -10748,9 +10749,7 @@ fn run_scan(global: &GlobalOpts, args: &ScanArgs) -> ExitCode {
             .as_deref()
             .zip(parsed_goal.as_ref())
             .zip(sampled.scan.as_ref())
-            .map(|((goal_str, goal), result)| {
-                build_goal_advisory_from_scan(goal_str, goal, result)
-            })
+            .map(|((goal_str, goal), result)| build_goal_advisory_from_scan(goal_str, goal, result))
     } else {
         None
     };
@@ -10769,7 +10768,12 @@ fn run_scan(global: &GlobalOpts, args: &ScanArgs) -> ExitCode {
             "Scan sampling finished",
             count = result.metadata.process_count,
             samples = sampled.samples.len(),
-            duration_ms = sampled.started.elapsed().as_millis().try_into().unwrap_or(u64::MAX)
+            duration_ms = sampled
+                .started
+                .elapsed()
+                .as_millis()
+                .try_into()
+                .unwrap_or(u64::MAX)
         );
     }
     if let Some(output) = structured_scan_output(
@@ -10777,7 +10781,9 @@ fn run_scan(global: &GlobalOpts, args: &ScanArgs) -> ExitCode {
         sampled.scan.as_ref(),
         sampled.output(),
         goal_advisory.as_ref(),
-        args.record_replay.as_deref().map(|path| (path, replay_saved)),
+        args.record_replay
+            .as_deref()
+            .map(|path| (path, replay_saved)),
     ) {
         println!("{output}");
     } else if !matches!(global.format, OutputFormat::Exitcode) {
@@ -10830,7 +10836,6 @@ fn run_scan(global: &GlobalOpts, args: &ScanArgs) -> ExitCode {
     }
     sampled.exit_code
 }
-
 
 #[cfg(test)]
 mod scan_sampling_tests {
@@ -10947,7 +10952,10 @@ mod scan_sampling_tests {
         assert!(activity["read_bytes_per_second"].is_null());
         assert_eq!(activity["cpu_complete"], false);
         assert_eq!(activity["io_complete"], false);
-        assert_eq!(sampled.scan.as_ref().unwrap().processes[0].cpu_percent, 88.0);
+        assert_eq!(
+            sampled.scan.as_ref().unwrap().processes[0].cpu_percent,
+            88.0
+        );
     }
 
     #[test]
@@ -11050,10 +11058,7 @@ mod scan_sampling_tests {
         lifetime.source = "ps_lifetime".into();
         let mut sampled = samples(2);
         sampled.record_census(census(vec![process.clone()]), &HashMap::new());
-        sampled.record_census(
-            census(vec![process]),
-            &HashMap::from([(42, lifetime)]),
-        );
+        sampled.record_census(census(vec![process]), &HashMap::from([(42, lifetime)]));
         let output = sampled.output();
         assert!(output["activity"][0]["cpu_percent"].is_null());
         assert!(output["activity"][0]["read_bytes_per_second"].is_null());
@@ -11154,7 +11159,10 @@ mod scan_sampling_tests {
         assert_eq!(output["completed_samples"], 1);
         assert_eq!(output["complete"], true);
         assert_eq!(output["samples"][0]["warnings_present"], true);
-        assert_eq!(output["samples"][0]["warnings"][0], "one unreadable process");
+        assert_eq!(
+            output["samples"][0]["warnings"][0],
+            "one unreadable process"
+        );
     }
 
     #[test]
@@ -22212,6 +22220,7 @@ fn run_daemon_foreground(global: &GlobalOpts, config: &pt_core::daemon::DaemonCo
                                 None,
                             );
                             item.incident_session_id = incident_session_id.borrow().clone();
+                            item.disk_pressure = daemon_recorded_disk_pressure(fired);
                             let _ = store.add(&item);
                         }
                     }
@@ -22428,6 +22437,21 @@ fn daemon_capture_budget_incident(
 }
 
 #[cfg(feature = "daemon")]
+fn daemon_recorded_disk_pressure(
+    fired: &[pt_core::daemon::triggers::FiredTrigger],
+) -> Option<pt_core::decision::pressure_regime::DiskPressure> {
+    fired
+        .iter()
+        .find_map(|trigger| trigger.disk_pressure.clone())
+        .map(|mut pressure| {
+            // The inbox retains why this review was requested. Reading it later
+            // cannot establish current capacity or produce a fresh planning goal.
+            pressure.evidence_current = false;
+            pressure
+        })
+}
+
+#[cfg(feature = "daemon")]
 fn persist_daemon_review_request(
     store: Option<&pt_core::inbox::InboxStore>,
     result: &DaemonEscalationResult,
@@ -22460,6 +22484,7 @@ fn persist_daemon_review_request(
         .iter()
         .filter_map(|trigger| trigger.memory_forecast.clone())
         .collect();
+    item.disk_pressure = daemon_recorded_disk_pressure(fired);
     if !item.memory_forecasts.is_empty() {
         item.message = Some(
             "General memory-relief review: the forecast identifies a cgroup limit, but this plan does not establish which actions relieve that scope. Check the affected workload and expected relief before applying.".into(),
@@ -22478,6 +22503,7 @@ fn persist_daemon_review_request(
             && saved.pressure_regimes == item.pressure_regimes
             && saved.memory_pressure == item.memory_pressure
             && saved.memory_forecasts == item.memory_forecasts
+            && saved.disk_pressure == item.disk_pressure
             && saved.message == item.message
             && saved.candidates == item.candidates
     }) {
@@ -22519,6 +22545,7 @@ fn daemon_submit_inbox_item_trigger(
         .iter()
         .map(|regime| regime.severity)
         .chain(item.memory_forecasts.iter().map(|risk| risk.severity))
+        .chain(item.disk_pressure.iter().map(|pressure| pressure.severity))
         .max();
     let severity = if item.memory_pressure
         == Some(pt_core::decision::mem_pressure::PressureMode::Emergency)
@@ -22561,7 +22588,7 @@ fn daemon_submit_inbox_item_trigger(
             .any(|regime| regime.kind == RegimeKind::CpuContention)
         {
             TriggerType::CpuPressure
-        } else if !item.pressure_regimes.is_empty() {
+        } else if !item.pressure_regimes.is_empty() || item.disk_pressure.is_some() {
             TriggerType::ThresholdExceeded
         } else {
             TriggerType::HighRiskCandidates
@@ -22570,6 +22597,7 @@ fn daemon_submit_inbox_item_trigger(
         confidence: if item.memory_pressure.is_some()
             || !item.pressure_regimes.is_empty()
             || !item.memory_forecasts.is_empty()
+            || item.disk_pressure.is_some()
         {
             None
         } else {
@@ -27341,14 +27369,19 @@ mod daemon_pressure_tests {
         trigger
     }
 
-    #[test]
-    fn daemon_disk_goal_preserves_one_filesystem_through_the_real_cli() {
+    fn disk_pressure_trigger(
+        path: &str,
+        severity: PressureSeverity,
+    ) -> pt_core::daemon::triggers::FiredTrigger {
         use pt_core::collect::disk::{DiskMountIdentity, DiskMountObservation};
         use pt_core::daemon::triggers::TriggerKind;
         use pt_core::decision::pressure_regime::DiskPressure;
 
         let mut trigger = scalar_trigger(TriggerKind::DiskExhaustion);
-        let path = "/build/cache \"nightly\" AND $(no-shell)";
+        trigger.description = format!(
+            "disk capacity on {}: {severity:?} pressure",
+            serde_json::json!(path)
+        );
         trigger.disk_pressure = Some(DiskPressure {
             mount: DiskMountObservation {
                 identity: DiskMountIdentity {
@@ -27366,13 +27399,24 @@ mod daemon_pressure_tests {
                 mount_point: path.into(),
                 total_bytes: Some(1000),
                 free_bytes: Some(900),
-                available_bytes: Some(40),
+                available_bytes: Some(if severity == PressureSeverity::Crit {
+                    40
+                } else {
+                    90
+                }),
                 ..Default::default()
             },
-            severity: PressureSeverity::Crit,
+            severity,
             target_available_bytes: 101,
             evidence_current: true,
         });
+        trigger
+    }
+
+    #[test]
+    fn daemon_disk_goal_preserves_one_filesystem_through_the_real_cli() {
+        let path = "/build/cache \"nightly\" AND $(no-shell)";
+        let mut trigger = disk_pressure_trigger(path, PressureSeverity::Crit);
         let goal = daemon_planning_goal(&[trigger.clone()]).unwrap().unwrap();
         let cli = Cli::try_parse_from(["pt-core", "daemon"]).unwrap();
         for deep in [false, true] {
@@ -27628,6 +27672,49 @@ mod daemon_pressure_tests {
         let mut unrelated = memory_forecast_trigger();
         unrelated.kind = pt_core::daemon::triggers::TriggerKind::OrphanSpike;
         assert_eq!(daemon_relief_goal(&[unrelated]), None);
+    }
+
+    #[test]
+    fn daemon_disk_review_retains_scope_and_urgency_without_candidates() {
+        use pt_core::decision::escalation::{EscalationManager, Severity};
+        use pt_core::inbox::{InboxItem, InboxStore};
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = InboxStore::from_data_dir(directory.path());
+        let result = DaemonEscalationResult {
+            session_id: "disk-pressure-review".into(),
+            candidates_found: 0,
+            plan_sha256: "a".repeat(64),
+        };
+        let trigger = disk_pressure_trigger("/build/cache", PressureSeverity::Crit);
+        let fired = std::slice::from_ref(&trigger);
+        let item = persist_daemon_review_request(Some(&store), &result, fired, None).unwrap();
+        let persisted = store.list().unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].id, item.id);
+        assert_eq!(persisted[0].candidates, Some(0));
+        let recorded = persisted[0].disk_pressure.as_ref().unwrap();
+        assert_eq!(
+            recorded.mount,
+            trigger.disk_pressure.as_ref().unwrap().mount
+        );
+        assert_eq!(recorded.severity, PressureSeverity::Crit);
+        assert!(!recorded.evidence_current);
+        assert!(recorded.recovery_goal().is_none());
+
+        let mut deferred =
+            InboxItem::lock_contention("disk review waits for the action lock".into(), None);
+        deferred.disk_pressure = daemon_recorded_disk_pressure(fired);
+        let config = DaemonConfig::default();
+        for saved in [&persisted[0], &deferred] {
+            let mut manager = EscalationManager::new(config.notification_ladder.clone());
+            let now = daemon_now_secs();
+            daemon_submit_inbox_item_trigger(&config, &mut manager, saved, now);
+            let notifications = manager.flush(now);
+            assert_eq!(notifications.len(), 1);
+            assert_eq!(notifications[0].severity, Severity::Critical);
+            assert_eq!(notifications[0].session_id, saved.session_id);
+        }
     }
 
     #[test]
@@ -32722,13 +32809,17 @@ mod process_tree_safety_tests {
                 candidate["recommended_action"],
                 serde_json::to_value(action).unwrap()
             );
-            assert_eq!(candidate["supervisor"]["action_precheck"]["required"], false);
+            assert_eq!(
+                candidate["supervisor"]["action_precheck"]["required"],
+                false
+            );
             assert!(candidate.get("predicted_refusal").is_none());
         }
         // An adapter flag cannot exempt a different action.
         let mut candidate = supervisor_prediction_candidate(Some("managed by runsv"));
         assert!(
-            super::apply_planned_supervisor_check(&mut candidate, Action::Kill, true, 100).is_some()
+            super::apply_planned_supervisor_check(&mut candidate, Action::Kill, true, 100)
+                .is_some()
         );
 
         let mut null_prediction = supervisor_prediction_candidate(Some("managed by runsv"));
@@ -32795,7 +32886,10 @@ mod process_tree_safety_tests {
         assert_eq!(known["plan_evaluated_check"], true);
         assert_eq!(known["evidence_changed"], false);
         assert_eq!(known["plan_predicted_refusal"]["check"], "check_supervisor");
-        assert_eq!(known["plan_predicted_refusal"]["reason"], "managed by runsv");
+        assert_eq!(
+            known["plan_predicted_refusal"]["reason"],
+            "managed by runsv"
+        );
 
         document["candidates"][0]["predicted_refusal"] = serde_json::Value::Null;
         document["candidates"][0]["supervisor"]["action_precheck"]["refusal"] =
@@ -43214,23 +43308,25 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             && decision_outcome.optimal_action == Action::Restart
             && scorer.supervisor_restart_for(proc).is_some();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if direct_supervisor_check_required(
-            decision_outcome.optimal_action,
-            bound_service_restart,
-        ) {
+        if direct_supervisor_check_required(decision_outcome.optimal_action, bound_service_restart)
+        {
             // Observe only the action target. In particular, a zombie's source
             // identity and passive remedies do not need a native manager probe.
-            let target = if routed_supervision { parent } else { Some(proc) };
+            let target = if routed_supervision {
+                parent
+            } else {
+                Some(proc)
+            };
             let (evaluated, refusal) = match target {
                 Some(target) => {
-                    let refusal =
-                        match pt_core::action::LivePreCheckProvider::new(None, Default::default()) {
-                            Ok(checker) => checker
-                                .planned_supervisor_refusal(&process_identity_from_record(target)),
-                            Err(error) => {
-                                Some(format!("supervisor evidence unavailable: {error}"))
-                            }
-                        };
+                    let refusal = match pt_core::action::LivePreCheckProvider::new(
+                        None,
+                        Default::default(),
+                    ) {
+                        Ok(checker) => checker
+                            .planned_supervisor_refusal(&process_identity_from_record(target)),
+                        Err(error) => Some(format!("supervisor evidence unavailable: {error}")),
+                    };
                     (true, refusal)
                 }
                 None => (
@@ -50118,14 +50214,16 @@ fn attach_plan_prediction(saved_plan: &serde_json::Value, outcome: &mut serde_js
     // locks too, but cannot attribute a refusal to a change since planning.
     let plan_evaluated = PLAN_EVALUATED_CHECKS.contains(&check.as_str())
         || (check == "check_supervisor"
-            && saved_plan["candidates"].as_array().is_some_and(|candidates| {
-                candidates.iter().any(|candidate| {
-                    let supervisor = &candidate["supervisor"];
-                    supervisor["subject_identity"]["pid"] == outcome["pid"]
-                        && supervisor["action_precheck"]["evaluated"] == true
-                        && supervisor["action_precheck"]["required"] == true
-                })
-            }))
+            && saved_plan["candidates"]
+                .as_array()
+                .is_some_and(|candidates| {
+                    candidates.iter().any(|candidate| {
+                        let supervisor = &candidate["supervisor"];
+                        supervisor["subject_identity"]["pid"] == outcome["pid"]
+                            && supervisor["action_precheck"]["evaluated"] == true
+                            && supervisor["action_precheck"]["required"] == true
+                    })
+                }))
         || (check == "check_suspension_locks"
             && saved_plan["actions"].as_array().is_some_and(|actions| {
                 actions.iter().any(|action| {
