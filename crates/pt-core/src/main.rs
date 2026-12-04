@@ -496,15 +496,15 @@ struct RunArgs {
 #[derive(Args, Debug)]
 struct ScanArgs {
     /// Force deep scan
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["samples", "interval"])]
     deep: bool,
 
-    /// Number of samples to collect
-    #[arg(long, default_value = "3")]
+    /// Number of quick-scan inventories (1 is a snapshot without resource rates)
+    #[arg(long, default_value = "3", value_parser = clap::value_parser!(u32).range(1..=120))]
     samples: u32,
 
-    /// Interval between samples (milliseconds)
-    #[arg(long, default_value = "500")]
+    /// Minimum resource observation interval between quick-scan inventories (milliseconds)
+    #[arg(long, default_value = "500", value_parser = clap::value_parser!(u64).range(1..=60_000))]
     interval: u64,
 
     /// Include kernel threads in scan output (default: exclude)
@@ -10268,24 +10268,367 @@ impl Drop for SessionLifecycle {
     }
 }
 
+/// Aggregate only native measurements for one immutable process identity. Raw
+/// scan CPU percentages remain lifetime observations in the existing schema.
+#[derive(Default)]
+struct ScanActivityAccumulator {
+    samples_observed: u32,
+    first_rss_bytes: u64,
+    last_rss_bytes: u64,
+    min_rss_bytes: u64,
+    max_rss_bytes: u64,
+    cpu_windows: u32,
+    cpu_percent_seconds: f64,
+    cpu_seconds: f64,
+    io_windows: u32,
+    io_read_bytes: u64,
+    io_write_bytes: u64,
+    io_seconds: f64,
+}
+
+impl ScanActivityAccumulator {
+    fn observe_census(&mut self, process: &ProcessRecord) {
+        if self.samples_observed == 0 {
+            self.first_rss_bytes = process.rss_bytes;
+            self.min_rss_bytes = process.rss_bytes;
+            self.max_rss_bytes = process.rss_bytes;
+        }
+        self.samples_observed += 1;
+        self.last_rss_bytes = process.rss_bytes;
+        self.min_rss_bytes = self.min_rss_bytes.min(process.rss_bytes);
+        self.max_rss_bytes = self.max_rss_bytes.max(process.rss_bytes);
+    }
+
+    fn observe_activity(
+        &mut self,
+        process: &ProcessRecord,
+        activity: &pt_core::collect::ProcessActivity,
+        interval: Duration,
+    ) {
+        if activity.pid != process.pid.0
+            || activity.uid != process.uid
+            || activity.start_id != process.start_id
+            || activity.source != "procfs_window"
+            || activity.requested_window_ms == 0
+            || Duration::from_millis(activity.requested_window_ms) != interval
+        {
+            return;
+        }
+        let valid_seconds = |seconds: f64| {
+            seconds.is_finite() && seconds > 0.0 && seconds >= interval.as_secs_f64()
+        };
+        if let (None, Some(percent), Some(seconds)) = (
+            &activity.cpu_error,
+            activity.cpu_percent,
+            activity.cpu_window_seconds,
+        ) {
+            let weighted = self.cpu_percent_seconds + percent * seconds;
+            let total_seconds = self.cpu_seconds + seconds;
+            if percent.is_finite()
+                && percent >= 0.0
+                && valid_seconds(seconds)
+                && weighted.is_finite()
+                && total_seconds.is_finite()
+            {
+                self.cpu_windows += 1;
+                self.cpu_percent_seconds = weighted;
+                self.cpu_seconds = total_seconds;
+            }
+        }
+        if let (None, Some(read), Some(written), Some(seconds)) = (
+            &activity.io_error,
+            activity.io_read_bytes,
+            activity.io_write_bytes,
+            activity.io_window_seconds,
+        ) {
+            if let (Some(total_read), Some(total_written)) = (
+                self.io_read_bytes.checked_add(read),
+                self.io_write_bytes.checked_add(written),
+            ) {
+                let total_seconds = self.io_seconds + seconds;
+                if valid_seconds(seconds) && total_seconds.is_finite() {
+                    self.io_windows += 1;
+                    self.io_read_bytes = total_read;
+                    self.io_write_bytes = total_written;
+                    self.io_seconds = total_seconds;
+                }
+            }
+        }
+    }
+
+    fn output(&self, process: &ProcessRecord, requested_samples: u32) -> serde_json::Value {
+        let expected_windows = requested_samples.saturating_sub(1);
+        let cpu = (self.cpu_windows > 0).then(|| self.cpu_percent_seconds / self.cpu_seconds);
+        let io = self.io_windows > 0;
+        serde_json::json!({
+            "pid": process.pid.0,
+            "uid": process.uid,
+            "start_id": process.start_id,
+            "samples_observed": self.samples_observed,
+            "expected_windows": expected_windows,
+            "cpu_percent": cpu,
+            "cpu_window_seconds": (self.cpu_windows > 0).then_some(self.cpu_seconds),
+            "cpu_windows_observed": self.cpu_windows,
+            "cpu_complete": expected_windows > 0
+                && self.samples_observed == requested_samples
+                && self.cpu_windows == expected_windows,
+            "read_bytes_per_second": io.then(|| self.io_read_bytes as f64 / self.io_seconds),
+            "write_bytes_per_second": io.then(|| self.io_write_bytes as f64 / self.io_seconds),
+            "io_read_bytes": io.then_some(self.io_read_bytes),
+            "io_write_bytes": io.then_some(self.io_write_bytes),
+            "io_window_seconds": io.then_some(self.io_seconds),
+            "io_windows_observed": self.io_windows,
+            "io_complete": expected_windows > 0
+                && self.samples_observed == requested_samples
+                && self.io_windows == expected_windows,
+            "rss_first_bytes": self.first_rss_bytes,
+            "rss_last_bytes": self.last_rss_bytes,
+            "rss_min_bytes": self.min_rss_bytes,
+            "rss_max_bytes": self.max_rss_bytes,
+        })
+    }
+}
+
+
+/// Requested censuses and measured resource windows share one admission deadline.
+/// The latest inventory keeps the established scan schema; rate coverage is
+/// reported separately and never filled from lifetime CPU percentages.
+struct QuickScanSamples {
+    scan: Option<ScanResult>,
+    requested_samples: u32,
+    interval: Duration,
+    started: std::time::Instant,
+    deadline: Option<std::time::Instant>,
+    samples: Vec<serde_json::Value>,
+    activity: HashMap<(u32, u32, String), ScanActivityAccumulator>,
+    errors: Vec<String>,
+    exit_code: ExitCode,
+}
+
+impl QuickScanSamples {
+    fn new(
+        requested_samples: u32,
+        interval: Duration,
+        started: std::time::Instant,
+        deadline: Option<std::time::Instant>,
+    ) -> Self {
+        Self {
+            scan: None,
+            requested_samples,
+            interval,
+            started,
+            deadline,
+            samples: Vec::new(),
+            activity: HashMap::new(),
+            errors: Vec::new(),
+            exit_code: ExitCode::Clean,
+        }
+    }
+
+    fn fail(&mut self, code: ExitCode, message: impl Into<String>) {
+        self.exit_code = code;
+        self.errors.push(message.into());
+    }
+
+    fn admit_window(&mut self, window: Duration) -> bool {
+        if self.deadline.is_some_and(|deadline| {
+            deadline
+                .checked_duration_since(std::time::Instant::now())
+                .is_none_or(|remaining| remaining <= window)
+        }) {
+            self.fail(
+                ExitCode::TimeoutError,
+                "scan deadline cannot cover the next complete sampling window",
+            );
+            false
+        } else {
+            true
+        }
+    }
+
+    fn check_deadline(&mut self) -> bool {
+        if self
+            .deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            self.fail(
+                ExitCode::TimeoutError,
+                "scan deadline expired; only completed observations are available",
+            );
+            false
+        } else {
+            true
+        }
+    }
+
+    fn record_census(
+        &mut self,
+        mut scan: ScanResult,
+        activity: &HashMap<u32, pt_core::collect::ProcessActivity>,
+    ) {
+        let mut current = HashMap::new();
+        for process in &scan.processes {
+            let key = (process.pid.0, process.uid, process.start_id.to_string());
+            if current.contains_key(&key) {
+                scan.metadata.warnings.push(format!(
+                    "duplicate identity for PID {} in sampled census",
+                    process.pid.0
+                ));
+                continue;
+            }
+            let mut observed = self.activity.remove(&key).unwrap_or_default();
+            // A newly seen birth has no previous inventory observation. Even
+            // if a stale PID-keyed cache has a row, it cannot supply that window.
+            let previously_observed = observed.samples_observed > 0;
+            observed.observe_census(process);
+            if previously_observed {
+                if let Some(activity) = activity.get(&process.pid.0) {
+                    observed.observe_activity(process, activity, self.interval);
+                }
+            }
+            current.insert(key, observed);
+        }
+        self.activity = current;
+        self.samples.push(serde_json::json!({
+            "index": self.samples.len() + 1,
+            "started_at": scan.metadata.started_at,
+            "duration_ms": scan.metadata.duration_ms,
+            "process_count": scan.metadata.process_count,
+            "warnings_present": !scan.metadata.warnings.is_empty(),
+            "warnings": scan.metadata.warnings,
+        }));
+        self.scan = Some(scan);
+    }
+
+    fn output(&self) -> serde_json::Value {
+        let activity: Vec<_> = self
+            .scan
+            .iter()
+            .flat_map(|scan| &scan.processes)
+            .filter_map(|process| {
+                self.activity
+                    .get(&(process.pid.0, process.uid, process.start_id.to_string()))
+                    .map(|activity| activity.output(process, self.requested_samples))
+            })
+            .collect();
+        serde_json::json!({
+            "requested_samples": self.requested_samples,
+            "completed_samples": self.samples.len(),
+            "interval_ms": self.interval.as_millis(),
+            "duration_ms": self.started.elapsed().as_millis(),
+            "complete": self.exit_code == ExitCode::Clean
+                && self.samples.len() == self.requested_samples as usize,
+            "complete_basis": "all_requested_collections_and_optional_recording_succeeded",
+            "timed_out": self.exit_code == ExitCode::TimeoutError,
+            "errors": self.errors,
+            "samples": self.samples,
+            "activity_basis": "identity_bound_observed_windows_only",
+            "cpu_average": "weighted_by_observed_window_duration",
+            "rate_coverage": "per_process_cpu_complete_and_io_complete",
+            "activity": activity,
+        })
+    }
+}
+
+fn collect_quick_scan_samples(
+    options: &QuickScanOptions,
+    requested_samples: u32,
+    interval: Duration,
+    started: std::time::Instant,
+    deadline: Option<std::time::Instant>,
+) -> QuickScanSamples {
+    use pt_core::collect::QuickScanError;
+
+    let mut sampled = QuickScanSamples::new(requested_samples, interval, started, deadline);
+    for index in 0..requested_samples {
+        let mut activity = HashMap::new();
+        if index > 0 {
+            if !sampled.admit_window(interval) {
+                break;
+            }
+            let window_started = std::time::Instant::now();
+            // A fresh collector cannot replay a previous successful window if
+            // this interval is unreadable. No model or learned verdict is used.
+            let mut scorer = Scorer::new(
+                pt_core::config::Priors::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            );
+            if let Some(scan) = &sampled.scan {
+                scorer.collect_activity(&scan.processes.iter().collect::<Vec<_>>(), interval);
+                for process in &scan.processes {
+                    if let Some(observed) = scorer.activity_for(process) {
+                        activity.insert(process.pid.0, observed);
+                    }
+                }
+            }
+            // An empty census or unsupported native sampler may return without
+            // waiting. The requested interval still separates the inventories.
+            std::thread::sleep(interval.saturating_sub(window_started.elapsed()));
+            if !sampled.check_deadline() {
+                break;
+            }
+        }
+        match quick_scan_with_deadline(options, deadline) {
+            Ok(scan) => {
+                sampled.record_census(scan, &activity);
+                if !sampled.check_deadline() {
+                    break;
+                }
+            }
+            Err(error) => {
+                let code = match &error {
+                    QuickScanError::Timeout(_) => ExitCode::TimeoutError,
+                    QuickScanError::IoError(_) => ExitCode::IoError,
+                    QuickScanError::UnsupportedPlatform(_) => ExitCode::CapabilityError,
+                    _ => ExitCode::InternalError,
+                };
+                sampled.fail(code, error.to_string());
+                break;
+            }
+        }
+    }
+    sampled
+}
+
+fn structured_scan_output(
+    global: &GlobalOpts,
+    result: Option<&ScanResult>,
+    sampling: serde_json::Value,
+    goal_advisory: Option<&serde_json::Value>,
+    replay_recording: Option<(&Path, bool)>,
+) -> Option<String> {
+    if !matches!(
+        global.format,
+        OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon
+    ) {
+        return None;
+    }
+    let mut output = serde_json::json!({
+        "schema_version": SCHEMA_VERSION,
+        "session_id": SessionId::new().0,
+        "generated_at": chrono::Utc::now().to_rfc3339(),
+        "scan": result,
+        "sampling": sampling,
+    });
+    if let Some(goal_advisory) = goal_advisory {
+        output["goal_advisory"] = goal_advisory.clone();
+    }
+    if let Some((path, saved)) = replay_recording {
+        output["replay_recording"] = serde_json::json!({
+            "path": path.display().to_string(),
+            "saved": saved,
+        });
+    }
+    Some(format_structured_output(global, output))
+}
+
+
 fn run_scan(global: &GlobalOpts, args: &ScanArgs) -> ExitCode {
     if let Some(path) = &args.replay_scores {
         return run_replay_scores(global, path);
     }
-
-    let ctx = LogContext::new(
-        pt_core::logging::generate_run_id(),
-        pt_core::logging::get_host_id(),
-    );
-
-    log_event!(
-        ctx,
-        INFO,
-        event_names::RUN_STARTED,
-        Stage::Init,
-        "Starting scan command"
-    );
-
     if args.deep {
         return run_deep_scan(
             global,
@@ -10297,8 +10640,38 @@ fn run_scan(global: &GlobalOpts, args: &ScanArgs) -> ExitCode {
         );
     }
 
-    // Recording adds activity and provenance probes. Serialize those probes
-    // with other scans, while ordinary scans and offline replay stay read-only.
+    let started = std::time::Instant::now();
+    let deadline = match global.timeout {
+        Some(seconds) => match started.checked_add(Duration::from_secs(seconds)) {
+            Some(deadline) => Some(deadline),
+            None => {
+                eprintln!("scan: timeout exceeds the supported duration");
+                return ExitCode::ArgsError;
+            }
+        },
+        None => None,
+    };
+    let parsed_goal = match args.goal.as_ref().map(|goal| parse_goal(goal)).transpose() {
+        Ok(goal) => goal,
+        Err(error) => {
+            eprintln!("scan: invalid --goal: {error}");
+            return ExitCode::ArgsError;
+        }
+    };
+    let ctx = LogContext::new(
+        pt_core::logging::generate_run_id(),
+        pt_core::logging::get_host_id(),
+    );
+    log_event!(
+        ctx,
+        INFO,
+        event_names::RUN_STARTED,
+        Stage::Init,
+        "Starting scan command"
+    );
+
+    // Recording adds provenance probes. Serialize them with other scans;
+    // ordinary sampled inventories remain read-only.
     let _recording_lock = if args.record_replay.is_some() {
         match acquire_global_lock(global, "scan record-replay") {
             Ok(lock) => lock,
@@ -10307,150 +10680,555 @@ fn run_scan(global: &GlobalOpts, args: &ScanArgs) -> ExitCode {
     } else {
         None
     };
-
-    let progress = progress_emitter(global);
-
-    // Configure scan options
     let options = QuickScanOptions {
-        pids: vec![], // Empty = all processes
+        pids: vec![],
         include_kernel_threads: args.include_kernel_threads,
-        timeout: global.timeout.map(std::time::Duration::from_secs),
-        progress,
+        timeout: global.timeout.map(Duration::from_secs),
+        progress: progress_emitter(global),
     };
+    let mut sampled = collect_quick_scan_samples(
+        &options,
+        args.samples,
+        Duration::from_millis(args.interval),
+        started,
+        deadline,
+    );
 
-    // Perform scan
-    match quick_scan(&options) {
-        Ok(result) => {
-            log_event!(
-                ctx,
-                INFO,
-                event_names::SCAN_FINISHED,
-                Stage::Scan,
-                "Scan finished successfully",
-                count = result.metadata.process_count,
-                duration_ms = result.metadata.duration_ms
-            );
-
-            let goal_advisory = if let Some(goal_str) = &args.goal {
-                match parse_goal(goal_str) {
-                    Ok(parsed) => Some(build_goal_advisory_from_scan(goal_str, &parsed, &result)),
-                    Err(err) => {
-                        eprintln!("scan: invalid --goal {}: {}", goal_str, err);
-                        return ExitCode::ArgsError;
-                    }
-                }
-            } else {
-                None
+    let mut replay_saved = false;
+    if let Some(path) = &args.record_replay {
+        let window = Duration::from_millis(args.record_replay_window_ms.unwrap_or(500));
+        if sampled.exit_code == ExitCode::Clean && sampled.admit_window(window) {
+            let config_options = ConfigOptions {
+                config_dir: global.config.as_ref().map(PathBuf::from),
+                ..Default::default()
             };
-
-            if let Some(path) = &args.record_replay {
-                let config_options = ConfigOptions {
-                    config_dir: global.config.as_ref().map(PathBuf::from),
-                    ..Default::default()
-                };
-                let config = match load_config(&config_options) {
-                    Ok(config) => config,
-                    Err(error) => return output_config_error(global, &error),
-                };
-                let mut scorer = match configured_scorer(&config) {
-                    Ok(scorer) => scorer,
-                    Err(error) => return output_config_error(global, &error),
-                };
-                let recording = pt_core::replay::capture_snapshot(
-                    &result,
-                    None,
-                    &mut scorer,
-                    &config.policy,
-                    std::time::Duration::from_millis(args.record_replay_window_ms.unwrap_or(500)),
-                )
-                .and_then(|snapshot| snapshot.save_new_private(path));
-                if let Err(err) = recording {
-                    eprintln!(
-                        "scan: replay recording failed at {}: {}",
-                        path.display(),
-                        err
+            let config = match load_config(&config_options) {
+                Ok(config) => config,
+                Err(error) => return output_config_error(global, &error),
+            };
+            let mut scorer = match configured_scorer(&config) {
+                Ok(scorer) => scorer,
+                Err(error) => return output_config_error(global, &error),
+            };
+            // Configuration loading also consumes the one command deadline.
+            if sampled.admit_window(window) {
+                if let Some(result) = sampled.scan.as_ref() {
+                    let recording = pt_core::replay::capture_snapshot(
+                        result,
+                        None,
+                        &mut scorer,
+                        &config.policy,
+                        window,
                     );
-                    return ExitCode::IoError;
-                }
-            }
-
-            match global.format {
-                OutputFormat::Json | OutputFormat::Toon => {
-                    // Enrich with schema version and session ID
-                    let session_id = SessionId::new();
-                    let mut output = serde_json::json!({
-                        "schema_version": SCHEMA_VERSION,
-                        "session_id": session_id.0,
-                        "generated_at": chrono::Utc::now().to_rfc3339(),
-                        "scan": result
-                    });
-                    if let Some(goal_advisory) = goal_advisory {
-                        output["goal_advisory"] = goal_advisory;
-                    }
-                    // Apply token-efficient processing if options specified
-                    println!("{}", format_structured_output(global, output));
-                }
-                OutputFormat::Summary => {
-                    println!(
-                        "Scanned {} processes in {}ms",
-                        result.metadata.process_count, result.metadata.duration_ms
-                    );
-                    if let Some(goal_advisory) = goal_advisory {
-                        println!("Goal advisory: {}", goal_advisory);
-                    }
-                }
-                OutputFormat::Exitcode => {} // Silent
-                _ => {
-                    // Human readable output
-                    println!("# Quick Scan Results");
-                    println!(
-                        "Scanned {} processes in {}ms",
-                        result.metadata.process_count, result.metadata.duration_ms
-                    );
-                    println!("Platform: {}", result.metadata.platform);
-                    println!();
-
-                    println!(
-                        "{:<8} {:<8} {:<10} {:<6} {:<6} {:<6} COMMAND",
-                        "PID", "PPID", "USER", "STATE", "%CPU", "RSS"
-                    );
-
-                    for p in result.processes.iter().take(20) {
-                        println!(
-                            "{:<8} {:<8} {:<10} {:<6} {:<6.1} {:<6} {}",
-                            p.pid.0,
-                            p.ppid.0,
-                            p.user.chars().take(10).collect::<String>(),
-                            p.state,
-                            p.cpu_percent,
-                            bytes_to_human(p.rss_bytes),
-                            p.comm
-                        );
-                    }
-                    if result.processes.len() > 20 {
-                        println!("... and {} more", result.processes.len() - 20);
-                    }
-                    if let Some(goal_advisory) = goal_advisory {
-                        println!();
-                        println!("## Goal Advisory");
-                        println!("{}", goal_advisory);
+                    match recording {
+                        Ok(snapshot) => {
+                            if sampled.check_deadline() {
+                                match snapshot.save_new_private(path) {
+                                    Ok(()) => replay_saved = true,
+                                    Err(error) => sampled.fail(
+                                        ExitCode::IoError,
+                                        format!("replay recording failed at {}: {error}", path.display()),
+                                    ),
+                                }
+                                sampled.check_deadline();
+                            }
+                        }
+                        Err(error) => sampled.fail(
+                            ExitCode::IoError,
+                            format!("replay recording failed at {}: {error}", path.display()),
+                        ),
                     }
                 }
             }
-            ExitCode::Clean
         }
-        Err(e) => {
-            log_event!(
-                ctx,
-                ERROR,
-                event_names::INTERNAL_ERROR,
-                Stage::Scan,
-                "Scan failed",
-                error = e.to_string()
+    }
+
+    let mut goal_advisory = if sampled.exit_code == ExitCode::Clean {
+        args.goal
+            .as_deref()
+            .zip(parsed_goal.as_ref())
+            .zip(sampled.scan.as_ref())
+            .map(|((goal_str, goal), result)| {
+                build_goal_advisory_from_scan(goal_str, goal, result)
+            })
+    } else {
+        None
+    };
+    if sampled.exit_code != ExitCode::TimeoutError && !sampled.check_deadline() {
+        goal_advisory = None;
+    }
+    for error in &sampled.errors {
+        eprintln!("scan: {error}");
+    }
+    if let Some(result) = &sampled.scan {
+        log_event!(
+            ctx,
+            INFO,
+            event_names::SCAN_FINISHED,
+            Stage::Scan,
+            "Scan sampling finished",
+            count = result.metadata.process_count,
+            samples = sampled.samples.len(),
+            duration_ms = sampled.started.elapsed().as_millis().try_into().unwrap_or(u64::MAX)
+        );
+    }
+    if let Some(output) = structured_scan_output(
+        global,
+        sampled.scan.as_ref(),
+        sampled.output(),
+        goal_advisory.as_ref(),
+        args.record_replay.as_deref().map(|path| (path, replay_saved)),
+    ) {
+        println!("{output}");
+    } else if !matches!(global.format, OutputFormat::Exitcode) {
+        if let Some(result) = &sampled.scan {
+            println!(
+                "Scanned {} processes across {}/{} samples in {}ms (complete: {})",
+                result.metadata.process_count,
+                sampled.samples.len(),
+                args.samples,
+                sampled.started.elapsed().as_millis(),
+                sampled.exit_code == ExitCode::Clean,
             );
-            eprintln!("Scan failed: {}", e);
-            ExitCode::InternalError
+            if !matches!(global.format, OutputFormat::Summary) {
+                println!();
+                println!(
+                    "{:<8} {:<8} {:<10} {:<6} {:>8} {:>8} {:<6} COMMAND",
+                    "PID", "PPID", "USER", "STATE", "CPU/WIN", "CPU/LIFE", "RSS"
+                );
+                for process in result.processes.iter().take(20) {
+                    let cpu = sampled
+                        .activity
+                        .get(&(process.pid.0, process.uid, process.start_id.to_string()))
+                        .filter(|activity| activity.cpu_windows > 0)
+                        .map(|activity| {
+                            format!("{:.1}", activity.cpu_percent_seconds / activity.cpu_seconds)
+                        })
+                        .unwrap_or_else(|| "unknown".to_string());
+                    println!(
+                        "{:<8} {:<8} {:<10} {:<6} {:>8} {:>8.1} {:<6} {}",
+                        process.pid.0,
+                        process.ppid.0,
+                        process.user.chars().take(10).collect::<String>(),
+                        process.state,
+                        cpu,
+                        process.cpu_percent,
+                        bytes_to_human(process.rss_bytes),
+                        process.comm,
+                    );
+                }
+                if result.processes.len() > 20 {
+                    println!("... and {} more", result.processes.len() - 20);
+                }
+            }
+        } else {
+            println!("No complete scan sample is available.");
         }
+        if let Some(goal_advisory) = goal_advisory {
+            println!("Goal advisory: {goal_advisory}");
+        }
+    }
+    sampled.exit_code
+}
+
+
+#[cfg(test)]
+mod scan_sampling_tests {
+    use super::*;
+
+    fn process(birth: u64, uid: u32, rss_bytes: u64) -> ProcessRecord {
+        ProcessRecord {
+            pid: pt_common::ProcessId(42),
+            ppid: pt_common::ProcessId(1),
+            uid,
+            user: "fixture".into(),
+            pgid: Some(42),
+            sid: Some(42),
+            start_id: pt_common::StartId::from_linux("fixture-boot", birth, 42),
+            comm: "fixture".into(),
+            cmd: "fixture --wait".into(),
+            state: ProcessState::Sleeping,
+            cpu_percent: 88.0,
+            rss_bytes,
+            vsz_bytes: 4096,
+            tty: None,
+            start_time_unix: 1,
+            elapsed: Duration::from_secs(7200),
+            source: "fixture".into(),
+            container_info: None,
+        }
+    }
+
+    fn census(processes: Vec<ProcessRecord>) -> ScanResult {
+        ScanResult {
+            metadata: pt_core::collect::ScanMetadata {
+                scan_type: "quick".into(),
+                platform: std::env::consts::OS.into(),
+                boot_id: Some("fixture-boot".into()),
+                started_at: "2026-01-01T00:00:00Z".into(),
+                duration_ms: 1,
+                process_count: processes.len(),
+                warnings: Vec::new(),
+            },
+            processes,
+        }
+    }
+
+    fn window(
+        process: &ProcessRecord,
+        seconds: f64,
+        cpu_percent: f64,
+        read: u64,
+        written: u64,
+    ) -> pt_core::collect::ProcessActivity {
+        pt_core::collect::ProcessActivity {
+            pid: process.pid.0,
+            start_id: process.start_id.clone(),
+            uid: process.uid,
+            source: "procfs_window".into(),
+            requested_window_ms: 500,
+            cpu_percent: Some(cpu_percent),
+            cpu_ticks: Some(1),
+            cpu_window_seconds: Some(seconds),
+            cpu_occupancy: None,
+            io_window_seconds: Some(seconds),
+            io_read_bytes: Some(read),
+            io_write_bytes: Some(written),
+            read_bytes_per_second: Some(read as f64 / seconds),
+            write_bytes_per_second: Some(written as f64 / seconds),
+            io_active: Some(read > 0 || written > 0),
+            cpu_error: None,
+            io_error: None,
+            pressure: None,
+        }
+    }
+
+    fn samples(count: u32) -> QuickScanSamples {
+        QuickScanSamples::new(
+            count,
+            Duration::from_millis(500),
+            std::time::Instant::now(),
+            None,
+        )
+    }
+
+    #[test]
+    fn scan_controls_validate_sampling_and_keep_default_deep_scans_available() {
+        for argv in [
+            vec!["pt-core", "scan", "--samples", "0"],
+            vec!["pt-core", "scan", "--samples", "121"],
+            vec!["pt-core", "scan", "--interval", "0"],
+            vec!["pt-core", "scan", "--interval", "60001"],
+            vec!["pt-core", "scan", "--deep", "--samples", "3"],
+            vec!["pt-core", "scan", "--deep", "--interval", "500"],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err());
+        }
+        assert!(Cli::try_parse_from(["pt-core", "scan", "--deep"]).is_ok());
+        assert!(Cli::try_parse_from(["pt-core", "scan", "--samples", "1"]).is_ok());
+        assert!(Cli::try_parse_from(["pt-core", "scan", "--replay-scores", "saved.json"]).is_ok());
+        let cli = Cli::try_parse_from(["pt-core", "scan"]).unwrap();
+        let Some(Commands::Scan(args)) = cli.command else {
+            panic!("expected scan arguments");
+        };
+        assert_eq!((args.samples, args.interval), (3, 500));
+    }
+
+    #[test]
+    fn one_inventory_does_not_turn_lifetime_cpu_into_a_resource_window() {
+        let mut sampled = samples(1);
+        sampled.record_census(census(vec![process(1, 1000, 100)]), &HashMap::new());
+        let output = sampled.output();
+        assert_eq!(output["completed_samples"], 1);
+        assert_eq!(output["complete"], true);
+        let activity = &output["activity"][0];
+        assert_eq!(activity["expected_windows"], 0);
+        assert!(activity["cpu_percent"].is_null());
+        assert!(activity["read_bytes_per_second"].is_null());
+        assert_eq!(activity["cpu_complete"], false);
+        assert_eq!(activity["io_complete"], false);
+        assert_eq!(sampled.scan.as_ref().unwrap().processes[0].cpu_percent, 88.0);
+    }
+
+    #[test]
+    fn valid_windows_are_weighted_by_elapsed_time_and_keep_memory_observations() {
+        let mut sampled = samples(3);
+        let initial = process(1, 1000, 100);
+        sampled.record_census(census(vec![initial.clone()]), &HashMap::new());
+        sampled.record_census(
+            census(vec![process(1, 1000, 200)]),
+            &HashMap::from([(42, window(&initial, 0.5, 100.0, 100, 0))]),
+        );
+        sampled.record_census(
+            census(vec![process(1, 1000, 150)]),
+            &HashMap::from([(42, window(&initial, 1.5, 300.0, 600, 100))]),
+        );
+        let output = sampled.output();
+        assert_eq!(output["complete"], true);
+        let activity = &output["activity"][0];
+        assert_eq!(activity["samples_observed"], 3);
+        assert_eq!(activity["cpu_percent"], 250.0);
+        assert_eq!(activity["cpu_window_seconds"], 2.0);
+        assert_eq!(activity["cpu_windows_observed"], 2);
+        assert_eq!(activity["cpu_complete"], true);
+        assert_eq!(activity["read_bytes_per_second"], 350.0);
+        assert_eq!(activity["write_bytes_per_second"], 50.0);
+        assert_eq!(activity["io_complete"], true);
+        assert_eq!(activity["rss_first_bytes"], 100);
+        assert_eq!(activity["rss_last_bytes"], 150);
+        assert_eq!(activity["rss_min_bytes"], 100);
+        assert_eq!(activity["rss_max_bytes"], 200);
+    }
+
+    #[test]
+    fn reused_pid_or_changed_owner_cannot_inherit_previous_windows() {
+        let original = process(1, 1000, 100);
+        let observed = HashMap::from([(42, window(&original, 0.5, 200.0, 10, 20))]);
+        for replacement in [process(2, 1000, 900), process(1, 1001, 900)] {
+            let mut sampled = samples(2);
+            sampled.record_census(census(vec![original.clone()]), &HashMap::new());
+            sampled.record_census(census(vec![replacement]), &observed);
+            let output = sampled.output();
+            let activity = &output["activity"][0];
+            assert_eq!(activity["samples_observed"], 1);
+            assert_eq!(activity["rss_first_bytes"], 900);
+            assert!(activity["cpu_percent"].is_null());
+            assert!(activity["read_bytes_per_second"].is_null());
+            assert_eq!(activity["cpu_complete"], false);
+        }
+    }
+
+    #[test]
+    fn disappearance_breaks_coverage_even_if_the_same_identity_returns() {
+        let process = process(1, 1000, 100);
+        let mut sampled = samples(3);
+        sampled.record_census(census(vec![process.clone()]), &HashMap::new());
+        sampled.record_census(census(Vec::new()), &HashMap::new());
+        sampled.record_census(
+            census(vec![process.clone()]),
+            &HashMap::from([(42, window(&process, 0.5, 200.0, 10, 20))]),
+        );
+        let output = sampled.output();
+        assert_eq!(output["complete"], true);
+        assert_eq!(output["activity"][0]["samples_observed"], 1);
+        assert_eq!(output["activity"][0]["cpu_complete"], false);
+        assert!(output["activity"][0]["cpu_percent"].is_null());
+    }
+
+    #[test]
+    fn missing_short_failed_and_nonfinite_cpu_windows_stay_unknown() {
+        let process = process(1, 1000, 100);
+        let good = window(&process, 0.5, 100.0, 10, 20);
+        let mut missing = window(&process, 0.5, 100.0, 10, 20);
+        missing.cpu_percent = None;
+        let mut short = window(&process, 0.5, 100.0, 10, 20);
+        short.cpu_window_seconds = Some(0.25);
+        let mut failed = window(&process, 0.5, 100.0, 10, 20);
+        failed.cpu_error = Some("unreadable counter".into());
+        let mut nonfinite = window(&process, 0.5, 100.0, 10, 20);
+        nonfinite.cpu_percent = Some(f64::NAN);
+        let mut overflow = window(&process, 0.5, 100.0, 10, 20);
+        overflow.cpu_percent = Some(f64::MAX);
+        overflow.cpu_window_seconds = Some(2.0);
+        for observed in [missing, short, failed, nonfinite, overflow] {
+            let mut sampled = samples(2);
+            sampled.record_census(census(vec![process.clone()]), &HashMap::new());
+            sampled.record_census(
+                census(vec![process.clone()]),
+                &HashMap::from([(42, observed)]),
+            );
+            let output = sampled.output();
+            let activity = &output["activity"][0];
+            assert!(activity["cpu_percent"].is_null());
+            assert_eq!(activity["cpu_windows_observed"], 0);
+            assert_eq!(activity["cpu_complete"], false);
+            // A failed CPU stream does not erase a valid independent I/O stream.
+            assert_eq!(activity["read_bytes_per_second"], 20.0);
+            assert_eq!(activity["io_complete"], true);
+        }
+        let mut lifetime = good;
+        lifetime.source = "ps_lifetime".into();
+        let mut sampled = samples(2);
+        sampled.record_census(census(vec![process.clone()]), &HashMap::new());
+        sampled.record_census(
+            census(vec![process]),
+            &HashMap::from([(42, lifetime)]),
+        );
+        let output = sampled.output();
+        assert!(output["activity"][0]["cpu_percent"].is_null());
+        assert!(output["activity"][0]["read_bytes_per_second"].is_null());
+    }
+
+    #[test]
+    fn failed_or_overflowing_io_does_not_erase_valid_cpu_measurements() {
+        let process = process(1, 1000, 100);
+        let mut failed = window(&process, 0.5, 100.0, 10, 20);
+        failed.io_error = Some("unreadable I/O counter".into());
+        let mut sampled = samples(2);
+        sampled.record_census(census(vec![process.clone()]), &HashMap::new());
+        sampled.record_census(
+            census(vec![process.clone()]),
+            &HashMap::from([(42, failed)]),
+        );
+        let output = sampled.output();
+        let activity = &output["activity"][0];
+        assert_eq!(activity["cpu_percent"], 100.0);
+        assert_eq!(activity["cpu_complete"], true);
+        assert!(activity["read_bytes_per_second"].is_null());
+        assert!(activity["write_bytes_per_second"].is_null());
+        assert_eq!(activity["io_complete"], false);
+
+        for (read, written) in [(u64::MAX, 0), (0, u64::MAX)] {
+            let mut sampled = samples(3);
+            sampled.record_census(census(vec![process.clone()]), &HashMap::new());
+            sampled.record_census(
+                census(vec![process.clone()]),
+                &HashMap::from([(42, window(&process, 0.5, 100.0, read, written))]),
+            );
+            sampled.record_census(
+                census(vec![process.clone()]),
+                &HashMap::from([(42, window(&process, 0.5, 200.0, 1, 1))]),
+            );
+            let output = sampled.output();
+            let activity = &output["activity"][0];
+            assert_eq!(activity["cpu_percent"], 150.0);
+            assert_eq!(activity["cpu_complete"], true);
+            // Retain the first valid I/O window without wrapping its counters
+            // or pretending the second window was observed.
+            assert_eq!(activity["io_read_bytes"], read);
+            assert_eq!(activity["io_write_bytes"], written);
+            assert_eq!(activity["io_windows_observed"], 1);
+            assert_eq!(activity["io_complete"], false);
+        }
+    }
+
+    #[test]
+    fn a_shared_budget_preserves_partial_inventory_and_reports_timeout() {
+        let started = std::time::Instant::now();
+        let mut sampled = QuickScanSamples::new(
+            3,
+            Duration::from_millis(500),
+            started,
+            started.checked_add(Duration::from_secs(10)),
+        );
+        sampled.record_census(census(vec![process(1, 1000, 100)]), &HashMap::new());
+        assert!(!sampled.admit_window(Duration::from_secs(20)));
+        assert_eq!(sampled.exit_code, ExitCode::TimeoutError);
+        let output = sampled.output();
+        assert_eq!(output["completed_samples"], 1);
+        assert_eq!(output["requested_samples"], 3);
+        assert_eq!(output["complete"], false);
+        assert_eq!(output["timed_out"], true);
+        assert!(sampled.scan.is_some());
+        assert!(!output["errors"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_expired_deadline_never_starts_an_inventory() {
+        let started = std::time::Instant::now();
+        let sampled = collect_quick_scan_samples(
+            &QuickScanOptions {
+                pids: vec![std::process::id()],
+                include_kernel_threads: false,
+                timeout: None,
+                progress: None,
+            },
+            3,
+            Duration::from_millis(500),
+            started,
+            Some(started),
+        );
+        assert_eq!(sampled.exit_code, ExitCode::TimeoutError);
+        assert!(sampled.scan.is_none());
+        assert!(sampled.samples.is_empty());
+    }
+
+    #[test]
+    fn census_warnings_are_preserved_without_changing_successful_collection_status() {
+        let mut sampled = samples(1);
+        let mut scan = census(vec![process(1, 1000, 100)]);
+        scan.metadata.warnings.push("one unreadable process".into());
+        sampled.record_census(scan, &HashMap::new());
+        let output = sampled.output();
+        assert_eq!(sampled.exit_code, ExitCode::Clean);
+        assert_eq!(output["completed_samples"], 1);
+        assert_eq!(output["complete"], true);
+        assert_eq!(output["samples"][0]["warnings_present"], true);
+        assert_eq!(output["samples"][0]["warnings"][0], "one unreadable process");
+    }
+
+    #[test]
+    fn jsonl_scan_output_is_one_structured_record_with_explicit_rate_coverage() {
+        let cli = Cli::try_parse_from(["pt-core", "--format", "jsonl", "scan"]).unwrap();
+        let mut sampled = samples(1);
+        sampled.record_census(census(vec![process(1, 1000, 100)]), &HashMap::new());
+        let output = structured_scan_output(
+            &cli.global,
+            sampled.scan.as_ref(),
+            sampled.output(),
+            None,
+            Some((Path::new("recording.json"), false)),
+        )
+        .expect("jsonl uses the structured scan renderer");
+        assert_eq!(output.lines().count(), 1);
+        let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(parsed["scan"]["metadata"]["process_count"], 1);
+        assert_eq!(parsed["sampling"]["completed_samples"], 1);
+        assert!(parsed["sampling"]["activity"][0]["cpu_percent"].is_null());
+        assert_eq!(parsed["replay_recording"]["saved"], false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_replay_paths_do_not_break_structured_scan_output() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let cli = Cli::try_parse_from(["pt-core", "--format", "jsonl", "scan"]).unwrap();
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"recording-\xff.json"));
+        let output = structured_scan_output(
+            &cli.global,
+            None,
+            samples(1).output(),
+            None,
+            Some((path, false)),
+        )
+        .expect("non-UTF8 paths still produce structured output");
+        let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(
+            parsed["replay_recording"]["path"],
+            path.display().to_string()
+        );
+        assert_eq!(parsed["replay_recording"]["saved"], false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_sampling_takes_requested_inventories_and_uses_native_cpu_windows() {
+        let started = std::time::Instant::now();
+        let sampled = collect_quick_scan_samples(
+            &QuickScanOptions {
+                pids: vec![std::process::id()],
+                include_kernel_threads: false,
+                timeout: None,
+                progress: None,
+            },
+            2,
+            Duration::from_millis(500),
+            started,
+            None,
+        );
+        assert_eq!(sampled.exit_code, ExitCode::Clean);
+        assert_eq!(sampled.samples.len(), 2);
+        let output = sampled.output();
+        let rows = output["activity"].as_array().unwrap();
+        let activity = rows
+            .iter()
+            .find(|activity| activity["pid"] == std::process::id())
+            .expect("the running test process remains in both inventories");
+        assert_eq!(activity["samples_observed"], 2);
+        assert_eq!(activity["cpu_windows_observed"], 1);
+        assert_eq!(activity["cpu_complete"], true);
+        assert!(activity["cpu_percent"].as_f64().unwrap() >= 0.0);
     }
 }
 
