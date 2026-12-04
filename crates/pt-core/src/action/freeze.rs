@@ -449,6 +449,8 @@ impl FreezeActionRunner {
 
     #[cfg(target_os = "linux")]
     fn verify_frozen_state(&self, action: &PlanAction, frozen: bool) -> Result<(), ActionError> {
+        let deadline = ActionDeadline::new(action.timeouts.verify_ms);
+        deadline.check()?;
         let applied = self.applied.lock().map_err(|_| {
             ActionError::Failed("freezer execution record is unavailable".to_string())
         })?;
@@ -459,25 +461,29 @@ impl FreezeActionRunner {
         })?;
         record.check_action(action, frozen)?;
         let pid = action.target.pid.0;
-        let timeout = Duration::from_millis(
-            self.config
-                .propagation_timeout_ms
-                .min(action.timeouts.verify_ms),
-        );
-
         // cgroup.freeze records the request. Only cgroup.events reports that
         // freezing has completed, or that an ancestor no longer keeps it frozen.
         // Every sample rechecks the complete guard and the executed cgroup,
         // including the final sample that can establish a completed transition.
         let verification = (|| {
+            deadline.check()?;
             record
                 .scope
                 .check_current_path(&super::dispatch::ensure_cgroup_target(&action.target)?)?;
+            let timeout = Duration::from_millis(self.config.propagation_timeout_ms)
+                .min(deadline.remaining()?);
             wait_for_frozen_state(frozen, timeout, || {
-                record
-                    .scope
-                    .observe(|| super::dispatch::ensure_cgroup_target(&action.target))
-            })
+                deadline.check()?;
+                let state = record.scope.observe(|| {
+                    deadline.check()?;
+                    let path = super::dispatch::ensure_cgroup_target(&action.target)?;
+                    deadline.check()?;
+                    Ok(path)
+                })?;
+                deadline.check()?;
+                Ok(state)
+            })?;
+            deadline.check()
         })();
         match &record.reversal {
             Some(receipt) => receipt.finish(verification, ReversalStatus::Verified)?,
@@ -969,6 +975,18 @@ mod tests {
                     .unwrap()
                     .check_action(&action, frozen)
                     .unwrap();
+                completed_freezer_files(directory.path(), frozen);
+                let mut expired = action.clone();
+                expired.timeouts.verify_ms = 0;
+                assert!(matches!(runner.verify(&expired), Err(ActionError::Timeout)));
+                assert!(runner.applied.lock().unwrap().is_some());
+                assert_eq!(
+                    read_freezer_state(directory.path()).unwrap(),
+                    FreezerState {
+                        requested: frozen,
+                        frozen,
+                    }
+                );
                 for field in [
                     "action_id",
                     "action_kind",

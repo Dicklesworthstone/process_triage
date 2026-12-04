@@ -248,6 +248,10 @@ impl AppliedThrottle {
         self.scope.check_directories()?;
         let directory = self.scope.controller().pinned_directory();
         let observed = read_cpu_limit(&directory, self.scope.is_v2());
+        // A controller observation can exhaust the approved phase budget.
+        // Recheck before admitting the second sample, not only after it.
+        revalidate()?;
+        self.scope.check_directories()?;
         let repeated = read_cpu_limit(&directory, self.scope.is_v2());
         revalidate()?;
         self.scope.check_directories()?;
@@ -644,6 +648,8 @@ impl CpuThrottleActionRunner {
     /// Verify the exact cap and controller retained by the successful execution.
     #[cfg(target_os = "linux")]
     fn verify_throttle(&self, action: &PlanAction) -> Result<(), ActionError> {
+        let deadline = ActionDeadline::new(action.timeouts.verify_ms);
+        deadline.check()?;
         let applied = self.applied.lock().map_err(|_| {
             ActionError::Failed("throttle execution record is unavailable".to_string())
         })?;
@@ -654,9 +660,13 @@ impl CpuThrottleActionRunner {
             ))
         })?;
         record.check_action(action)?;
-        let verification = record.verify_limit(&self.config, || {
-            self.revalidate_membership(action, &record.scope)
-        });
+        let verification = record
+            .verify_limit(&self.config, || {
+                deadline.check()?;
+                self.revalidate_membership(action, &record.scope)?;
+                deadline.check()
+            })
+            .and_then(|()| deadline.check());
         match &record.reversal {
             Some(receipt) => receipt.finish(verification, ReversalStatus::Verified),
             None => verification,
@@ -1206,6 +1216,41 @@ mod tests {
             action.timeouts.execute_ms = 0;
             assert!(matches!(runner.execute(&action), Err(ActionError::Timeout)));
             assert!(runner.applied.lock().unwrap().is_none());
+        }
+
+        #[test]
+        fn throttle_verification_timeout_preserves_the_executed_cap() {
+            for is_v2 in [true, false] {
+                let runner = CpuThrottleActionRunner::with_defaults();
+                let directory = tempfile::tempdir().unwrap();
+                let record = applied_throttle_fixture(directory.path(), is_v2, "25000", "100000");
+                let selected = record.limit;
+                let controller = record.scope.controller().directory.clone();
+                record.verify_limit(&runner.config, || Ok(())).unwrap();
+                *runner.applied.lock().unwrap() = Some(record);
+                let mut action = throttle_action();
+                action.timeouts.verify_ms = 0;
+                assert!(matches!(runner.verify(&action), Err(ActionError::Timeout)));
+                assert_eq!(read_cpu_limit(&controller, is_v2).unwrap(), selected);
+                assert!(runner.applied.lock().unwrap().is_some());
+
+                // Expire immediately after the first controller observation.
+                // Correct controller bytes cannot make a late read successful.
+                let applied = runner.applied.lock().unwrap();
+                let record = applied.as_ref().unwrap();
+                let mut observations = 0;
+                let result = record.verify_limit(&runner.config, || {
+                    observations += 1;
+                    if observations == 1 {
+                        Ok(())
+                    } else {
+                        Err(ActionError::Timeout)
+                    }
+                });
+                assert!(matches!(result, Err(ActionError::Timeout)));
+                assert_eq!(observations, 2);
+                assert_eq!(read_cpu_limit(&controller, is_v2).unwrap(), selected);
+            }
         }
 
         #[test]

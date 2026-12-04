@@ -586,6 +586,8 @@ impl CpusetQuarantineActionRunner {
     /// process incarnation and controller used by this runner's last execution.
     #[cfg(target_os = "linux")]
     fn verify_quarantine(&self, action: &PlanAction) -> Result<(), ActionError> {
+        let deadline = ActionDeadline::new(action.timeouts.verify_ms);
+        deadline.check()?;
         let applied = self.applied.lock().map_err(|_| {
             ActionError::Failed("quarantine execution record is unavailable".to_string())
         })?;
@@ -598,15 +600,19 @@ impl CpusetQuarantineActionRunner {
             return Err(ActionError::IdentityMismatch);
         }
         let verification = (|| {
+            deadline.check()?;
             record.scope.revalidate(&action.target)?;
             for _ in 0..2 {
+                deadline.check()?;
                 verify_cpuset_files(
                     &record.scope.directory(),
                     record.scope.effective_name(),
                     &record.cpus,
                 )?;
+                deadline.check()?;
                 record.scope.revalidate(&action.target)?;
             }
+            deadline.check()?;
             debug!(
                 pid = action.target.pid.0,
                 cpuset = %record.cpus.as_list(),
@@ -1513,6 +1519,11 @@ mod tests {
                 cpus: CpuSet::parse("8").unwrap(),
                 reversal: None,
             });
+            let mut expired = action.clone();
+            expired.timeouts.verify_ms = 0;
+            assert!(matches!(runner.verify(&expired), Err(ActionError::Timeout)));
+            assert!(runner.applied.lock().unwrap().is_some());
+            assert!(fs::read_dir(directory.path()).unwrap().next().is_none());
             for field in ["action", "birth", "pid", "uid", "quality"] {
                 let mut changed = action.clone();
                 match field {

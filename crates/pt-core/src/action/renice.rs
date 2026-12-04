@@ -370,6 +370,10 @@ impl ReniceActionRunner {
 
     #[cfg(target_os = "linux")]
     fn verify_renice(&self, action: &PlanAction) -> Result<(), ActionError> {
+        let deadline = ActionDeadline::new(action.timeouts.verify_ms);
+        deadline.check()?;
+        let live = linux_threads::LiveTasks(self, Some(&deadline));
+        let ops = linux_threads::with_budget(&live, || deadline.check());
         if self.reversal_journal.is_some() {
             let applied = self.applied.lock().map_err(|_| {
                 ActionError::Failed("renice execution record is unavailable".into())
@@ -385,29 +389,24 @@ impl ReniceActionRunner {
                 return Err(ActionError::IdentityMismatch);
             }
             return applied.reversal.finish(
-                linux_threads::observe_captured(
-                    &linux_threads::LiveTasks(self, None),
-                    &applied.metadata,
-                    true,
-                ),
+                linux_threads::observe_captured(&ops, &applied.metadata, true)
+                    .and_then(|()| deadline.check()),
                 ReversalStatus::Verified,
             );
         }
-        linux_threads::verify(
-            &linux_threads::LiveTasks(self, None),
-            &action.target,
-            self.effective_nice_value(),
-        )
+        linux_threads::verify(&ops, &action.target, self.effective_nice_value())
+            .and_then(|()| deadline.check())
     }
 
     /// Verify a process-level priority change on other Unix platforms.
     #[cfg(all(unix, not(target_os = "linux")))]
     fn verify_renice(&self, action: &PlanAction) -> Result<(), ActionError> {
-        process_priority::verify(
-            &process_priority::LiveProcess(self, None),
-            &action.target,
-            self.effective_nice_value(),
-        )
+        let deadline = ActionDeadline::new(action.timeouts.verify_ms);
+        deadline.check()?;
+        let live = process_priority::LiveProcess(self, Some(&deadline));
+        let ops = process_priority::with_budget(&live, || deadline.check());
+        process_priority::verify(&ops, &action.target, self.effective_nice_value())
+            .and_then(|()| deadline.check())
     }
 
     #[cfg(all(unix, any(not(target_os = "linux"), test)))]
@@ -852,6 +851,27 @@ mod process_priority {
         }
 
         #[test]
+        fn process_priority_verification_cannot_accept_an_observation_after_its_budget() {
+            let ops = FakeProcess::new(10, Fault::None);
+            let bounded = with_budget(&ops, || {
+                if ops.reads.get() == 0 {
+                    Ok(())
+                } else {
+                    Err(ActionError::Timeout)
+                }
+            });
+            assert!(matches!(
+                verify(&bounded, &FakeProcess::target(), 10),
+                Err(ActionError::Timeout)
+            ));
+            assert_eq!(ops.reads.get(), 1);
+            assert!(ops.writes.borrow().is_empty());
+            assert_eq!(ops.nice.get(), 10);
+            // The same observed state is valid when a fresh phase has time.
+            verify(&ops, &FakeProcess::target(), 10).unwrap();
+        }
+
+        #[test]
         fn process_renice_applies_only_lower_priorities_and_captures_actual_values() {
             for (previous, requested, applied, writes) in
                 [(0, 10, 10, 1), (15, 10, 15, 0), (-10, -5, -5, 1)]
@@ -1118,6 +1138,9 @@ mod linux_threads {
             })?;
             let mut tids = Vec::new();
             for entry in entries {
+                if let Some(deadline) = self.1 {
+                    deadline.check()?;
+                }
                 let entry = entry.map_err(|error| {
                     ActionError::Failed(format!("incomplete thread enumeration for {pid}: {error}"))
                 })?;
@@ -1142,6 +1165,9 @@ mod linux_threads {
 
         fn read(&self, pid: u32, tid: u32) -> Result<Option<TaskPriority>, ActionError> {
             let read = |name: &str| -> Result<Option<Vec<u8>>, ActionError> {
+                if let Some(deadline) = self.1 {
+                    deadline.check()?;
+                }
                 let path = format!("/proc/{pid}/task/{tid}/{name}");
                 match std::fs::read(&path) {
                     Ok(bytes) => Ok(Some(bytes)),
@@ -1839,6 +1865,41 @@ mod linux_threads {
         }
 
         #[test]
+        fn renice_verification_expiry_never_accepts_a_partial_thread_census() {
+            for journaled in [false, true] {
+                for expire_after_read in [false, true] {
+                    let ops = FakeTasks::new(&[(100, 10), (200, 10), (300, 19)]);
+                    let saved = ops.saved(10);
+                    let bounded = with_budget(&ops, || {
+                        if expire_after_read && ops.reads.borrow().is_empty() {
+                            Ok(())
+                        } else {
+                            Err(ActionError::Timeout)
+                        }
+                    });
+                    let result = if journaled {
+                        observe_captured(&bounded, &saved, true)
+                    } else {
+                        verify(&bounded, &FakeTasks::target(), 10)
+                    };
+                    assert!(matches!(result, Err(ActionError::Timeout)));
+                    assert_eq!(ops.censuses.get(), usize::from(expire_after_read));
+                    assert_eq!(ops.reads.borrow().len(), usize::from(expire_after_read));
+                    assert!(ops.writes.borrow().is_empty());
+                    assert_eq!(ops.tasks.borrow()[&100].nice, 10);
+                    assert_eq!(ops.tasks.borrow()[&300].nice, 19);
+                    // These are settled, correct priorities. Only the expired
+                    // observation budget prevented confirming the operation.
+                    if journaled {
+                        observe_captured(&ops, &saved, true).unwrap();
+                    } else {
+                        verify(&ops, &FakeTasks::target(), 10).unwrap();
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn renice_budget_expiry_retains_partial_thread_effects() {
             for journaled in [false, true] {
                 let ops = FakeTasks::new(&[(100, 0), (200, 0), (300, 0)]);
@@ -2452,6 +2513,82 @@ mod tests {
             let after = runner.capture_reversal_metadata(pid).unwrap();
             assert_eq!(after.identity, before.identity);
             assert_eq!(after.threads, before.threads);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn zero_verification_budget_retains_real_renice_effect_and_undo_receipt() {
+            use std::os::unix::fs::PermissionsExt;
+
+            for journaled in [false, true] {
+                let child = Command::new("sleep").arg("60").spawn().unwrap();
+                let pid = child.id();
+                let _guard = ChildGuard(child);
+                let baseline = ReniceActionRunner::with_defaults()
+                    .capture_reversal_metadata(pid)
+                    .unwrap();
+                let mut runner = ReniceActionRunner::new(ReniceConfig {
+                    nice_value: (baseline.previous_nice + 1).min(MAX_NICE_VALUE),
+                    ..Default::default()
+                });
+                let mut action: PlanAction = serde_json::from_value(serde_json::json!({
+                    "action_id": "zero-verify-renice",
+                    "target": baseline.identity,
+                    "action": "renice", "order": 0, "stage": 0,
+                    "timeouts": {"preflight_ms": 1000, "execute_ms": 10000, "verify_ms": 0},
+                    "pre_checks": [], "rationale": {},
+                    "on_success": [], "on_failure": [], "blocked": false
+                }))
+                .unwrap();
+                let directory = tempfile::tempdir().unwrap();
+                let sessions = directory.path().join("sessions");
+                let session_id = "pt-renice-verification-budget";
+                let session = sessions.join(session_id);
+                let actions = session.join("action");
+                for path in [&sessions, &session, &actions] {
+                    std::fs::create_dir_all(path).unwrap();
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+                }
+                let journal = Arc::new(
+                    ReversalJournal::new(actions, session_id, "a".repeat(64), sessions).unwrap(),
+                );
+                if journaled {
+                    runner = runner.with_reversal_journal(Arc::clone(&journal));
+                }
+                runner.execute(&action).unwrap();
+                let executed = runner.capture_reversal_metadata(pid).unwrap();
+                assert_eq!(executed.previous_nice, runner.effective_nice_value());
+                let receipt_before = journal.inspect(&action).unwrap();
+                let receipt_snapshot = if journaled {
+                    assert_eq!(receipt_before.len(), 1);
+                    assert_eq!(receipt_before[0].status, ReversalStatus::Applied);
+                    Some(serde_json::to_value(&receipt_before[0]).unwrap())
+                } else {
+                    assert!(receipt_before.is_empty());
+                    None
+                };
+                assert!(matches!(runner.verify(&action), Err(ActionError::Timeout)));
+                let after = runner.capture_reversal_metadata(pid).unwrap();
+                assert_eq!(after.threads, executed.threads);
+                assert_eq!(after.identity, executed.identity);
+                if let Some(expected) = receipt_snapshot {
+                    let retained = journal.inspect(&action).unwrap();
+                    assert_eq!(retained.len(), 1);
+                    assert_eq!(serde_json::to_value(&retained[0]).unwrap(), expected);
+                    assert!(journal.check_retry(&action).is_err());
+                    assert!(runner.applied.lock().unwrap().is_some());
+                }
+                // A later separately budgeted verification can confirm the
+                // retained effect; timeout did not roll it back or erase it.
+                action.timeouts.verify_ms = 10_000;
+                runner.verify(&action).unwrap();
+                if journaled {
+                    assert_eq!(
+                        journal.inspect(&action).unwrap()[0].status,
+                        ReversalStatus::Verified
+                    );
+                }
+            }
         }
 
         #[test]

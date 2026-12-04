@@ -688,6 +688,8 @@ impl ActionRunner for MemoryCapActionRunner {
     }
 
     fn verify(&self, action: &PlanAction) -> Result<(), ActionError> {
+        let deadline = ActionDeadline::new(action.timeouts.verify_ms);
+        deadline.check()?;
         let applied = self
             .applied
             .lock()
@@ -707,16 +709,20 @@ impl ActionRunner for MemoryCapActionRunner {
         }
         let result = (|| {
             for _ in 0..2 {
+                deadline.check()?;
                 applied
                     .scope
                     .revalidate(&action.target, &applied.plan.scope)?;
+                deadline.check()?;
                 if read_high(&applied.scope.pinned())? != Some(applied.plan.limit_bytes) {
                     return Err(failed("executed memory.high cap is no longer present"));
                 }
             }
+            deadline.check()?;
             applied
                 .scope
-                .revalidate(&action.target, &applied.plan.scope)
+                .revalidate(&action.target, &applied.plan.scope)?;
+            deadline.check()
         })();
         applied.receipt.finish(result, ReversalStatus::Verified)
     }
@@ -836,7 +842,7 @@ mod tests {
     #[test]
     fn zero_execution_budget_refuses_memory_cap_before_live_probes() {
         let plan = plan();
-        let action: PlanAction = serde_json::from_value(serde_json::json!({
+        let mut action: PlanAction = serde_json::from_value(serde_json::json!({
             "action_id": "test-memory-cap-deadline",
             "target": plan.target,
             "action": "cap_memory",
@@ -853,6 +859,9 @@ mod tests {
         .unwrap();
         let runner = MemoryCapActionRunner::with_defaults();
         assert!(matches!(runner.execute(&action), Err(ActionError::Timeout)));
+        assert!(runner.applied.lock().unwrap().is_none());
+        action.timeouts.verify_ms = 0;
+        assert!(matches!(runner.verify(&action), Err(ActionError::Timeout)));
         assert!(runner.applied.lock().unwrap().is_none());
     }
 
