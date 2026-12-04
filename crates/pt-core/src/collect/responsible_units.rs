@@ -673,7 +673,7 @@ pub fn collect_cgroup_usage(table: &mut ResponsibleUnitTable, processes: &[Proce
 }
 
 /// Observe one PID's cgroup subtree and visible memory ancestors without a
-/// process census. The daemon uses its own PID to monitor its enclosing slice.
+/// process census.
 ///
 /// The live birth, owner, membership, namespaces and physical directories are
 /// checked around collection. Identity failures return an error; unreadable
@@ -697,6 +697,71 @@ pub fn collect_pid_cgroup_usage(pid: u32) -> Result<CgroupResourceUsage, String>
         Err("cgroup-v2 accounting requires Linux".to_string())
     }
 }
+
+/// Maximum PID selectors retained from a daemon's existing process census.
+/// This bounds membership inspection independently of the distinct-group and
+/// shared ancestor budgets used by the batch collector.
+pub const MAX_CGROUP_PID_SELECTORS: usize = 4096;
+
+/// A bounded collection of distinct live cgroups. These are observations, never
+/// action targets: every accepted group has a newly validated process witness.
+#[derive(Debug, Default)]
+pub struct PidCgroupUsageCollection {
+    pub observations: Vec<CgroupResourceUsage>,
+    pub complete: bool,
+    pub omitted_processes: usize,
+    pub unavailable: Vec<String>,
+}
+
+impl PidCgroupUsageCollection {
+    fn note(&mut self, reason: impl AsRef<str>) {
+        self.complete = false;
+        if self.unavailable.len() < MAX_UNIT_DIAGNOSTICS {
+            let reason = reason.as_ref();
+            // Leave room for the daemon's diagnostic prefix in its bounded
+            // checkpoint, without splitting a UTF-8 character.
+            let mut end = reason.len().min(960);
+            while !reason.is_char_boundary(end) {
+                end -= 1;
+            }
+            let reason = reason[..end].to_string();
+            if !self.unavailable.contains(&reason) {
+                self.unavailable.push(reason);
+            }
+        }
+    }
+}
+
+/// Observe distinct workload cgroups selected by an already collected process
+/// census. No process-table enumeration is performed here. Memberships and
+/// ancestors are shared across the batch, with one two-second soft budget,
+/// at most 256 cgroups, and at most 512 physical hierarchy observations.
+/// Missing selectors, namespace mismatches and exhausted budgets remain partial
+/// evidence; independently valid groups remain useful for review-only forecasts.
+pub fn collect_pid_cgroup_usage_batch(pids: &[u32]) -> PidCgroupUsageCollection {
+    #[cfg(target_os = "linux")]
+    {
+        linux_cgroup_usage::collect_pids_from(
+            pids,
+            Path::new("/proc"),
+            linux_cgroup_usage::verify_filesystem,
+            MAX_CGROUP_SAMPLES,
+            MEMORY_CGROUP_BATCH_BUDGET,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut result = PidCgroupUsageCollection {
+            omitted_processes: pids.len(),
+            ..PidCgroupUsageCollection::default()
+        };
+        result.note("cgroup-v2 accounting requires Linux");
+        result
+    }
+}
+
+#[cfg(target_os = "linux")]
+const MEMORY_CGROUP_BATCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[cfg(target_os = "linux")]
 mod linux_cgroup_usage {
@@ -1764,6 +1829,110 @@ mod linux_cgroup_usage {
         validate_witness(proc_root, &witness, &after)?;
         validate_memory_headroom(&mut observed, &memory_validation);
         Ok(observed)
+    }
+
+    pub(super) fn collect_pids_from(
+        pids: &[u32],
+        proc_root: &Path,
+        verify: impl Fn(&File) -> Result<(), String>,
+        max_groups: usize,
+        budget: std::time::Duration,
+    ) -> PidCgroupUsageCollection {
+        let mut result = PidCgroupUsageCollection {
+            complete: true,
+            ..PidCgroupUsageCollection::default()
+        };
+        let mut memory_observations = MemoryObservations::new(MAX_MEMORY_SCOPE_SAMPLES);
+        let before = match context(proc_root) {
+            Ok(context) => context,
+            Err(reason) => {
+                result.omitted_processes = pids.len();
+                result.note(reason);
+                return result;
+            }
+        };
+        let mut seen = BTreeSet::new();
+        let mut observations: BTreeMap<String, (Witness, CgroupResourceUsage)> = BTreeMap::new();
+        for (index, &pid) in pids.iter().enumerate() {
+            if index >= MAX_CGROUP_PID_SELECTORS {
+                result.omitted_processes += pids.len() - index;
+                result.note("cgroup PID selection limit reached");
+                break;
+            }
+            if memory_observations.started.elapsed() >= budget {
+                result.omitted_processes += pids.len() - index;
+                result.note("cgroup workload observation time budget reached");
+                break;
+            }
+            if !seen.insert(pid) {
+                continue;
+            }
+            let observation =
+                (|| -> Result<Option<(String, Witness, CgroupResourceUsage)>, String> {
+                    let path = live_membership(proc_root, pid)?;
+                    if namespace(&proc_root.join(pid.to_string()).join("ns/cgroup"))?
+                        != before.cgroup_namespace
+                    {
+                        return Err("process and reader have different cgroup namespaces".into());
+                    }
+                    // Only a successfully observed, fully bound witness can cover
+                    // another member. Failed witnesses never suppress a later one.
+                    if observations.contains_key(&path) {
+                        return Ok(None);
+                    }
+                    if observations.len() >= max_groups.min(MAX_CGROUP_SAMPLES) {
+                        result.omitted_processes += 1;
+                        return Err("distinct cgroup observation limit reached".into());
+                    }
+                    let binding = live_binding(proc_root, pid)?;
+                    let witness = Witness {
+                        identity: AttributionIdentity {
+                            pid,
+                            start_id: StartId::from_linux(&before.boot, binding.birth, pid),
+                            uid: binding.uid,
+                        },
+                        binding,
+                        membership: path.clone(),
+                    };
+                    validate_witness(proc_root, &witness, &before)?;
+                    let mount = resolve_cgroup_mount(&path, &before.mountinfo, "cgroup2", None)?;
+                    let observed = read_usage(
+                        &path,
+                        &mount,
+                        &witness,
+                        &before,
+                        proc_root,
+                        &verify,
+                        &mut memory_observations,
+                    )?;
+                    Ok(Some((path, witness, observed)))
+                })();
+            match observation {
+                Ok(Some((path, witness, observed))) => {
+                    observations.insert(path, (witness, observed));
+                }
+                Ok(None) => {}
+                Err(reason) => result.note(format!("PID {pid}: {reason}")),
+            }
+        }
+        let memory_validation = memory_observations.validate();
+        let after = context(proc_root);
+        for (path, (witness, mut observed)) in observations {
+            let valid = after.as_ref().map_err(Clone::clone).and_then(|after| {
+                validate_context(&before, after, &path)?;
+                validate_witness(proc_root, &witness, after)
+            });
+            if let Err(reason) = valid {
+                result.note(format!("PID {}: {reason}", witness.identity.pid));
+                continue;
+            }
+            validate_memory_headroom(&mut observed, &memory_validation);
+            result.observations.push(observed);
+        }
+        if result.observations.is_empty() {
+            result.note("no live workload cgroup observations available");
+        }
+        result
     }
 
     pub(super) fn collect_from(
@@ -3427,6 +3596,230 @@ mod tests {
                 expected.is_none()
             );
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn workload_cgroup_batch_observes_siblings_and_reuses_shared_ancestors() {
+        use std::os::unix::fs::MetadataExt;
+
+        let processes = [
+            process(100, 1, "daemon", 100),
+            process(101, 1, "same-workload", 100),
+            process(200, 1, "memory-hog", 200),
+        ];
+        let fixture = telemetry_fixture(&processes);
+        let proc_root = fixture.path().join("proc");
+        let sibling_path = "/user.slice/user-1000.slice/sibling.scope";
+        std::fs::write(proc_root.join("200/cgroup"), format!("0::{sibling_path}\n")).unwrap();
+        let mount = fixture.path().join("cgroup");
+        write_memory_scope(
+            &mount.join(sibling_path.trim_start_matches('/')),
+            "950",
+            "900",
+            "1000",
+            "0",
+            "max",
+        );
+        let parent_inode = std::fs::metadata(mount.join("user.slice/user-1000.slice"))
+            .unwrap()
+            .ino();
+        let parent_reads = std::cell::Cell::new(0);
+        let observed = linux_cgroup_usage::collect_pids_from(
+            &[100, 101, 100, 200],
+            &proc_root,
+            |handle| {
+                if handle.metadata().unwrap().ino() == parent_inode {
+                    parent_reads.set(parent_reads.get() + 1);
+                }
+                Ok(())
+            },
+            MAX_CGROUP_SAMPLES,
+            MEMORY_CGROUP_BATCH_BUDGET,
+        );
+        assert!(observed.complete, "{:?}", observed.unavailable);
+        assert_eq!(observed.omitted_processes, 0);
+        assert_eq!(observed.observations.len(), 2);
+        assert_eq!(
+            parent_reads.get(),
+            1,
+            "siblings must share the ancestor observation"
+        );
+        let witnesses: BTreeSet<_> = observed
+            .observations
+            .iter()
+            .map(|usage| usage.binding.as_ref().unwrap().witness.pid)
+            .collect();
+        assert_eq!(witnesses, BTreeSet::from([100, 200]));
+        let sibling = observed
+            .observations
+            .iter()
+            .find(|usage| usage.binding.as_ref().unwrap().witness.pid == 200)
+            .unwrap();
+        let scope = sibling
+            .memory_headroom
+            .as_ref()
+            .unwrap()
+            .scopes
+            .iter()
+            .find(|scope| scope.path == sibling_path)
+            .unwrap();
+        assert_eq!(scope.memory_current_bytes, Some(950));
+        assert_eq!(
+            scope.memory_high,
+            Some(CgroupMemoryLimit::Finite { bytes: 900 })
+        );
+
+        // Feed the exact batch result into the production tracker: the sibling
+        // limit is visible even though the daemon's own group is unlimited.
+        let mut tracker = crate::decision::mem_pressure::CgroupMemoryRiskTracker::default();
+        let report = tracker.observe_usage(&observed.observations, std::time::Instant::now());
+        assert_eq!(report.observed_controls, 2);
+        assert!(!report.automatic_action_authorized);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn workload_cgroup_batch_rechecks_earlier_witnesses_after_later_groups() {
+        use std::os::unix::fs::MetadataExt;
+
+        let processes = [
+            process(100, 1, "daemon", 100),
+            process(200, 1, "workload", 200),
+        ];
+        let fixture = telemetry_fixture(&processes);
+        let proc_root = fixture.path().join("proc");
+        let sibling_path = "/user.slice/user-1000.slice/sibling.scope";
+        std::fs::write(proc_root.join("200/cgroup"), format!("0::{sibling_path}\n")).unwrap();
+        let sibling = fixture
+            .path()
+            .join("cgroup")
+            .join(sibling_path.trim_start_matches('/'));
+        write_memory_scope(&sibling, "950", "900", "1000", "0", "max");
+        let inode = std::fs::metadata(&sibling).unwrap().ino();
+        let changed = std::cell::Cell::new(false);
+        let observed = linux_cgroup_usage::collect_pids_from(
+            &[100, 200],
+            &proc_root,
+            |handle| {
+                if handle.metadata().unwrap().ino() == inode && !changed.replace(true) {
+                    // The first group's readings were already collected. A new
+                    // birth at its PID cannot validate those earlier readings.
+                    write_proc_fixture(&proc_root, &processes[0], 999, processes[0].uid);
+                }
+                Ok(())
+            },
+            MAX_CGROUP_SAMPLES,
+            MEMORY_CGROUP_BATCH_BUDGET,
+        );
+        assert!(changed.get());
+        assert!(!observed.complete);
+        assert_eq!(observed.observations.len(), 1);
+        assert_eq!(
+            observed.observations[0]
+                .binding
+                .as_ref()
+                .unwrap()
+                .witness
+                .pid,
+            200
+        );
+        assert!(observed
+            .unavailable
+            .iter()
+            .any(|reason| reason.contains("identity or cgroup placement changed")));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn workload_cgroup_batch_keeps_failed_witnesses_unknown_and_tries_other_members() {
+        let processes = [
+            process(100, 1, "unreadable", 100),
+            process(101, 1, "workload", 101),
+        ];
+        let fixture = telemetry_fixture(&processes);
+        let proc_root = fixture.path().join("proc");
+        std::fs::write(proc_root.join("100/status"), "Uid: unavailable\n").unwrap();
+        let observed = linux_cgroup_usage::collect_pids_from(
+            &[100, 101],
+            &proc_root,
+            |_| Ok(()),
+            MAX_CGROUP_SAMPLES,
+            MEMORY_CGROUP_BATCH_BUDGET,
+        );
+        assert!(!observed.complete);
+        assert_eq!(observed.observations.len(), 1);
+        assert_eq!(
+            observed.observations[0]
+                .binding
+                .as_ref()
+                .unwrap()
+                .witness
+                .pid,
+            101
+        );
+        assert!(observed
+            .unavailable
+            .iter()
+            .any(|reason| reason.starts_with("PID 100:")));
+
+        for (max_groups, budget) in [
+            (0, MEMORY_CGROUP_BATCH_BUDGET),
+            (2, std::time::Duration::ZERO),
+        ] {
+            let bounded = linux_cgroup_usage::collect_pids_from(
+                &[101],
+                &proc_root,
+                |_| panic!("exhausted budget must not open a controller"),
+                max_groups,
+                budget,
+            );
+            assert!(!bounded.complete);
+            assert!(bounded.observations.is_empty());
+            assert_eq!(bounded.omitted_processes, 1);
+            assert!(bounded.unavailable.iter().any(
+                |reason| reason.contains("limit reached") || reason.contains("budget reached")
+            ));
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn workload_cgroup_batch_does_not_merge_equal_paths_in_foreign_namespaces() {
+        let processes = [
+            process(100, 1, "daemon", 100),
+            process(101, 1, "container", 101),
+        ];
+        let fixture = telemetry_fixture(&processes);
+        let proc_root = fixture.path().join("proc");
+        let namespace = proc_root.join("101/ns/cgroup");
+        std::fs::rename(&namespace, namespace.with_extension("previous")).unwrap();
+        std::fs::write(&namespace, "different cgroup namespace").unwrap();
+        let observed = linux_cgroup_usage::collect_pids_from(
+            &[100, 101],
+            &proc_root,
+            |_| Ok(()),
+            MAX_CGROUP_SAMPLES,
+            MEMORY_CGROUP_BATCH_BUDGET,
+        );
+        assert!(
+            !observed.complete,
+            "an equal relative path is not proof of the same scope"
+        );
+        assert_eq!(observed.observations.len(), 1);
+        assert_eq!(
+            observed.observations[0]
+                .binding
+                .as_ref()
+                .unwrap()
+                .witness
+                .pid,
+            100
+        );
+        assert!(observed
+            .unavailable
+            .iter()
+            .any(|reason| reason.contains("different cgroup namespaces")));
     }
 
     #[test]

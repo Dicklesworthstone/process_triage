@@ -931,8 +931,8 @@ impl CgroupMemoryRiskTracker {
 
     /// Observe already-collected, identity-bound kernel cgroup accounting.
     /// An empty slice is an unavailable reading, never evidence of recovery.
-    /// This allows a dormant daemon to observe its own inherited limits without
-    /// fabricating a process census or performing a second process-table walk.
+    /// This allows a dormant daemon to reuse a bounded workload batch from its
+    /// existing census without performing a second process-table walk.
     pub fn observe_usage(
         &mut self,
         usage: &[CgroupResourceUsage],
