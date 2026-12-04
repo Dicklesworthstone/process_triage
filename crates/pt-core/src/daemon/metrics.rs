@@ -464,6 +464,8 @@ mod tests {
             process_census: None,
             pressure: None,
             pressure_observed_at: None,
+            disk_capacity: None,
+            disk_observed_at: None,
         };
         let state = super::super::DaemonState {
             started_at: "2026-01-01T00:00:00Z".to_string(),

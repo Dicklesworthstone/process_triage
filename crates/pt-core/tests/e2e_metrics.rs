@@ -211,6 +211,8 @@ mod metric_values {
             process_census: None,
             pressure: None,
             pressure_observed_at: None,
+            disk_capacity: None,
+            disk_observed_at: None,
         };
         let state = DaemonState {
             started_at: "2026-01-15T00:00:00Z".to_string(),
@@ -308,6 +310,8 @@ mod metric_values {
             process_census: None,
             pressure: None,
             pressure_observed_at: None,
+            disk_capacity: None,
+            disk_observed_at: None,
         };
         let state = DaemonState::new();
         metrics.update_from_tick(&tick, &state);

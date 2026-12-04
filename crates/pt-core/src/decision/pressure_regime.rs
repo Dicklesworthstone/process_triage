@@ -765,6 +765,596 @@ impl RegimeTracker {
     }
 }
 
+/// Available disk space usable by this caller. Integer percentages keep
+/// boundary decisions exact even on very large filesystems.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiskPressureConfig {
+    pub enabled: bool,
+    pub warn_available_percent: u8,
+    pub crit_available_percent: u8,
+}
+
+impl Default for DiskPressureConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            warn_available_percent: 10,
+            crit_available_percent: 5,
+        }
+    }
+}
+
+impl DiskPressureConfig {
+    pub fn valid(self) -> bool {
+        self.crit_available_percent > 0
+            && self.crit_available_percent < self.warn_available_percent
+            && self.warn_available_percent < 100
+    }
+
+    fn classify(self, mount: &crate::collect::disk::DiskMountObservation) -> Option<Severity> {
+        if !self.valid() || mount.validate_capacity().is_err() {
+            return None;
+        }
+        let available = u128::from(mount.available_bytes?) * 100;
+        let total = u128::from(mount.total_bytes?);
+        Some(
+            if available <= total * u128::from(self.crit_available_percent) {
+                Severity::Crit
+            } else if available <= total * u128::from(self.warn_available_percent) {
+                Severity::Warn
+            } else {
+                Severity::Ok
+            },
+        )
+    }
+}
+
+/// A capacity alarm requests investigation of one filesystem. It is never
+/// evidence of abandonment or authorization to change files or signal a process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskPressure {
+    pub mount: crate::collect::disk::DiskMountObservation,
+    pub severity: Severity,
+    pub target_available_bytes: u64,
+    /// Retained episodes are not current evidence after a restart or missed read.
+    #[serde(default, skip_deserializing)]
+    pub evidence_current: bool,
+}
+
+impl DiskPressure {
+    pub fn recovery_goal(&self) -> Option<String> {
+        if !self.evidence_current
+            || self.severity == Severity::Ok
+            || self.mount.validate_capacity().is_err()
+            || !std::path::Path::new(&self.mount.mount_point).is_absolute()
+        {
+            return None;
+        }
+        let bytes = self
+            .target_available_bytes
+            .checked_sub(self.mount.available_bytes?)?;
+        // Goal amounts use f64. Refuse inexact targets; paths are JSON-quoted
+        // for the goal parser and passed as one argv value, never to a shell.
+        if bytes == 0 || bytes >= 1u64 << 53 {
+            return None;
+        }
+        Some(format!(
+            "free-disk {bytes}B on {}",
+            serde_json::json!(self.mount.mount_point)
+        ))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiskPressureTransition {
+    pub change: String,
+    pub pressure: DiskPressure,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiskPressureReport {
+    pub active: Vec<DiskPressure>,
+    pub transitions: Vec<DiskPressureTransition>,
+    pub complete: bool,
+    pub unavailable: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct DiskPressureEpisode {
+    active: Option<DiskPressure>,
+    announced: Option<Severity>,
+    #[serde(skip)]
+    pending_severity: Option<Severity>,
+    #[serde(skip)]
+    confirmation_ticks: u32,
+    #[serde(skip)]
+    recovery_ticks: u32,
+}
+
+/// Independent bounded episodes for each boot/namespace/mount binding. Missing
+/// mounts interrupt confirmation and cannot establish recovery.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiskPressureTracker {
+    episodes: std::collections::BTreeMap<String, DiskPressureEpisode>,
+    #[serde(skip)]
+    settings: Option<(DiskPressureConfig, u32, u32)>,
+    #[serde(skip)]
+    last_observed_at: Option<std::time::Instant>,
+}
+
+impl DiskPressureTracker {
+    pub fn interrupt_observations(&mut self) {
+        // Interrupt confirmation, not the timestamp high-water mark. A failed
+        // read must not make an older or replayed observation fresh again.
+        self.episodes.retain(|_, episode| episode.active.is_some());
+        for episode in self.episodes.values_mut() {
+            episode.confirmation_ticks = 0;
+            episode.recovery_ticks = 0;
+            episode.pending_severity = None;
+            if let Some(active) = &mut episode.active {
+                active.evidence_current = false;
+            }
+        }
+    }
+
+    pub fn observe(
+        &mut self,
+        snapshot: Option<&crate::collect::disk::DiskCapacitySnapshot>,
+        observed_at: Option<std::time::Instant>,
+        config: DiskPressureConfig,
+        enter_after: u32,
+        exit_after: u32,
+    ) -> DiskPressureReport {
+        const MAX_MOUNTS: usize = 128;
+        let settings = (config, enter_after.max(1), exit_after.max(1));
+        if self.settings != Some(settings) {
+            self.interrupt_observations();
+            self.settings = Some(settings);
+        }
+        let mut report = DiskPressureReport::default();
+        let current = snapshot
+            .zip(observed_at)
+            .filter(|(_, at)| self.last_observed_at.is_none_or(|previous| *at > previous));
+        if !config.enabled || !config.valid() || current.is_none() {
+            self.interrupt_observations();
+            if config.enabled {
+                report.unavailable.push(if config.valid() {
+                    "fresh disk capacity observation unavailable".into()
+                } else {
+                    "invalid disk pressure thresholds".into()
+                });
+            }
+        } else if let Some((snapshot, at)) = current {
+            self.last_observed_at = Some(at);
+            report.complete = snapshot.complete;
+            report
+                .unavailable
+                .extend(snapshot.diagnostics.iter().take(32).cloned());
+            let mut observed = std::collections::BTreeSet::new();
+            let mut duplicate = std::collections::BTreeSet::new();
+            for mount in snapshot.mounts.iter().take(MAX_MOUNTS) {
+                let key = mount.identity.key();
+                if !observed.insert(key.clone()) {
+                    duplicate.insert(key);
+                }
+            }
+            // Unconfirmed observations have no active alarm to preserve. Drop
+            // vanished mounts before admitting new identities so mount churn
+            // cannot consume every slot with abandoned confirmation attempts.
+            self.episodes
+                .retain(|key, episode| episode.active.is_some() || observed.contains(key));
+            observed.clear();
+            let mut active_history_full = false;
+            for mount in snapshot.mounts.iter().take(MAX_MOUNTS) {
+                let key = mount.identity.key();
+                let Some(severity) = config.classify(mount).filter(|_| !duplicate.contains(&key))
+                else {
+                    report.complete = false;
+                    continue;
+                };
+                if !self.episodes.contains_key(&key) && severity == Severity::Ok {
+                    continue;
+                }
+                if !self.episodes.contains_key(&key) && self.episodes.len() >= MAX_MOUNTS {
+                    report.complete = false;
+                    active_history_full = true;
+                    continue;
+                }
+                observed.insert(key.clone());
+                let episode = self.episodes.entry(key.clone()).or_default();
+                if severity == Severity::Ok {
+                    episode.confirmation_ticks = 0;
+                    episode.pending_severity = None;
+                    episode.recovery_ticks = episode.recovery_ticks.saturating_add(1);
+                    if let Some(active) = &mut episode.active {
+                        active.evidence_current = false;
+                        if episode.recovery_ticks >= settings.2 {
+                            let mut recovered = active.clone();
+                            recovered.mount = mount.clone();
+                            recovered.severity = Severity::Ok;
+                            recovered.evidence_current = true;
+                            report.transitions.push(DiskPressureTransition {
+                                change: "recovered".into(),
+                                pressure: recovered,
+                            });
+                            self.episodes.remove(&key);
+                        }
+                    } else {
+                        self.episodes.remove(&key);
+                    }
+                    continue;
+                }
+                episode.recovery_ticks = 0;
+                if episode.pending_severity != Some(severity) {
+                    episode.pending_severity = Some(severity);
+                    episode.confirmation_ticks = 0;
+                }
+                episode.confirmation_ticks = episode.confirmation_ticks.saturating_add(1);
+                let target = (u128::from(mount.total_bytes.unwrap())
+                    * u128::from(config.warn_available_percent)
+                    / 100
+                    + 1) as u64;
+                let confirmed = episode.confirmation_ticks >= settings.1;
+                if confirmed
+                    && episode
+                        .active
+                        .as_ref()
+                        .is_none_or(|active| active.severity != severity)
+                {
+                    let pressure = DiskPressure {
+                        mount: mount.clone(),
+                        severity,
+                        target_available_bytes: target,
+                        evidence_current: true,
+                    };
+                    let change = if episode.active.is_none() {
+                        "entered"
+                    } else {
+                        "changed"
+                    };
+                    report.transitions.push(DiskPressureTransition {
+                        change: change.into(),
+                        pressure: pressure.clone(),
+                    });
+                    episode.active = Some(pressure);
+                } else if let Some(active) = &mut episode.active {
+                    active.mount = mount.clone();
+                    active.target_available_bytes = target;
+                    active.evidence_current = confirmed && severity == active.severity;
+                }
+            }
+            for (key, episode) in &mut self.episodes {
+                if !observed.contains(key) {
+                    episode.confirmation_ticks = 0;
+                    episode.recovery_ticks = 0;
+                    episode.pending_severity = None;
+                    if let Some(active) = &mut episode.active {
+                        active.evidence_current = false;
+                    }
+                    report.complete = false;
+                }
+            }
+            self.episodes
+                .retain(|key, episode| episode.active.is_some() || observed.contains(key));
+            if active_history_full {
+                report.unavailable.push("disk pressure episode capacity reached; retained mount history prevents tracking another mount".into());
+            }
+            if snapshot.mounts.len() > MAX_MOUNTS || !report.complete {
+                report.unavailable.push(
+                    "disk capacity coverage incomplete; unobserved mounts have not recovered"
+                        .into(),
+                );
+            }
+        }
+        report.active = self
+            .episodes
+            .values()
+            .filter_map(|episode| episode.active.clone())
+            .collect();
+        report
+    }
+
+    pub fn pending(&self) -> Vec<DiskPressure> {
+        let mut pending: Vec<_> = self
+            .episodes
+            .values()
+            .filter_map(|episode| {
+                let active = episode.active.as_ref()?;
+                (active.recovery_goal().is_some()
+                    && episode
+                        .announced
+                        .is_none_or(|severity| severity < active.severity))
+                .then(|| active.clone())
+            })
+            .collect();
+        pending.sort_by(|left, right| {
+            right
+                .severity
+                .cmp(&left.severity)
+                .then_with(|| left.mount.identity.key().cmp(&right.mount.identity.key()))
+        });
+        pending
+    }
+
+    /// Only successful review publication acknowledges delivery. A failed or
+    /// deferred planner leaves this filesystem's episode pending.
+    pub fn acknowledge(&mut self, pressure: &DiskPressure) {
+        if let Some(episode) = self.episodes.get_mut(&pressure.mount.identity.key()) {
+            if episode.active.as_ref() == Some(pressure) && pressure.recovery_goal().is_some() {
+                episode.announced = Some(
+                    episode
+                        .announced
+                        .unwrap_or(Severity::Ok)
+                        .max(pressure.severity),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod disk_pressure_tests {
+    use super::*;
+    use crate::collect::disk::{DiskCapacitySnapshot, DiskMountIdentity, DiskMountObservation};
+    use std::time::{Duration, Instant};
+
+    fn mount(id: u64, available: u64) -> DiskMountObservation {
+        DiskMountObservation {
+            identity: DiskMountIdentity {
+                boot_id: "disk-pressure-test-boot".into(),
+                mount_namespace_device: 4,
+                mount_namespace_inode: 5,
+                mount_id: id,
+                device_major: 8,
+                device_minor: id as u32,
+                filesystem_type: "ext4".into(),
+                mount_root_sha256: "a".repeat(64),
+                mount_source_sha256: "b".repeat(64),
+                mount_options_sha256: "c".repeat(64),
+            },
+            mount_point: format!("/disk/{id}"),
+            total_bytes: Some(1000),
+            free_bytes: Some(900),
+            available_bytes: Some(available),
+            ..Default::default()
+        }
+    }
+
+    fn observe(
+        tracker: &mut DiskPressureTracker,
+        started: Instant,
+        tick: u64,
+        mounts: Vec<DiskMountObservation>,
+    ) -> DiskPressureReport {
+        tracker.observe(
+            Some(&DiskCapacitySnapshot {
+                mounts,
+                complete: true,
+                ..Default::default()
+            }),
+            Some(started + Duration::from_secs(tick)),
+            DiskPressureConfig::default(),
+            2,
+            2,
+        )
+    }
+
+    #[test]
+    fn disk_pressure_uses_available_bytes_with_exact_threshold_boundaries() {
+        let config = DiskPressureConfig::default();
+        for (available, severity) in [
+            (0, Severity::Crit),
+            (50, Severity::Crit),
+            (51, Severity::Warn),
+            (100, Severity::Warn),
+            (101, Severity::Ok),
+        ] {
+            assert_eq!(config.classify(&mount(1, available)), Some(severity));
+        }
+        let mut invalid = mount(1, 0);
+        invalid.available_bytes = None;
+        assert_eq!(config.classify(&invalid), None);
+        invalid.available_bytes = Some(1001);
+        assert_eq!(config.classify(&invalid), None);
+        invalid.available_bytes = Some(0);
+        invalid.error = Some("unreadable".into());
+        assert_eq!(config.classify(&invalid), None);
+        assert_eq!(
+            DiskPressureConfig {
+                crit_available_percent: 11,
+                ..config
+            }
+            .classify(&mount(1, 0)),
+            None
+        );
+
+        let mut huge = mount(1, 0);
+        huge.total_bytes = Some(u64::MAX);
+        huge.free_bytes = Some(u64::MAX);
+        huge.available_bytes = Some(u64::MAX / 20);
+        assert_eq!(config.classify(&huge), Some(Severity::Crit));
+        huge.available_bytes = Some(u64::MAX / 20 + 1);
+        assert_eq!(config.classify(&huge), Some(Severity::Warn));
+    }
+
+    #[test]
+    fn disk_pressure_scopes_delivery_and_recovery_to_each_mount() {
+        let started = Instant::now();
+        let mut tracker = DiskPressureTracker::default();
+        assert!(
+            observe(&mut tracker, started, 1, vec![mount(1, 90), mount(2, 40)])
+                .active
+                .is_empty()
+        );
+        let report = observe(&mut tracker, started, 2, vec![mount(1, 90), mount(2, 40)]);
+        assert_eq!(report.transitions.len(), 2);
+        let pending = tracker.pending();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].mount.identity.mount_id, 2);
+        tracker.acknowledge(&pending[0]);
+        assert_eq!(tracker.pending().len(), 1);
+
+        // Both the pending review and the delivered episode survive restart,
+        // but neither can advertise a fresh diagnosis from serialized evidence.
+        let json = serde_json::to_string(&tracker).unwrap();
+        let mut tracker: DiskPressureTracker = serde_json::from_str(&json).unwrap();
+        assert!(tracker.pending().is_empty());
+        observe(&mut tracker, started, 3, vec![mount(1, 90), mount(2, 40)]);
+        assert!(tracker.pending().is_empty());
+        observe(&mut tracker, started, 4, vec![mount(1, 90), mount(2, 40)]);
+        assert_eq!(tracker.pending().len(), 1);
+        assert_eq!(tracker.pending()[0].mount.identity.mount_id, 1);
+
+        // An absent mount did not recover. Only two observed healthy samples
+        // close the other mount, and its reserved/free blocks are irrelevant.
+        let first = observe(&mut tracker, started, 5, vec![mount(1, 200)]);
+        assert!(first.transitions.is_empty());
+        assert!(tracker.pending().is_empty());
+        let second = observe(&mut tracker, started, 6, vec![mount(1, 200)]);
+        assert_eq!(second.transitions.len(), 1);
+        assert_eq!(second.transitions[0].change, "recovered");
+        assert_eq!(second.transitions[0].pressure.mount.identity.mount_id, 1);
+        assert_eq!(second.active.len(), 1);
+        assert_eq!(second.active[0].mount.identity.mount_id, 2);
+        assert!(!second.active[0].evidence_current);
+        assert!(!second.complete);
+    }
+
+    #[test]
+    fn disk_pressure_unknown_duplicate_and_lower_severity_break_confirmation() {
+        let started = Instant::now();
+        let mut tracker = DiskPressureTracker::default();
+        observe(&mut tracker, started, 1, vec![mount(1, 40)]);
+        observe(&mut tracker, started, 2, vec![mount(1, 40)]);
+        assert_eq!(tracker.pending()[0].severity, Severity::Crit);
+        observe(&mut tracker, started, 3, vec![mount(1, 90)]);
+        assert!(
+            tracker.pending().is_empty(),
+            "a warning cannot advertise stale critical evidence"
+        );
+        observe(&mut tracker, started, 4, vec![mount(1, 90)]);
+        assert_eq!(tracker.pending()[0].severity, Severity::Warn);
+        let report = observe(&mut tracker, started, 5, vec![mount(1, 40), mount(1, 40)]);
+        assert!(!report.complete);
+        assert!(tracker.pending().is_empty());
+        observe(&mut tracker, started, 6, vec![mount(1, 40)]);
+        assert!(tracker.pending().is_empty());
+        observe(&mut tracker, started, 7, vec![mount(1, 40)]);
+        assert_eq!(tracker.pending()[0].severity, Severity::Crit);
+        let report = tracker.observe(None, None, DiskPressureConfig::default(), 2, 2);
+        assert!(report.transitions.is_empty());
+        assert!(!report.active[0].evidence_current);
+    }
+
+    #[test]
+    fn disk_pressure_interruptions_never_accept_replayed_timestamps() {
+        let started = Instant::now();
+        let mut tracker = DiskPressureTracker::default();
+        observe(&mut tracker, started, 1, vec![mount(1, 40)]);
+        observe(&mut tracker, started, 2, vec![mount(1, 40)]);
+        assert_eq!(tracker.pending().len(), 1);
+
+        // Reject the duplicate and both older observations. An interruption
+        // cannot reset the watermark and let replayed data confirm an alarm.
+        for tick in [2, 1, 2] {
+            let report = observe(&mut tracker, started, tick, vec![mount(1, 40)]);
+            assert!(report.transitions.is_empty());
+            assert!(!report.active[0].evidence_current);
+            assert!(tracker.pending().is_empty());
+        }
+        observe(&mut tracker, started, 3, vec![mount(1, 40)]);
+        assert!(tracker.pending().is_empty());
+        observe(&mut tracker, started, 4, vec![mount(1, 40)]);
+        assert_eq!(tracker.pending().len(), 1);
+
+        tracker.observe(None, None, DiskPressureConfig::default(), 2, 2);
+        for tick in [3, 4, 5] {
+            observe(&mut tracker, started, tick, vec![mount(1, 40)]);
+            assert!(tracker.pending().is_empty());
+        }
+        observe(&mut tracker, started, 6, vec![mount(1, 40)]);
+        assert_eq!(tracker.pending().len(), 1);
+    }
+
+    #[test]
+    fn disk_pressure_unconfirmed_mount_churn_does_not_exhaust_episode_capacity() {
+        let started = Instant::now();
+        let mut tracker = DiskPressureTracker::default();
+        for id in 1..=129 {
+            let report = observe(&mut tracker, started, id, vec![mount(id, 40)]);
+            assert!(report.active.is_empty());
+            assert!(tracker.episodes.len() <= 1);
+            assert!(tracker.pending().is_empty());
+        }
+        observe(&mut tracker, started, 130, vec![mount(129, 40)]);
+        assert_eq!(tracker.pending()[0].mount.identity.mount_id, 129);
+
+        // Missing collection also discards incomplete confirmations, while
+        // preserving the already-confirmed mount's unfulfilled episode.
+        observe(&mut tracker, started, 131, vec![mount(130, 40)]);
+        assert_eq!(tracker.episodes.len(), 2);
+        tracker.observe(None, None, DiskPressureConfig::default(), 2, 2);
+        assert_eq!(tracker.episodes.len(), 1);
+        assert!(tracker
+            .episodes
+            .values()
+            .all(|episode| episode.active.is_some()));
+    }
+
+    #[test]
+    fn disk_pressure_confirmed_history_cap_is_reported_without_losing_alarms() {
+        let started = Instant::now();
+        let mut tracker = DiskPressureTracker::default();
+        let mounts: Vec<_> = (1..=128).map(|id| mount(id, 40)).collect();
+        observe(&mut tracker, started, 1, mounts.clone());
+        observe(&mut tracker, started, 2, mounts);
+        assert_eq!(tracker.pending().len(), 128);
+
+        let report = observe(&mut tracker, started, 3, vec![mount(129, 40)]);
+        assert!(!report.complete);
+        assert!(report
+            .unavailable
+            .iter()
+            .any(|reason| reason.contains("episode capacity reached")));
+        assert_eq!(report.active.len(), 128);
+        assert!(report
+            .active
+            .iter()
+            .all(|pressure| !pressure.evidence_current));
+        assert!(tracker.pending().is_empty());
+        assert_eq!(tracker.episodes.len(), 128);
+    }
+
+    #[test]
+    fn disk_pressure_goal_quotes_scope_and_only_requests_the_observed_deficit() {
+        use crate::decision::goal_parser::{parse_goal, Goal, Metric};
+        let started = Instant::now();
+        let mut tracker = DiskPressureTracker::default();
+        let mut observed = mount(1, 40);
+        observed.mount_point = "/build/cache \"nightly\"".into();
+        observe(&mut tracker, started, 1, vec![observed.clone()]);
+        observe(&mut tracker, started, 2, vec![observed.clone()]);
+        let pressure = tracker.pending().pop().unwrap();
+        let goal = pressure.recovery_goal().unwrap();
+        let Goal::Target(target) = parse_goal(&goal).unwrap() else {
+            panic!("expected a disk goal")
+        };
+        assert_eq!(target.metric, Metric::Disk);
+        assert_eq!(target.value, 61.0);
+        assert_eq!(
+            target.disk_path.as_deref(),
+            Some(observed.mount_point.as_str())
+        );
+        let mut stale = pressure.clone();
+        stale.evidence_current = false;
+        assert!(stale.recovery_goal().is_none());
+        stale = pressure;
+        stale.target_available_bytes = 1u64 << 54;
+        assert!(stale.recovery_goal().is_none());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

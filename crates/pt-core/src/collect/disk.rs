@@ -138,6 +138,16 @@ impl DiskMountObservation {
     }
 }
 
+/// Cheap capacity readings for repeated monitoring. This does not walk process
+/// descriptors or claim that any of the occupied space can be reclaimed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiskCapacitySnapshot {
+    pub observed_at: String,
+    pub mounts: Vec<DiskMountObservation>,
+    pub complete: bool,
+    pub diagnostics: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeletedFileObservation {
     pub id: String,
@@ -291,7 +301,16 @@ impl DiskResourceSnapshot {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{collect_disk_resources, observe_mount, resolve_mount};
+pub use linux::{collect_disk_capacity, collect_disk_resources, observe_mount, resolve_mount};
+
+#[cfg(not(target_os = "linux"))]
+pub fn collect_disk_capacity() -> DiskCapacitySnapshot {
+    DiskCapacitySnapshot {
+        observed_at: chrono::Utc::now().to_rfc3339(),
+        diagnostics: vec!["disk_collection_unsupported_on_this_platform".into()],
+        ..Default::default()
+    }
+}
 
 #[cfg(not(target_os = "linux"))]
 pub fn collect_disk_resources(_population: &[ProcessRecord]) -> DiskResourceSnapshot {
@@ -1106,6 +1125,69 @@ mod linux {
                 }
             }
         }
+    }
+
+    /// Sample supported local mounts without the expensive holder census. The
+    /// shared resolver rejects symlinks, FUSE and network filesystems before
+    /// traversing them. The elapsed-work budget cannot cancel a kernel syscall.
+    pub fn collect_disk_capacity() -> DiskCapacitySnapshot {
+        let mut result = DiskCapacitySnapshot {
+            observed_at: chrono::Utc::now().to_rfc3339(),
+            ..Default::default()
+        };
+        let context = match Context::load() {
+            Ok(context) => context,
+            Err(reason) => {
+                result.diagnostics.push(reason.into());
+                return result;
+            }
+        };
+        let mut snapshot = DiskResourceSnapshot::default();
+        mount_observations(
+            &context,
+            Instant::now() + Duration::from_millis(100),
+            &mut snapshot,
+        );
+        // Read-only mounts cannot accept writes; their fullness does not ask
+        // this guardian to generate a cleanup plan.
+        snapshot.mounts.retain(|observed| {
+            context
+                .mounts
+                .get(&observed.identity.mount_id)
+                .is_some_and(|mount| !mount.mount_options.split(',').any(|option| option == "ro"))
+        });
+        let after = Context::load();
+        for mount in &mut snapshot.mounts {
+            if !after
+                .as_ref()
+                .is_ok_and(|after| after.binding_matches(&mount.identity))
+            {
+                mount.total_bytes = None;
+                mount.free_bytes = None;
+                mount.available_bytes = None;
+                mount.inodes = None;
+                mount.error = Some("disk_mount_changed_during_observation".into());
+            }
+        }
+        result.complete = snapshot.diagnostics.is_empty()
+            && snapshot.omitted_diagnostics == 0
+            && snapshot
+                .mounts
+                .iter()
+                .all(|mount| mount.validate_capacity().is_ok());
+        result.diagnostics = snapshot
+            .diagnostics
+            .into_iter()
+            .map(|entry| entry.reason)
+            .collect();
+        if after.is_err() {
+            result
+                .diagnostics
+                .push("disk_mount_revalidation_unavailable".into());
+            result.complete = false;
+        }
+        result.mounts = snapshot.mounts;
+        result
     }
 
     fn new_file(context: &Context, key: &FileKey) -> DeletedFileObservation {

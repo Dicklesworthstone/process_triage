@@ -1200,9 +1200,15 @@ reuse the collected cgroup census and never authorize automatic action or alter
 process eligibility. A single `--once` scan can report a measured boundary but
 cannot infer a growth trend.
 
-The dormant daemon samples its own verified cgroup and visible ancestors using
-the same model, including the user slice that can contain many agent sessions.
-It does not scan every sibling cgroup on each tick. Fresh warning or critical
+The dormant daemon reuses its bounded process census to sample workload cgroups
+and their visible ancestors with the same model. It includes its own cgroup first
+and can observe sibling workloads whose limits are tighter than a shared user
+slice. Collection shares one two-second elapsed-work budget, at most 4,096 PID
+selectors and 256 distinct workload groups; shared ancestor accounting is read
+once. Each result requires a live process witness and stable namespace and cgroup
+identities. Partial census or collection coverage remains explicit, and missing
+groups retain their risks with the current ETA withdrawn. A single blocked kernel
+read cannot be preempted by this cooperative budget. Fresh warning or critical
 episodes request a `mem-pressure` review plan and retain the exact cgroup/control
 evidence in the inbox, even when there are no safe candidates. The request stays
 pending through locks, cooldowns, overhead backoff and failed publication, and is
@@ -1733,6 +1739,7 @@ The daemon polls every 60 seconds by default, increasing to 30 seconds under a m
 | Memory exhaustion / cache pressure | PSI ≥ 5% / ≥ 20%, classified using observed available RAM | 3 consecutive observed ticks |
 | Swap thrashing | ≥ 1,000 / ≥ 10,000 pages moved per second | 3 consecutive observed counter intervals |
 | Swap or file-handle exhaustion | ≥ 80% / ≥ 95% of observed capacity | 3 consecutive observed ticks |
+| Disk exhaustion on a supported writable filesystem | ≤ 10% available warning / ≤ 5% critical | 3 consecutive observed ticks |
 | Kernel OOM incident | Positive observed OOM-counter increment | One valid counter interval |
 | Load average per observed online CPU (fallback without usable CPU PSI) | > 2.0 | 3 consecutive observed ticks |
 | Orphan count | > 20 | 3 consecutive ticks |
@@ -1758,6 +1765,39 @@ The session view includes an `incident` summary by default; `--detail` also incl
 The daemon writes a bounded checkpoint before invoking the planner, so even its first incident survives a crash before the ordinary daemon-state save. Restarts restore that episode without scanning session history; missing sensors and restart gaps cannot establish recovery. `daemon status` exposes `active_incident`, `last_incident`, `incident_storage_error`, and `discarded_incident_archives`. Active incidents remain protected from retention until observed recovery marks them complete. Each incident is capped at 256 KiB, and at most two completed archives await a storage retry; omitted samples, attempts, and dropped retries are counted. Persistent disk failures can leave an earlier active archive conservatively preserved for manual review. This capture path does not enable automatic mitigation.
 
 The native `triggers.pressure_regimes` configuration controls `enabled`, `minimum_severity` (`warn` by default), `exit_after_ticks` (default `3`), and `thresholds` using the pressure classifier's warn/critical bands. `triggers.sustained_ticks` controls episode entry. CPU/I/O rates use live monotonic sampling intervals when valid counters are available; serialized ticks cannot manufacture a live interval. `daemon status` includes the confirmed episodes, pending diagnoses, latest assessment and unavailable-evidence reason. Swap paradox diagnosis is also supported; process-census-only diagnoses are not inferred from missing census data.
+
+### Disk Capacity Monitoring
+
+On Linux, daemon ticks and `agent watch` sample available bytes on supported
+writable local persistent mounts without walking process descriptors. The sensor
+uses the existing pinned mount and namespace checks, at most 128 mounts, and a
+100 ms elapsed-work budget; an individual kernel call cannot be preempted.
+Unsupported, unreadable, changed, or omitted mounts remain unavailable. The
+threshold uses space available to the caller, including reserved-block accounting,
+and does not infer inode exhaustion from byte capacity.
+
+Each mount has its own confirmation, recovery, and delivery state. The daemon
+requests a separate `free-disk <bytes>B on "<mount-path>"` plan for the observed
+deficit needed to cross the warning boundary. It verifies the original mount
+binding around quick and deep planning. Existing pressure and memory-forecast
+requests take precedence; other disk requests remain pending, and only a
+successfully published review acknowledges the selected mount. Missing readings
+and restart gaps retain the episode while requiring fresh confirmation.
+
+The native `triggers.disk_pressure` settings are `enabled` (default `true`),
+`warn_available_percent` (default `10`), and `crit_available_percent` (default
+`5`), with `0 < critical < warning < 100`. Entry uses
+`triggers.sustained_ticks`; recovery uses
+`triggers.pressure_regimes.exit_after_ticks`. `daemon status` exposes the last
+`disk_pressure` report. Continuous `agent watch` emits `disk_pressure` events
+after two matching observations and three healthy recovery observations; `--once`
+labels its result as a single observation. Events include current review goals
+and unavailable coverage, and use the existing bounded notification hooks.
+
+These observations request the existing disk-recovery planning flow. Candidate
+eligibility, complete ownership evidence, policy checks, and explicit execution
+authorization still apply; monitoring does not truncate files or automatically
+terminate a process.
 
 Without usable CPU PSI, the load fallback uses load and CPU count observed in the same pressure reading. A load of 10 exceeds its default threshold on a 2-CPU machine but stays below it on a 64-CPU machine. With CPU PSI, high load alongside quiet CPU and high I/O pressure is diagnosed as I/O pressure. Missing or invalid load/capacity readings interrupt the sustained window and record an unavailable-evidence reason; they never substitute one CPU or a zero load. Load notifications include the observed CPU count and effective threshold.
 

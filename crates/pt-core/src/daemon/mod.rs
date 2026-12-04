@@ -1196,6 +1196,13 @@ pub struct TickMetrics {
     /// Live monotonic sampling time; deliberately not restored from a saved tick.
     #[serde(skip)]
     pub pressure_observed_at: Option<std::time::Instant>,
+    /// Capacity readings are separate from process and pressure collection;
+    /// absence cannot establish that a previously exhausted disk recovered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_capacity: Option<crate::collect::disk::DiskCapacitySnapshot>,
+    /// A serialized capacity snapshot is not a new live observation.
+    #[serde(skip)]
+    pub disk_observed_at: Option<std::time::Instant>,
 }
 
 /// A daemon event for telemetry / audit.
@@ -1664,11 +1671,24 @@ where
                 memory_pressure: Some(evaluation.clone()),
                 memory_forecast: None,
                 pressure_regime: None,
+                disk_pressure: None,
             });
         }
     }
 
     fired.extend(state.memory_forecast.pending_triggers());
+
+    // A free-disk goal applies to exactly one filesystem. Other pressure plans
+    // take precedence, and each disk episode stays pending until its own plan
+    // is actually published. DiskPressureTracker already orders by severity.
+    if fired
+        .iter()
+        .any(|trigger| trigger.kind != triggers::TriggerKind::DiskExhaustion)
+    {
+        fired.retain(|trigger| trigger.kind != triggers::TriggerKind::DiskExhaustion);
+    } else {
+        fired.truncate(1);
+    }
 
     for t in &fired {
         state.record_event(DaemonEventType::TriggerFired, &t.description);
@@ -1698,6 +1718,13 @@ where
             escalation::EscalationStatus::Completed => {
                 trigger_state.pressure.acknowledge(&fired);
                 state.memory_forecast.acknowledge(&fired);
+                for trigger in &fired {
+                    if trigger.kind == triggers::TriggerKind::DiskExhaustion {
+                        if let Some(pressure) = &trigger.disk_pressure {
+                            trigger_state.disk_pressure.acknowledge(pressure);
+                        }
+                    }
+                }
                 state
                     .incidents
                     .capture_pressure_triggers(&trigger_state.pressure);
@@ -1776,6 +1803,8 @@ mod tests {
             process_census: None,
             pressure: None,
             pressure_observed_at: None,
+            disk_capacity: None,
+            disk_observed_at: None,
         }
     }
 
@@ -1932,6 +1961,287 @@ mod tests {
             .events
             .iter()
             .any(|event| event.event_type == DaemonEventType::EscalationFailed));
+    }
+
+    fn disk_metrics(
+        started: std::time::Instant,
+        tick: u64,
+        capacities: &[(u64, u64)],
+    ) -> TickMetrics {
+        use crate::collect::disk::{DiskCapacitySnapshot, DiskMountIdentity, DiskMountObservation};
+
+        let mut metrics = test_metrics(0.1, 2000, 0);
+        metrics.timestamp = format!("disk-sample-{tick}");
+        metrics.disk_observed_at = Some(started + std::time::Duration::from_secs(tick));
+        metrics.disk_capacity = Some(DiskCapacitySnapshot {
+            observed_at: metrics.timestamp.clone(),
+            complete: true,
+            diagnostics: Vec::new(),
+            mounts: capacities
+                .iter()
+                .map(|(mount_id, available)| DiskMountObservation {
+                    identity: DiskMountIdentity {
+                        boot_id: "disk-trigger-test-boot".into(),
+                        mount_namespace_device: 1,
+                        mount_namespace_inode: 2,
+                        mount_id: *mount_id,
+                        device_major: 8,
+                        device_minor: u32::try_from(*mount_id).unwrap(),
+                        filesystem_type: "ext4".into(),
+                        mount_root_sha256: "a".repeat(64),
+                        mount_source_sha256: "b".repeat(64),
+                        mount_options_sha256: "c".repeat(64),
+                    },
+                    mount_point: format!("/disk-{mount_id}"),
+                    total_bytes: Some(1_000_000),
+                    free_bytes: Some(*available),
+                    available_bytes: Some(*available),
+                    ..Default::default()
+                })
+                .collect(),
+        });
+        metrics
+    }
+
+    fn disk_review_outcome(status: escalation::EscalationStatus) -> escalation::EscalationOutcome {
+        escalation::EscalationOutcome {
+            status,
+            reason: format!("disk review {status:?}"),
+            session_id: (status == escalation::EscalationStatus::Completed)
+                .then(|| "published-disk-review".into()),
+            provenance_summary: None,
+        }
+    }
+
+    #[test]
+    fn disk_planning_retries_deferred_and_failed_publication_until_completed() {
+        use escalation::EscalationStatus::{Completed, Deferred, Failed};
+
+        let mut config = DaemonConfig::default();
+        config.triggers.sustained_ticks = 2;
+        let mut state = DaemonState::new();
+        let mut triggers = triggers::TriggerState::new(&config.triggers);
+        let started = std::time::Instant::now();
+        let statuses = [Deferred, Failed, Completed];
+        let mut calls = 0;
+        for tick in 0..5 {
+            let metrics = disk_metrics(started, tick, &[(1, 10_000)]);
+            let outcome = process_tick(
+                &config,
+                &mut state,
+                &mut triggers,
+                &metrics,
+                &mut |_, fired| {
+                    assert_eq!(fired.len(), 1);
+                    assert_eq!(fired[0].kind, self::triggers::TriggerKind::DiskExhaustion);
+                    let pressure = fired[0].disk_pressure.as_ref().unwrap();
+                    assert_eq!(pressure.severity, Severity::Crit);
+                    assert_eq!(pressure.mount.available_bytes, Some(10_000));
+                    assert_eq!(
+                        pressure.recovery_goal().as_deref(),
+                        Some("free-disk 90001B on \"/disk-1\"")
+                    );
+                    let status = statuses[calls];
+                    calls += 1;
+                    disk_review_outcome(status)
+                },
+            );
+            if tick == 0 || tick == 4 {
+                assert!(outcome.escalation.is_none());
+            }
+            assert_eq!(
+                triggers.disk_pressure.pending().len(),
+                usize::from(tick == 1 || tick == 2),
+            );
+        }
+        assert_eq!(calls, 3);
+        assert_eq!(state.escalation_count, 1);
+        assert_eq!(state.deferred_count, 1);
+        assert!(state
+            .recent_events
+            .iter()
+            .any(|event| event.event_type == DaemonEventType::EscalationFailed));
+        assert_eq!(
+            triggers.last_disk_pressure.as_ref().unwrap().active.len(),
+            1
+        );
+    }
+
+    #[test]
+    fn disk_plans_yield_to_other_pressure_and_publish_one_filesystem_at_a_time() {
+        let mut config = DaemonConfig::default();
+        config.triggers.sustained_ticks = 1;
+        config.triggers.load_threshold = Some(2.0);
+        let mut state = DaemonState::new();
+        let mut triggers = triggers::TriggerState::new(&config.triggers);
+        let started = std::time::Instant::now();
+        let capacities = [(1, 90_000), (2, 10_000)];
+        let mut first = disk_metrics(started, 0, &capacities);
+        first.load_avg_1 = 10.0;
+        process_tick(
+            &config,
+            &mut state,
+            &mut triggers,
+            &first,
+            &mut |_, fired| {
+                assert_eq!(fired.len(), 1);
+                assert_eq!(fired[0].kind, self::triggers::TriggerKind::SustainedLoad);
+                assert!(fired[0].disk_pressure.is_none());
+                disk_review_outcome(escalation::EscalationStatus::Completed)
+            },
+        );
+        assert_eq!(triggers.disk_pressure.pending().len(), 2);
+
+        for (tick, expected_mount, expected_severity) in [
+            (1, "/disk-2", Severity::Crit),
+            (2, "/disk-1", Severity::Warn),
+        ] {
+            let metrics = disk_metrics(started, tick, &capacities);
+            let outcome = process_tick(
+                &config,
+                &mut state,
+                &mut triggers,
+                &metrics,
+                &mut |_, fired| {
+                    assert_eq!(fired.len(), 1, "one goal cannot cover two filesystems");
+                    let pressure = fired[0].disk_pressure.as_ref().unwrap();
+                    assert_eq!(pressure.mount.mount_point, expected_mount);
+                    assert_eq!(pressure.severity, expected_severity);
+                    disk_review_outcome(escalation::EscalationStatus::Completed)
+                },
+            );
+            assert_eq!(outcome.triggers_fired.len(), 1);
+            assert_eq!(triggers.disk_pressure.pending().len(), 2 - tick as usize);
+        }
+        assert_eq!(state.escalation_count, 3);
+    }
+
+    #[test]
+    fn disk_plans_also_yield_to_memory_forecasts_added_after_basic_triggers() {
+        let mut config = DaemonConfig::default();
+        config.triggers.sustained_ticks = 1;
+        let mut state = DaemonState::new();
+        let mut triggers = triggers::TriggerState::new(&config.triggers);
+        let started = std::time::Instant::now();
+        state.observe_memory_forecast(cgroup_forecast_report(0, Severity::Crit));
+        process_tick(
+            &config,
+            &mut state,
+            &mut triggers,
+            &disk_metrics(started, 0, &[(1, 10_000)]),
+            &mut |_, fired| {
+                assert_eq!(fired.len(), 1);
+                assert_eq!(fired[0].kind, self::triggers::TriggerKind::MemoryForecast);
+                disk_review_outcome(escalation::EscalationStatus::Completed)
+            },
+        );
+        assert_eq!(triggers.disk_pressure.pending().len(), 1);
+        process_tick(
+            &config,
+            &mut state,
+            &mut triggers,
+            &disk_metrics(started, 1, &[(1, 10_000)]),
+            &mut |_, fired| {
+                assert_eq!(fired.len(), 1);
+                assert_eq!(fired[0].kind, self::triggers::TriggerKind::DiskExhaustion);
+                disk_review_outcome(escalation::EscalationStatus::Completed)
+            },
+        );
+        assert!(triggers.disk_pressure.pending().is_empty());
+    }
+
+    #[test]
+    fn disk_restart_keeps_pending_delivery_but_cannot_replay_saved_observations() {
+        let mut config = DaemonConfig::default();
+        config.triggers.sustained_ticks = 2;
+        let mut state = DaemonState::new();
+        let mut triggers = triggers::TriggerState::new(&config.triggers);
+        let started = std::time::Instant::now();
+        for tick in 0..2 {
+            process_tick(
+                &config,
+                &mut state,
+                &mut triggers,
+                &disk_metrics(started, tick, &[(1, 10_000)]),
+                &mut |_, _| disk_review_outcome(escalation::EscalationStatus::Deferred),
+            );
+        }
+        assert_eq!(triggers.disk_pressure.pending().len(), 1);
+        let saved_metrics = serde_json::to_value(disk_metrics(started, 1, &[(1, 10_000)])).unwrap();
+        let stale: TickMetrics = serde_json::from_value(saved_metrics).unwrap();
+        assert!(stale.disk_observed_at.is_none());
+        let mut restored: self::triggers::TriggerState =
+            serde_json::from_value(serde_json::to_value(&triggers).unwrap()).unwrap();
+        assert!(restored.disk_pressure.pending().is_empty());
+        process_tick(&config, &mut state, &mut restored, &stale, &mut |_, _| {
+            panic!("saved capacity cannot trigger a new review")
+        });
+        let report = restored.last_disk_pressure.as_ref().unwrap();
+        assert_eq!(report.active.len(), 1);
+        assert!(!report.active[0].evidence_current);
+        assert!(!report.complete);
+
+        process_tick(
+            &config,
+            &mut state,
+            &mut restored,
+            &disk_metrics(started, 2, &[(1, 10_000)]),
+            &mut |_, _| panic!("restart must renew sustained confirmation"),
+        );
+        let outcome = process_tick(
+            &config,
+            &mut state,
+            &mut restored,
+            &disk_metrics(started, 3, &[(1, 10_000)]),
+            &mut |_, fired| {
+                assert_eq!(fired.len(), 1);
+                assert_eq!(fired[0].kind, self::triggers::TriggerKind::DiskExhaustion);
+                disk_review_outcome(escalation::EscalationStatus::Completed)
+            },
+        );
+        assert!(outcome.escalation.is_some());
+        assert!(restored.disk_pressure.pending().is_empty());
+    }
+
+    #[test]
+    fn disk_missing_capacity_and_missing_mounts_never_count_as_recovery() {
+        let mut config = DaemonConfig::default();
+        config.triggers.sustained_ticks = 1;
+        config.triggers.pressure_regimes.exit_after_ticks = 2;
+        let mut state = DaemonState::new();
+        let mut triggers = triggers::TriggerState::new(&config.triggers);
+        let started = std::time::Instant::now();
+        process_tick(
+            &config,
+            &mut state,
+            &mut triggers,
+            &disk_metrics(started, 0, &[(1, 10_000)]),
+            &mut |_, _| disk_review_outcome(escalation::EscalationStatus::Completed),
+        );
+        for tick in 1..7 {
+            let capacities = if tick == 3 {
+                Vec::new()
+            } else {
+                vec![(1, 500_000)]
+            };
+            let mut metrics = disk_metrics(started, tick, &capacities);
+            if tick == 2 || tick == 4 {
+                metrics.disk_capacity = None;
+            }
+            process_tick(&config, &mut state, &mut triggers, &metrics, &mut |_, _| {
+                panic!("recovery and missing data do not request cleanup")
+            });
+            let report = triggers.last_disk_pressure.as_ref().unwrap();
+            if tick < 6 {
+                assert_eq!(report.active.len(), 1, "tick {tick} cannot prove recovery");
+                assert!(!report.active[0].evidence_current);
+                assert!(report.transitions.is_empty());
+            } else {
+                assert!(report.active.is_empty());
+                assert_eq!(report.transitions.len(), 1);
+                assert_eq!(report.transitions[0].change, "recovered");
+            }
+        }
     }
 
     #[test]

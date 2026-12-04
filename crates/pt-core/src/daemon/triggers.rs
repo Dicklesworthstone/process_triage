@@ -16,8 +16,9 @@ use crate::decision::mem_pressure::{
     CgroupMemoryRisk, CgroupMemoryRiskReport, MEMORY_FORECAST_CONTROLS,
 };
 use crate::decision::pressure_regime::{
-    assess, psi_evidence_available, regime_evidence_available, PressureAssessment,
-    PressureThresholds, Regime, RegimeKind, RegimeTracker, Severity,
+    assess, psi_evidence_available, regime_evidence_available, DiskPressure, DiskPressureConfig,
+    DiskPressureReport, DiskPressureTracker, PressureAssessment, PressureThresholds, Regime,
+    RegimeKind, RegimeTracker, Severity,
 };
 
 use super::TickMetrics;
@@ -49,6 +50,8 @@ pub struct TriggerConfig {
     pub cooldown_ticks: u32,
     /// Observed pressure episodes create review plans through the normal daemon path.
     pub pressure_regimes: PressureRegimeConfig,
+    /// Filesystem-specific capacity alarms create independent review plans.
+    pub disk_pressure: DiskPressureConfig,
 }
 
 impl Default for TriggerConfig {
@@ -62,6 +65,7 @@ impl Default for TriggerConfig {
             sustained_ticks: 3,
             cooldown_ticks: 10,
             pressure_regimes: PressureRegimeConfig::default(),
+            disk_pressure: DiskPressureConfig::default(),
         }
     }
 }
@@ -476,6 +480,7 @@ impl MemoryForecastTriggerState {
                     memory_pressure: None,
                     memory_forecast: Some(risk.clone()),
                     pressure_regime: None,
+                    disk_pressure: None,
                 }
             })
             .collect()
@@ -550,6 +555,11 @@ pub struct TriggerState {
     pub total_ticks: u64,
     #[serde(default)]
     pub pressure: PressureTriggerState,
+    /// Mount-bound episodes retain undelivered review requests across restarts.
+    #[serde(default)]
+    pub disk_pressure: DiskPressureTracker,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_disk_pressure: Option<DiskPressureReport>,
 }
 
 impl TriggerState {
@@ -570,7 +580,21 @@ impl TriggerState {
             orphan_cooldown: 0,
             total_ticks: 0,
             pressure: PressureTriggerState::default(),
+            disk_pressure: DiskPressureTracker::default(),
+            last_disk_pressure: None,
         }
+    }
+
+    /// Record capacity even when daemon overhead prevents planning this tick.
+    /// Only a live monotonic sample can confirm or recover a disk episode.
+    pub fn observe_disk_pressure(&mut self, config: &TriggerConfig, metrics: &TickMetrics) {
+        self.last_disk_pressure = Some(self.disk_pressure.observe(
+            metrics.disk_capacity.as_ref(),
+            metrics.disk_observed_at,
+            config.disk_pressure,
+            config.sustained_ticks,
+            config.pressure_regimes.exit_after_ticks,
+        ));
     }
 }
 
@@ -587,6 +611,7 @@ pub enum TriggerKind {
     MemoryForecast,
     OrphanSpike,
     PressureRegime,
+    DiskExhaustion,
 }
 
 /// A trigger that has fired.
@@ -614,6 +639,9 @@ pub struct FiredTrigger {
     /// Typed diagnosis; scalar trigger fields do not invent a common metric for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pressure_regime: Option<Regime>,
+    /// Current capacity and an exact recovery target for one filesystem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_pressure: Option<DiskPressure>,
 }
 
 /// Provenance hint attached to a daemon trigger.
@@ -719,8 +747,32 @@ pub fn evaluate_triggers(
             memory_pressure: None,
             memory_forecast: None,
             pressure_regime: Some(regime),
+            disk_pressure: None,
         })
         .collect();
+
+    state.observe_disk_pressure(config, metrics);
+    fired.extend(state.disk_pressure.pending().into_iter().map(|pressure| {
+        let description = format!(
+            "disk capacity on {}: {:?} pressure; recovery target is {} available bytes",
+            serde_json::json!(pressure.mount.mount_point),
+            pressure.severity,
+            pressure.target_available_bytes,
+        );
+        FiredTrigger {
+            kind: TriggerKind::DiskExhaustion,
+            description,
+            current_value: None,
+            ewma_value: None,
+            threshold: None,
+            sustained_ticks: config.sustained_ticks.max(1),
+            provenance_context: Vec::new(),
+            memory_pressure: None,
+            memory_forecast: None,
+            pressure_regime: None,
+            disk_pressure: Some(pressure),
+        }
+    }));
 
     // --- Load trigger ---
     let load = match load_observation(config, metrics) {
@@ -794,6 +846,7 @@ pub fn evaluate_triggers(
                     memory_pressure: None,
                     memory_forecast: None,
                     pressure_regime: None,
+                    disk_pressure: None,
                 });
                 state.load_cooldown = config.cooldown_ticks;
                 state.load_sustained = 0;
@@ -833,6 +886,7 @@ pub fn evaluate_triggers(
                 memory_pressure: None,
                 memory_forecast: None,
                 pressure_regime: None,
+                disk_pressure: None,
             });
             state.memory_cooldown = config.cooldown_ticks;
             state.memory_sustained = 0;
@@ -884,6 +938,7 @@ pub fn evaluate_triggers(
                 memory_pressure: None,
                 memory_forecast: None,
                 pressure_regime: None,
+                disk_pressure: None,
             });
             state.orphan_cooldown = config.cooldown_ticks;
             state.orphan_sustained = 0;
@@ -959,6 +1014,8 @@ mod tests {
             process_census: None,
             pressure: Some(pressure(load, 2)),
             pressure_observed_at: None,
+            disk_capacity: None,
+            disk_observed_at: None,
         }
     }
 

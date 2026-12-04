@@ -147,10 +147,11 @@ fn parse_planner_document(
 /// same session Scanning, or replace its plan before later publication fails.
 /// Neither unchanged quick-plan bytes in an unfinished session nor a different
 /// completed plan may acknowledge the quick response as a successful fallback.
+/// Return the same validated document for additional resource-scope checks.
 pub fn validate_published_plan(
     store: &SessionStore,
     result: &DaemonEscalationResult,
-) -> Result<(), String> {
+) -> Result<serde_json::Value, String> {
     let session_id = pt_common::SessionId::parse(&result.session_id)
         .ok_or("daemon publication has an invalid session identity")?;
     let directory = store.session_dir(&session_id);
@@ -173,7 +174,7 @@ pub fn validate_published_plan(
     if &published != result {
         return Err("daemon canonical plan no longer matches the accepted planner response".into());
     }
-    Ok(())
+    Ok(document)
 }
 
 // ---------------------------------------------------------------------------
@@ -668,6 +669,8 @@ mod tests {
                 process_count: 200,
                 orphan_count: Some(0),
                 process_census: None,
+                disk_capacity: None,
+                disk_observed_at: None,
                 pressure_observed_at: Some(started + std::time::Duration::from_secs(tick)),
                 pressure: Some(PressureSnapshot {
                     sampled_at_ms: 1000 + tick * 1000,
@@ -1032,6 +1035,7 @@ mod tests {
             memory_pressure: None,
             memory_forecast: None,
             pressure_regime: None,
+            disk_pressure: None,
         }
     }
 

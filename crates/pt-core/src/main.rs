@@ -22037,7 +22037,11 @@ fn run_daemon_foreground(global: &GlobalOpts, config: &pt_core::daemon::DaemonCo
             recover_expired_freezes_locked,
         );
 
-        let metrics = collect_daemon_metrics();
+        let (mut metrics, process_census) = collect_daemon_metrics();
+        if config.triggers.disk_pressure.enabled {
+            metrics.disk_capacity = Some(pt_core::collect::disk::collect_disk_capacity());
+            metrics.disk_observed_at = Some(std::time::Instant::now());
+        }
         // Undo is independent of planning and its overhead backoff. Missing
         // authorization inhibits new work and requests restoration; missing
         // pressure evidence alone never establishes pressure recovery.
@@ -22066,9 +22070,10 @@ fn run_daemon_foreground(global: &GlobalOpts, config: &pt_core::daemon::DaemonCo
             );
             (policy, readiness)
         };
-        // Observe only our own verified cgroup and visible ancestors. This
-        // catches user-slice limits without a second process census each tick.
-        let memory_forecast = collect_daemon_memory_forecast(&mut memory_forecast_tracker, own_pid);
+        // Reuse this tick's process census to observe workload cgroups and
+        // shared ancestors within one bounded collection budget.
+        let memory_forecast =
+            collect_daemon_memory_forecast(&mut memory_forecast_tracker, own_pid, &process_census);
         state_bundle.daemon.observe_memory_forecast(memory_forecast);
         // Pending episodes must survive a planner crash, cooldown or failed
         // publication. Only a durable review request acknowledges them.
@@ -22153,6 +22158,7 @@ fn run_daemon_foreground(global: &GlobalOpts, config: &pt_core::daemon::DaemonCo
             // Keep cheap pressure evidence and pending episodes while deferring
             // expensive planning under the daemon's own overhead budget.
             trigger_state.pressure.observe(&config.triggers, &metrics);
+            trigger_state.observe_disk_pressure(&config.triggers, &metrics);
             daemon_capture_budget_incident(&config, daemon_state, trigger_state, &metrics);
             persist_daemon_incidents(&mut daemon_state.incidents, incident_store.as_ref());
             daemon_state.record_event(
@@ -23160,6 +23166,9 @@ fn run_daemon_status(global: &GlobalOpts) -> ExitCode {
         "config_error": config_error,
         "state_error": state_error,
         "auto_mitigation": daemon_mitigation_status(config.as_ref(), global),
+        "disk_pressure": state
+            .as_ref()
+            .and_then(|s| s.triggers.last_disk_pressure.as_ref()),
         "state": state
             .as_ref()
             .and_then(|s| serde_json::to_value(s).ok()),
@@ -23217,6 +23226,20 @@ fn run_daemon_status(global: &GlobalOpts) -> ExitCode {
                 }
                 if let Some(reason) = &state.triggers.pressure.unavailable_reason {
                     println!("Pressure evidence: {reason}.");
+                }
+                if let Some(report) = &state.triggers.last_disk_pressure {
+                    for pressure in report.active.iter().take(8) {
+                        println!(
+                            "Recorded disk pressure: {} ({:?}); {} bytes available; requires a fresh observation.",
+                            fleet_inspection_text(&pressure.mount.mount_point),
+                            pressure.severity,
+                            pressure.mount.available_bytes.map(|bytes| bytes.to_string())
+                                .unwrap_or_else(|| "unavailable".into()),
+                        );
+                    }
+                    for reason in report.unavailable.iter().take(4) {
+                        println!("Disk capacity evidence: {}.", fleet_inspection_text(reason));
+                    }
                 }
                 for episode in state.daemon.memory_forecast.episodes.values().take(8) {
                     let risk = &episode.risk;
@@ -26156,15 +26179,31 @@ fn run_daemon_escalation(
     triggers: &[pt_core::daemon::triggers::FiredTrigger],
     esc_config: &pt_core::daemon::escalation::EscalationConfig,
 ) -> Result<DaemonEscalationResult, String> {
-    let relief_goal = daemon_relief_goal(triggers);
+    let goal = daemon_planning_goal(triggers)?;
+    let disk_scope = triggers
+        .iter()
+        .find_map(|trigger| trigger.disk_pressure.as_ref());
+    if let Some(disk) = disk_scope {
+        validate_daemon_disk_mount(
+            &disk.mount,
+            &pt_core::collect::disk::observe_mount(&disk.mount.identity)?,
+        )?;
+    }
     let quick = run_daemon_plan(
         global,
         None,
         false,
         esc_config.max_deep_scan_targets,
-        relief_goal,
+        goal.as_deref(),
     )?;
     check_daemon_planning_cancellation()?;
+    if let Some(disk) = disk_scope {
+        validate_daemon_plan_publication(&quick, Some(disk))?;
+        validate_daemon_disk_mount(
+            &disk.mount,
+            &pt_core::collect::disk::observe_mount(&disk.mount.identity)?,
+        )?;
+    }
     if quick.candidates_found == 0 {
         return Ok(quick);
     }
@@ -26174,7 +26213,7 @@ fn run_daemon_escalation(
         Some(&quick.session_id),
         true,
         esc_config.max_deep_scan_targets,
-        relief_goal,
+        goal.as_deref(),
     ) {
         Ok(deep) => deep,
         Err(err) => {
@@ -26184,7 +26223,7 @@ fn run_daemon_escalation(
             // A deep replan shares this session and may replace its canonical
             // plan before a later error. Revalidate the quick publication so
             // failure cannot acknowledge a stale or unfinished review plan.
-            validate_daemon_plan_publication(&quick).map_err(|fallback_error| {
+            validate_daemon_plan_publication(&quick, disk_scope).map_err(|fallback_error| {
                 format!(
                     "daemon deep plan failed ({err}); quick fallback is unavailable: {fallback_error}"
                 )
@@ -26198,7 +26237,39 @@ fn run_daemon_escalation(
         }
     };
     check_daemon_planning_cancellation()?;
+    if let Some(disk) = disk_scope {
+        validate_daemon_plan_publication(&completed, Some(disk))?;
+        validate_daemon_disk_mount(
+            &disk.mount,
+            &pt_core::collect::disk::observe_mount(&disk.mount.identity)?,
+        )?;
+    }
     Ok(completed)
+}
+
+#[cfg(feature = "daemon")]
+fn daemon_planning_goal(
+    triggers: &[pt_core::daemon::triggers::FiredTrigger],
+) -> Result<Option<String>, String> {
+    use pt_core::daemon::triggers::TriggerKind;
+    let disks: Vec<_> = triggers
+        .iter()
+        .filter(|trigger| trigger.kind == TriggerKind::DiskExhaustion)
+        .collect();
+    if disks.is_empty() {
+        return Ok(daemon_relief_goal(triggers).map(|goal| goal.canonical().to_string()));
+    }
+    // A byte target has one mount binding. The trigger dispatcher preserves
+    // other episodes until their own review request has actually been delivered.
+    if triggers.len() != 1 || disks.len() != 1 {
+        return Err("disk pressure requires a separate review plan for each filesystem".into());
+    }
+    disks[0]
+        .disk_pressure
+        .as_ref()
+        .and_then(|pressure| pressure.recovery_goal())
+        .map(Some)
+        .ok_or_else(|| "disk pressure has no current, representable recovery target".into())
 }
 
 #[cfg(feature = "daemon")]
@@ -26250,7 +26321,7 @@ fn daemon_relief_goal(triggers: &[pt_core::daemon::triggers::FiredTrigger]) -> O
                 });
             }
             TriggerKind::SustainedLoad => load = true,
-            TriggerKind::OrphanSpike => {}
+            TriggerKind::OrphanSpike | TriggerKind::DiskExhaustion => {}
         }
     }
 
@@ -26275,14 +26346,14 @@ fn run_daemon_plan(
     session_id: Option<&str>,
     deep: bool,
     max_candidates: u32,
-    relief_goal: Option<ReliefGoal>,
+    goal: Option<&str>,
 ) -> Result<DaemonEscalationResult, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let spec = daemon_planner_spec(global, &exe, session_id, deep, max_candidates, relief_goal)?;
+    let spec = daemon_planner_spec(global, &exe, session_id, deep, max_candidates, goal)?;
     let result = pt_core::daemon::escalation::run_planner(&spec, session_id, || {
         DAEMON_SIGNALS.should_stop()
     })?;
-    validate_daemon_plan_publication(&result)?;
+    validate_daemon_plan_publication(&result, None)?;
     check_daemon_planning_cancellation()?;
     Ok(result)
 }
@@ -26296,13 +26367,64 @@ fn check_daemon_planning_cancellation() -> Result<(), String> {
 }
 
 #[cfg(feature = "daemon")]
-fn validate_daemon_plan_publication(result: &DaemonEscalationResult) -> Result<(), String> {
+fn validate_daemon_plan_publication(
+    result: &DaemonEscalationResult,
+    disk: Option<&pt_core::decision::pressure_regime::DiskPressure>,
+) -> Result<(), String> {
     let store = SessionStore::from_env().map_err(|error| error.to_string())?;
     let session_id = SessionId::parse(&result.session_id)
         .ok_or("daemon publication has an invalid session identity")?;
     let handle = store.open(&session_id).map_err(|error| error.to_string())?;
     let _lock = lock_canonical_session_plan(&handle)?;
-    pt_core::daemon::escalation::validate_published_plan(&store, result)
+    let document = pt_core::daemon::escalation::validate_published_plan(&store, result)?;
+    if let Some(disk) = disk {
+        validate_daemon_disk_plan_document(&document, disk)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "daemon")]
+fn validate_daemon_disk_mount(
+    expected: &pt_core::collect::disk::DiskMountObservation,
+    observed: &pt_core::collect::disk::DiskMountObservation,
+) -> Result<(), String> {
+    observed.validate_capacity()?;
+    if observed.identity != expected.identity
+        || observed.mount_point != expected.mount_point
+        || observed.total_bytes != expected.total_bytes
+    {
+        return Err(
+            "disk pressure filesystem, mount path or capacity changed during planning".into(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "daemon")]
+fn validate_daemon_disk_plan_document(
+    document: &serde_json::Value,
+    disk: &pt_core::decision::pressure_regime::DiskPressure,
+) -> Result<(), String> {
+    let requested = disk
+        .recovery_goal()
+        .ok_or("disk pressure evidence is no longer current")?;
+    if document
+        .pointer("/goal_summary/goal")
+        .and_then(serde_json::Value::as_str)
+        != Some(requested.as_str())
+    {
+        return Err("published disk plan did not preserve the requested recovery goal".into());
+    }
+    let recorded = document
+        .pointer("/goal_summary/resource_observations/disk/mount")
+        .ok_or("published disk plan has no filesystem observation")?;
+    let observed: pt_core::collect::disk::DiskMountObservation =
+        serde_json::from_value(recorded.clone())
+            .map_err(|error| format!("invalid published disk filesystem: {error}"))?;
+    // This is the canonical document bound to the accepted planner digest under
+    // its publication lock. A path moved away and restored during the child
+    // cannot acknowledge a plan that actually resolved another filesystem.
+    validate_daemon_disk_mount(&disk.mount, &observed)
 }
 
 #[cfg(feature = "daemon")]
@@ -26312,7 +26434,7 @@ fn daemon_planner_spec(
     session_id: Option<&str>,
     deep: bool,
     max_candidates: u32,
-    relief_goal: Option<ReliefGoal>,
+    goal: Option<&str>,
 ) -> Result<pt_core::collect::tool_runner::ToolSpec, String> {
     use pt_core::collect::tool_runner::ToolSpec;
     use pt_core::daemon::escalation::PLAN_TIMEOUT_SECS;
@@ -26320,8 +26442,8 @@ fn daemon_planner_spec(
     let mut cmd = std::process::Command::new(executable);
     cmd.args(["--format", "json", "agent", "plan", "--max-candidates"])
         .arg(max_candidates.to_string());
-    if let Some(goal) = relief_goal {
-        cmd.args(["--goal", goal.canonical()]);
+    if let Some(goal) = goal {
+        cmd.args(["--goal", goal]);
     }
     if deep {
         cmd.arg("--deep");
@@ -26438,27 +26560,66 @@ fn restore_daemon_memory_forecast(
 fn collect_daemon_memory_forecast(
     tracker: &mut pt_core::decision::mem_pressure::CgroupMemoryRiskTracker,
     pid: u32,
+    census: &DaemonProcessCensus,
 ) -> pt_core::decision::mem_pressure::CgroupMemoryRiskReport {
-    match pt_core::collect::responsible_units::collect_pid_cgroup_usage(pid) {
-        Ok(usage) => tracker.observe_usage(&[usage], std::time::Instant::now()),
-        Err(error) => {
-            let mut report = tracker.observe_usage(&[], std::time::Instant::now());
-            report.complete = false;
-            report
-                .unavailable
-                .push(format!("daemon cgroup observation unavailable: {error}"));
-            report
-        }
-    }
+    let pids: Vec<_> = std::iter::once(pid)
+        .chain(
+            census
+                .cgroup_pids
+                .iter()
+                .copied()
+                .filter(|other| *other != pid),
+        )
+        .collect();
+    let observations = pt_core::collect::responsible_units::collect_pid_cgroup_usage_batch(&pids);
+    daemon_memory_forecast_from_observations(
+        tracker,
+        observations,
+        census.cgroup_selection_complete,
+    )
 }
 
 #[cfg(feature = "daemon")]
-fn collect_daemon_metrics() -> pt_core::daemon::TickMetrics {
+fn daemon_memory_forecast_from_observations(
+    tracker: &mut pt_core::decision::mem_pressure::CgroupMemoryRiskTracker,
+    observations: pt_core::collect::responsible_units::PidCgroupUsageCollection,
+    census_complete: bool,
+) -> pt_core::decision::mem_pressure::CgroupMemoryRiskReport {
+    let mut report = tracker.observe_usage(&observations.observations, std::time::Instant::now());
+    if !census_complete {
+        report.complete = false;
+        if report.unavailable.len() < 16 {
+            report.unavailable.push(
+                "daemon workload census unavailable or PID selection budget exhausted".into(),
+            );
+        }
+    }
+    if !observations.complete {
+        report.complete = false;
+        for reason in observations.unavailable {
+            if report.unavailable.len() >= 16 {
+                break;
+            }
+            let reason = format!("daemon cgroup observation unavailable: {reason}");
+            if !report.unavailable.contains(&reason) {
+                report.unavailable.push(reason);
+            }
+        }
+    }
+    report.omitted_observations = report
+        .omitted_observations
+        .saturating_add(observations.omitted_processes);
+    report
+}
+
+#[cfg(feature = "daemon")]
+fn collect_daemon_metrics() -> (pt_core::daemon::TickMetrics, DaemonProcessCensus) {
     let observed_at = std::time::Instant::now();
     let pressure = pt_core::collect::pressure::read_pressure_snapshot();
-    let mut metrics = daemon_metrics_from_pressure(pressure, collect_daemon_process_census());
+    let census = collect_daemon_process_census();
+    let mut metrics = daemon_metrics_from_pressure(pressure, &census);
     metrics.pressure_observed_at = Some(observed_at);
-    metrics
+    (metrics, census)
 }
 
 /// Availability is separate for process state and orphan provenance: an
@@ -26469,12 +26630,17 @@ struct DaemonProcessCensus {
     process_count: Option<u32>,
     orphan_count: Option<u32>,
     states: Option<pt_core::decision::pressure_regime::ProcessCensus>,
+    /// Selectors from the same bounded walk, not reusable process identities.
+    /// The batch observer revalidates live birth/owner/placement and deduplicates
+    /// cgroups before reading any accounting. Keeping these avoids another scan.
+    cgroup_pids: Vec<u32>,
+    cgroup_selection_complete: bool,
 }
 
 #[cfg(feature = "daemon")]
 fn daemon_metrics_from_pressure(
     pressure: pt_core::collect::pressure::PressureSnapshot,
-    census: DaemonProcessCensus,
+    census: &DaemonProcessCensus,
 ) -> pt_core::daemon::TickMetrics {
     let load_avg_1 = pressure.load.map(|load| load.one).unwrap_or(0.0);
     let load_avg_5 = pressure.load.map(|load| load.five).unwrap_or(0.0);
@@ -26505,6 +26671,8 @@ fn daemon_metrics_from_pressure(
         // state machine consumes this observed snapshot and never those fallbacks.
         pressure: Some(pressure),
         pressure_observed_at: None,
+        disk_capacity: None,
+        disk_observed_at: None,
     }
 }
 
@@ -27064,7 +27232,7 @@ mod daemon_pressure_tests {
             Some(session),
             true,
             13,
-            Some(ReliefGoal::All),
+            Some(ReliefGoal::All.canonical()),
         )
         .unwrap();
         assert_eq!(spec.timeout, Some(std::time::Duration::from_secs(7)));
@@ -27126,6 +27294,7 @@ mod daemon_pressure_tests {
             provenance_context: Vec::new(),
             memory_pressure: None,
             memory_forecast: None,
+            disk_pressure: None,
             pressure_regime: Some(pt_core::decision::pressure_regime::Regime {
                 kind: RegimeKind::IoBound,
                 severity: PressureSeverity::Crit,
@@ -27170,6 +27339,105 @@ mod daemon_pressure_tests {
         trigger.kind = kind;
         trigger.pressure_regime = None;
         trigger
+    }
+
+    #[test]
+    fn daemon_disk_goal_preserves_one_filesystem_through_the_real_cli() {
+        use pt_core::collect::disk::{DiskMountIdentity, DiskMountObservation};
+        use pt_core::daemon::triggers::TriggerKind;
+        use pt_core::decision::pressure_regime::DiskPressure;
+
+        let mut trigger = scalar_trigger(TriggerKind::DiskExhaustion);
+        let path = "/build/cache \"nightly\" AND $(no-shell)";
+        trigger.disk_pressure = Some(DiskPressure {
+            mount: DiskMountObservation {
+                identity: DiskMountIdentity {
+                    boot_id: "daemon-disk-test-boot".into(),
+                    mount_namespace_device: 1,
+                    mount_namespace_inode: 2,
+                    mount_id: 3,
+                    device_major: 8,
+                    device_minor: 1,
+                    filesystem_type: "ext4".into(),
+                    mount_root_sha256: "a".repeat(64),
+                    mount_source_sha256: "b".repeat(64),
+                    mount_options_sha256: "c".repeat(64),
+                },
+                mount_point: path.into(),
+                total_bytes: Some(1000),
+                free_bytes: Some(900),
+                available_bytes: Some(40),
+                ..Default::default()
+            },
+            severity: PressureSeverity::Crit,
+            target_available_bytes: 101,
+            evidence_current: true,
+        });
+        let goal = daemon_planning_goal(&[trigger.clone()]).unwrap().unwrap();
+        let cli = Cli::try_parse_from(["pt-core", "daemon"]).unwrap();
+        for deep in [false, true] {
+            let spec = daemon_planner_spec(
+                &cli.global,
+                Path::new("/tmp/pt-core"),
+                None,
+                deep,
+                10,
+                Some(&goal),
+            )
+            .unwrap();
+            let child = Cli::try_parse_from(
+                std::iter::once(spec.command.as_str()).chain(spec.args.iter().map(String::as_str)),
+            )
+            .unwrap();
+            let Some(Commands::Agent(AgentArgs {
+                command: AgentCommands::Plan(args),
+            })) = child.command
+            else {
+                panic!("expected the real agent planner")
+            };
+            let parsed =
+                pt_core::decision::goal_parser::parse_goal(args.goal.as_deref().unwrap()).unwrap();
+            let pt_core::decision::goal_parser::Goal::Target(target) = parsed else {
+                panic!("expected one disk target");
+            };
+            assert_eq!(target.metric, pt_core::decision::goal_parser::Metric::Disk);
+            assert_eq!(target.value, 61.0);
+            assert_eq!(target.disk_path.as_deref(), Some(path));
+            assert_eq!(args.deep, deep);
+        }
+        assert!(daemon_planning_goal(&[trigger.clone(), trigger.clone()]).is_err());
+        assert!(daemon_planning_goal(&[trigger.clone(), critical_io_trigger()]).is_err());
+        let disk = trigger.disk_pressure.as_ref().unwrap();
+        let document = serde_json::json!({
+            "goal_summary": {
+                "goal": goal,
+                "resource_observations": { "disk": { "mount": disk.mount } }
+            }
+        });
+        assert!(validate_daemon_disk_plan_document(&document, disk).is_ok());
+        for change in ["replaced", "moved", "resized", "missing", "ignored_goal"] {
+            let mut changed = document.clone();
+            let mount = &mut changed["goal_summary"]["resource_observations"]["disk"]["mount"];
+            match change {
+                "replaced" => mount["identity"]["mount_id"] = serde_json::json!(999),
+                "moved" => mount["mount_point"] = serde_json::json!("/another-filesystem"),
+                "resized" => mount["total_bytes"] = serde_json::json!(2000),
+                "missing" => *mount = serde_json::Value::Null,
+                "ignored_goal" => changed["goal_summary"]["goal"] = serde_json::json!("relieve"),
+                _ => unreachable!(),
+            }
+            assert!(
+                validate_daemon_disk_plan_document(&changed, disk).is_err(),
+                "a {change} scope cannot acknowledge the original disk alarm",
+            );
+        }
+        let mut moved = disk.mount.clone();
+        moved.mount_point = "/moved".into();
+        assert!(validate_daemon_disk_mount(&disk.mount, &moved).is_err());
+        trigger.disk_pressure.as_mut().unwrap().evidence_current = false;
+        assert!(daemon_planning_goal(&[trigger.clone()]).is_err());
+        trigger.disk_pressure = None;
+        assert!(daemon_planning_goal(&[trigger]).is_err());
     }
 
     #[test]
@@ -27322,7 +27590,7 @@ mod daemon_pressure_tests {
                     session,
                     deep,
                     10,
-                    daemon_relief_goal(&triggers),
+                    daemon_relief_goal(&triggers).map(|goal| goal.canonical()),
                 )
                 .unwrap();
                 let child = Cli::try_parse_from(
@@ -27459,13 +27727,129 @@ mod daemon_pressure_tests {
     #[test]
     fn failed_daemon_cgroup_observation_is_explicitly_unavailable() {
         let mut tracker = pt_core::decision::mem_pressure::CgroupMemoryRiskTracker::default();
-        let report = collect_daemon_memory_forecast(&mut tracker, 0);
+        let report =
+            collect_daemon_memory_forecast(&mut tracker, 0, &DaemonProcessCensus::default());
         assert!(!report.complete);
         assert!(report.active_risks.is_empty());
         assert!(report
             .unavailable
             .iter()
             .any(|reason| { reason.contains("daemon cgroup observation unavailable") }));
+    }
+
+    #[test]
+    fn daemon_workload_forecast_retains_sibling_risks_when_observations_are_partial() {
+        use pt_core::collect::responsible_units::{
+            AttributionIdentity, CgroupMemoryHeadroom, CgroupMemoryLimit, CgroupMemoryScope,
+            CgroupNamespaceIdentity, CgroupResourceUsage, CgroupUsageBinding,
+            PidCgroupUsageCollection,
+        };
+
+        let usage = |pid: u32, current, timestamp| {
+            let path = format!("/user.slice/workload-{pid}.scope");
+            let mut headroom = CgroupMemoryHeadroom::default();
+            headroom.hierarchy_complete = true;
+            headroom.high_complete = true;
+            headroom.max_complete = true;
+            headroom.swap_complete = true;
+            headroom.scopes = vec![CgroupMemoryScope {
+                path: path.clone(),
+                directory_device: 1,
+                directory_inode: u64::from(pid),
+                memory_current_bytes: Some(current),
+                memory_events_local: None,
+                memory_high: Some(CgroupMemoryLimit::Unlimited),
+                memory_max: Some(CgroupMemoryLimit::Finite { bytes: 100 }),
+                swap_current_bytes: Some(0),
+                swap_max: Some(CgroupMemoryLimit::Unlimited),
+                high_headroom_bytes: None,
+                max_headroom_bytes: Some(100u64.saturating_sub(current)),
+                swap_headroom_bytes: None,
+                unavailable: Vec::new(),
+            }];
+            CgroupResourceUsage {
+                available: true,
+                path,
+                scope: "cgroup_subtree",
+                observed_at_ms: Some(timestamp),
+                binding: Some(CgroupUsageBinding {
+                    directory_device: 1,
+                    directory_inode: u64::from(pid),
+                    mount_root: "/".into(),
+                    mount_point: "/sys/fs/cgroup".into(),
+                    mount_namespace: CgroupNamespaceIdentity {
+                        device: 1,
+                        inode: 2,
+                    },
+                    cgroup_namespace: CgroupNamespaceIdentity {
+                        device: 1,
+                        inode: 3,
+                    },
+                    boot_id: "test-boot".into(),
+                    witness: AttributionIdentity {
+                        pid,
+                        start_id: pt_common::StartId::from_linux("test-boot", 100, pid),
+                        uid: 1000,
+                    },
+                }),
+                memory_current_bytes: Some(current),
+                memory_peak_bytes: None,
+                memory_swap_current_bytes: Some(0),
+                memory_headroom: Some(headroom),
+                cpu_stat: None,
+                cpu_rates: None,
+                cpu_pressure: None,
+                memory_pressure: None,
+                io_pressure: None,
+                unavailable: Vec::new(),
+            }
+        };
+        let mut tracker = pt_core::decision::mem_pressure::CgroupMemoryRiskTracker::default();
+        let initial = daemon_memory_forecast_from_observations(
+            &mut tracker,
+            PidCgroupUsageCollection {
+                observations: vec![usage(100, 10, 1001), usage(200, 105, 1001)],
+                complete: true,
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(initial.complete);
+        assert_eq!(initial.observed_controls, 2);
+        assert_eq!(initial.active_risks.len(), 1);
+        assert_eq!(
+            initial.active_risks[0].path,
+            "/user.slice/workload-200.scope"
+        );
+        assert!(initial.active_risks[0].evidence_current);
+        assert!(!initial.automatic_action_authorized);
+
+        // A healthy daemon group cannot clear an unobserved sibling's risk,
+        // whether the process census or the subsequent cgroup read failed.
+        for (census_complete, collection_complete) in [(false, true), (true, false)] {
+            let partial = daemon_memory_forecast_from_observations(
+                &mut tracker,
+                PidCgroupUsageCollection {
+                    observations: vec![usage(100, 10, 1002)],
+                    complete: collection_complete,
+                    omitted_processes: 1,
+                    unavailable: if collection_complete {
+                        vec![]
+                    } else {
+                        vec!["workload observation budget reached".into()]
+                    },
+                },
+                census_complete,
+            );
+            assert!(!partial.complete);
+            assert_eq!(partial.omitted_observations, 1);
+            assert_eq!(partial.active_risks.len(), 1);
+            assert_eq!(partial.active_risks[0].path, initial.active_risks[0].path);
+            assert!(!partial.active_risks[0].evidence_current);
+            assert!(partial.active_risks[0].forecast.is_none());
+            assert!(!partial.unavailable.is_empty());
+            assert!(partial.validate().is_ok());
+        }
     }
 
     #[test]
@@ -27584,10 +27968,11 @@ mod daemon_pressure_tests {
         let pressure = pt_core::collect::pressure::read_pressure_snapshot_from(fixture.path(), 4);
         let mut metrics = daemon_metrics_from_pressure(
             pressure,
-            DaemonProcessCensus {
+            &DaemonProcessCensus {
                 process_count: Some(42),
                 orphan_count: Some(0),
                 states: None,
+                ..Default::default()
             },
         );
         let config = DaemonConfig::default();
@@ -27656,7 +28041,7 @@ mod daemon_pressure_tests {
             file_handles: None,
             unavailable: Vec::new(),
         };
-        let mut metrics = daemon_metrics_from_pressure(pressure, DaemonProcessCensus::default());
+        let mut metrics = daemon_metrics_from_pressure(pressure, &DaemonProcessCensus::default());
         metrics.pressure_observed_at = Some(started + std::time::Duration::from_secs(tick * 60));
         metrics.timestamp = format!("budget-sample-{tick}");
         metrics
@@ -27906,10 +28291,12 @@ fn read_daemon_census_file(path: &Path) -> std::io::Result<String> {
     Ok(content)
 }
 
-/// One bounded walk supplies total, state and orphan counts. Only PID-1
-/// adoptees require placement reads. Unknown placement invalidates the orphan
-/// count independently; incomplete stat evidence invalidates the entire census.
-/// A process that disappears during observation contributes nothing.
+/// One bounded walk supplies total, state and orphan counts, retaining bounded
+/// PID selectors for workload accounting. Only PID-1 adoptees require placement
+/// reads here. Unknown placement invalidates the orphan count independently;
+/// incomplete stat evidence invalidates the counts while preserving already
+/// observed selectors for separate live revalidation. A process that disappears
+/// during observation contributes nothing.
 #[cfg(all(feature = "daemon", target_os = "linux"))]
 fn collect_daemon_process_census_from(
     proc_root: &Path,
@@ -27923,16 +28310,22 @@ fn collect_daemon_process_census_from(
     let mut total = 0u32;
     let mut orphan_count = Some(0u32);
     let mut states = ProcessCensus::default();
+    let mut cgroup_pids = Vec::new();
+    let mut cgroup_selection_complete = true;
+    let incomplete = |cgroup_pids| DaemonProcessCensus {
+        cgroup_pids,
+        ..DaemonProcessCensus::default()
+    };
     let Ok(entries) = std::fs::read_dir(proc_root) else {
         return DaemonProcessCensus::default();
     };
 
     for (index, entry) in entries.enumerate() {
         if index >= 131_072 || exhausted() {
-            return DaemonProcessCensus::default();
+            return incomplete(cgroup_pids);
         }
         let Ok(entry) = entry else {
-            return DaemonProcessCensus::default();
+            return incomplete(cgroup_pids);
         };
         let file_name = entry.file_name();
         let Some(pid) = file_name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
@@ -27945,13 +28338,13 @@ fn collect_daemon_process_census_from(
         let stat = match read(&stat_path) {
             Ok(stat) => stat,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return DaemonProcessCensus::default(),
+            Err(_) => return incomplete(cgroup_pids),
         };
         let (Some(before), Some(mut state)) = (
             daemon_orphan_identity(pid, &stat),
             daemon_census_process_state(&stat),
         ) else {
-            return DaemonProcessCensus::default();
+            return incomplete(cgroup_pids);
         };
         let (ppid, pgid, sid, _) = before;
         if pid > 1 && ppid == 1 && orphan_count.is_some() {
@@ -27966,7 +28359,7 @@ fn collect_daemon_process_census_from(
                 orphan_count = None;
             } else if own_leader == Some(false) {
                 if exhausted() {
-                    return DaemonProcessCensus::default();
+                    return incomplete(cgroup_pids);
                 }
                 // Revalidate the birth and lineage around the placement read.
                 // A changed state is normal; use its latest observed value.
@@ -27974,16 +28367,16 @@ fn collect_daemon_process_census_from(
                 let after_stat = match read(&stat_path) {
                     Ok(stat) => stat,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(_) => return DaemonProcessCensus::default(),
+                    Err(_) => return incomplete(cgroup_pids),
                 };
                 let (Some(after), Some(after_state)) = (
                     daemon_orphan_identity(pid, &after_stat),
                     daemon_census_process_state(&after_stat),
                 ) else {
-                    return DaemonProcessCensus::default();
+                    return incomplete(cgroup_pids);
                 };
                 if before != after {
-                    return DaemonProcessCensus::default();
+                    return incomplete(cgroup_pids);
                 }
                 state = after_state;
                 match membership
@@ -28004,6 +28397,11 @@ fn collect_daemon_process_census_from(
 
         // The entry budget keeps these bounded well below u32::MAX.
         total += 1;
+        if cgroup_pids.len() < pt_core::collect::responsible_units::MAX_CGROUP_PID_SELECTORS {
+            cgroup_pids.push(pid);
+        } else {
+            cgroup_selection_complete = false;
+        }
         match state {
             ProcessState::Zombie => states.zombies += 1,
             ProcessState::DiskSleep => states.dstate += 1,
@@ -28012,12 +28410,14 @@ fn collect_daemon_process_census_from(
     }
 
     if exhausted() {
-        return DaemonProcessCensus::default();
+        return incomplete(cgroup_pids);
     }
     DaemonProcessCensus {
         process_count: Some(total),
         orphan_count,
         states: Some(states),
+        cgroup_pids,
+        cgroup_selection_complete,
     }
 }
 
@@ -28150,6 +28550,12 @@ mod daemon_orphan_tests {
         assert_eq!(stat_reads, 31);
         assert_eq!(observed.process_count, Some(31));
         assert_eq!(observed.orphan_count, Some(0));
+        assert!(observed.cgroup_selection_complete);
+        assert_eq!(observed.cgroup_pids.len(), 31);
+        assert!(
+            observed.cgroup_pids.contains(&300),
+            "active sibling workloads remain observable"
+        );
         assert_eq!(
             observed.states,
             Some(ProcessCensus {
@@ -28159,7 +28565,7 @@ mod daemon_orphan_tests {
         );
 
         let pressure = pt_core::collect::pressure::read_pressure_snapshot_from(root.path(), 2);
-        let mut metrics = daemon_metrics_from_pressure(pressure, observed);
+        let mut metrics = daemon_metrics_from_pressure(pressure, &observed);
         assert_eq!(metrics.process_count, 31);
         let config = TriggerConfig {
             sustained_ticks: 2,
@@ -28204,6 +28610,49 @@ mod daemon_orphan_tests {
     }
 
     #[test]
+    fn daemon_state_census_preserves_partial_workload_selectors() {
+        use std::cell::Cell;
+
+        for stop_after_first in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            process_state(root.path(), 100, 90, 'Z', SESSION);
+            process_state(root.path(), 101, 90, 'D', SESSION);
+            let reads = Cell::new(0);
+            let first_pid = Cell::new(0);
+            let observed = collect_daemon_process_census_from(
+                root.path(),
+                |path| {
+                    reads.set(reads.get() + 1);
+                    if reads.get() > 1 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "later process is unreadable",
+                        ));
+                    }
+                    first_pid.set(
+                        path.parent()
+                            .unwrap()
+                            .file_name()
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .parse::<u32>()
+                            .unwrap(),
+                    );
+                    read_daemon_census_file(path)
+                },
+                || stop_after_first && reads.get() >= 1,
+            );
+            assert_eq!(observed.process_count, None);
+            assert_eq!(observed.orphan_count, None);
+            assert_eq!(observed.states, None);
+            assert!(!observed.cgroup_selection_complete);
+            assert_eq!(observed.cgroup_pids, vec![first_pid.get()]);
+            assert_eq!(reads.get(), if stop_after_first { 1 } else { 2 });
+        }
+    }
+
+    #[test]
     fn daemon_state_census_retains_unknown_for_incomplete_or_over_budget_reads() {
         let empty = tempfile::tempdir().unwrap();
         assert_eq!(census(empty.path()).process_count, Some(0));
@@ -28233,7 +28682,11 @@ mod daemon_orphan_tests {
                 },
                 || false,
             );
-            assert_eq!(observed, DaemonProcessCensus::default(), "{invalid}");
+            assert_eq!(observed.process_count, None, "{invalid}");
+            assert_eq!(observed.orphan_count, None, "{invalid}");
+            assert_eq!(observed.states, None, "{invalid}");
+            assert!(!observed.cgroup_selection_complete, "{invalid}");
+            assert!(observed.cgroup_pids.iter().all(|pid| *pid == 100));
         }
         let mut reads = 0;
         let observed =
@@ -28241,11 +28694,11 @@ mod daemon_orphan_tests {
                 reads += 1;
                 reads > 1
             });
-        assert_eq!(
-            observed,
-            DaemonProcessCensus::default(),
-            "never publish a partial census"
-        );
+        assert_eq!(observed.process_count, None, "never publish partial counts");
+        assert_eq!(observed.orphan_count, None);
+        assert_eq!(observed.states, None);
+        assert!(!observed.cgroup_selection_complete);
+        assert_eq!(observed.cgroup_pids.len(), 1);
 
         let oversized = root.path().join("oversized");
         std::fs::write(&oversized, "x".repeat(64 * 1024 + 1)).unwrap();
@@ -28357,7 +28810,7 @@ mod daemon_orphan_tests {
             file_handles: None,
             unavailable: Vec::new(),
         };
-        let metrics = daemon_metrics_from_pressure(pressure.clone(), census(root.path()));
+        let metrics = daemon_metrics_from_pressure(pressure.clone(), &census(root.path()));
         assert!(evaluate_triggers(&config, &mut state, &metrics).is_empty());
 
         process(root.path(), 400, 1, 100, 100, SESSION);
@@ -28371,7 +28824,7 @@ mod daemon_orphan_tests {
         );
         process(root.path(), 402, 400, 100, 100, SESSION);
         assert_eq!(count(root.path()), Some(2));
-        let metrics = daemon_metrics_from_pressure(pressure, census(root.path()));
+        let metrics = daemon_metrics_from_pressure(pressure, &census(root.path()));
         let fired = evaluate_triggers(&config, &mut state, &metrics);
         assert_eq!(fired.len(), 1);
         assert_eq!(fired[0].kind, TriggerKind::OrphanSpike);
@@ -54674,6 +55127,7 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
 
     let mut baseline = WatchBaseline::default();
     let mut pressure_watch = WatchPressureState::new();
+    let mut disk_watch = WatchDiskPressureState::default();
     let mut workload_watch = WatchWorkloadState::default();
     let mut memory_limit_watch = WatchMemoryLimitState::default();
     let mut memory_event_history =
@@ -54820,6 +55274,21 @@ fn run_agent_watch(global: &GlobalOpts, args: &AgentWatchArgs) -> ExitCode {
             &scan_result.processes,
             scan_result.metadata.warnings.is_empty(),
         );
+        let disk_capacity = pt_core::collect::disk::collect_disk_capacity();
+        if let Some(event) = disk_watch.update(
+            &disk_capacity,
+            std::time::Instant::now(),
+            args.once,
+            &timestamp,
+        ) {
+            emit_watch_event(
+                &event,
+                &notification_runner,
+                notify_exec,
+                notify_cmd,
+                notify_args,
+            );
+        }
         if let Some(event) = agent_activity_watch.update(&agent_activity, &timestamp) {
             emit_watch_event(
                 &event,
@@ -56399,6 +56868,54 @@ struct WatchPressureState {
     cpu_load_required: bool,
 }
 
+#[derive(Default)]
+struct WatchDiskPressureState {
+    tracker: pt_core::decision::pressure_regime::DiskPressureTracker,
+    unavailable: Vec<String>,
+}
+
+impl WatchDiskPressureState {
+    fn update(
+        &mut self,
+        snapshot: &pt_core::collect::disk::DiskCapacitySnapshot,
+        observed_at: std::time::Instant,
+        once: bool,
+        timestamp: &str,
+    ) -> Option<serde_json::Value> {
+        let report = self.tracker.observe(
+            Some(snapshot),
+            Some(observed_at),
+            pt_core::decision::pressure_regime::DiskPressureConfig::default(),
+            if once {
+                1
+            } else {
+                WATCH_PRESSURE_ENTER_SAMPLES
+            },
+            WATCH_PRESSURE_EXIT_SAMPLES,
+        );
+        let changed = !report.transitions.is_empty()
+            || self.unavailable != report.unavailable
+            || (once && !report.active.is_empty());
+        self.unavailable.clone_from(&report.unavailable);
+        changed.then(|| {
+            let goals: Vec<_> = report.active.iter()
+                .filter_map(|pressure| pressure.recovery_goal()).collect();
+            serde_json::json!({
+                "event": "disk_pressure",
+                "regime": "disk_exhaustion",
+                "timestamp": timestamp,
+                "observed_at": snapshot.observed_at,
+                "confirmation": if once { "single_observation" } else { "consecutive_observations" },
+                "assessment": report,
+                "review_goals": goals,
+                "automatic_action_authorized": false,
+                "recommended_action": null,
+                "action_target": null,
+            })
+        })
+    }
+}
+
 impl WatchPressureState {
     fn new() -> Self {
         Self {
@@ -56926,6 +57443,110 @@ mod watch_tests {
             &[],
         )
         .is_none());
+    }
+
+    fn disk_capacity_sample(available: u64) -> pt_core::collect::disk::DiskCapacitySnapshot {
+        use pt_core::collect::disk::{
+            DiskCapacitySnapshot, DiskMountIdentity, DiskMountObservation,
+        };
+        DiskCapacitySnapshot {
+            observed_at: "2026-12-03T18:00:00Z".into(),
+            complete: true,
+            mounts: vec![DiskMountObservation {
+                identity: DiskMountIdentity {
+                    boot_id: "watch-disk-test-boot".into(),
+                    mount_namespace_device: 1,
+                    mount_namespace_inode: 2,
+                    mount_id: 3,
+                    device_major: 8,
+                    device_minor: 1,
+                    filesystem_type: "ext4".into(),
+                    mount_root_sha256: "a".repeat(64),
+                    mount_source_sha256: "b".repeat(64),
+                    mount_options_sha256: "c".repeat(64),
+                },
+                mount_point: "/build/cache".into(),
+                total_bytes: Some(1000),
+                free_bytes: Some(900),
+                available_bytes: Some(available),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn watch_disk_pressure_requires_observed_entry_and_recovery() {
+        let mut state = WatchDiskPressureState::default();
+        let started = std::time::Instant::now();
+        let mut tick = 0;
+        let mut sample =
+            |state: &mut WatchDiskPressureState,
+             snapshot: &pt_core::collect::disk::DiskCapacitySnapshot| {
+                tick += 1;
+                state.update(snapshot, started + Duration::from_secs(tick), false, "tick")
+            };
+        let critical = disk_capacity_sample(40);
+        for _ in 1..WATCH_PRESSURE_ENTER_SAMPLES {
+            assert!(sample(&mut state, &critical).is_none());
+        }
+        let entered = sample(&mut state, &critical).unwrap();
+        assert_eq!(entered["event"], "disk_pressure");
+        assert_eq!(entered["assessment"]["transitions"][0]["change"], "entered");
+        assert_eq!(entered["assessment"]["active"][0]["severity"], "crit");
+        assert_eq!(
+            entered["review_goals"][0],
+            "free-disk 61B on \"/build/cache\""
+        );
+        assert_eq!(entered["automatic_action_authorized"], false);
+        assert!(entered["action_target"].is_null());
+        assert!(
+            sample(&mut state, &critical).is_none(),
+            "unchanged alarms do not repeat every tick"
+        );
+
+        let missing = pt_core::collect::disk::DiskCapacitySnapshot::default();
+        let unavailable = sample(&mut state, &missing).unwrap();
+        assert_eq!(
+            unavailable["assessment"]["active"][0]["evidence_current"],
+            false
+        );
+        assert_eq!(
+            unavailable["assessment"]["transitions"],
+            serde_json::json!([])
+        );
+        assert_eq!(unavailable["review_goals"], serde_json::json!([]));
+        let healthy = disk_capacity_sample(200);
+        for _ in 1..WATCH_PRESSURE_EXIT_SAMPLES {
+            if let Some(event) = sample(&mut state, &healthy) {
+                assert_eq!(event["assessment"]["transitions"], serde_json::json!([]));
+                assert_eq!(event["assessment"]["active"].as_array().unwrap().len(), 1);
+            }
+        }
+        let recovered = sample(&mut state, &healthy).unwrap();
+        assert_eq!(
+            recovered["assessment"]["transitions"][0]["change"],
+            "recovered"
+        );
+        assert_eq!(recovered["assessment"]["active"], serde_json::json!([]));
+        assert_eq!(recovered["review_goals"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn watch_disk_pressure_once_labels_a_single_observation() {
+        let mut state = WatchDiskPressureState::default();
+        let event = state
+            .update(
+                &disk_capacity_sample(90),
+                std::time::Instant::now(),
+                true,
+                "once",
+            )
+            .unwrap();
+        assert_eq!(event["confirmation"], "single_observation");
+        assert_eq!(event["assessment"]["active"][0]["severity"], "warn");
+        assert_eq!(event["automatic_action_authorized"], false);
+        assert!(event["recommended_action"].is_null());
     }
 
     fn pressure_sample(
@@ -60164,7 +60785,7 @@ mod daemon_memory_mitigation_tests {
             file_handles: None,
             unavailable: Vec::new(),
         };
-        let mut metrics = daemon_metrics_from_pressure(snapshot, DaemonProcessCensus::default());
+        let mut metrics = daemon_metrics_from_pressure(snapshot, &DaemonProcessCensus::default());
         metrics.timestamp = format!("mitigation-sample-{second}");
         metrics.pressure_observed_at = Some(started + Duration::from_secs(second));
         metrics

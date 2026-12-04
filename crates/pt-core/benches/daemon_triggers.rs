@@ -26,6 +26,8 @@ fn tick(
         process_census: None,
         pressure: None,
         pressure_observed_at: None,
+        disk_capacity: None,
+        disk_observed_at: None,
     }
 }
 
