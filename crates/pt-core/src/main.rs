@@ -31440,6 +31440,153 @@ mod process_tree_safety_tests {
         assert!(rationale.contains("identity changed or is unavailable"));
     }
 
+    fn supervisor_prediction_candidate(refusal: Option<&str>) -> serde_json::Value {
+        let mut candidate = cand(100);
+        candidate["supervisor"] = serde_json::json!({
+            "subject_identity": {"pid": 100},
+            "action_precheck": {
+                "check": "check_supervisor",
+                "evaluated": true,
+                "refusal": refusal,
+            },
+        });
+        candidate
+    }
+
+    #[test]
+    fn manager_refusals_cover_direct_actions_and_preserve_exact_restart_exemptions() {
+        for action in [
+            Action::Kill,
+            Action::Restart,
+            Action::Pause,
+            Action::Freeze,
+            Action::Throttle,
+            Action::CapMemory,
+            Action::Renice,
+            Action::Unfreeze,
+            Action::Quarantine,
+        ] {
+            let mut candidate = supervisor_prediction_candidate(Some("managed by runsv"));
+            candidate["supervisor"]["subject_identity"]["pid"] = serde_json::json!(200);
+            candidate["recommended_action"] = serde_json::to_value(action).unwrap();
+            let refusal = super::apply_planned_supervisor_check(&mut candidate, action, false, 200);
+            assert_eq!(refusal.as_deref(), Some("managed by runsv"), "{action:?}");
+            assert_eq!(candidate["recommended_action"], "review", "{action:?}");
+            assert_eq!(candidate["predicted_refusal"]["check"], "check_supervisor");
+            assert_eq!(candidate["predicted_refusal"]["target_pid"], 200);
+        }
+
+        for (action, bound) in [
+            (Action::Keep, false),
+            (Action::Resume, false),
+            (Action::Unquarantine, false),
+            (Action::Restart, true),
+        ] {
+            let mut candidate = supervisor_prediction_candidate(Some("managed by runsv"));
+            candidate["recommended_action"] = serde_json::to_value(action).unwrap();
+            assert!(
+                super::apply_planned_supervisor_check(&mut candidate, action, bound, 100).is_none()
+            );
+            assert_eq!(
+                candidate["recommended_action"],
+                serde_json::to_value(action).unwrap()
+            );
+            assert_eq!(candidate["supervisor"]["action_precheck"]["required"], false);
+            assert!(candidate.get("predicted_refusal").is_none());
+        }
+        // An adapter flag cannot exempt a different action.
+        let mut candidate = supervisor_prediction_candidate(Some("managed by runsv"));
+        assert!(
+            super::apply_planned_supervisor_check(&mut candidate, Action::Kill, true, 100).is_some()
+        );
+
+        let mut null_prediction = supervisor_prediction_candidate(Some("managed by runsv"));
+        null_prediction["predicted_refusal"] = serde_json::Value::Null;
+        assert!(super::apply_planned_supervisor_check(
+            &mut null_prediction,
+            Action::Kill,
+            false,
+            100,
+        )
+        .is_some());
+        assert_eq!(
+            null_prediction["predicted_refusal"]["check"],
+            "check_supervisor"
+        );
+
+        let mut observed_absence = supervisor_prediction_candidate(None);
+        assert!(super::apply_planned_supervisor_check(
+            &mut observed_absence,
+            Action::Kill,
+            false,
+            100,
+        )
+        .is_none());
+        assert_eq!(observed_absence["recommended_action"], "kill");
+    }
+
+    #[test]
+    fn manager_prediction_preserves_prior_refusals_and_stays_out_of_executable_plans() {
+        let policy = pt_core::config::Policy::default();
+        let (_, mut candidates, mut inputs) = fdr_fixture(&[(100, 1, 0.001), (300, 1, 0.001)]);
+        candidates[0] = supervisor_prediction_candidate(Some("managed by runsv"));
+        candidates[0]["predicted_refusal"] = serde_json::json!({
+            "check": "check_data_loss_gate", "reason": "open writer", "target_pid": 100,
+        });
+        let refusal =
+            super::apply_planned_supervisor_check(&mut candidates[0], Action::Kill, false, 100)
+                .unwrap();
+        assert_eq!(
+            candidates[0]["predicted_refusal"]["check"],
+            "check_data_loss_gate"
+        );
+        inputs.get_mut(&100).unwrap().blocked_reasons.push(refusal);
+        let plan = build_agent_action_plan(
+            &pt_common::SessionId::new(),
+            &policy,
+            &candidates,
+            &inputs,
+            "2026-12-04T00:00:00Z".to_string(),
+        );
+        assert_eq!(plan.actions.len(), 1);
+        assert_eq!(plan.actions[0].target.pid.0, 300);
+
+        let mut document = serde_json::json!({"candidates": candidates});
+        let outcome = || {
+            serde_json::json!({
+                "action_id": "managed-action", "pid": 100,
+                "status": "precheck_blocked", "check": "check_supervisor",
+                "reason": "managed by runsv",
+            })
+        };
+        let mut known = outcome();
+        super::attach_plan_prediction(&document, &mut known);
+        assert_eq!(known["plan_evaluated_check"], true);
+        assert_eq!(known["evidence_changed"], false);
+        assert_eq!(known["plan_predicted_refusal"]["check"], "check_supervisor");
+        assert_eq!(known["plan_predicted_refusal"]["reason"], "managed by runsv");
+
+        document["candidates"][0]["predicted_refusal"] = serde_json::Value::Null;
+        document["candidates"][0]["supervisor"]["action_precheck"]["refusal"] =
+            serde_json::Value::Null;
+        let mut changed = outcome();
+        super::attach_plan_prediction(&document, &mut changed);
+        assert_eq!(changed["evidence_changed"], true);
+
+        for field in ["evaluated", "required"] {
+            let mut old = document.clone();
+            old["candidates"][0]["supervisor"]["action_precheck"][field] = serde_json::Value::Null;
+            let mut unknown = outcome();
+            super::attach_plan_prediction(&old, &mut unknown);
+            assert_eq!(unknown["plan_evaluated_check"], false, "{field}");
+            assert_eq!(unknown["evidence_changed"], false, "{field}");
+        }
+        let mut unrelated = outcome();
+        unrelated["pid"] = serde_json::json!(200);
+        super::attach_plan_prediction(&document, &mut unrelated);
+        assert_eq!(unrelated["plan_evaluated_check"], false);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn owned_agent_child_predicts_the_live_supervision_refusal() {
@@ -41831,6 +41978,44 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         } else {
             "process"
         });
+        let bound_service_restart = cfg!(target_os = "linux")
+            && !routed_supervision
+            && decision_outcome.optimal_action == Action::Restart
+            && scorer.supervisor_restart_for(proc).is_some();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if direct_supervisor_check_required(
+            decision_outcome.optimal_action,
+            bound_service_restart,
+        ) {
+            // Observe only the action target. In particular, a zombie's source
+            // identity and passive remedies do not need a native manager probe.
+            let target = if routed_supervision { parent } else { Some(proc) };
+            let (evaluated, refusal) = match target {
+                Some(target) => {
+                    let refusal =
+                        match pt_core::action::LivePreCheckProvider::new(None, Default::default()) {
+                            Ok(checker) => checker
+                                .planned_supervisor_refusal(&process_identity_from_record(target)),
+                            Err(error) => {
+                                Some(format!("supervisor evidence unavailable: {error}"))
+                            }
+                        };
+                    (true, refusal)
+                }
+                None => (
+                    false,
+                    Some(
+                        "supervisor evidence unavailable: routed parent identity is missing"
+                            .to_string(),
+                    ),
+                ),
+            };
+            supervisor["action_precheck"] = serde_json::json!({
+                "check": "check_supervisor",
+                "evaluated": evaluated,
+                "refusal": refusal,
+            });
+        }
 
         // Record the observed parent now. Action guidance is bound after all
         // policy gates and goal selection, using the final saved plan.
@@ -42018,6 +42203,16 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             candidate["blast_radius"]["gpu"] = shared_devices;
         }
 
+        let supervisor_refusal = apply_planned_supervisor_check(
+            &mut candidate,
+            decision_outcome.optimal_action,
+            bound_service_restart,
+            if routed_supervision {
+                proc.ppid.0
+            } else {
+                proc.pid.0
+            },
+        );
         let check_required = !matches!(
             decision_outcome.optimal_action,
             Action::Keep | Action::Resume | Action::Unquarantine
@@ -42170,6 +42365,9 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         }
         if let Some(reason) = advice.session_refusal {
             blocked_reasons.push(format!("check_session_safety: {reason}"));
+        }
+        if let Some(reason) = supervisor_refusal {
+            blocked_reasons.push(format!("check_supervisor: {reason}"));
         }
         if let Some(reason) = supervision_refusal {
             blocked_reasons.push(reason);
@@ -43916,6 +44114,52 @@ fn build_process_explanation(
     }
 
     explanation
+}
+
+fn direct_supervisor_check_required(action: Action, bound_service_restart: bool) -> bool {
+    !matches!(action, Action::Keep | Action::Resume | Action::Unquarantine)
+        && !(action == Action::Restart && bound_service_restart)
+}
+
+/// Keep manager-controlled processes out of executable plans before resource
+/// goal selection. The live gate still runs at apply time. A bound, direct
+/// supervisor restart uses its adapter's preflight instead of this direct-action
+/// refusal; a zombie's parent remedy is not such an adapter.
+fn apply_planned_supervisor_check(
+    candidate: &mut serde_json::Value,
+    action: Action,
+    bound_service_restart: bool,
+    target_pid: u32,
+) -> Option<String> {
+    let required = direct_supervisor_check_required(action, bound_service_restart);
+    candidate["supervisor"]["action_precheck"]["required"] = serde_json::json!(required);
+    if !required {
+        return None;
+    }
+    let reason = candidate["supervisor"]["action_precheck"]["refusal"]
+        .as_str()?
+        .to_owned();
+    if candidate["predicted_refusal"].is_null() {
+        candidate["predicted_refusal"] = serde_json::json!({
+            "check": "check_supervisor",
+            "reason": reason,
+            "target_pid": target_pid,
+        });
+    }
+    if !matches!(
+        candidate["recommended_action"].as_str(),
+        Some("keep" | "review")
+    ) {
+        candidate["recommended_action"] = serde_json::json!("review");
+        candidate["recommendation"] = serde_json::json!("REVIEW");
+    }
+    if candidate["recommended_action"] == "review" {
+        let rationale = candidate["action_rationale"].as_str().unwrap_or("");
+        if !rationale.contains(reason.as_str()) {
+            candidate["action_rationale"] = serde_json::json!(format!("{rationale}; {reason}"));
+        }
+    }
+    Some(reason)
 }
 
 fn supervisor_info_for_plan_identity(
@@ -48613,7 +48857,8 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
 /// Checks the planner evaluates on its own observation and records as a
 /// candidate's `predicted_refusal` (infrastructure protection, session safety,
 /// the data-loss gate and human supervision). The suspension-lock probe also
-/// counts, but only for an action whose saved plan lists it (see
+/// counts, but only for an action whose saved plan lists it. Manager supervision
+/// counts only when the saved target carries that evaluated, required check (see
 /// `attach_plan_prediction`). Other apply refusals (FDR, rate limits, grace
 /// caps, identity revalidation) exist only at apply time, or, like the
 /// process-tree guard, leave no recorded prediction to compare with.
@@ -48641,6 +48886,15 @@ fn attach_plan_prediction(saved_plan: &serde_json::Value, outcome: &mut serde_js
     // Old plans predate the suspension lock probe. Apply checks their live
     // locks too, but cannot attribute a refusal to a change since planning.
     let plan_evaluated = PLAN_EVALUATED_CHECKS.contains(&check.as_str())
+        || (check == "check_supervisor"
+            && saved_plan["candidates"].as_array().is_some_and(|candidates| {
+                candidates.iter().any(|candidate| {
+                    let supervisor = &candidate["supervisor"];
+                    supervisor["subject_identity"]["pid"] == outcome["pid"]
+                        && supervisor["action_precheck"]["evaluated"] == true
+                        && supervisor["action_precheck"]["required"] == true
+                })
+            }))
         || (check == "check_suspension_locks"
             && saved_plan["actions"].as_array().is_some_and(|actions| {
                 actions.iter().any(|action| {
@@ -48662,9 +48916,34 @@ fn attach_plan_prediction(saved_plan: &serde_json::Value, outcome: &mut serde_js
     let predicted = predictions
         .iter()
         .find(|refusal| refusal["check"] == check.as_str())
-        .or(predictions.first())
         .copied()
-        .cloned();
+        .cloned()
+        .or_else(|| {
+            if check != "check_supervisor" || !plan_evaluated {
+                return None;
+            }
+            // The public row keeps its first refusal. Retain the manager's
+            // own observed reason when another check was ordered ahead of it.
+            saved_plan["candidates"]
+                .as_array()?
+                .iter()
+                .find_map(|candidate| {
+                    let supervisor = &candidate["supervisor"];
+                    if supervisor["subject_identity"]["pid"] != outcome["pid"]
+                        || supervisor["action_precheck"]["evaluated"] != true
+                        || supervisor["action_precheck"]["required"] != true
+                    {
+                        return None;
+                    }
+                    let reason = supervisor["action_precheck"]["refusal"].as_str()?;
+                    Some(serde_json::json!({
+                        "check": "check_supervisor",
+                        "reason": reason,
+                        "target_pid": outcome["pid"],
+                    }))
+                })
+        })
+        .or_else(|| predictions.first().copied().cloned());
     outcome["plan_evaluated_check"] = serde_json::json!(plan_evaluated);
     outcome["evidence_changed"] = serde_json::json!(plan_evaluated && predicted.is_none());
     outcome["plan_predicted_refusal"] = predicted.unwrap_or(serde_json::Value::Null);
