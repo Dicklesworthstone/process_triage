@@ -1880,8 +1880,13 @@ fn write_fd_snapshot_from(
     for &tid in &tids {
         let task_dir = process_dir.join("task").join(tid.to_string());
         let identity = write_fd_task_identity(&task_dir, tid)?;
-        let entries = std::fs::read_dir(task_dir.join("fd"))
-            .map_err(|error| descriptor_inspection_unavailable("descriptor enumeration", error))?;
+        let fd_dir = task_dir.join("fd");
+        let entries = std::fs::read_dir(&fd_dir).map_err(|error| {
+            descriptor_inspection_unavailable(
+                "descriptor enumeration",
+                format!("cannot read {}: {error}", fd_dir.display()),
+            )
+        })?;
         for entry in entries {
             descriptor_inspection_deadline(deadline, "descriptor enumeration")?;
             if observed.descriptors.len() >= max_descriptors {
@@ -1905,8 +1910,13 @@ fn write_fd_snapshot_from(
             if name != fd.to_string() {
                 return Err(invalid());
             }
-            let target = std::fs::read_link(entry.path())
-                .map_err(|error| descriptor_inspection_unavailable("descriptor target", error))?;
+            let fd_path = entry.path();
+            let target = std::fs::read_link(&fd_path).map_err(|error| {
+                descriptor_inspection_unavailable(
+                    "descriptor target",
+                    format!("cannot read {}: {error}", fd_path.display()),
+                )
+            })?;
             // Large lock/event tables can make fdinfo arbitrarily long. Its
             // required header must fit within a fixed per-descriptor bound.
             const MAX_FDINFO_BYTES: u64 = 64 * 1024;
@@ -2067,6 +2077,7 @@ fn descriptor_safety_from_metadata(
 fn descriptor_safety_with_probe<F>(
     pid: u32,
     inspect_locks: bool,
+    inspect_cwd: bool,
     deadline: Instant,
     probe: F,
 ) -> Result<DescriptorSafetyEvidence, DescriptorInspectionError>
@@ -2083,6 +2094,10 @@ where
     let birth = read_io_birth(pid)
         .map_err(|error| descriptor_inspection_unavailable("process identity", error))?;
     let before = write_fd_snapshot(pid, deadline)?;
+    let task_root = std::path::PathBuf::from(format!("/proc/{pid}/task"));
+    let before_cwds = inspect_cwd
+        .then(|| task_working_directories(&task_root, &before, deadline))
+        .transpose()?;
     // The task walk already captured every descriptor's fdinfo, including
     // read-only and unshared tables. The system lock table also records POSIX
     // locks and blocked waiters. Require both before reporting a clear result.
@@ -2126,6 +2141,19 @@ where
     // The command inspected live numeric descriptors. Reject a close/reopen,
     // changed access mode, mount, pathname, task census or process incarnation
     // instead of mixing one file's metadata with another file's access flags.
+    if let Some(cwds) = before_cwds {
+        if task_working_directories(&task_root, &before, deadline)? != cwds {
+            return Err(DescriptorInspectionError::Changed {
+                phase: "task working directories",
+            });
+        }
+        evidence.cwd_deleted = Some(cwds.iter().any(|target| {
+            target
+                .as_os_str()
+                .as_encoded_bytes()
+                .ends_with(b" (deleted)")
+        }));
+    }
     if before != write_fd_snapshot(pid, deadline)? {
         return Err(DescriptorInspectionError::Changed {
             phase: "task identities or descriptor tables",
@@ -2210,6 +2238,7 @@ where
     descriptor_safety_with_probe(
         pid,
         false,
+        false,
         Instant::now() + WRITE_FD_INSPECTION_TIMEOUT,
         probe,
     )
@@ -2234,7 +2263,7 @@ fn write_fd_probe_runner(remaining: Duration) -> crate::collect::tool_runner::To
 /// not prove shared ownership. `None` means incomplete, changing or over-budget
 /// evidence; only a complete zero proves there are no persistent writers.
 pub fn open_write_fd_count(pid: u32) -> Option<u32> {
-    collect_descriptor_safety_evidence(pid, false)
+    collect_descriptor_safety_evidence(pid, false, false)
         .ok()
         .map(|evidence| evidence.open_write_fds)
 }
@@ -2316,8 +2345,6 @@ pub fn file_policy_evidence(
     inspect_locks: bool,
     inspect_cwd: bool,
 ) -> Result<DescriptorSafetyEvidence, String> {
-    #[cfg(not(target_os = "linux"))]
-    let _ = inspect_cwd;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use super::executor::IdentityProvider;
@@ -2330,38 +2357,41 @@ pub fn file_policy_evidence(
                     .revalidate(target)
                     .map_err(|error| error.to_string())
             },
-            || {
-                let mut evidence = collect_descriptor_safety_evidence(target.pid.0, inspect_locks)?;
-                evidence.cwd_deleted = {
-                    #[cfg(target_os = "linux")]
-                    {
-                        inspect_cwd.then(|| deleted_cwd(target.pid.0)).transpose()?
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    {
-                        None
-                    }
-                };
-                Ok(evidence)
-            },
+            || collect_descriptor_safety_evidence(target.pid.0, inspect_locks, inspect_cwd),
         )
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (target, inspect_locks);
+        let _ = (target, inspect_locks, inspect_cwd);
         Err("complete descriptor safety evidence is unsupported on this platform".to_string())
     }
 }
 
 #[cfg(target_os = "linux")]
-fn deleted_cwd(pid: u32) -> Result<bool, String> {
-    let link = format!("/proc/{pid}/cwd");
-    let target = std::fs::read_link(&link)
-        .map_err(|error| format!("CWD evidence unavailable: cannot read {link}: {error}"))?;
-    Ok(target
-        .as_os_str()
-        .as_encoded_bytes()
-        .ends_with(b" (deleted)"))
+fn task_working_directories(
+    task_root: &std::path::Path,
+    snapshot: &WriteFdSnapshot,
+    deadline: Instant,
+) -> Result<Vec<std::path::PathBuf>, DescriptorInspectionError> {
+    // CLONE_FS can be unshared independently of CLONE_FILES. Iterate the same
+    // ordered task census as the descriptor gate, without following any CWD.
+    snapshot
+        .tasks
+        .keys()
+        .map(|tid| {
+            descriptor_inspection_deadline(deadline, "task working directories")?;
+            let link = task_root.join(tid.to_string()).join("cwd");
+            std::fs::read_link(&link).map_err(|error| {
+                descriptor_inspection_unavailable(
+                    "task working directories",
+                    format!(
+                        "CWD evidence unavailable: cannot read {}: {error}",
+                        link.display()
+                    ),
+                )
+            })
+        })
+        .collect()
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
@@ -2386,23 +2416,32 @@ fn descriptor_safety_for_identity<T>(
 fn collect_descriptor_safety_evidence(
     pid: u32,
     inspect_locks: bool,
+    inspect_cwd: bool,
 ) -> Result<DescriptorSafetyEvidence, String> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = inspect_cwd;
     #[cfg(target_os = "linux")]
     {
         use crate::collect::tool_runner::ToolSpec;
         let deadline = Instant::now()
             .checked_add(WRITE_FD_INSPECTION_TIMEOUT)
             .ok_or_else(|| "descriptor inspection deadline is unavailable".to_string())?;
-        descriptor_safety_with_probe(pid, inspect_locks, deadline, |paths, remaining| {
-            let mut args = vec![
-                "-L".to_string(),
-                "-c".to_string(),
-                "%n %f %h %i".to_string(),
-                "--".to_string(),
-            ];
-            args.extend_from_slice(paths);
-            write_fd_probe_runner(remaining).run(&ToolSpec::new("stat", args))
-        })
+        descriptor_safety_with_probe(
+            pid,
+            inspect_locks,
+            inspect_cwd,
+            deadline,
+            |paths, remaining| {
+                let mut args = vec![
+                    "-L".to_string(),
+                    "-c".to_string(),
+                    "%n %f %h %i".to_string(),
+                    "--".to_string(),
+                ];
+                args.extend_from_slice(paths);
+                write_fd_probe_runner(remaining).run(&ToolSpec::new("stat", args))
+            },
+        )
         .map_err(|error| {
             format!("cannot establish complete data-loss evidence for pid {pid}: {error}")
         })
@@ -3829,7 +3868,14 @@ impl LivePreCheckProvider {
         // writable-file policy is disabled or allows some ordinary writers.
         // The same complete observation supplies both rules. Preserve specific
         // configured-gate diagnostics when independent evidence also refuses.
-        let descriptors = collect_descriptor_safety_evidence(pid, false);
+        // Use the same before/after task and descriptor snapshots for writers
+        // and locks. A separate lock walk could accept a stable, newly opened
+        // writer after the earlier no-writer observation.
+        let descriptors = collect_descriptor_safety_evidence(
+            pid,
+            self.config.block_if_locked_files,
+            self.config.block_if_deleted_cwd,
+        );
         if let Ok(evidence) = &descriptors {
             if let Some(refusal) = evidence.hard_file_refusal(PreCheck::CheckDataLossGate) {
                 return refusal;
@@ -3855,15 +3901,19 @@ impl LivePreCheckProvider {
 
         // Check locked files
         if self.config.block_if_locked_files {
-            match observe_locked_files(pid) {
-                Ok(false) => {}
-                Ok(true) => {
+            match descriptors
+                .as_ref()
+                .map(|evidence| evidence.has_locked_files)
+            {
+                Ok(Some(false)) => {}
+                Ok(Some(true)) => {
                     debug!(pid, "process has locked files");
                     return PreCheckResult::Blocked {
                         check: PreCheck::CheckDataLossGate,
                         reason: "process has locked files".to_string(),
                     };
                 }
+                Ok(None) => return unavailable("missing lock observation"),
                 Err(error) => {
                     return PreCheckResult::Blocked {
                         check: PreCheck::CheckDataLossGate,
@@ -3876,21 +3926,17 @@ impl LivePreCheckProvider {
         // This gate is supported on Linux, where procfs exposes deleted CWDs.
         #[cfg(target_os = "linux")]
         if self.config.block_if_deleted_cwd {
-            match deleted_cwd(pid) {
-                Ok(false) => {}
-                Ok(true) => {
+            match descriptors.as_ref().map(|evidence| evidence.cwd_deleted) {
+                Ok(Some(false)) => {}
+                Ok(Some(true)) => {
                     debug!(pid, "process has deleted cwd");
                     return PreCheckResult::Blocked {
                         check: PreCheck::CheckDataLossGate,
                         reason: "process CWD is deleted".to_string(),
                     };
                 }
-                Err(error) => {
-                    return PreCheckResult::Blocked {
-                        check: PreCheck::CheckDataLossGate,
-                        reason: error,
-                    };
-                }
+                Ok(None) => return unavailable("missing CWD observation"),
+                Err(error) => return unavailable(error),
             }
         }
 
@@ -4027,11 +4073,15 @@ impl LivePreCheckProvider {
     /// incarnation. A supported supervisor restart is exempted by the planner,
     /// only after its separate identity-bound adapter has been selected.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub fn planned_supervisor_refusal(&self, target: &pt_common::ProcessIdentity) -> Option<String> {
+    pub fn planned_supervisor_refusal(
+        &self,
+        target: &pt_common::ProcessIdentity,
+    ) -> Option<String> {
         use super::executor::IdentityProvider;
 
         let provider = super::signal::LiveIdentityProvider::new();
-        let identity_refusal = |stage: &str| match provider.revalidate(target) {
+        let identity_refusal = |stage: &str| {
+            match provider.revalidate(target) {
             Ok(true) => None,
             Ok(false) => Some(format!(
                 "supervisor evidence unavailable: process identity changed {stage} observation"
@@ -4039,6 +4089,7 @@ impl LivePreCheckProvider {
             Err(error) => Some(format!(
                 "supervisor evidence unavailable: cannot revalidate identity {stage} observation: {error}"
             )),
+        }
         };
         if let Some(reason) = identity_refusal("before") {
             return Some(reason);
@@ -4533,7 +4584,7 @@ impl PreCheckProvider for LivePreCheckProvider {
 
     fn check_suspension_locks(&self, pid: u32) -> PreCheckResult {
         let check = PreCheck::CheckSuspensionLocks;
-        match collect_descriptor_safety_evidence(pid, self.config.block_if_locked_files) {
+        match collect_descriptor_safety_evidence(pid, self.config.block_if_locked_files, false) {
             Ok(evidence) => {
                 if let Some(refusal) = evidence.hard_file_refusal(check.clone()) {
                     return refusal;
@@ -7869,8 +7920,8 @@ mod tests {
                 provider.check_data_loss(u32::MAX),
                 PreCheckResult::Blocked { check, reason }
                     if check == PreCheck::CheckDataLossGate
-                        && reason.contains("CWD evidence unavailable")
-                        && reason.contains(&format!("/proc/{}/cwd", u32::MAX))
+                        && reason.contains("process identity")
+                        && reason.contains(&u32::MAX.to_string())
             ));
 
             let disabled = LivePreCheckProvider::new(
@@ -8206,10 +8257,13 @@ ready = queue.Queue()
 release = threading.Event()
 shared = 2 if mode == 'inherited_lock' else os.open(path, os.O_WRONLY) if mode == 'shared' else None
 def worker():
-    if libc.unshare(0x400) != 0:
+    # Unshare CLONE_FS for the working-directory case, CLONE_FILES otherwise.
+    if libc.unshare(0x200 if mode == 'private_cwd' else 0x400) != 0:
         ready.put(('unsupported', ctypes.get_errno()))
         return
-    flags = os.O_RDONLY if mode == 'read_only' else os.O_RDWR if mode == 'fifo' else os.O_WRONLY
+    if mode == 'private_cwd':
+        os.chdir(path)
+    flags = os.O_RDONLY if mode in ('read_only', 'private_cwd') else os.O_RDWR if mode == 'fifo' else os.O_WRONLY
     fd = shared if shared is not None else os.open(path, flags)
     ready.put(('ready', threading.get_native_id(), fd))
     try:
@@ -8268,10 +8322,10 @@ finally:
                 let errno = errno.parse::<i32>().unwrap();
                 assert!(
                     matches!(errno, libc::EPERM | libc::EACCES | libc::ENOSYS),
-                    "unexpected unshare(CLONE_FILES) failure: {errno}"
+                    "unexpected unshare failure in {mode}: {errno}"
                 );
                 eprintln!(
-                    "SKIP owned thread descriptor case {mode}: unshare(CLONE_FILES) unavailable: {}",
+                    "SKIP owned thread case {mode}: unshare unavailable: {}",
                     std::io::Error::from_raw_os_error(errno)
                 );
                 return None;
@@ -8288,6 +8342,63 @@ finally:
                 tid,
                 fd,
             })
+        }
+
+        #[test]
+        fn private_worker_cwd_is_checked_in_the_same_window_as_writers_and_locks() {
+            use crate::collect::tool_runner::ToolSpec;
+
+            let cwd = tempfile::tempdir().unwrap();
+            let Some(child) = thread_descriptor_child(cwd.path(), "private_cwd", None) else {
+                return;
+            };
+            let pid = child.fixture.child.id();
+            assert_ne!(
+                std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap(),
+                cwd.path()
+            );
+            assert_eq!(
+                std::fs::read_link(format!("/proc/{pid}/task/{}/cwd", child.tid)).unwrap(),
+                cwd.path()
+            );
+            assert!(cwd_only_provider().check_data_loss(pid).is_passed());
+            let result = descriptor_safety_with_probe(
+                pid,
+                true,
+                true,
+                Instant::now() + WRITE_FD_INSPECTION_TIMEOUT,
+                |paths, remaining| {
+                    let mut args =
+                        vec!["-L".into(), "-c".into(), "%n %f %h %i".into(), "--".into()];
+                    args.extend_from_slice(paths);
+                    let output =
+                        write_fd_probe_runner(remaining).run(&ToolSpec::new("stat", args))?;
+                    cwd.close().unwrap();
+                    Ok(output)
+                },
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(DescriptorInspectionError::Changed {
+                        phase: "task working directories",
+                    })
+                ),
+                "{result:?}"
+            );
+            let evidence = collect_descriptor_safety_evidence(pid, true, true).unwrap();
+            assert_eq!(evidence.cwd_deleted, Some(true));
+            assert_eq!(evidence.has_locked_files, Some(false));
+            assert_eq!(evidence.open_write_fds, 0);
+            assert!(matches!(cwd_only_provider().check_data_loss(pid),
+                PreCheckResult::Blocked { check: PreCheck::CheckDataLossGate, reason }
+                    if reason == "process CWD is deleted"));
+            assert_eq!(
+                collect_descriptor_safety_evidence(pid, true, false)
+                    .unwrap()
+                    .cwd_deleted,
+                None
+            );
         }
 
         #[test]
@@ -9577,12 +9688,17 @@ finally:
                     // An enabled lock gate must retain that refusal as well.
                     let lock_provider = lock_only_provider();
                     let error = observe_locked_files(pid).unwrap_err();
-                    assert!(error.contains("fdinfo"), "{error}");
+                    assert!(
+                        error.contains(&format!("/proc/{pid}/task/{pid}/fd")),
+                        "{error}"
+                    );
+                    assert!(error.contains("Permission denied"), "{error}");
                     let result = lock_provider.check_data_loss(pid);
                     assert!(matches!(result, PreCheckResult::Blocked { check, reason }
                         if check == PreCheck::CheckDataLossGate
                             && reason.contains("locked-file evidence unavailable")
-                            && reason.contains("fdinfo")));
+                            && reason.contains(&format!("/proc/{pid}/task/{pid}/fd"))
+                            && reason.contains("Permission denied")));
 
                     // The same owned, live child also hides its CWD. A failed
                     // lookup must not become a negative deleted-directory result.
@@ -9593,8 +9709,8 @@ finally:
                     let result = cwd_only_provider().check_data_loss(pid);
                     assert!(matches!(result, PreCheckResult::Blocked { check, reason }
                         if check == PreCheck::CheckDataLossGate
-                            && reason.contains("CWD evidence unavailable")
-                            && reason.contains(&cwd_path)));
+                            && reason.contains("complete data-loss evidence")
+                            && reason.contains("Permission denied")));
 
                     // An unreadable caller environment cannot establish that
                     // its multiplexer or SSH session is absent, either.
@@ -10168,7 +10284,7 @@ while True:
                 .unwrap();
             let mut fixture = descriptor_child(file, false);
             let pid = fixture.child.id();
-            let expired = descriptor_safety_with_probe(pid, true, Instant::now(), |_, _| {
+            let expired = descriptor_safety_with_probe(pid, true, false, Instant::now(), |_, _| {
                 panic!("an expired inspection cannot invoke its metadata probe")
             })
             .expect_err("expired inspection must refuse before collecting evidence");
@@ -10754,10 +10870,7 @@ while True:
         }
 
         #[test]
-        fn live_provider_has_deleted_cwd_self() {
-            let pid = std::process::id();
-            // Our CWD should not be deleted.
-            assert_eq!(deleted_cwd(pid), Ok(false));
+        fn live_provider_accepts_a_linked_working_directory() {
             // The complete data-loss gate requires a stable descriptor census,
             // unlike this test process's concurrently changing task/FD tables.
             let fixture = descriptor_child(std::fs::File::open("/dev/null").unwrap(), false);
