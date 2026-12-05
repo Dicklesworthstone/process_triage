@@ -662,9 +662,8 @@ impl ProtectedFilter {
     ///
     /// With built-in protection on:
     /// - supervised services (system/user units, containers) are protected;
-    /// - login-session / transient-scope workloads are exempt from `never_kill_ppid`
-    ///   and `protected_users` (a root build started over SSH, or an orphan reparented
-    ///   to PID 1, is a legitimate candidate, not a system service).
+    /// - login-session / transient-scope workloads may be evaluated when reparented
+    ///   to PID 1 or owned by root. Other protected parents and users still apply.
     pub fn is_protected_with_role(
         &self,
         record: &ProcessRecord,
@@ -736,7 +735,7 @@ impl ProtectedFilter {
 
         // Check protected PPIDs (orphans inside a login session are candidates, not
         // services, when built-in protection classifies them via cgroups)
-        if self.protected_ppids.contains(&ppid) && !session_workload {
+        if self.protected_ppids.contains(&ppid) && !(session_workload && ppid == 1) {
             trace!(pid, ppid, "Process matches protected PPID");
             return Some(ProtectedMatch {
                 pid,
@@ -3192,8 +3191,7 @@ pub enum BuiltinPlacement {
     /// macOS system domain, Apple platform binary or app bundle: protected.
     MacSystem(&'static str),
     /// Started by a person or agent (login session, transient scope, or a macOS
-    /// user's own process): exempt from `never_kill_ppid`, and from `protected_users`
-    /// for root, because an orphan reparented to PID 1 is a candidate.
+    /// user's own process): exempt from the PID 1 parent and root owner protections.
     UserWorkload,
     /// No placement known (Linux without systemd cgroups: cgroup v1, a container's
     /// root namespace; a macOS process whose owner is unknown). The configured

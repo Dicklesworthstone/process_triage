@@ -763,7 +763,9 @@ impl PolicyEnforcer {
 
         // Check protected PPIDs (login-session workloads reparented to init are
         // orphans, i.e. candidates, when built-in protection classified them)
-        if !session_workload && self.never_kill_ppid.contains(&candidate.ppid) {
+        if self.never_kill_ppid.contains(&candidate.ppid)
+            && !(session_workload && candidate.ppid == 1)
+        {
             return PolicyCheckResult::blocked(PolicyViolation {
                 kind: ViolationKind::ProtectedPpid,
                 message: format!(
@@ -2154,8 +2156,8 @@ mod tests {
         assert!(!result.allowed);
     }
 
-    /// The scan filter and the enforcer place processes alike: under the default
-    /// guardrails (never_kill_ppid [1], protected_users [root]) a process the scan
+    /// The scan filter and the enforcer place processes alike: under the configured
+    /// guardrails a process the scan
     /// evaluates is never blocked by the enforcer for protection, and a protected one
     /// is never let through. On macOS this runs the owner/executable placement (the
     /// enforcer used to block every macOS orphan through never_kill_ppid).
@@ -2165,7 +2167,9 @@ mod tests {
         use crate::collect::{CgroupRole, ProcessRecord, ProcessState};
         use pt_common::{ProcessId, StartId};
 
-        let policy = Policy::default();
+        let mut policy = Policy::default();
+        let protected_parent = 4700;
+        policy.guardrails.never_kill_ppid.push(protected_parent);
         let filter = ProtectedFilter::from_guardrails(&policy.guardrails).unwrap();
         let enforcer = PolicyEnforcer::new(&policy, None).unwrap();
         let roles = [
@@ -2184,7 +2188,7 @@ mod tests {
         let mut evaluated = 0;
         for role in roles {
             for user in ["alice", "root"] {
-                for ppid in [1u32, 4242] {
+                for ppid in [1u32, 4242, protected_parent] {
                     for (comm, cmd) in commands {
                         let record = ProcessRecord {
                             pid: ProcessId(5000),
@@ -2219,6 +2223,19 @@ mod tests {
                         let result = enforcer.check_action(&candidate, Action::Kill, false);
 
                         let case = format!("{role:?} {user} ppid={ppid} {cmd}");
+                        if ppid == protected_parent && role.is_user_workload() && comm == "python3"
+                        {
+                            assert_eq!(
+                                scan_protected.as_ref().map(|matched| matched.matched_field),
+                                Some(crate::collect::protected::MatchedField::Ppid),
+                                "{case}"
+                            );
+                            assert_eq!(
+                                result.violation.as_ref().map(|violation| &violation.kind),
+                                Some(&ViolationKind::ProtectedPpid),
+                                "{case}"
+                            );
+                        }
                         match scan_protected {
                             Some(m) => assert!(
                                 !result.allowed,
