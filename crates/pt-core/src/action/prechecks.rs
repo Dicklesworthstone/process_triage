@@ -205,45 +205,6 @@ fn process_state_precheck(
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn parse_supervision_cgroup_path(pid: u32, content: &str) -> Result<Option<String>, String> {
-    let invalid =
-        |reason: &str| format!("invalid /proc/{pid}/cgroup supervision evidence: {reason}");
-    let mut unified = None;
-    let mut systemd = None;
-    let mut hierarchies = HashSet::new();
-    for line in content.lines() {
-        let mut fields = line.splitn(3, ':');
-        let (Some(hierarchy), Some(controllers), Some(path)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
-            return Err(invalid("truncated row"));
-        };
-        let hierarchy: u32 = hierarchy
-            .parse()
-            .map_err(|_| invalid("invalid hierarchy"))?;
-        if !hierarchies.insert(hierarchy) {
-            return Err(invalid("duplicate hierarchy"));
-        }
-        if !path.starts_with('/') || (hierarchy == 0) != controllers.is_empty() {
-            return Err(invalid("invalid path or controllers"));
-        }
-        if hierarchy == 0 {
-            unified = Some(path.to_string());
-        } else if controllers
-            .split(',')
-            .any(|controller| controller == "name=systemd")
-            && systemd.replace(path.to_string()).is_some()
-        {
-            return Err(invalid("duplicate systemd hierarchy"));
-        }
-    }
-    if hierarchies.is_empty() {
-        return Err(invalid("empty table"));
-    }
-    Ok(unified.or(systemd))
-}
-
 /// Errors during pre-check validation.
 #[derive(Debug, Error)]
 pub enum PreCheckError {
@@ -4156,12 +4117,7 @@ impl LivePreCheckProvider {
     #[cfg(target_os = "linux")]
     fn read_supervision_cgroup_path(&self, pid: u32) -> Result<Option<String>, String> {
         let before = read_required_proc_stat(pid).map_err(|error| error.to_string())?;
-        let cgroup_path = format!("/proc/{pid}/cgroup");
-        let content_bytes = std::fs::read(&cgroup_path)
-            .map_err(|error| format!("cannot read {cgroup_path}: {error}"))?;
-        let content = std::str::from_utf8(&content_bytes)
-            .map_err(|_| format!("invalid UTF-8 at {cgroup_path}"))?;
-        let path = parse_supervision_cgroup_path(pid, content)?;
+        let path = crate::collect::cgroup::observe_supervision_cgroup_path(pid)?;
         let after = read_required_proc_stat(pid).map_err(|error| error.to_string())?;
         if after.starttime != before.starttime {
             return Err(format!("cgroup supervision evidence changed for PID {pid}"));
@@ -7578,6 +7534,7 @@ mod tests {
 
     #[test]
     fn supervisor_cgroup_observation_preserves_session_exemptions() {
+        use crate::collect::cgroup::parse_supervision_cgroup_path;
         for path in [
             "/user.slice/user-1000.slice/session-42.scope",
             "/user.slice/user-1000.slice/user@1000.service/app.slice/owned.scope",

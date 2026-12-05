@@ -301,6 +301,7 @@ impl Peer {
 
 enum PeerProtection {
     Fuse(Vec<String>),
+    Supervised(String),
     Infrastructure {
         comm: String,
         rule: &'static str,
@@ -324,6 +325,9 @@ impl PeerProtection {
             Self::Infrastructure { comm, rule, notes } => format!(
                 "builtin.peer_transport: anonymous Unix socket peer held by protected process {comm:?} (PID {pid}): {rule}: {notes}; inspect its service and transport before taking action"
             ),
+            Self::Supervised(path) => format!(
+                "builtin.peer_transport: anonymous Unix socket peer held by supervised PID {pid} in cgroup {path:?}; inspect its service and transport before taking action"
+            ),
         }
     }
 }
@@ -344,6 +348,41 @@ fn protected_peer(pid: u32) -> Result<Option<PeerProtection>, &'static str> {
                 .map_err(|_| "peer command arguments are unavailable")
         },
     )
+}
+
+/// An endpoint holder can run an arbitrary binary inside a protected service.
+/// Re-observe placement across command and FUSE inspection before clearing it.
+fn protected_endpoint_owner(pid: u32) -> Result<Option<PeerProtection>, &'static str> {
+    peer_protection_with_placement(
+        || {
+            super::cgroup::observe_supervision_cgroup_path(pid)
+                .map_err(|_| "peer cgroup placement evidence is unavailable or invalid")
+        },
+        |path| super::cgroup::classify_live_cgroup_path(pid, path),
+        || protected_peer(pid),
+    )
+}
+
+fn peer_protection_with_placement(
+    mut membership: impl FnMut() -> Result<Option<String>, &'static str>,
+    role: impl FnOnce(&str) -> super::cgroup::CgroupRole,
+    command_and_fuse: impl FnOnce() -> Result<Option<PeerProtection>, &'static str>,
+) -> Result<Option<PeerProtection>, &'static str> {
+    let before = membership();
+    let evidence = command_and_fuse();
+    if matches!(evidence, Ok(Some(_))) {
+        return evidence;
+    }
+    let path = before?;
+    if let Some(path) = &path {
+        if role(path).is_supervised_service() {
+            return Ok(Some(PeerProtection::Supervised(path.clone())));
+        }
+    }
+    if membership()? != path {
+        return Err("peer cgroup placement changed during inspection");
+    }
+    evidence
 }
 
 fn classify_peer(
@@ -822,7 +861,7 @@ impl FusePeerScan {
             comm,
             DESCRIPTOR_BUDGET,
             read_peer_table_for_targets,
-            protected_peer,
+            protected_endpoint_owner,
         )
     }
 
@@ -1117,7 +1156,7 @@ pub(crate) struct FusePeerLookup {
 
 impl FusePeerLookup {
     pub(crate) fn refusal(&self, pid: u32, comm: &str) -> Option<String> {
-        self.refusal_with_reader(pid, comm, read_peer_table, protected_peer)
+        self.refusal_with_reader(pid, comm, read_peer_table, protected_endpoint_owner)
     }
 
     #[cfg(test)]
@@ -1838,6 +1877,99 @@ mod tests {
             Ok(Some(PeerProtection::Fuse(_)))
         ));
         assert!(protected_peer(u32::MAX).is_err());
+    }
+
+    #[test]
+    fn anonymous_transport_inherits_verified_peer_placement() {
+        use super::super::cgroup::{classify_cgroup_path, parse_supervision_cgroup_path};
+        use std::os::unix::net::UnixStream;
+
+        let (peer, transport) = UnixStream::pair().unwrap();
+        let (mut owner, control, _) = spawn_endpoint_holder(peer, "pt-worker");
+        let (mut helper, input, _) = spawn_endpoint_holder(transport, "pt-helper");
+        let pid = helper.0.id();
+        let owner_pid = owner.0.id();
+        let remote = socket_inode(pid, 9).unwrap();
+        let local = socket_inode(owner_pid, 9).unwrap();
+        let row = format!(
+            "u_str ESTAB 0 0 * {local} * {remote} users:((\"worker\",pid={owner_pid},fd=9))"
+        );
+        for (content, expected) in [
+            (
+                "0::/system.slice/private-worker.service",
+                Some("private-worker.service"),
+            ),
+            (
+                "1:name=systemd:/user.slice/user@1000.service/app.slice/worker.service",
+                Some("worker.service"),
+            ),
+            ("0::/kubepods.slice/workload", Some("kubepods.slice")),
+            ("0::/user.slice/user-1000.slice/session-7.scope", None),
+            ("4:cpu:/batch", None),
+            ("0::/one\n0::/two", Some("cgroup evidence invalid")),
+        ] {
+            let refusal = FusePeerLookup::default().refusal_with(
+                pid,
+                "pt-helper",
+                || Some(index_peers(&row)),
+                |observed| {
+                    assert_eq!(observed, owner_pid);
+                    peer_protection_with_placement(
+                        || {
+                            parse_supervision_cgroup_path(observed, content)
+                                .map_err(|_| "cgroup evidence invalid")
+                        },
+                        classify_cgroup_path,
+                        || protected_peer(observed),
+                    )
+                },
+            );
+            match expected {
+                Some(expected) => {
+                    let reason = refusal.unwrap();
+                    assert!(reason.contains(expected), "{reason}");
+                    assert!(reason.contains(&owner_pid.to_string()), "{reason}");
+                }
+                None => assert!(refusal.is_none(), "{refusal:?}"),
+            }
+        }
+        drop((control, input));
+        assert!(owner.0.wait().unwrap().success());
+        assert!(helper.0.wait().unwrap().success());
+    }
+
+    #[test]
+    fn endpoint_owner_clearance_requires_stable_membership() {
+        use super::super::cgroup::classify_cgroup_path;
+        for after in [
+            Err("peer membership unreadable"),
+            Ok(Some("/system.slice/db.service".into())),
+        ] {
+            let mut samples = [Ok(Some("/session-1.scope".into())), after].into_iter();
+            assert!(peer_protection_with_placement(
+                || samples.next().unwrap(),
+                classify_cgroup_path,
+                || Ok(None),
+            )
+            .is_err());
+        }
+        let reason = peer_protection_with_placement(
+            || Ok(Some("/system.slice/private-worker.service".into())),
+            classify_cgroup_path,
+            || Err("peer command unavailable"),
+        )
+        .unwrap()
+        .unwrap()
+        .refusal(42);
+        assert!(reason.contains("private-worker.service"), "{reason}");
+        assert!(matches!(
+            peer_protection_with_placement(
+                || Err("peer membership unreadable"),
+                classify_cgroup_path,
+                || Ok(Some(PeerProtection::Fuse(vec![]))),
+            ),
+            Ok(Some(PeerProtection::Fuse(_)))
+        ));
     }
 
     #[test]
@@ -3148,7 +3280,16 @@ mod tests {
             );
             if native_available {
                 let actual = FusePeerLookup::default().refusal(pid, "pt-helper");
-                assert_eq!(actual.is_some(), protected, "{command}: {actual:?}");
+                let supervised =
+                    super::super::cgroup::read_cgroup_role(server.0.id()).is_supervised_service();
+                assert_eq!(
+                    actual.is_some(),
+                    protected || supervised,
+                    "{command}: {actual:?}"
+                );
+                if supervised && !protected {
+                    assert!(actual.unwrap().contains("supervised PID"));
+                }
             }
         }
         writeln!(control, "detached").unwrap();

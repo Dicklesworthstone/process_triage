@@ -866,29 +866,66 @@ pub fn desktop_app_unit(path: &str) -> Option<&str> {
 pub fn read_systemd_cgroup_path(pid: u32) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
-        let bytes = fs::read(format!("/proc/{pid}/cgroup")).ok()?;
-        let content = String::from_utf8_lossy(&bytes);
-        let mut v1_systemd: Option<&str> = None;
-        for line in content.lines() {
-            let mut parts = line.splitn(3, ':');
-            let (Some(h), Some(ctrl), Some(path)) = (parts.next(), parts.next(), parts.next())
-            else {
-                continue;
-            };
-            if h == "0" && ctrl.is_empty() {
-                return Some(path.trim().to_string());
-            }
-            if ctrl == "name=systemd" {
-                v1_systemd = Some(path);
-            }
-        }
-        v1_systemd.map(|p| p.trim().to_string())
+        observe_supervision_cgroup_path(pid).ok().flatten()
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = pid;
         None
     }
+}
+
+/// Keep a readable v1 table without a systemd hierarchy distinct from an
+/// unreadable or malformed table when placement is required for clearance.
+#[cfg(target_os = "linux")]
+pub(crate) fn observe_supervision_cgroup_path(pid: u32) -> Result<Option<String>, String> {
+    let file = format!("/proc/{pid}/cgroup");
+    let bytes = super::procfs::read_bounded(Path::new(&file), 128 * 1024)
+        .map_err(|error| format!("cannot read {file}: {error}"))?;
+    let content = std::str::from_utf8(&bytes).map_err(|_| format!("invalid UTF-8 at {file}"))?;
+    parse_supervision_cgroup_path(pid, content)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_supervision_cgroup_path(
+    pid: u32,
+    content: &str,
+) -> Result<Option<String>, String> {
+    let invalid =
+        |reason: &str| format!("invalid /proc/{pid}/cgroup supervision evidence: {reason}");
+    let mut unified = None;
+    let mut systemd = None;
+    let mut hierarchies = std::collections::HashSet::new();
+    for line in content.lines() {
+        let mut fields = line.splitn(3, ':');
+        let (Some(hierarchy), Some(controllers), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            return Err(invalid("truncated row"));
+        };
+        let hierarchy: u32 = hierarchy
+            .parse()
+            .map_err(|_| invalid("invalid hierarchy"))?;
+        if !hierarchies.insert(hierarchy) {
+            return Err(invalid("duplicate hierarchy"));
+        }
+        if !path.starts_with('/') || (hierarchy == 0) != controllers.is_empty() {
+            return Err(invalid("invalid path or controllers"));
+        }
+        if hierarchy == 0 {
+            unified = Some(path.to_string());
+        } else if controllers
+            .split(',')
+            .any(|controller| controller == "name=systemd")
+            && systemd.replace(path.to_string()).is_some()
+        {
+            return Err(invalid("duplicate systemd hierarchy"));
+        }
+    }
+    if hierarchies.is_empty() {
+        return Err(invalid("empty table"));
+    }
+    Ok(unified.or(systemd))
 }
 
 /// Classify a live process by reading `/proc/<pid>/cgroup` (Linux only).
