@@ -464,8 +464,7 @@ pub fn generate_plan(bundle: &DecisionBundle) -> Plan {
             }
 
             let mut pre_checks = pre_checks_for(action);
-            // Add state verification only for actions likely to fail in D-state
-            if is_d_state && matches!(action, Action::Kill | Action::Restart) {
+            if is_d_state && action == Action::Restart {
                 pre_checks.push(PreCheck::VerifyProcessState);
             }
 
@@ -656,6 +655,11 @@ fn pre_checks_for(action: Action) -> Vec<PreCheck> {
     ];
     match action {
         Action::Kill | Action::Restart => {
+            // A target seen running can enter uninterruptible sleep or exit
+            // before a saved kill plan is applied.
+            if action == Action::Kill {
+                checks.push(PreCheck::VerifyProcessState);
+            }
             checks.push(PreCheck::CheckDataLossGate);
             checks.push(PreCheck::CheckSupervisor);
             checks.push(PreCheck::CheckAgentSupervision);
@@ -1991,6 +1995,14 @@ mod tests {
         assert_eq!(action.routing, ActionRouting::Direct);
         assert_eq!(action.confidence, ActionConfidence::Normal);
         assert!(action.d_state_diagnostics.is_none());
+        assert!(action.pre_checks.contains(&PreCheck::VerifyProcessState));
+
+        // Earlier plans saved this check only for a known D-state target.
+        let mut saved = action.clone();
+        saved
+            .pre_checks
+            .retain(|c| *c != PreCheck::VerifyProcessState);
+        assert!(effective_pre_checks(&saved).contains(&PreCheck::VerifyProcessState));
     }
 
     #[test]
