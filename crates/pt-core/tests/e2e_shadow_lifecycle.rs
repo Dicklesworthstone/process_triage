@@ -764,14 +764,26 @@ fn shadow_history_window_selects_across_batches_and_keeps_prior_verdict_context(
         let mut obs = seed[0].clone();
         let timestamp = format!("2026-01-15T10:{minute:02}:00Z");
         obs["timestamp"] = serde_json::json!(timestamp);
+        let birth = format!("{:064x}", 1000);
         obs["events"] = if verdict {
             serde_json::json!([{
                 "timestamp": timestamp,
                 "event_type": EventType::HumanVerdict,
-                "details": r#"{"source":"agent_label","verdict":"kill"}"#,
+                "details": serde_json::json!({
+                    "source": "agent_label",
+                    "verdict": "kill",
+                    "process_birth_id": birth,
+                }).to_string(),
             }])
         } else {
-            serde_json::json!([])
+            serde_json::json!([{
+                "timestamp": timestamp,
+                "event_type": EventType::EvidenceSnapshot,
+                "details": serde_json::json!({
+                    "process_birth_id": birth,
+                    "comm": "worker",
+                }).to_string(),
+            }])
         };
         obs
     };

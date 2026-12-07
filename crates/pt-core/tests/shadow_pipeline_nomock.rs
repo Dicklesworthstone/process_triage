@@ -65,13 +65,20 @@ fn shadow_export_and_report_from_fixture() -> Result<(), Box<dyn Error>> {
         report_json
             .get("resolved_predictions")
             .and_then(|v| v.as_u64()),
+        Some(0),
+        "legacy verdicts without a verified birth cannot become calibration labels"
+    );
+    assert_eq!(
+        report_json
+            .get("excluded_identity_verdicts")
+            .and_then(|v| v.as_u64()),
         Some(1)
     );
     assert_eq!(
         report_json
             .get("pending_predictions")
             .and_then(|v| v.as_u64()),
-        Some(1)
+        Some(2)
     );
 
     Ok(())

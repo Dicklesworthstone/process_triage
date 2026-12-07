@@ -241,6 +241,7 @@ pub fn record_reviewed_verdict(
     let timestamp = Utc::now();
     let identity_hash =
         compute_reviewed_identity_hash(identity.uid, &identity.start_id.0, comm, cmd);
+    let process_birth_id = compute_process_birth_id(identity);
     let mut storage = ShadowStorage::new(config.clone())?;
     storage.record(Observation {
         timestamp,
@@ -255,6 +256,7 @@ pub fn record_reviewed_verdict(
                     "verdict": verdict,
                     "source": source,
                     "comm": comm,
+                    "process_birth_id": process_birth_id,
                 })
                 .to_string(),
             ),
@@ -449,6 +451,7 @@ impl ShadowRecorder {
             &proc.comm,
             signature_category,
             Some(&self.storage.config().host_id),
+            Some(&proc.identity()),
         ) {
             events.push(event);
         }
@@ -913,12 +916,30 @@ fn compute_identity_hash(proc: &ProcessRecord) -> String {
 
 fn compute_reviewed_identity_hash(uid: u32, start_id: &str, comm: &str, cmd: &str) -> String {
     let mut hasher = Sha256::new();
+    hasher.update(b"pt-shadow-command-v2\0");
     hasher.update(uid.to_le_bytes());
-    hasher.update(start_id.as_bytes());
-    hasher.update(comm.as_bytes());
-    hasher.update(cmd.as_bytes());
+    for part in [start_id, comm, cmd] {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
     let digest = hasher.finalize();
     hex::encode(&digest[..8])
+}
+
+/// A verified kernel birth supplies one independent calibration verdict even
+/// if it changes command or owner. This exclusion key never replaces the
+/// command-specific, UID-bound prediction join above.
+fn compute_process_birth_id(identity: &ProcessIdentity) -> Option<String> {
+    crate::decision::decision_store::DecisionStore::validate_review_identity(identity).ok()?;
+    let mut digest = Sha256::new();
+    digest.update(b"pt-shadow-process-birth-v1\0");
+    // The verified start ID already contains the OS boot identity. A logging
+    // host label can change after a hostname or machine-ID availability change
+    // while this same process is alive, so it cannot scope independence.
+    digest.update((identity.start_id.0.len() as u64).to_le_bytes());
+    digest.update(identity.start_id.0.as_bytes());
+    digest.update(identity.pid.0.to_le_bytes());
+    Some(hex::encode(digest.finalize()))
 }
 
 fn build_evidence_event(
@@ -926,7 +947,9 @@ fn build_evidence_event(
     comm: &str,
     signature_category: Option<&str>,
     host_id: Option<&str>,
+    identity: Option<&ProcessIdentity>,
 ) -> Option<ProcessEvent> {
+    let process_birth_id = identity.and_then(compute_process_birth_id);
     let signature_category = signature_category.map(str::trim).filter(|s| !s.is_empty());
     let host_id = host_id
         .map(str::trim)
@@ -948,6 +971,7 @@ fn build_evidence_event(
         && ledger.top_evidence.is_empty()
         && signature_category.is_none()
         && host_id.is_none()
+        && process_birth_id.is_none()
     {
         return None;
     }
@@ -955,6 +979,7 @@ fn build_evidence_event(
         "comm": comm,
         "signature_category": signature_category,
         "host_id": host_id,
+        "process_birth_id": process_birth_id,
         "why_summary": ledger.why_summary,
         "top_evidence": ledger.top_evidence,
         "bayes_factors": top,
@@ -2031,6 +2056,10 @@ mod tests {
             assert_eq!(details["verdict"], serde_json::to_value(verdict).unwrap());
             assert_eq!(details["source"], source.as_str());
             assert_eq!(details["comm"], "sleep");
+            assert_eq!(
+                details["process_birth_id"].as_str(),
+                compute_process_birth_id(&proc.identity()).as_deref()
+            );
             assert_eq!(obs.belief.recommendation, "human_verdict");
         }
         assert!(!directory.path().join("pending.json").exists());
@@ -2152,6 +2181,122 @@ mod tests {
     }
 
     #[test]
+    fn command_identity_preserves_field_boundaries() {
+        // The former unframed comm+cmd concatenation gave both workloads the
+        // exact same digest, so a verdict could join the wrong command snapshot.
+        let first = make_proc(42, "ab", "c");
+        let second = make_proc(42, "a", "bc");
+        assert_ne!(
+            compute_identity_hash(&first),
+            compute_identity_hash(&second)
+        );
+        assert_eq!(
+            compute_process_birth_id(&first.identity()),
+            compute_process_birth_id(&second.identity())
+        );
+    }
+
+    #[test]
+    fn calibration_birth_key_survives_command_and_owner_changes_but_not_pid_reuse() {
+        let first = make_proc(42, "worker", "worker --phase=one");
+        let mut rewritten = first.clone();
+        rewritten.comm = "new-title".into();
+        rewritten.cmd = "new-program --phase=two".into();
+        rewritten.uid += 1;
+        let birth = compute_process_birth_id(&first.identity()).unwrap();
+        assert_eq!(birth.len(), 64);
+        assert_eq!(
+            compute_process_birth_id(&rewritten.identity()).as_deref(),
+            Some(birth.as_str())
+        );
+        assert_ne!(
+            compute_identity_hash(&first),
+            compute_identity_hash(&rewritten)
+        );
+        rewritten.start_id = pt_common::StartId::from_linux("boot", 6, 42);
+        assert_ne!(
+            compute_process_birth_id(&rewritten.identity()).as_deref(),
+            Some(birth.as_str())
+        );
+        let mut weak = first.identity();
+        weak.quality = pt_common::IdentityQuality::NoBootId;
+        assert!(compute_process_birth_id(&weak).is_none());
+        weak = first.identity();
+        weak.start_id = pt_common::StartId("unknown:5:42".into());
+        assert!(compute_process_birth_id(&weak).is_none());
+    }
+
+    #[test]
+    fn recorded_title_changes_and_repeated_verdicts_keep_one_calibration_label() {
+        use crate::calibrate::validation::{shadow_process_birth_id, ValidationEngine};
+
+        let directory = TempDir::new().unwrap();
+        let config = ShadowStorageConfig {
+            base_dir: directory.path().to_path_buf(),
+            auto_compact: false,
+            delete_expired: false,
+            ..Default::default()
+        };
+        let mut recorder = ShadowRecorder::with_config(config.clone()).unwrap();
+        let mut process = make_proc(614, "worker", "worker --phase=one");
+        let posterior = ClassScores {
+            useful: 0.1,
+            useful_bad: 0.0,
+            abandoned: 0.9,
+            zombie: 0.0,
+        };
+        let ledger = make_ledger(Confidence::High, Vec::new(), Vec::new(), "");
+        let decision = make_decision(Action::Keep);
+        let mut command_ids = Vec::new();
+        for (phase, verdict) in [(1, Verdict::Kill), (2, Verdict::Spare)] {
+            process.comm = format!("worker-phase-{phase}");
+            process.cmd = format!("worker --phase={phase}");
+            recorder
+                .record_candidate(&process, &posterior, &ledger, &decision, None, None)
+                .unwrap();
+            recorder.flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            command_ids.push(
+                record_reviewed_verdict(
+                    &config,
+                    &process.identity(),
+                    &process.comm,
+                    &process.cmd,
+                    verdict,
+                    HumanVerdictSource::AgentLabel,
+                )
+                .unwrap(),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_ne!(command_ids[0], command_ids[1]);
+        let mut observations = Vec::new();
+        for entry in fs::read_dir(directory.path().join("hot/pid_614")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+                let batch: Vec<Observation> =
+                    serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                observations.extend(batch);
+            }
+        }
+        assert_eq!(observations.len(), 4);
+        let birth = compute_process_birth_id(&process.identity()).unwrap();
+        assert!(observations.iter().all(|observation| {
+            observation
+                .events
+                .iter()
+                .any(|event| shadow_process_birth_id(event).as_deref() == Some(birth.as_str()))
+        }));
+        let engine = ValidationEngine::from_shadow_observations(&observations, 0.5);
+        let report = engine.compute_report().unwrap();
+        assert_eq!(engine.records().len(), 2);
+        assert_eq!((report.positive_labels, report.negative_labels), (1, 0));
+        assert_eq!(report.excluded_repeat_verdicts, 1);
+        assert_eq!(report.excluded_identity_verdicts, 0);
+        assert_eq!(engine.resolved_records()[0].identity_hash, command_ids[0]);
+    }
+
+    #[test]
     fn hash_ignores_pid() {
         let mut p1 = make_proc(1, "bash", "bash");
         let mut p2 = make_proc(999, "bash", "bash");
@@ -2176,7 +2321,8 @@ mod tests {
         let top = vec!["old process".to_string()];
         let ledger = make_ledger(Confidence::High, factors, top, "Likely abandoned");
         let event =
-            build_evidence_event(&ledger, "sleep", Some("TestRunner"), Some("host-a")).unwrap();
+            build_evidence_event(&ledger, "sleep", Some("TestRunner"), Some("host-a"), None)
+                .unwrap();
         assert_eq!(event.event_type, EventType::EvidenceSnapshot);
         let details: serde_json::Value =
             serde_json::from_str(event.details.as_ref().unwrap()).unwrap();
@@ -2190,19 +2336,37 @@ mod tests {
     #[test]
     fn evidence_event_none_when_empty() {
         let ledger = make_ledger(Confidence::Low, vec![], vec![], "");
-        assert!(build_evidence_event(&ledger, "bash", None, None).is_none());
+        assert!(build_evidence_event(&ledger, "bash", None, None, None).is_none());
     }
 
     #[test]
     fn prediction_metadata_survives_an_empty_evidence_ledger() {
         let ledger = make_ledger(Confidence::Low, vec![], vec![], "");
         let event =
-            build_evidence_event(&ledger, "worker", Some("TestRunner"), Some("unknown")).unwrap();
+            build_evidence_event(&ledger, "worker", Some("TestRunner"), Some("unknown"), None)
+                .unwrap();
         let details: serde_json::Value =
             serde_json::from_str(event.details.as_deref().unwrap()).unwrap();
         assert_eq!(details["signature_category"], "TestRunner");
         assert!(details["host_id"].is_null());
-        assert!(build_evidence_event(&ledger, "worker", Some(" "), Some("unknown")).is_none());
+        assert!(
+            build_evidence_event(&ledger, "worker", Some(" "), Some("unknown"), None).is_none()
+        );
+    }
+
+    #[test]
+    fn verified_birth_is_recorded_even_when_other_prediction_metadata_is_empty() {
+        let ledger = make_ledger(Confidence::Low, vec![], vec![], "");
+        let process = make_proc(42, "worker", "worker");
+        let event = build_evidence_event(&ledger, "worker", None, None, Some(&process.identity()))
+            .expect("a verified birth is prediction metadata");
+        assert_eq!(
+            crate::calibrate::validation::shadow_process_birth_id(&event),
+            compute_process_birth_id(&process.identity())
+        );
+        let mut weak = process.identity();
+        weak.quality = pt_common::IdentityQuality::PidOnly;
+        assert!(build_evidence_event(&ledger, "worker", None, None, Some(&weak)).is_none());
     }
 
     #[test]
@@ -2213,7 +2377,7 @@ mod tests {
             vec!["some evidence".to_string()],
             "why",
         );
-        let event = build_evidence_event(&ledger, "node", None, None);
+        let event = build_evidence_event(&ledger, "node", None, None, None);
         assert!(event.is_some());
     }
 
@@ -2221,7 +2385,7 @@ mod tests {
     fn evidence_event_with_only_bayes_factors() {
         let factors = vec![make_bf("cpu", 1.5, "supports useful", "weak")];
         let ledger = make_ledger(Confidence::Low, factors, vec![], "");
-        let event = build_evidence_event(&ledger, "python", None, None);
+        let event = build_evidence_event(&ledger, "python", None, None, None);
         assert!(event.is_some());
     }
 
@@ -2234,7 +2398,7 @@ mod tests {
             make_bf("d", 4.0, "supports abandoned", "decisive"),
         ];
         let ledger = make_ledger(Confidence::High, factors, vec![], "");
-        let event = build_evidence_event(&ledger, "x", None, None).unwrap();
+        let event = build_evidence_event(&ledger, "x", None, None, None).unwrap();
         let details: serde_json::Value =
             serde_json::from_str(event.details.as_ref().unwrap()).unwrap();
         assert_eq!(details["bayes_factors"].as_array().unwrap().len(), 3);

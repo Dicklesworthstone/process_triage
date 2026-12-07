@@ -213,6 +213,13 @@ pub struct ValidationReport {
     /// known exit causes and processes that vanished between shadow samples.
     #[serde(default)]
     pub unlabeled_outcomes: usize,
+    /// Explicit verdict events withheld because their process birth could not
+    /// be matched to the prediction, or a legacy PID-only exclusion applied.
+    #[serde(default)]
+    pub excluded_identity_verdicts: usize,
+    /// Repeated verdict events withheld after the first verdict for a birth.
+    #[serde(default)]
+    pub excluded_repeat_verdicts: usize,
     /// Overall calibration metrics (from supported labels). `None` until both classes
     /// have at least `MIN_LABELS_PER_CLASS` labels: with one class only, calibration
     /// figures are meaningless.
@@ -236,10 +243,17 @@ impl ValidationReport {
     /// enough independent labels for calibration. The structured report also
     /// retains the full reliability-curve bins for supported categories.
     pub fn category_summary(&self) -> String {
-        if self.by_category.is_empty() {
-            return String::new();
+        let mut output = String::new();
+        if self.excluded_identity_verdicts > 0 || self.excluded_repeat_verdicts > 0 {
+            output.push_str(&format!(
+                "Calibration verdicts withheld: {} without matching birth evidence; {} repeats of a reviewed birth. Legacy verdicts without birth metadata remain exclusion markers only.\n",
+                self.excluded_identity_verdicts, self.excluded_repeat_verdicts,
+            ));
         }
-        let mut output = String::from("Calibration by signature category\n");
+        if self.by_category.is_empty() {
+            return output;
+        }
+        output.push_str("Calibration by signature category\n");
         for category in &self.by_category {
             output.push_str(&format!(
                 "  {}: {} predictions; {} kill labels, {} spare labels; {} unlabeled outcomes, {} pending\n",
@@ -314,6 +328,8 @@ pub struct PriorAdjustment {
 #[derive(Debug)]
 pub struct ValidationEngine {
     records: Vec<ValidationRecord>,
+    excluded_identity_verdicts: usize,
+    excluded_repeat_verdicts: usize,
     /// Classification threshold for kill recommendations.
     threshold: f64,
 }
@@ -323,13 +339,20 @@ impl ValidationEngine {
     pub fn new(threshold: f64) -> Self {
         Self {
             records: Vec::new(),
+            excluded_identity_verdicts: 0,
+            excluded_repeat_verdicts: 0,
             threshold,
         }
     }
 
     /// Create from existing records (e.g., loaded from storage).
     pub fn from_records(records: Vec<ValidationRecord>, threshold: f64) -> Self {
-        Self { records, threshold }
+        Self {
+            records,
+            excluded_identity_verdicts: 0,
+            excluded_repeat_verdicts: 0,
+            threshold,
+        }
     }
 
     /// Record a new prediction for tracking.
@@ -473,7 +496,11 @@ impl ValidationEngine {
     /// Only the first valid human verdict for a process incarnation may supply a
     /// label. Later predictions may already incorporate that verdict in their
     /// learned prior, even when no prediction existed before the first verdict.
-    /// Legacy explicit verdicts carried by exit-event hints follow the same rule.
+    /// Command-specific hashes still bind a label to the reviewed workload;
+    /// verified birth IDs prevent exec/title changes from minting another sample.
+    /// Legacy verdicts without birth evidence are exclusion markers only. They
+    /// conservatively exclude later labels for that PID because its old birth
+    /// cannot be recovered, even if the later process is an independent reuse.
     pub fn from_shadow_observations(observations: &[Observation], threshold: f64) -> Self {
         let predicted = |obs: &Observation| {
             f64::from(obs.belief.p_abandoned + obs.belief.p_zombie).clamp(0.0, 1.0)
@@ -516,14 +543,35 @@ impl ValidationEngine {
         // strictly later than the prediction it evaluates.
         ordered.sort_by_key(|(at, order, _, _)| (*at, *order));
         let mut latest_predictions: HashMap<(String, u32), usize> = HashMap::new();
+        let mut prediction_births: HashMap<usize, String> = HashMap::new();
         let mut verdict_identities = HashSet::new();
+        let mut verdict_births = HashSet::new();
+        let mut legacy_verdict_pids = HashSet::new();
 
         for (_, _, obs, event) in ordered {
             let key = (obs.identity_hash.clone(), obs.pid);
             if let Some((event, (ground_truth, exit_code, exit_signal, outcome_source))) =
                 event.and_then(|event| map_explicit_verdict(event).map(|outcome| (event, outcome)))
             {
-                if obs.identity_hash.is_empty() || !verdict_identities.insert(key.clone()) {
+                let first_command = verdict_identities.insert(key.clone());
+                let Some(birth) = shadow_process_birth_id(event) else {
+                    // Retain historical verdicts as barriers, never as new
+                    // calibration evidence. Their command hashes cannot reveal
+                    // whether a later title names the same trained-on process.
+                    legacy_verdict_pids.insert(obs.pid);
+                    engine.excluded_identity_verdicts += 1;
+                    continue;
+                };
+                let first_birth = verdict_births.insert((birth.clone(), obs.pid));
+                if !first_command || !first_birth {
+                    engine.excluded_repeat_verdicts += 1;
+                    continue;
+                }
+                if obs.identity_hash.is_empty()
+                    || obs.pid == 0
+                    || legacy_verdict_pids.contains(&obs.pid)
+                {
+                    engine.excluded_identity_verdicts += 1;
                     continue;
                 }
                 // Reserve the incarnation before looking for a prior prediction.
@@ -532,6 +580,10 @@ impl ValidationEngine {
                 let Some(&index) = latest_predictions.get(&key) else {
                     continue;
                 };
+                if prediction_births.get(&index) != Some(&birth) {
+                    engine.excluded_identity_verdicts += 1;
+                    continue;
+                }
                 let record: &mut ValidationRecord = &mut engine.records[index];
                 if record.predicted_at >= event.timestamp
                     || record.predicted_at >= obs.timestamp
@@ -627,6 +679,11 @@ impl ValidationEngine {
                 host_id,
                 obs.timestamp,
             );
+            if let Some(birth) = prediction_birth_id(obs) {
+                prediction_births.insert(index, birth);
+            } else {
+                prediction_births.remove(&index);
+            }
             latest_predictions.insert(key, index);
         }
 
@@ -744,6 +801,8 @@ impl ValidationEngine {
             positive_labels,
             negative_labels,
             unlabeled_outcomes,
+            excluded_identity_verdicts: self.excluded_identity_verdicts,
+            excluded_repeat_verdicts: self.excluded_repeat_verdicts,
             metrics,
             quality,
             by_category,
@@ -1043,6 +1102,36 @@ fn extract_comm_from_events(events: &[ProcessEvent]) -> Option<String> {
 /// applied separately when replaying the observations.
 pub fn is_explicit_shadow_verdict(event: &ProcessEvent) -> bool {
     map_explicit_verdict(event).is_some()
+}
+
+/// Read the opaque, verified-birth identifier emitted by current shadow writers.
+/// Callers must separately validate the event's timestamp against its containing
+/// observation. Missing or malformed legacy metadata never proves independence.
+pub fn shadow_process_birth_id(event: &ProcessEvent) -> Option<String> {
+    if !matches!(
+        event.event_type,
+        EventType::EvidenceSnapshot | EventType::HumanVerdict | EventType::ProcessExit
+    ) {
+        return None;
+    }
+    let details = serde_json::from_str::<JsonValue>(event.details.as_deref()?).ok()?;
+    let birth = details.get("process_birth_id")?.as_str()?;
+    (birth.len() == 64
+        && birth
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    .then(|| birth.to_owned())
+}
+
+fn prediction_birth_id(observation: &Observation) -> Option<String> {
+    let mut events = observation.events.iter().filter(|event| {
+        event.event_type == EventType::EvidenceSnapshot && event.timestamp <= observation.timestamp
+    });
+    let birth = shadow_process_birth_id(events.next()?)?;
+    // Conflicting snapshots cannot be resolved by choosing a convenient one.
+    events
+        .all(|event| shadow_process_birth_id(event).as_ref() == Some(&birth))
+        .then_some(birth)
 }
 
 type ExplicitVerdict = (GroundTruth, Option<i32>, Option<i32>, Option<String>);
@@ -1522,7 +1611,13 @@ mod tests {
             events: vec![ProcessEvent {
                 timestamp: at,
                 event_type: EventType::EvidenceSnapshot,
-                details: Some(serde_json::json!({"comm": "test-worker"}).to_string()),
+                details: Some(
+                    serde_json::json!({
+                        "comm": "test-worker",
+                        "process_birth_id": format!("{pid:064x}"),
+                    })
+                    .to_string(),
+                ),
             }],
             belief: BeliefState {
                 p_abandoned: probability,
@@ -1553,7 +1648,8 @@ mod tests {
                     serde_json::json!({
                         "verdict": verdict,
                         "source": "agent_label",
-                        "comm": "test-worker"
+                        "comm": "test-worker",
+                        "process_birth_id": format!("{pid:064x}"),
                     })
                     .to_string(),
                 ),
@@ -1579,7 +1675,13 @@ mod tests {
         observation.events = vec![ProcessEvent {
             timestamp: at,
             event_type: EventType::ProcessExit,
-            details: Some(serde_json::json!({"outcome_hint": hint}).to_string()),
+            details: Some(
+                serde_json::json!({
+                    "outcome_hint": hint,
+                    "process_birth_id": format!("{pid:064x}"),
+                })
+                .to_string(),
+            ),
         }];
         observation
     }
@@ -1596,7 +1698,8 @@ mod tests {
             serde_json::json!({
                 "comm": "test-worker",
                 "signature_category": category,
-                "host_id": "prediction-host"
+                "host_id": "prediction-host",
+                "process_birth_id": format!("{pid:064x}"),
             })
             .to_string(),
         );
@@ -1613,7 +1716,8 @@ mod tests {
         verdict.events[0].details = Some(
             serde_json::json!({
                 "verdict": "kill", "source": "agent_label", "comm": "different-command",
-                "signature_category": "VerdictCategory", "host_id": "verdict-host"
+                "signature_category": "VerdictCategory", "host_id": "verdict-host",
+                "process_birth_id": format!("{:064x}", 101),
             })
             .to_string(),
         );
@@ -1709,7 +1813,9 @@ mod tests {
         assert_eq!(report.by_category.len(), 1);
         let category = &report.by_category[0];
         assert_eq!(category.category, "unknown");
-        assert_eq!((category.positive_labels, category.negative_labels), (0, 1));
+        assert_eq!((category.positive_labels, category.negative_labels), (0, 0));
+        assert_eq!(report.excluded_identity_verdicts, 1);
+        assert_eq!(category.pending_predictions, 1);
         assert_eq!(category.unlabeled_outcomes, 1);
         assert!(category.metrics.is_none());
         assert!(category.curve.is_none());
@@ -1943,6 +2049,217 @@ mod tests {
         );
     }
 
+    fn with_process_birth(mut observation: Observation, birth: Option<&str>) -> Observation {
+        for event in &mut observation.events {
+            let mut details: JsonValue =
+                serde_json::from_str(event.details.as_deref().unwrap()).unwrap();
+            match birth {
+                Some(birth) => details["process_birth_id"] = JsonValue::String(birth.to_owned()),
+                None => {
+                    details.as_object_mut().unwrap().remove("process_birth_id");
+                }
+            }
+            event.details = Some(details.to_string());
+        }
+        observation
+    }
+
+    #[test]
+    fn command_rewrites_cannot_multiply_calibration_credit_for_one_birth() {
+        let at = Utc::now();
+        let mut observations = Vec::new();
+        // These ten command identities are phases of one process, not ten
+        // independent reviewed workloads. The old command-only guard would
+        // manufacture five labels of each class and publish calibration metrics.
+        for phase in 0..10 {
+            let command = format!("command-phase-{phase}");
+            observations.push(human_label_prediction(
+                at + Duration::seconds(phase * 2),
+                100,
+                &command,
+                0.9,
+            ));
+            observations.push(human_label_observation(
+                at + Duration::seconds(phase * 2 + 1),
+                100,
+                &command,
+                if phase % 2 == 0 { "kill" } else { "spare" },
+            ));
+        }
+        observations.reverse();
+        let engine = ValidationEngine::from_shadow_observations(&observations, 0.5);
+        let report = engine.compute_report().unwrap();
+        assert_eq!(engine.records().len(), 10);
+        assert_eq!(engine.resolved_records().len(), 1);
+        assert_eq!((report.positive_labels, report.negative_labels), (1, 0));
+        assert_eq!(report.excluded_repeat_verdicts, 9);
+        assert_eq!(report.excluded_identity_verdicts, 0);
+        assert!(report.metrics.is_none());
+        assert!(report.category_summary().contains("9 repeats"));
+        assert_eq!(
+            engine.resolved_records()[0].identity_hash,
+            "command-phase-0"
+        );
+    }
+
+    #[test]
+    fn first_birth_verdict_excludes_rewritten_commands_even_without_a_matching_prediction() {
+        let at = Utc::now();
+        for delay in [0, 1] {
+            let first = human_label_observation(at, 100, "before-exec", "spare");
+            let after =
+                human_label_prediction(at + Duration::seconds(delay), 100, "after-exec", 0.1);
+            let repeated =
+                human_label_observation(at + Duration::seconds(2), 100, "after-exec", "spare");
+            let engine = ValidationEngine::from_shadow_observations(&[repeated, after, first], 0.5);
+            assert!(engine.resolved_records().is_empty());
+            assert_eq!(engine.pending_records().len(), 1);
+            assert_eq!(engine.compute_report().unwrap().excluded_repeat_verdicts, 1);
+        }
+    }
+
+    #[test]
+    fn independently_verified_pid_reuse_supplies_a_new_label() {
+        let at = Utc::now();
+        let next_birth = "b".repeat(64);
+        let observations = [
+            human_label_prediction(at, 100, "old-command", 0.8),
+            human_label_observation(at + Duration::seconds(1), 100, "old-command", "kill"),
+            with_process_birth(
+                human_label_prediction(at + Duration::seconds(2), 100, "new-command", 0.1),
+                Some(&next_birth),
+            ),
+            with_process_birth(
+                human_label_observation(at + Duration::seconds(3), 100, "new-command", "spare"),
+                Some(&next_birth),
+            ),
+        ];
+        let report = ValidationEngine::from_shadow_observations(&observations, 0.5)
+            .compute_report()
+            .unwrap();
+        assert_eq!((report.positive_labels, report.negative_labels), (1, 1));
+        assert_eq!(report.excluded_identity_verdicts, 0);
+        assert_eq!(report.excluded_repeat_verdicts, 0);
+    }
+
+    #[test]
+    fn legacy_verdicts_exclude_later_pid_labels_across_command_and_birth_changes() {
+        let at = Utc::now();
+        for legacy in [
+            human_label_observation(at + Duration::seconds(1), 100, "legacy-title", "kill"),
+            hinted_exit_observation(at + Duration::seconds(1), 100, "legacy-title", "user_kill"),
+        ] {
+            for next_birth in [format!("{:064x}", 100), "b".repeat(64)] {
+                let observations = [
+                    human_label_prediction(at, 100, "legacy-title", 0.8),
+                    with_process_birth(legacy.clone(), None),
+                    with_process_birth(
+                        human_label_prediction(at + Duration::seconds(2), 100, "new-title", 0.1),
+                        Some(&next_birth),
+                    ),
+                    with_process_birth(
+                        human_label_observation(
+                            at + Duration::seconds(3),
+                            100,
+                            "new-title",
+                            "spare",
+                        ),
+                        Some(&next_birth),
+                    ),
+                    human_label_prediction(at, 101, "independent-worker", 0.2),
+                    human_label_observation(
+                        at + Duration::seconds(1),
+                        101,
+                        "independent-worker",
+                        "spare",
+                    ),
+                ];
+                let engine = ValidationEngine::from_shadow_observations(&observations, 0.5);
+                let report = engine.compute_report().unwrap();
+                assert_eq!((report.positive_labels, report.negative_labels), (0, 1));
+                assert_eq!(engine.resolved_records()[0].pid, 101);
+                assert_eq!(report.excluded_identity_verdicts, 2);
+                assert!(report.category_summary().contains("Legacy verdicts"));
+            }
+        }
+    }
+
+    #[test]
+    fn later_legacy_exclusions_do_not_retract_an_earlier_independent_label() {
+        let at = Utc::now();
+        let observations = [
+            with_process_birth(
+                human_label_observation(
+                    at + Duration::seconds(2),
+                    100,
+                    "old-format-title",
+                    "spare",
+                ),
+                None,
+            ),
+            human_label_observation(at + Duration::seconds(1), 100, "reviewed-title", "kill"),
+            human_label_prediction(at, 100, "reviewed-title", 0.8),
+        ];
+        let report = ValidationEngine::from_shadow_observations(&observations, 0.5)
+            .compute_report()
+            .unwrap();
+        assert_eq!((report.positive_labels, report.negative_labels), (1, 0));
+        assert_eq!(report.excluded_identity_verdicts, 1);
+    }
+
+    #[test]
+    fn birth_metadata_must_match_and_come_from_unambiguous_prediction_evidence() {
+        let at = Utc::now();
+        for invalid in 0..8 {
+            let mut prediction = human_label_prediction(at, 100, "worker", 0.8);
+            match invalid {
+                0 => prediction = with_process_birth(prediction, None),
+                1 => prediction = with_process_birth(prediction, Some(&"a".repeat(64))),
+                2 => prediction = with_process_birth(prediction, Some(&"A".repeat(64))),
+                3 => prediction = with_process_birth(prediction, Some("short")),
+                4 => prediction.events[0].event_type = EventType::SupervisorDetected,
+                5 => prediction.events[0].timestamp = at + Duration::seconds(1),
+                6 => {
+                    let other = with_process_birth(prediction.clone(), Some(&"b".repeat(64)));
+                    prediction.events.extend(other.events);
+                }
+                7 => {
+                    let other = with_process_birth(prediction.clone(), None);
+                    prediction.events.extend(other.events);
+                }
+                _ => unreachable!(),
+            }
+            let verdict = human_label_observation(at + Duration::seconds(2), 100, "worker", "kill");
+            let engine = ValidationEngine::from_shadow_observations(&[prediction, verdict], 0.5);
+            assert!(engine.resolved_records().is_empty(), "case {invalid}");
+            assert_eq!(engine.pending_records().len(), 1, "case {invalid}");
+            assert_eq!(
+                engine.compute_report().unwrap().excluded_identity_verdicts,
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_birth_verdicts_remain_exclusion_markers_after_a_title_rewrite() {
+        let at = Utc::now();
+        for birth in [None, Some(""), Some("bad"), Some("NULL")] {
+            let first = with_process_birth(
+                human_label_observation(at, 100, "before-exec", "kill"),
+                birth,
+            );
+            let later = human_label_prediction(at + Duration::seconds(1), 100, "after-exec", 0.9);
+            let repeated =
+                human_label_observation(at + Duration::seconds(2), 100, "after-exec", "kill");
+            let engine = ValidationEngine::from_shadow_observations(&[repeated, later, first], 0.5);
+            assert!(engine.resolved_records().is_empty());
+            assert_eq!(
+                engine.compute_report().unwrap().excluded_identity_verdicts,
+                2
+            );
+        }
+    }
+
     #[test]
     fn first_verdict_without_prior_prediction_excludes_later_in_sample_labels() {
         let at = Utc::now();
@@ -2058,12 +2375,22 @@ mod tests {
                 human_label_prediction(at + Duration::seconds(2), 100, "worker", 0.1);
             let mut first =
                 human_label_observation(at + Duration::seconds(1), 100, "worker", "spare");
-            first.events[0].details =
-                Some(serde_json::json!({"verdict": "spare", "source": first_source}).to_string());
+            first.events[0].details = Some(
+                serde_json::json!({
+                    "verdict": "spare", "source": first_source,
+                    "process_birth_id": format!("{:064x}", 100),
+                })
+                .to_string(),
+            );
             let mut later =
                 human_label_observation(at + Duration::seconds(3), 100, "worker", "kill");
-            later.events[0].details =
-                Some(serde_json::json!({"verdict": "kill", "source": later_source}).to_string());
+            later.events[0].details = Some(
+                serde_json::json!({
+                    "verdict": "kill", "source": later_source,
+                    "process_birth_id": format!("{:064x}", 100),
+                })
+                .to_string(),
+            );
             assert!(is_explicit_shadow_verdict(&first.events[0]));
             assert!(is_explicit_shadow_verdict(&later.events[0]));
             let engine = ValidationEngine::from_shadow_observations(
@@ -2142,7 +2469,13 @@ mod tests {
         exit.events = vec![ProcessEvent {
             timestamp: exit.timestamp,
             event_type: EventType::ProcessExit,
-            details: Some(serde_json::json!({"outcome_hint": "user_spared"}).to_string()),
+            details: Some(
+                serde_json::json!({
+                    "outcome_hint": "user_spared",
+                    "process_birth_id": format!("{:064x}", 100),
+                })
+                .to_string(),
+            ),
         }];
         let label = human_label_observation(at + Duration::seconds(2), 100, "worker", "kill");
         let engine = ValidationEngine::from_shadow_observations(&[prediction, exit, label], 0.5);
@@ -2158,7 +2491,7 @@ mod tests {
     }
 
     #[test]
-    fn human_and_legacy_verdicts_share_one_label_per_incarnation_in_both_orders() {
+    fn human_and_hint_verdicts_share_one_label_per_incarnation_in_both_orders() {
         let at = Utc::now();
         for human_first in [true, false] {
             let prediction = human_label_prediction(at, 100, "worker", 0.8);

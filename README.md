@@ -2493,6 +2493,16 @@ never treats disappearance, successful execution of an action, or a model's own
 recommendation as a human judgment. It requires at least five labels of each class
 before computing metrics; see [the shadow calibration tutorial](docs/tutorials/06-shadow-calibration.md).
 
+Calibration records carry a separate boot-and-birth identity, so changing a
+process title, executing another program, or changing its owner cannot create a
+second independent label. A verdict must still match the exact command and owner
+of an earlier prediction. Reports expose `excluded_identity_verdicts` and
+`excluded_repeat_verdicts` when evidence is withheld. Older records without birth
+metadata remain readable, but their verdicts cannot count toward calibration;
+they conservatively exclude later verdicts for the same PID, including a possible
+PID reuse. Collect fresh observations and independent judgments to build a
+birth-verified calibration set.
+
 Shadow reports also break calibration down by the signature category recorded with each prediction. Each category shows kill/spare label counts, unlabeled outcomes, and pending predictions. With at least five independent labels of each class **in that category**, it gains ECE, Brier score, log loss, AUC-ROC, and reliability-curve bins in JSON and the text report. Categories with fewer labels remain explicitly uncalibrated even when the pooled report has enough data. Older predictions without recorded signature metadata stay in `unknown`; a later verdict cannot supply or change the prediction's category or host. These diagnostics do not automatically fit new four-class priors from binary verdicts.
 
 Shadow tracking retains processes that are excluded by PID, age, protection or sampling filters. It uses the full scan to establish continued presence, without copying an old belief into a new prediction. On Linux, an unseen process becomes an unlabeled departure only after repeated checks confirm that its original birth identity is gone; unreadable, weak or unsupported identity evidence stays pending. Empty candidate sets still check tracked processes, and observed zombie exits keep their original prediction identity.
