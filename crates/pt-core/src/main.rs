@@ -29909,17 +29909,24 @@ fn collect_shadow_observations(
         }
     }
     if preserve_label_context && evicted {
-        use pt_core::calibrate::validation::is_explicit_shadow_verdict;
-        use pt_telemetry::shadow::EventType;
+        use pt_core::calibrate::validation::shadow_process_birth_id;
 
         // A repeated verdict inside the window must not validate a prediction
-        // trained on an earlier label. Find one earlier verdict per relevant
-        // incarnation, without retaining the entire historical label stream.
-        let mut needed: HashSet<_> = window
-            .values()
-            .filter(|obs| obs.events.iter().any(is_explicit_shadow_verdict))
-            .map(|obs| (obs.pid, obs.identity_hash.clone()))
-            .collect();
+        // trained on an earlier label. Command hashes change across exec and
+        // process-title updates, but those do not create an independent sample.
+        // Missing birth metadata cannot supply a label; an older legacy verdict
+        // must still exclude every later birth claimed for that PID.
+        let mut needed: HashMap<u32, HashSet<(String, String)>> = HashMap::new();
+        for obs in window.values() {
+            for event in shadow_verdict_events(obs) {
+                if let Some(birth) = shadow_process_birth_id(event) {
+                    needed
+                        .entry(obs.pid)
+                        .or_default()
+                        .insert((birth, obs.identity_hash.clone()));
+                }
+            }
+        }
         let cutoff = *window.first_key_value().expect("non-empty window").0;
         for (file_index, file) in files.iter().enumerate() {
             if needed.is_empty() {
@@ -29930,36 +29937,227 @@ fn collect_shadow_observations(
                 if key >= cutoff {
                     continue;
                 }
-                // Replay gives human events precedence over legacy exit hints
-                // and accepts an event only when it predates its observation.
-                let human = obs
-                    .events
-                    .iter()
-                    .any(|e| e.event_type == EventType::HumanVerdict);
-                let valid = |event: &&pt_telemetry::shadow::ProcessEvent| {
-                    event.timestamp <= obs.timestamp && is_explicit_shadow_verdict(event)
+                let Some(identities) = needed.get_mut(&obs.pid) else {
+                    continue;
                 };
-                let verdict = if human {
-                    obs.events
-                        .iter()
-                        .filter(|e| e.event_type == EventType::HumanVerdict)
-                        .find(valid)
-                } else {
-                    obs.events
-                        .iter()
-                        .find(|e| e.event_type == EventType::ProcessExit)
-                        .filter(valid)
-                };
-                if let Some(verdict) = verdict {
-                    if needed.remove(&(obs.pid, obs.identity_hash.clone())) {
-                        let events = vec![verdict.clone()];
-                        window.insert(key, Observation { events, ..obs });
+                let mut events = Vec::new();
+                for verdict in shadow_verdict_events(&obs) {
+                    if identities.is_empty() {
+                        break;
                     }
+                    let retain = match shadow_process_birth_id(verdict) {
+                        Some(birth) => {
+                            let before = identities.len();
+                            // Replay also reserves the exact command key. A
+                            // changed host-scope hash or inconsistent metadata
+                            // must not make a limited report more permissive.
+                            identities.retain(|(needed_birth, command)| {
+                                needed_birth != &birth && command != &obs.identity_hash
+                            });
+                            identities.len() < before
+                        }
+                        None => {
+                            identities.clear();
+                            true
+                        }
+                    };
+                    if retain {
+                        events.push(verdict.clone());
+                    }
+                }
+                if identities.is_empty() {
+                    needed.remove(&obs.pid);
+                }
+                if !events.is_empty() {
+                    window.insert(key, Observation { events, ..obs });
                 }
             }
         }
     }
     Ok(window.into_values().collect())
+}
+
+/// Select the same eligible human events as calibration replay. A modern human
+/// event takes precedence over legacy exit hints, even when it is malformed.
+fn shadow_verdict_events(obs: &Observation) -> Vec<&pt_telemetry::shadow::ProcessEvent> {
+    use pt_core::calibrate::validation::is_explicit_shadow_verdict;
+    use pt_telemetry::shadow::EventType;
+
+    let valid = |event: &&pt_telemetry::shadow::ProcessEvent| {
+        event.timestamp <= obs.timestamp && is_explicit_shadow_verdict(event)
+    };
+    if obs
+        .events
+        .iter()
+        .any(|event| event.event_type == EventType::HumanVerdict)
+    {
+        obs.events
+            .iter()
+            .filter(|event| event.event_type == EventType::HumanVerdict)
+            .filter(valid)
+            .collect()
+    } else {
+        obs.events
+            .iter()
+            .find(|event| event.event_type == EventType::ProcessExit)
+            .filter(valid)
+            .into_iter()
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod shadow_history_tests {
+    use super::{collect_shadow_observations, shadow_verdict_events};
+    use pt_core::calibrate::validation::ValidationEngine;
+    use pt_telemetry::shadow::{BeliefState, EventType, Observation, ProcessEvent, StateSnapshot};
+
+    fn observation(
+        minute: u32,
+        command_hash: &str,
+        birth: Option<&str>,
+        verdict: bool,
+    ) -> Observation {
+        let timestamp =
+            chrono::DateTime::parse_from_rfc3339(&format!("2026-01-15T10:{minute:02}:00Z"))
+                .unwrap()
+                .with_timezone(&chrono::Utc);
+        let mut details = serde_json::json!({
+            "process_birth_id": birth,
+            "comm": "worker",
+        });
+        if verdict {
+            details["source"] = serde_json::json!("agent_label");
+            details["verdict"] = serde_json::json!("kill");
+        }
+        Observation {
+            timestamp,
+            pid: 1000,
+            identity_hash: command_hash.to_string(),
+            state: StateSnapshot::default(),
+            events: vec![ProcessEvent {
+                timestamp,
+                event_type: if verdict {
+                    EventType::HumanVerdict
+                } else {
+                    EventType::EvidenceSnapshot
+                },
+                details: Some(details.to_string()),
+            }],
+            belief: BeliefState {
+                p_abandoned: 0.8,
+                p_legitimate: 0.1,
+                p_zombie: 0.1,
+                p_useful_but_bad: 0.0,
+                confidence: 0.9,
+                score: 90.0,
+                recommendation: if verdict { "human_verdict" } else { "kill" }.to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn limited_history_keeps_birth_and_legacy_exclusions_across_command_changes() {
+        let first_birth = "a".repeat(64);
+        let second_birth = "b".repeat(64);
+        for (old_birth, new_birth, new_command, expected_full, expected_limited, expected_rows) in [
+            (
+                Some(first_birth.as_str()),
+                first_birth.as_str(),
+                "after-exec",
+                1,
+                0,
+                3,
+            ),
+            (
+                Some(first_birth.as_str()),
+                second_birth.as_str(),
+                "after-exec",
+                2,
+                1,
+                2,
+            ),
+            (None, first_birth.as_str(), "after-exec", 0, 0, 3),
+            (None, second_birth.as_str(), "after-exec", 0, 0, 3),
+            (
+                Some(first_birth.as_str()),
+                second_birth.as_str(),
+                "before-exec",
+                1,
+                0,
+                3,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let imports = dir.path().join("observations");
+            let warm = dir.path().join("warm/pid_1000");
+            std::fs::create_dir_all(&imports).unwrap();
+            std::fs::create_dir_all(&warm).unwrap();
+            let initial = observation(0, "before-exec", old_birth, false);
+            let first_verdict = observation(1, "before-exec", old_birth, true);
+            let later = observation(2, new_command, Some(new_birth), false);
+            let repeated = observation(3, new_command, Some(new_birth), true);
+            // Neither file order nor order within a batch is chronological.
+            std::fs::write(
+                imports.join("fixture.json"),
+                serde_json::to_vec(&[&repeated, &initial]).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                warm.join("20260115_100100.000000_1000_1.json"),
+                serde_json::to_vec(&[&later, &first_verdict]).unwrap(),
+            )
+            .unwrap();
+
+            let full = collect_shadow_observations(dir.path(), None, true).unwrap();
+            let full_report = ValidationEngine::from_shadow_observations(&full, 0.5)
+                .compute_report()
+                .unwrap();
+            assert_eq!(full_report.positive_labels, expected_full);
+
+            let export = collect_shadow_observations(dir.path(), Some(2), false).unwrap();
+            assert_eq!(export.len(), 2, "exports keep the exact requested window");
+            assert_eq!(export[0].timestamp, later.timestamp);
+            assert_eq!(export[1].timestamp, repeated.timestamp);
+
+            let limited = collect_shadow_observations(dir.path(), Some(2), true).unwrap();
+            assert_eq!(limited.len(), expected_rows);
+            let report = ValidationEngine::from_shadow_observations(&limited, 0.5)
+                .compute_report()
+                .unwrap();
+            assert_eq!(report.total_predictions, 1);
+            assert_eq!(report.positive_labels, expected_limited);
+            if expected_rows == 3 {
+                assert_eq!(limited[0].timestamp, first_verdict.timestamp);
+                assert_eq!(limited[0].events.len(), 1);
+                assert_eq!(limited[0].events[0].event_type, EventType::HumanVerdict);
+            }
+        }
+    }
+
+    #[test]
+    fn history_context_uses_replay_event_precedence_and_rejects_future_verdicts() {
+        let birth = "a".repeat(64);
+        let mut old = observation(1, "old-command", Some(&birth), true);
+        let mut legacy = old.events[0].clone();
+        legacy.event_type = EventType::ProcessExit;
+        legacy.details = Some(r#"{"outcome_hint":"user_killed","reason":"user"}"#.into());
+        old.events.push(legacy.clone());
+        old.events[0].details = Some(r#"{"verdict":"kill","source":"automatic"}"#.into());
+        assert!(shadow_verdict_events(&old).is_empty());
+        old.events[0] = observation(2, "old-command", Some(&birth), true)
+            .events
+            .remove(0);
+        assert!(shadow_verdict_events(&old).is_empty());
+        old.events[0] = observation(1, "old-command", Some(&birth), true)
+            .events
+            .remove(0);
+        assert_eq!(shadow_verdict_events(&old).len(), 1);
+        old.events.push(old.events[0].clone());
+        assert_eq!(shadow_verdict_events(&old).len(), 2);
+        old.events = vec![legacy];
+        assert_eq!(shadow_verdict_events(&old).len(), 1);
+    }
 }
 
 fn collect_shadow_batch_files(
