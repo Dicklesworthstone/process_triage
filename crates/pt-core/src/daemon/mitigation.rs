@@ -1054,7 +1054,22 @@ fn open_owned_file(
 }
 
 #[cfg(target_os = "linux")]
-fn lock_store(directory: &std::fs::File) -> Result<std::fs::File, String> {
+struct MitigationLock(std::fs::File);
+
+#[cfg(target_os = "linux")]
+impl Drop for MitigationLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // A concurrently spawned child can hold this open file description
+        // until exec. Release at the end of the ledger transaction even when
+        // that child's duplicate still exists.
+        // SAFETY: the owned file remains open until after Drop returns.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn lock_store(directory: &std::fs::File) -> Result<MitigationLock, String> {
     use std::os::fd::AsRawFd;
     let file = open_owned_file(directory, LOCK_FILE, libc::O_RDWR | libc::O_CREAT)?
         .ok_or("mitigation lock disappeared")?;
@@ -1065,7 +1080,7 @@ fn lock_store(directory: &std::fs::File) -> Result<std::fs::File, String> {
             std::io::Error::last_os_error()
         ));
     }
-    Ok(file)
+    Ok(MitigationLock(file))
 }
 
 #[cfg(target_os = "linux")]
@@ -1725,6 +1740,22 @@ mod tests {
                 "{mutation}"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn finished_transaction_releases_lock_while_a_duplicate_descriptor_is_open() {
+        let dir = private_dir();
+        let store = MitigationStore::open(dir.path(), HOST).unwrap();
+        let directory = open_directory(dir.path()).unwrap().unwrap();
+        let transaction = lock_store(&directory).unwrap();
+        // dup and fork share the same open file description on Linux.
+        let inherited = transaction.0.try_clone().unwrap();
+        assert!(store.reserve(&policy(), request(42), &clock(1000)).is_err());
+        drop(transaction);
+        store.reserve(&policy(), request(42), &clock(1000)).unwrap();
+        drop(inherited);
+        assert_eq!(store.snapshot().unwrap().reservations.len(), 1);
     }
 
     #[cfg(target_os = "linux")]

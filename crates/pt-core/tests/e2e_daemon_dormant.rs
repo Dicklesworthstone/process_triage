@@ -2045,7 +2045,17 @@ mod automatic_mitigation_cli {
             Err(error) => panic!("cannot inspect sessions {}: {error}", sessions.display()),
         };
         for entry in entries {
-            let action = entry.expect("session entry").path().join("action");
+            let entry = entry.expect("session entry");
+            // Daemon incident metadata and the GC timestamp are ordinary
+            // files alongside sessions. A file occupying a genuine session
+            // name is still an error, as is an unexpected directory symlink.
+            let kind = entry.file_type().expect("session entry type");
+            let name = entry.file_name();
+            if kind.is_file() && name.to_str().and_then(SessionId::parse).is_none() {
+                continue;
+            }
+            assert!(kind.is_dir(), "{entry:?}");
+            let action = entry.path().join("action");
             let outcomes = action.join("outcomes.jsonl");
             match fs::read(&outcomes) {
                 Ok(bytes) => assert!(bytes.is_empty(), "unexpected actions at {outcomes:?}"),
