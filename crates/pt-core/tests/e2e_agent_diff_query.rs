@@ -1109,18 +1109,47 @@ fn query_actions_refuses_fifo_journals_without_waiting_for_a_writer() {
 }
 
 /// Every stub command reports `"status": "stub"` and exits 11 (CapabilityError),
-/// never 0. (`output_stub` returns that exit code and is `#[must_use]`, so new
-/// stubs cannot silently exit 0; this checks the shipped ones end to end.)
+/// never 0. `output_stub` returns that exit code and is `#[must_use]`; this runs
+/// every stub this build can reach. The table is checked against the
+/// `output_stub(global, "<command>", ...)` call sites in main.rs, so a new stub
+/// command cannot ship without an invocation here.
 #[test]
 fn every_stub_command_exits_capability_error() {
-    let mut stubs: Vec<Vec<&str>> = vec![vec!["query", "last hour kills"]];
-    if !cfg!(target_os = "linux") {
-        stubs.push(vec!["deep-scan"]);
-    }
-    for args in stubs {
+    // (command, invocation, reachable in this build)
+    let stubs: [(&str, &[&str], bool); 4] = [
+        ("query", &["query", "last hour kills"], true),
+        // Output is captured, not a terminal, so interactive `run` is a stub
+        // with or without the ui feature.
+        ("run", &["run"], true),
+        (
+            "deep-scan",
+            &["deep-scan"],
+            !cfg!(any(target_os = "linux", target_os = "macos")),
+        ),
+        ("report", &["report"], !cfg!(feature = "report")),
+    ];
+    let in_source: std::collections::BTreeSet<&str> = include_str!("../src/main.rs")
+        .split("output_stub(")
+        .skip(1)
+        .filter_map(|call| {
+            let rest = call.trim_start().strip_prefix("global")?.trim_start();
+            let rest = rest.strip_prefix(',')?.trim_start().strip_prefix('"')?;
+            rest.split('"').next()
+        })
+        .collect();
+    let listed: std::collections::BTreeSet<&str> =
+        stubs.iter().map(|(command, _, _)| *command).collect();
+    assert_eq!(
+        in_source, listed,
+        "every output_stub command needs an invocation in this table"
+    );
+    for (_, args, reachable) in stubs {
+        if !reachable {
+            continue;
+        }
         let output = pt_core_fast()
             .args(["--format", "json"])
-            .args(&args)
+            .args(args)
             .output()
             .expect("run stub");
         assert_eq!(output.status.code(), Some(11), "{args:?}");
