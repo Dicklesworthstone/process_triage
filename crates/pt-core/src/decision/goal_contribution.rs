@@ -69,6 +69,8 @@ pub struct GoalResourceSnapshot {
     pub disk_error: Option<String>,
     /// Baseline from the same host snapshot used for this plan's pressure decision.
     pub pressure_baseline: Option<(ReliefGoal, f64)>,
+    /// Present only for a freshly observed finite cgroup memory or swap control.
+    pub cgroup_recovery_deficit_bytes: Option<u64>,
     pub warnings: Vec<String>,
 }
 

@@ -128,6 +128,10 @@ pub struct ReliefStep {
     /// can make realized host recovery smaller than this footprint.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_swap_bytes: Option<u64>,
+    /// Difference between the observed leaf charge and the proposed memory.high.
+    /// This is a request to reclaim, not an observation that memory was freed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_cap_reduction_bytes: Option<u64>,
     pub rationale: String,
 }
 
@@ -180,6 +184,17 @@ pub fn select_relief_plan(
     select_relief_plan_with_swap_target(goal, candidates, plan, max_actions, None)
 }
 
+/// The scope changes how many recommendations can enter the executable plan.
+#[derive(Debug, Default, Clone, Copy)]
+pub enum ReliefBudget {
+    #[default]
+    NextTier,
+    HostSwapBytes(u64),
+    /// Bytes above the observed finite cgroup's recovery band. A forecast with
+    /// zero current deficit gets a single step followed by fresh observation.
+    CgroupRecoveryBytes(u64),
+}
+
 /// A bounded swap request can stop once observed footprints cover the deficit.
 /// Other goals continue to select the normal next tier within the action budget.
 pub fn select_relief_plan_with_swap_target(
@@ -187,8 +202,33 @@ pub fn select_relief_plan_with_swap_target(
     candidates: &[Value],
     plan: &Plan,
     max_actions: Option<usize>,
-    mut remaining_swap_bytes: Option<u64>,
+    remaining_swap_bytes: Option<u64>,
 ) -> ReliefPlan {
+    let budget = remaining_swap_bytes.map_or(ReliefBudget::NextTier, ReliefBudget::HostSwapBytes);
+    select_relief_plan_with_budget(goal, candidates, plan, max_actions, budget)
+}
+
+pub fn select_relief_plan_with_budget(
+    goal: ReliefGoal,
+    candidates: &[Value],
+    plan: &Plan,
+    max_actions: Option<usize>,
+    budget: ReliefBudget,
+) -> ReliefPlan {
+    let mut remaining_bytes = match budget {
+        ReliefBudget::NextTier => None,
+        ReliefBudget::HostSwapBytes(bytes) | ReliefBudget::CgroupRecoveryBytes(bytes) => {
+            Some(bytes)
+        }
+    };
+    let scoped = matches!(budget, ReliefBudget::CgroupRecoveryBytes(_));
+    let planning_bytes = |step: &ReliefStep| {
+        if scoped && goal == ReliefGoal::Memory {
+            step.requested_cap_reduction_bytes
+        } else {
+            step.observed_swap_bytes
+        }
+    };
     let mut pid_counts = BTreeMap::new();
     for candidate in candidates {
         if let Some(pid) = candidate_pid(candidate) {
@@ -197,7 +237,19 @@ pub fn select_relief_plan_with_swap_target(
     }
     let mut action_id_counts = BTreeMap::new();
     let mut actions_by_pid: BTreeMap<u32, Vec<&PlanAction>> = BTreeMap::new();
+    let mut cap_scope_counts = BTreeMap::new();
     for action in &plan.actions {
+        if scoped && action.action == Action::CapMemory {
+            if let Some(cap) = &action.memory_cap {
+                *cap_scope_counts
+                    .entry((
+                        cap.scope.boot_id.as_str(),
+                        cap.scope.device,
+                        cap.scope.inode,
+                    ))
+                    .or_insert(0_usize) += 1;
+            }
+        }
         actions_by_pid
             .entry(action.target.pid.0)
             .or_default()
@@ -216,6 +268,7 @@ pub fn select_relief_plan_with_swap_target(
             &actions_by_pid,
             &pid_counts,
             &action_id_counts,
+            &cap_scope_counts,
         );
         match result {
             Ok(step) => tiers.entry(step.tier).or_default().push(step),
@@ -231,9 +284,19 @@ pub fn select_relief_plan_with_swap_target(
             // Both inputs are finite and nonnegative. The denominator keeps
             // zero-loss actions well-defined without claiming a probability.
             let priority = |step: &ReliefStep| {
-                step.observed_swap_bytes
-                    .map_or(step.modeled_relief, |bytes| bytes as f64)
-                    / (1.0 + step.expected_loss)
+                let benefit = match (budget, planning_bytes(step)) {
+                    // A larger request gets no extra credit once either would
+                    // cover the entire current deficit. Without sizing evidence,
+                    // choose the least-loss step and reassess.
+                    (ReliefBudget::CgroupRecoveryBytes(0), _)
+                    | (ReliefBudget::CgroupRecoveryBytes(_), None) => 1.0,
+                    (ReliefBudget::CgroupRecoveryBytes(deficit), Some(bytes)) => {
+                        bytes.min(deficit) as f64
+                    }
+                    (_, Some(bytes)) => bytes as f64,
+                    (_, None) => step.modeled_relief,
+                };
+                benefit / (1.0 + step.expected_loss)
             };
             priority(b)
                 .total_cmp(&priority(a))
@@ -247,7 +310,7 @@ pub fn select_relief_plan_with_swap_target(
     }
 
     let selected_tier = tiers.keys().next().copied();
-    let budget = max_actions.unwrap_or(usize::MAX);
+    let action_limit = max_actions.unwrap_or(usize::MAX);
     let mut remediation_ladder = Vec::new();
     let mut total_modeled_relief = 0.0;
     let mut alternatives = Vec::new();
@@ -255,16 +318,20 @@ pub fn select_relief_plan_with_swap_target(
         let mut remaining = Vec::new();
         for step in steps {
             if Some(tier) == selected_tier
-                && remediation_ladder.len() < budget
-                && remaining_swap_bytes != Some(0)
+                && remediation_ladder.len() < action_limit
+                && (remaining_bytes != Some(0) || (scoped && remediation_ladder.is_empty()))
             {
                 let next_total = total_modeled_relief + step.modeled_relief;
                 if next_total.is_finite() {
                     total_modeled_relief = next_total;
-                    if let (Some(remaining), Some(footprint)) =
-                        (&mut remaining_swap_bytes, step.observed_swap_bytes)
-                    {
-                        *remaining = remaining.saturating_sub(footprint);
+                    if let Some(remaining) = &mut remaining_bytes {
+                        if let Some(bytes) = planning_bytes(&step) {
+                            *remaining = remaining.saturating_sub(bytes);
+                        } else if scoped {
+                            // RSS and heuristic pressure loss cannot size a batch of
+                            // terminations. Reassess the cgroup after this one remedy.
+                            *remaining = 0;
+                        }
                     }
                     remediation_ladder.push(step);
                     continue;
@@ -293,7 +360,7 @@ pub fn select_relief_plan_with_swap_target(
     });
     let status = if !remediation_ladder.is_empty() {
         ReliefStatus::RemediesAvailable
-    } else if selected_tier.is_some() && budget == 0 {
+    } else if selected_tier.is_some() && action_limit == 0 {
         ReliefStatus::BudgetExhausted
     } else {
         ReliefStatus::NoEligibleRemedies
@@ -329,7 +396,11 @@ pub fn select_relief_plan_with_swap_target(
             "Only the least disruptive eligible tier is selected; later tiers and budget leftovers require a fresh assessment and plan, never automatic escalation.",
             "Pressure never grants destructive eligibility: a selected kill must already be the evidence-only decision and an executable direct plan action.",
             "Observed attribution covers the exact process, not its parent, agent, cgroup peers, or uniquely reclaimable memory.",
-            if goal == ReliefGoal::Swap {
+            if scoped && goal == ReliefGoal::Memory {
+                "Cgroup cap requests are ranked by their requested charge reduction up to the observed deficit, divided by one plus expected loss. Stop at the observed recovery-band deficit. A forecast below the band or a remedy without byte evidence is limited to one step before reassessment."
+            } else if scoped && goal == ReliefGoal::Swap {
+                "Cgroup swap remedies use identity-bound VmSwap up to the observed recovery-band deficit divided by one plus expected loss. When only the forecast indicates risk, select one step before reassessment."
+            } else if goal == ReliefGoal::Swap {
                 "Swap remedies are ranked by observed process swap bytes divided by one plus expected loss."
             } else {
                 "Within a tier, remedies are ranked by modeled relief divided by one plus expected loss, with deterministic identity tie-breaks."
@@ -350,6 +421,7 @@ fn candidate_step(
     actions_by_pid: &BTreeMap<u32, Vec<&PlanAction>>,
     pid_counts: &BTreeMap<u32, usize>,
     action_id_counts: &BTreeMap<&str, usize>,
+    cap_scope_counts: &BTreeMap<(&str, u64, u64), usize>,
 ) -> Result<ReliefStep, &'static str> {
     let action: Action = serde_json::from_value(candidate["recommended_action"].clone())
         .map_err(|_| "no_supported_final_action")?;
@@ -418,6 +490,16 @@ fn candidate_step(
             .memory_cap
             .as_ref()
             .ok_or("missing_memory_cap_binding")?;
+        if cap_scope_counts
+            .get(&(
+                cap.scope.boot_id.as_str(),
+                cap.scope.device,
+                cap.scope.inode,
+            ))
+            .is_some_and(|count| *count > 1)
+        {
+            return Err("ambiguous_memory_cap_scope");
+        }
         if cap.validate(&primary.target).is_err()
             || serde_json::to_value(cap).ok().as_ref() != Some(&candidate["memory_cap"])
         {
@@ -481,6 +563,10 @@ fn candidate_step(
         modeled_relief,
         expected_loss,
         observed_swap_bytes,
+        requested_cap_reduction_bytes: primary
+            .memory_cap
+            .as_ref()
+            .map(|cap| cap.observed_current_bytes.saturating_sub(cap.limit_bytes)),
         rationale: candidate["action_rationale"]
             .as_str()
             .unwrap_or("Final executable recommendation with positive modeled pressure relief")
@@ -732,15 +818,19 @@ mod tests {
     }
 
     fn memory_cap_remedy(relief: [f64; 3]) -> (Value, PlanAction) {
+        cap_at(100, 200, relief)
+    }
+
+    fn cap_at(pid: u32, current_mib: u64, relief: [f64; 3]) -> (Value, PlanAction) {
         let boot = "11111111-2222-4333-8444-555555555555";
-        let mut action = plan_action(100, Action::CapMemory, 0);
-        action.target.start_id = StartId::from_linux(boot, 42, 100);
+        let mut action = plan_action(pid, Action::CapMemory, 0);
+        action.target.start_id = StartId::from_linux(boot, 42, pid);
         let binding = crate::action::memory_cap::MemoryCapPlan {
             target: action.target.clone(),
             scope: crate::action::reversal::ReversalScope {
-                cgroup_path: "/user.slice/owned/workload".into(),
+                cgroup_path: format!("/user.slice/owned/workload-{pid}"),
                 device: 1,
-                inode: 2,
+                inode: u64::from(pid),
                 mount_id: 3,
                 boot_id: boot.into(),
                 mount_namespace_device: 4,
@@ -748,15 +838,15 @@ mod tests {
                 cgroup_namespace_device: 6,
                 cgroup_namespace_inode: 7,
             },
-            limit_bytes: 180 * 1024 * 1024,
+            limit_bytes: current_mib * 9 / 10 * 1024 * 1024,
             observed_high_bytes: None,
-            observed_current_bytes: 200 * 1024 * 1024,
+            observed_current_bytes: current_mib * 1024 * 1024,
             observed_low_bytes: 0,
             observed_min_bytes: 0,
             page_size_bytes: 4096,
         };
         binding.validate(&action.target).unwrap();
-        let mut proposed = candidate(100, Action::CapMemory, relief, 0.95);
+        let mut proposed = candidate(pid, Action::CapMemory, relief, 0.95);
         proposed["start_id"] = json!(action.target.start_id);
         proposed["action_target"] = json!(action.target);
         proposed["memory_cap"] = json!(binding);
@@ -1048,6 +1138,88 @@ mod tests {
     }
 
     #[test]
+    fn scoped_charge_caps_stop_at_the_deficit_and_forecasts_select_one_step() {
+        let mib = 1024 * 1024;
+        let (small, small_action) = cap_at(100, 100, [0.0, 0.9, 0.0]);
+        let (mut large, large_action) = cap_at(200, 200, [0.0, 0.1, 0.0]);
+        large["pressure_decision"]["actions"][1]["adjusted_loss"] = json!(1.0);
+        let rows = [small, large];
+        let actions = plan(vec![small_action, large_action]);
+        let select = |deficit| {
+            select_relief_plan_with_budget(
+                ReliefGoal::Memory,
+                &rows,
+                &actions,
+                None,
+                ReliefBudget::CgroupRecoveryBytes(deficit),
+            )
+        };
+        // Both caps can cover 8 MiB. The smaller cap has lower expected loss.
+        assert_eq!(select(8 * mib).selected_pids, [100]);
+        let exact = select(20 * mib);
+        assert_eq!(exact.selected_pids, [200]);
+        assert_eq!(
+            exact.remediation_ladder[0].requested_cap_reduction_bytes,
+            Some(20 * mib)
+        );
+        assert_eq!(exact.alternatives[0].remedies[0].target.pid.0, 100);
+        assert_eq!(exact.goal_achievable, None);
+        assert_eq!(select(20 * mib + 1).selected_pids, [200, 100]);
+        assert_eq!(select(0).selected_pids, [100]);
+        assert_eq!(
+            select_relief_plan(ReliefGoal::Memory, &rows, &actions, None).selected_pids,
+            [100, 200]
+        );
+
+        let mut duplicate = actions;
+        duplicate.actions[1]
+            .memory_cap
+            .as_mut()
+            .unwrap()
+            .scope
+            .inode = 100;
+        let mut rows = rows;
+        rows[1]["memory_cap"] = json!(duplicate.actions[1].memory_cap);
+        let result = select_relief_plan_with_budget(
+            ReliefGoal::Memory,
+            &rows,
+            &duplicate,
+            None,
+            ReliefBudget::CgroupRecoveryBytes(20 * mib),
+        );
+        assert!(result.selected_pids.is_empty());
+        assert!(result
+            .excluded
+            .iter()
+            .all(|item| item.reason == "ambiguous_memory_cap_scope"));
+    }
+
+    #[test]
+    fn scoped_memory_termination_without_byte_evidence_is_limited_to_one() {
+        let actions = plan(vec![
+            plan_action(100, Action::Kill, 0),
+            plan_action(200, Action::Kill, 0),
+        ]);
+        let rows = [
+            candidate(100, Action::Kill, [0.0, 9.0, 0.0], 1.0),
+            candidate(200, Action::Kill, [0.0, 2.0, 0.0], 0.5),
+        ];
+        let result = select_relief_plan_with_budget(
+            ReliefGoal::Memory,
+            &rows,
+            &actions,
+            None,
+            ReliefBudget::CgroupRecoveryBytes(u64::MAX),
+        );
+        assert_eq!(result.selected_pids, [200]);
+        assert_eq!(result.alternatives[0].remedies[0].target.pid.0, 100);
+        assert_eq!(
+            result.remediation_ladder[0].requested_cap_reduction_bytes,
+            None
+        );
+    }
+
+    #[test]
     fn swap_goal_only_credits_observed_incarnations_and_stops_at_the_deficit() {
         let actions = plan(vec![
             plan_action(100, Action::Kill, 0),
@@ -1083,6 +1255,16 @@ mod tests {
             select(&swapped, 801).remediation_ladder[0].observed_swap_bytes,
             Some(800)
         );
+        for (needed, pids) in [(0, vec![300]), (800, vec![200]), (801, vec![200, 300])] {
+            let scoped = select_relief_plan_with_budget(
+                ReliefGoal::Swap,
+                &swapped,
+                &actions,
+                None,
+                ReliefBudget::CgroupRecoveryBytes(needed),
+            );
+            assert_eq!(scoped.selected_pids, pids);
+        }
         swapped[1]["swap_footprint"] = Value::Null;
         swapped[2]["swap_footprint"]["bytes"] = json!(0);
         assert!(select(&swapped, 1).selected_pids.is_empty());

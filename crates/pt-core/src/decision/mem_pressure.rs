@@ -423,6 +423,16 @@ impl MemPressureMonitor {
 // Advisory bounds, never policy or permission to act. Forecasts use the census
 // already collected by watch or the daemon; they add no I/O or process actions.
 pub(crate) const MEMORY_FORECAST_CONTROLS: usize = 256;
+// An episode can recover only strictly below this utilization and with a quiet forecast.
+const MEMORY_RECOVERY_PERCENT: u64 = 85;
+
+/// Distance from the largest integer charge strictly below the recovery band.
+/// A zero-byte control (for example, disabled swap) can only recover at zero.
+fn memory_recovery_deficit(current: u64, limit: u64) -> u64 {
+    let boundary = (u128::from(limit) * u128::from(MEMORY_RECOVERY_PERCENT)).div_ceil(100);
+    current.saturating_sub(boundary.saturating_sub(1) as u64)
+}
+
 const MEMORY_FORECAST_HORIZON_SECS: u64 = 600;
 const MEMORY_FORECAST_MIN_SAMPLES: u64 = 5;
 const MEMORY_FORECAST_MIN_SPAN_SECS: u64 = 120;
@@ -755,11 +765,7 @@ impl CgroupMemoryPlanningScope {
             evidence_current: false,
         };
         let refreshed = scope.refresh_from_usage_at(usage, now_ms)?;
-        let below_recovery_band = if refreshed.limit_bytes == 0 {
-            refreshed.current_bytes == 0
-        } else {
-            u128::from(refreshed.current_bytes) * 100 < u128::from(refreshed.limit_bytes) * 85
-        };
+        let below_recovery_band = refreshed.recovery_deficit_bytes() == 0;
         if below_recovery_band && (!projected || refreshed.current_bytes < risk.current_bytes) {
             return Err("fresh scope usage no longer supports the recorded memory risk".into());
         }
@@ -792,6 +798,12 @@ impl CgroupMemoryPlanningScope {
             return Err("memory planning scope has invalid path or witness identity".into());
         }
         Ok(())
+    }
+
+    /// The current observed deficit sizes the next review. An active forecast
+    /// can warrant one preventive step even when current charge is below the band.
+    pub fn recovery_deficit_bytes(&self) -> u64 {
+        memory_recovery_deficit(self.current_bytes, self.limit_bytes)
     }
 
     /// Swap limits are a separate objective: a resident-memory cap cannot be
@@ -1209,7 +1221,8 @@ impl MemoryLimitTrend {
         let risky = at_limit || (forecast.is_some() && horizon.interval_low >= 100.0);
         let quiet = ready
             && valid
-            && ((limit == 0 && current == 0) || (percent < 85.0 && horizon.interval_high < 100.0));
+            && ((limit == 0 && current == 0)
+                || (memory_recovery_deficit(current, limit) == 0 && horizon.interval_high < 100.0));
         self.recoveries = if quiet {
             self.recoveries.saturating_add(1)
         } else {
@@ -2026,6 +2039,19 @@ mod cgroup_memory_forecast_tests {
         let witness = &usage.binding.as_ref().unwrap().witness;
         let target = ProcessIdentity::new(witness.pid, witness.start_id.clone(), witness.uid);
         (report.active_risks[0].clone(), usage, target)
+    }
+
+    #[test]
+    fn cgroup_deficit_requires_strict_recovery_and_handles_large_or_zero_limits() {
+        assert_eq!(memory_recovery_deficit(84, 100), 0);
+        assert_eq!(memory_recovery_deficit(85, 100), 1);
+        assert_eq!(memory_recovery_deficit(100, 100), 16);
+        assert_eq!(memory_recovery_deficit(6, 7), 1);
+        assert_eq!(memory_recovery_deficit(17, 0), 17);
+        assert_eq!(memory_recovery_deficit(0, 0), 0);
+        let target = u64::MAX - memory_recovery_deficit(u64::MAX, u64::MAX);
+        assert!(u128::from(target) * 100 < u128::from(u64::MAX) * 85);
+        assert!(u128::from(target + 1) * 100 >= u128::from(u64::MAX) * 85);
     }
 
     #[test]

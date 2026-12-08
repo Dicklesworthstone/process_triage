@@ -1578,7 +1578,7 @@ use pt_core::decision::{
         optimize_holder_sets_with_limit, OptCandidate, OptimizationResult, ResourceGoal,
     },
     goal_parser::{parse_goal, Comparator, Goal, Metric, PressureTarget, ResourceTarget},
-    relief::{select_relief_plan, select_relief_plan_with_swap_target, ReliefGoal, ReliefPlan},
+    relief::{select_relief_plan_with_budget, ReliefBudget, ReliefGoal, ReliefPlan},
     ConstraintChecker, RobotCandidate, RuntimeRobotConstraints,
 };
 use pt_core::plan::{Plan, PlanAction};
@@ -9523,6 +9523,7 @@ fn pressure_goal_ranks(
     session_id: &SessionId,
     policy: &pt_core::config::Policy,
     scope: ReliefGoal,
+    relief_budget: ReliefBudget,
     candidates: &[serde_json::Value],
     action_inputs: &HashMap<u32, DecisionCandidate>,
     population: &[ProcessRecord],
@@ -9548,7 +9549,8 @@ fn pressure_goal_ranks(
     );
     pt_core::decision::apply_plan_fdr_gate(&mut preview_plan, policy);
     reconcile_agent_action_candidates(&mut preview, action_inputs, &preview_plan);
-    let relief = select_relief_plan(scope, &preview, &preview_plan, None);
+    let relief =
+        select_relief_plan_with_budget(scope, &preview, &preview_plan, None, relief_budget);
     let alternatives = relief
         .alternatives
         .iter()
@@ -9594,6 +9596,7 @@ fn finalize_tui_goal_selection(
             session_id,
             policy,
             scope,
+            ReliefBudget::NextTier,
             &candidates,
             &inputs,
             population,
@@ -13072,15 +13075,14 @@ fn constrain_plan_to_relief_selection(
 /// Removing an identity bounds the retries by the original candidate count.
 fn finalize_relief_action_plan(
     scope: ReliefGoal,
-    required_swap_bytes: Option<u64>,
+    budget: ReliefBudget,
     candidates: &mut [serde_json::Value],
     plan: &mut Plan,
     population: &[ProcessRecord],
     builtin_protection: bool,
 ) -> GoalPlanOutput {
     loop {
-        let relief =
-            select_relief_plan_with_swap_target(scope, candidates, plan, None, required_swap_bytes);
+        let relief = select_relief_plan_with_budget(scope, candidates, plan, None, budget);
         let selected: HashSet<_> = relief.selected_targets.iter().collect();
         let mut selected_candidates: Vec<_> = candidates
             .iter()
@@ -13158,7 +13160,9 @@ fn finalize_goal_action_plan(
     };
     if let Some(scope) = goal.relief_scope() {
         let mut observation = serde_json::Value::Null;
-        let mut required_swap_bytes = None;
+        let mut budget = resources
+            .cgroup_recovery_deficit_bytes
+            .map_or(ReliefBudget::NextTier, ReliefBudget::CgroupRecoveryBytes);
         if let Goal::PressureBelow(target) = goal {
             let Some((_, before)) =
                 resources
@@ -13175,14 +13179,16 @@ fn finalize_goal_action_plan(
                 ));
             };
             observation = target.plan_observation(before);
-            required_swap_bytes = target.required_swap_reduction(before);
+            budget = target
+                .required_swap_reduction(before)
+                .map_or(ReliefBudget::NextTier, ReliefBudget::HostSwapBytes);
             if target.meets(before) {
                 constrain_plan_to_goal_selection(plan, candidates, &[]);
             }
         }
         let mut output = finalize_relief_action_plan(
             scope,
-            required_swap_bytes,
+            budget,
             candidates,
             plan,
             population,
@@ -13734,7 +13740,7 @@ mod executable_goal_tests {
         ]);
         let output = finalize_relief_action_plan(
             ReliefGoal::Cpu,
-            None,
+            ReliefBudget::NextTier,
             &mut candidates,
             &mut plan,
             &relief_population(),
@@ -13767,6 +13773,35 @@ mod executable_goal_tests {
     }
 
     #[test]
+    fn cgroup_memory_review_without_byte_credit_saves_only_one_existing_kill() {
+        let (mut candidates, mut plan) = relief_fixture(&[
+            (100, Action::Kill, [0.0, 9.0, 0.0]),
+            (200, Action::Kill, [0.0, 2.0, 0.0]),
+        ]);
+        // The higher heuristic relief belongs to the parent. The cheaper child
+        // has its own pre-existing kill decision and can be reassessed alone.
+        candidates[1]["pressure_decision"]["actions"][1]["adjusted_loss"] = serde_json::json!(0.5);
+        let resources = GoalResourceSnapshot {
+            cgroup_recovery_deficit_bytes: Some(1024),
+            ..Default::default()
+        };
+        let output = finalize_goal_action_plan(
+            Some(&Goal::Relieve(ReliefGoal::Memory)),
+            0.0,
+            &mut candidates,
+            &mut plan,
+            &resources,
+            &relief_population(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(output.selected_pids, [200]);
+        assert_eq!(plan.pre_toggled, ["200-Kill"]);
+        assert_eq!(plan.actions.len(), 1);
+        assert_eq!(plan.actions[0].target.pid.0, 200);
+    }
+
+    #[test]
     fn pressure_subset_rechecks_tree_safety_without_crediting_another_resource() {
         let (mut candidates, mut plan) = relief_fixture(&[
             (100, Action::Kill, [0.0, 4.0, 0.0]),
@@ -13774,7 +13809,7 @@ mod executable_goal_tests {
         ]);
         let output = finalize_relief_action_plan(
             ReliefGoal::Memory,
-            None,
+            ReliefBudget::NextTier,
             &mut candidates,
             &mut plan,
             &relief_population(),
@@ -31626,6 +31661,7 @@ mod process_tree_safety_tests {
                 &fixture.session,
                 &fixture.policy,
                 ReliefGoal::Swap,
+                ReliefBudget::NextTier,
                 &candidates,
                 &inputs,
                 &fixture.population,
@@ -45354,11 +45390,18 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         match parse_goal(goal_str) {
             Ok(goal) => {
                 goal_resources.pressure_baseline = pressure.goal_pressure_baseline(&goal);
+                goal_resources.cgroup_recovery_deficit_bytes = pressure
+                    .memory_scope
+                    .as_ref()
+                    .map(|scoped| scoped.scope.recovery_deficit_bytes());
                 if let Some(scope) = goal.relief_scope() {
                     let ranks = pressure_goal_ranks(
                         &session_id,
                         &decision_policy,
                         scope,
+                        goal_resources
+                            .cgroup_recovery_deficit_bytes
+                            .map_or(ReliefBudget::NextTier, ReliefBudget::CgroupRecoveryBytes),
                         &candidates,
                         &action_inputs,
                         &scan_result.processes,
@@ -45510,6 +45553,8 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         if let Some(summary) = goal_summary.as_mut() {
             if let Some(scoped) = &pressure.memory_scope {
                 summary["memory_scope"] = serde_json::json!(scoped.scope);
+                summary["current_recovery_deficit_bytes"] =
+                    serde_json::json!(scoped.scope.recovery_deficit_bytes());
                 summary["memory_membership_complete"] = serde_json::json!(scoped.complete);
                 summary["memory_membership_unavailable"] = serde_json::json!(scoped.unavailable);
                 summary["memory_relief_basis"] = serde_json::json!(
