@@ -339,12 +339,113 @@ impl PeerProtection {
     }
 }
 
-/// Explicit PID and command rules apply to a verified endpoint holder even
+/// Explicit identity and command rules apply to a verified endpoint holder even
 /// when built-in protection is disabled. These rules never traverse the peer's
 /// own sockets, so policy inheritance cannot recurse around a socket graph.
 struct PeerPolicyRules {
     protected: super::protected::ProtectedFilter,
     review: super::protected::ProtectedFilter,
+    groups: HashSet<String>,
+}
+
+impl PeerPolicyRules {
+    fn needs_owner_identity(&self) -> bool {
+        !self.protected.protected_ppids().is_empty()
+            || !self.protected.protected_users().is_empty()
+            || !self.groups.is_empty()
+    }
+}
+
+/// Unlike a PID's birth, credentials, parent and placement can change in place.
+/// Keep these observations together across directory lookups before accepting
+/// either a positive policy match or an ordinary-owner result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PeerOwnerIdentity {
+    process: ProcIdentity,
+    ppid: u32,
+    uids: [u32; 4],
+    gids: [u32; 4],
+    cgroup: Option<String>,
+    role: super::cgroup::CgroupRole,
+}
+
+impl PeerOwnerIdentity {
+    fn observe(
+        directory: &File,
+        path: &Path,
+        pid: u32,
+        placement: bool,
+    ) -> Result<Self, &'static str> {
+        let process = proc_identity(directory, path, pid)
+            .ok_or("policy peer process identity is unavailable")?;
+        let stat = read_bounded(&directory_path(directory, "stat"), 16 * 1024)
+            .map_err(|_| "policy peer parent evidence is unavailable")?;
+        let stat = parse_required_proc_stat_content(
+            pid,
+            std::str::from_utf8(&stat).map_err(|_| "policy peer parent evidence is unreadable")?,
+        )
+        .map_err(|_| "policy peer parent evidence is invalid")?;
+        let status = read_bounded(&directory_path(directory, "status"), 128 * 1024)
+            .map_err(|_| "policy peer credentials are unavailable")?;
+        let uids = super::protected::credential_ids_from_status(&status, b"Uid:")
+            .ok_or("policy peer user credentials are invalid")?;
+        let gids = super::protected::credential_ids_from_status(&status, b"Gid:")
+            .ok_or("policy peer group credentials are invalid")?;
+        let cgroup = if placement {
+            let bytes = read_bounded(&directory_path(directory, "cgroup"), 128 * 1024)
+                .map_err(|_| "policy peer cgroup placement is unavailable")?;
+            super::cgroup::parse_supervision_cgroup_path(
+                pid,
+                std::str::from_utf8(&bytes)
+                    .map_err(|_| "policy peer cgroup placement is unreadable")?,
+            )
+            .map_err(|_| "policy peer cgroup placement is invalid")?
+        } else {
+            None
+        };
+        let role = cgroup
+            .as_deref()
+            .map(|path| super::cgroup::classify_live_cgroup_path(pid, path))
+            .unwrap_or(super::cgroup::CgroupRole::Unknown);
+        if stat.starttime != process.birth_ticks
+            || proc_identity(directory, path, pid) != Some(process)
+        {
+            return Err("policy peer process identity changed during inspection");
+        }
+        Ok(Self {
+            process,
+            ppid: stat.ppid,
+            uids,
+            gids,
+            cgroup,
+            role,
+        })
+    }
+}
+
+/// Match the same local account source as Linux's direct action precheck. An
+/// NSS-only or missing name is unknown; a numeric UID is not a resolved name.
+fn peer_owner_user_name(uid: u32) -> Result<String, &'static str> {
+    let bytes = read_bounded(Path::new("/etc/passwd"), 1024 * 1024)
+        .map_err(|_| "policy peer user directory is unavailable")?;
+    let accounts =
+        std::str::from_utf8(&bytes).map_err(|_| "policy peer user directory is unreadable")?;
+    let mut matching = accounts.lines().filter_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        fields.next()?;
+        (fields.next()?.parse::<u32>().ok()? == uid).then_some(name)
+    });
+    let name = matching
+        .next()
+        .filter(|name| {
+            !name.is_empty() && name.trim() == *name && !name.chars().any(char::is_control)
+        })
+        .ok_or("policy peer user name is unavailable")?;
+    if matching.next().is_some() {
+        return Err("policy peer user name is ambiguous");
+    }
+    Ok(name.to_string())
 }
 
 /// Compiled once and shared immutably by a planning batch and fresh live checks.
@@ -376,7 +477,16 @@ impl PeerPolicy {
             let mut review_rules = guardrails.clone();
             review_rules.protected_patterns = guardrails.force_review_patterns.clone();
             let review = super::protected::ProtectedFilter::from_guardrails(&review_rules)?;
-            rules.push(PeerPolicyRules { protected, review });
+            let groups = guardrails
+                .protected_groups
+                .iter()
+                .map(|group| group.to_lowercase())
+                .collect();
+            rules.push(PeerPolicyRules {
+                protected,
+                review,
+                groups,
+            });
         }
         Ok(Self { builtin, rules })
     }
@@ -385,6 +495,7 @@ impl PeerPolicy {
         self.builtin
             || self.rules.iter().any(|rules| {
                 !rules.protected.protected_pids().is_empty()
+                    || rules.needs_owner_identity()
                     || rules.protected.pattern_count() > 0
                     || rules.review.pattern_count() > 0
             })
@@ -418,36 +529,133 @@ impl PeerPolicy {
                 matched: pid.to_string(),
             }));
         }
-        if !self
+        let commands = self
             .rules
             .iter()
-            .any(|rules| rules.protected.pattern_count() > 0 || rules.review.pattern_count() > 0)
-        {
+            .any(|rules| rules.protected.pattern_count() > 0 || rules.review.pattern_count() > 0);
+        let identity = self.rules.iter().any(PeerPolicyRules::needs_owner_identity);
+        if !commands && !identity {
             return Ok(None);
         }
-        let comm = read_bounded(Path::new(&format!("/proc/{pid}/comm")), 4096)
-            .map_err(|_| "policy peer task name is unavailable")?;
-        let comm = std::str::from_utf8(&comm)
-            .map_err(|_| "policy peer task name is unreadable")?
-            .trim_end();
-        if comm.is_empty() {
-            return Err("policy peer task name is empty");
+        let path = PathBuf::from(format!("/proc/{pid}"));
+        let directory =
+            open_directory(&path).map_err(|_| "policy peer process directory is unavailable")?;
+        let before = proc_identity(&directory, &path, pid)
+            .ok_or("policy peer process identity is unavailable")?;
+        let observed = (|| {
+            if commands {
+                let comm = read_bounded(&directory_path(&directory, "comm"), 4096)
+                    .map_err(|_| "policy peer task name is unavailable")?;
+                let comm = std::str::from_utf8(&comm)
+                    .map_err(|_| "policy peer task name is unreadable")?
+                    .trim_end();
+                if comm.is_empty() {
+                    return Err("policy peer task name is empty");
+                }
+                if let Some(protection) = self.command_match(comm) {
+                    return Ok(Some(protection));
+                }
+                let raw = read_bounded(&directory_path(&directory, "cmdline"), 128 * 1024)
+                    .map_err(|_| "policy peer command arguments are unavailable")?;
+                if raw.is_empty() || raw.first() == Some(&0) || !raw.ends_with(&[0]) {
+                    return Err("policy peer command arguments are empty or incomplete");
+                }
+                let command = std::str::from_utf8(&raw)
+                    .map_err(|_| "policy peer command arguments are unreadable")?
+                    .split('\0')
+                    .filter(|arg| !arg.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if let Some(protection) = self.command_match(&command) {
+                    return Ok(Some(protection));
+                }
+            }
+            if !identity {
+                return Ok(None);
+            }
+            let placement = self
+                .rules
+                .iter()
+                .any(|rules| rules.needs_owner_identity() && rules.protected.builtin_enabled());
+            self.owner_identity_protection_with(
+                pid,
+                || PeerOwnerIdentity::observe(&directory, &path, pid, placement),
+                peer_owner_user_name,
+                |gid| {
+                    super::protected::group_name(gid)
+                        .map_err(|_| "policy peer effective group name is unavailable")
+                },
+            )
+        })();
+        if proc_identity(&directory, &path, pid) != Some(before) {
+            return Err("policy peer process identity changed during inspection");
         }
-        if let Some(protection) = self.command_match(comm) {
-            return Ok(Some(protection));
+        observed
+    }
+
+    fn owner_identity_protection_with(
+        &self,
+        pid: u32,
+        mut observe: impl FnMut() -> Result<PeerOwnerIdentity, &'static str>,
+        user_name: impl FnOnce(u32) -> Result<String, &'static str>,
+        group_name: impl FnOnce(u32) -> Result<String, &'static str>,
+    ) -> Result<Option<PeerProtection>, &'static str> {
+        let before = observe()?;
+        let needs_name = self.rules.iter().any(|rules| {
+            rules
+                .protected
+                .protected_users()
+                .iter()
+                .any(|user| user.parse::<u32>().is_err())
+        });
+        let user = if needs_name {
+            user_name(before.uids[0])?
+        } else {
+            String::new()
+        };
+        let group = if self.rules.iter().any(|rules| !rules.groups.is_empty()) {
+            // Match ps "group" and the direct action guardrail: effective GID,
+            // never the job-control PGID or a supplementary group.
+            Some(group_name(before.gids[1])?)
+        } else {
+            None
+        };
+        if observe()? != before {
+            return Err(
+                "policy peer owner, parent, credentials or placement changed during inspection",
+            );
         }
-        let raw = read_bounded(Path::new(&format!("/proc/{pid}/cmdline")), 128 * 1024)
-            .map_err(|_| "policy peer command arguments are unavailable")?;
-        if raw.is_empty() || raw.first() == Some(&0) || !raw.ends_with(&[0]) {
-            return Err("policy peer command arguments are empty or incomplete");
+        for rules in &self.rules {
+            let session_workload = rules.protected.builtin_enabled()
+                && matches!(
+                    super::protected::builtin_placement(before.role, &user, "", ""),
+                    super::protected::BuiltinPlacement::UserWorkload
+                );
+            if let Some((field, matched, _)) = rules.protected.identity_rule_match(
+                pid,
+                before.ppid,
+                before.uids[0],
+                &user,
+                session_workload,
+            ) {
+                let rule = match field {
+                    super::protected::MatchedField::Pid => "guardrails.never_kill_pid",
+                    super::protected::MatchedField::Ppid => "guardrails.never_kill_ppid",
+                    super::protected::MatchedField::User => "guardrails.protected_users",
+                    _ => unreachable!("identity predicates only match PID, parent or user"),
+                };
+                return Ok(Some(PeerProtection::Policy { rule, matched }));
+            }
+            if let Some(group) = &group {
+                if rules.groups.contains(&group.to_lowercase()) {
+                    return Ok(Some(PeerProtection::Policy {
+                        rule: "guardrails.protected_groups",
+                        matched: group.clone(),
+                    }));
+                }
+            }
         }
-        let command = std::str::from_utf8(&raw)
-            .map_err(|_| "policy peer command arguments are unreadable")?
-            .split('\0')
-            .filter(|arg| !arg.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        Ok(self.command_match(&command))
+        Ok(None)
     }
 
     fn protection(&self, pid: u32) -> Result<Option<PeerProtection>, &'static str> {
@@ -2420,13 +2628,41 @@ mod tests {
         let remote = socket_inode(pid, 9).unwrap();
         let row =
             format!("u_str ESTAB 0 0 * {local} * {remote} users:((\"peer\",pid={owner_pid},fd=9))");
+        let owner_path = PathBuf::from(format!("/proc/{owner_pid}"));
+        let owner_directory = open_directory(&owner_path).unwrap();
+        let identity =
+            PeerOwnerIdentity::observe(&owner_directory, &owner_path, owner_pid, false).unwrap();
 
-        for case in ["pid", "comm", "argv", "review"] {
+        for case in [
+            "pid", "parent", "user", "uid", "group", "comm", "argv", "review",
+        ] {
             let mut guardrails = explicit_peer_guardrails();
             let rule = match case {
                 "pid" => {
                     guardrails.never_kill_pid.push(owner_pid);
                     "guardrails.never_kill_pid"
+                }
+                "parent" => {
+                    guardrails.never_kill_ppid.push(identity.ppid);
+                    "guardrails.never_kill_ppid"
+                }
+                "user" => {
+                    guardrails
+                        .protected_users
+                        .push(peer_owner_user_name(identity.uids[0]).unwrap());
+                    "guardrails.protected_users"
+                }
+                "uid" => {
+                    guardrails
+                        .protected_users
+                        .push(identity.uids[0].to_string());
+                    "guardrails.protected_users"
+                }
+                "group" => {
+                    guardrails
+                        .protected_groups
+                        .push(super::super::protected::group_name(identity.gids[1]).unwrap());
+                    "guardrails.protected_groups"
                 }
                 "comm" => {
                     guardrails
@@ -2539,6 +2775,19 @@ mod tests {
         guardrails
             .protected_patterns
             .push(peer_pattern("^unrelated-protected-service$"));
+        let uid = std::fs::read(format!("/proc/{owner_pid}/status"))
+            .ok()
+            .and_then(|status| {
+                super::super::protected::credential_ids_from_status(&status, b"Uid:")
+            })
+            .unwrap()[0];
+        guardrails
+            .protected_users
+            .push(uid.wrapping_add(1).to_string());
+        guardrails.never_kill_ppid.push(u32::MAX);
+        guardrails
+            .protected_groups
+            .push("pt-no-such-protected-group".into());
         let lookup = FusePeerLookup::from_guardrails([&guardrails]).unwrap();
         assert!(lookup.requires_inspection());
         assert!(lookup
@@ -2577,6 +2826,178 @@ mod tests {
             )
             .unwrap();
         assert!(unavailable.contains("evidence incomplete"), "{unavailable}");
+        drop((control, input));
+        assert!(owner.0.wait().unwrap().success());
+        assert!(helper.0.wait().unwrap().success());
+    }
+
+    #[test]
+    fn peer_owner_identity_exceptions_belong_to_each_policy() {
+        let owner = PeerOwnerIdentity {
+            process: ProcIdentity {
+                device: 1,
+                inode: 2,
+                uid: 0,
+                birth_ticks: 3,
+            },
+            ppid: 1,
+            uids: [0; 4],
+            // Distinct real and effective groups catch selection of the wrong
+            // credential even when the process's user name is root.
+            gids: [10, 20, 30, 40],
+            cgroup: Some("/user.slice/user-0.slice/session-2.scope".into()),
+            role: super::super::cgroup::CgroupRole::LoginSession,
+        };
+        for case in ["parent", "user", "uid", "group"] {
+            let mut current = explicit_peer_guardrails();
+            current.builtin_protection = true;
+            let expected = match case {
+                "parent" => {
+                    current.never_kill_ppid.push(1);
+                    "guardrails.never_kill_ppid"
+                }
+                "user" => {
+                    current.protected_users.push("root".into());
+                    "guardrails.protected_users"
+                }
+                "uid" => {
+                    current.protected_users.push("0".into());
+                    "guardrails.protected_users"
+                }
+                _ => {
+                    current.protected_groups.push("service-group".into());
+                    "guardrails.protected_groups"
+                }
+            };
+            let mut recorded = current.clone();
+            recorded.builtin_protection = false;
+            let inspect = |policy: &PeerPolicy| {
+                policy
+                    .owner_identity_protection_with(
+                        42,
+                        || Ok(owner.clone()),
+                        |uid| {
+                            assert_eq!(uid, 0);
+                            Ok("root".into())
+                        },
+                        |gid| {
+                            assert_eq!(gid, 20, "only the effective GID controls group protection");
+                            Ok("service-group".into())
+                        },
+                    )
+                    .unwrap()
+                    .map(|protection| protection.refusal(42))
+            };
+            let current_only = PeerPolicy::from_guardrails([&current]).unwrap();
+            assert_eq!(
+                inspect(&current_only).is_none(),
+                matches!(case, "parent" | "user"),
+                "only named root and parent 1 receive the built-in session exception"
+            );
+            for policies in [[&current, &recorded], [&recorded, &current]] {
+                let policy = PeerPolicy::from_guardrails(policies).unwrap();
+                let refusal = inspect(&policy).expect("recorded explicit rules remain binding");
+                assert!(refusal.contains(expected), "{case}: {refusal}");
+            }
+        }
+        // An explicitly named non-root user is never relaxed by placement.
+        let mut policy = explicit_peer_guardrails();
+        policy.builtin_protection = true;
+        policy.protected_users.push("service-user".into());
+        assert!(PeerPolicy::from_guardrails([&policy])
+            .unwrap()
+            .owner_identity_protection_with(
+                42,
+                || Ok(owner.clone()),
+                |_| Ok("service-user".into()),
+                |_| panic!("no group rule requires a lookup"),
+            )
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn live_peer_identity_rules_refuse_unavailable_or_changed_observations() {
+        use std::os::unix::net::UnixStream;
+
+        let (peer, transport) = UnixStream::pair().unwrap();
+        let (mut owner, control, _) = spawn_endpoint_holder(peer, "peer-holder");
+        let (mut helper, input, _) = spawn_endpoint_holder(transport, "pt-helper");
+        let pid = helper.0.id();
+        let owner_pid = owner.0.id();
+        let local = socket_inode(owner_pid, 9).unwrap();
+        let remote = socket_inode(pid, 9).unwrap();
+        let row =
+            format!("u_str ESTAB 0 0 * {local} * {remote} users:((\"peer\",pid={owner_pid},fd=9))");
+        let path = PathBuf::from(format!("/proc/{owner_pid}"));
+        let directory = open_directory(&path).unwrap();
+        for case in [
+            "unavailable",
+            "birth",
+            "parent",
+            "uid",
+            "gid",
+            "placement",
+            "user-name",
+            "group-name",
+        ] {
+            let mut guardrails = explicit_peer_guardrails();
+            guardrails.never_kill_ppid.push(u32::MAX);
+            if case == "user-name" {
+                guardrails.protected_users.push("unrelated-user".into());
+            }
+            if case == "group-name" {
+                guardrails.protected_groups.push("unrelated-group".into());
+            }
+            let lookup = FusePeerLookup::from_guardrails([&guardrails]).unwrap();
+            assert!(lookup.requires_inspection());
+            let classify = |owner| {
+                assert_eq!(owner, owner_pid);
+                let mut observations = 0;
+                lookup.policy.owner_identity_protection_with(
+                    owner,
+                    || {
+                        let mut live = PeerOwnerIdentity::observe(&directory, &path, owner, false)?;
+                        observations += 1;
+                        if observations > 1 {
+                            match case {
+                                "unavailable" => {
+                                    return Err("policy peer credentials are unavailable")
+                                }
+                                "birth" => live.process.birth_ticks += 1,
+                                "parent" => live.ppid = live.ppid.wrapping_add(1),
+                                "uid" => live.uids[0] = live.uids[0].wrapping_add(1),
+                                "gid" => live.gids[1] = live.gids[1].wrapping_add(1),
+                                "placement" => live.cgroup = Some("/changed.scope".into()),
+                                _ => {}
+                            }
+                        }
+                        Ok(live)
+                    },
+                    |_| Err("policy peer user name is unavailable"),
+                    |_| Err("policy peer effective group name is unavailable"),
+                )
+            };
+            // Real socket descriptors and births still bind the classification;
+            // only the observation failure/change is injected at its read seam.
+            let refusal = lookup
+                .refusal_with(pid, "pt-helper", || Some(index_peers(&row)), classify)
+                .unwrap();
+            assert!(refusal.contains("evidence incomplete"), "{case}: {refusal}");
+            assert!(refusal.contains("policy peer"), "{case}: {refusal}");
+            let scan = lookup.planning_scan([pid]);
+            assert_eq!(
+                scan.try_refusal_with(
+                    pid,
+                    "pt-helper",
+                    Duration::from_secs(5),
+                    |_, _| Some(index_peers(&row)),
+                    classify,
+                ),
+                None,
+                "{case}: a planning batch cannot cache incomplete owner evidence"
+            );
+        }
         drop((control, input));
         assert!(owner.0.wait().unwrap().success());
         assert!(helper.0.wait().unwrap().success());

@@ -92,9 +92,16 @@ fn effective_gid(pid: u32) -> Result<u32, String> {
 
 #[cfg(any(target_os = "linux", test))]
 fn effective_gid_from_status(status: &[u8]) -> Option<u32> {
+    credential_ids_from_status(status, b"Gid:").map(|ids| ids[1])
+}
+
+/// Require one complete kernel credential row. Callers retain all four IDs when
+/// they need to detect credential changes around an account-directory lookup.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn credential_ids_from_status(status: &[u8], field: &[u8]) -> Option<[u32; 4]> {
     let mut rows = status
         .split(|b| *b == b'\n')
-        .filter_map(|row| row.strip_prefix(b"Gid:"));
+        .filter_map(|row| row.strip_prefix(field));
     let parse = |row: &[u8]| {
         let fields: Vec<u32> = std::str::from_utf8(row)
             .ok()?
@@ -102,10 +109,7 @@ fn effective_gid_from_status(status: &[u8]) -> Option<u32> {
             .map(str::parse)
             .collect::<Result<_, _>>()
             .ok()?;
-        let [_, effective, _, _] = fields.as_slice() else {
-            return None;
-        };
-        Some(*effective)
+        fields.try_into().ok()
     };
     rows.next()
         .and_then(parse)
@@ -720,49 +724,10 @@ impl ProtectedFilter {
             }
         }
 
-        // Check protected PIDs first (fast lookup)
-        if self.protected_pids.contains(&pid) {
-            trace!(pid, "Process matches protected PID");
-            return Some(ProtectedMatch {
-                pid,
-                comm: record.comm.clone(),
-                cmd_truncated: truncate_cmd(&record.cmd, 80),
-                matched_field: MatchedField::Pid,
-                pattern: format!("never_kill_pid[{}]", pid),
-                notes: Some("PID is in never_kill_pid list".to_string()),
-            });
-        }
-
-        // Check protected PPIDs (orphans inside a login session are candidates, not
-        // services, when built-in protection classifies them via cgroups)
-        if self.protected_ppids.contains(&ppid) && !(session_workload && ppid == 1) {
-            trace!(pid, ppid, "Process matches protected PPID");
-            return Some(ProtectedMatch {
-                pid,
-                comm: record.comm.clone(),
-                cmd_truncated: truncate_cmd(&record.cmd, 80),
-                matched_field: MatchedField::Ppid,
-                pattern: format!("never_kill_ppid[{}]", ppid),
-                notes: Some("Parent PID is in never_kill_ppid list".to_string()),
-            });
-        }
-
-        // Check protected users. Only the `root` entry is relaxed for login-session
-        // workloads (it stands in for "system services", and a remote build on a
-        // root-run worker is a candidate); users the operator listed explicitly are
-        // always honored.
-        if self.protected_users.contains(&record.user.to_lowercase())
-            && !(session_workload && is_root_user(&record.user))
+        if let Some((field, pattern, notes)) =
+            self.identity_rule_match(pid, ppid, record.uid, &record.user, session_workload)
         {
-            trace!(pid, user = %record.user, "Process matches protected user");
-            return Some(ProtectedMatch {
-                pid,
-                comm: record.comm.clone(),
-                cmd_truncated: truncate_cmd(&record.cmd, 80),
-                matched_field: MatchedField::User,
-                pattern: record.user.clone(),
-                notes: Some("User is in protected_users list".to_string()),
-            });
+            return Some(make(field, pattern, Some(notes.to_string())));
         }
 
         // Check patterns against comm (basename) first
@@ -966,6 +931,64 @@ impl ProtectedFilter {
     /// Get the list of protected PIDs.
     pub fn protected_pids(&self) -> &HashSet<u32> {
         &self.protected_pids
+    }
+
+    /// Parent rules also apply to verified dependency owners.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn protected_ppids(&self) -> &HashSet<u32> {
+        &self.protected_ppids
+    }
+
+    /// Shared identity predicates for inventory rows and live dependency owners.
+    /// The caller computes placement for this filter's own built-in setting;
+    /// another policy's login-session exception cannot relax these rules.
+    pub(crate) fn identity_rule_match(
+        &self,
+        pid: u32,
+        ppid: u32,
+        uid: u32,
+        user: &str,
+        session_workload: bool,
+    ) -> Option<(MatchedField, String, &'static str)> {
+        let session_workload = self.builtin && session_workload;
+        if self.protected_pids.contains(&pid) {
+            return Some((
+                MatchedField::Pid,
+                format!("never_kill_pid[{pid}]"),
+                "PID is in never_kill_pid list",
+            ));
+        }
+        if self.protected_ppids.contains(&ppid) && !(session_workload && ppid == 1) {
+            return Some((
+                MatchedField::Ppid,
+                format!("never_kill_ppid[{ppid}]"),
+                "Parent PID is in never_kill_ppid list",
+            ));
+        }
+        // A numeric UID rule is explicit even for root in a login session. It
+        // must match the observed credential, not depend on name resolution.
+        if self
+            .protected_users
+            .iter()
+            .any(|rule| rule.parse::<u32>().ok() == Some(uid))
+        {
+            return Some((
+                MatchedField::User,
+                uid.to_string(),
+                "UID is in protected_users list",
+            ));
+        }
+        if user.parse::<u32>().is_err()
+            && self.protected_users.contains(&user.to_lowercase())
+            && !(session_workload && is_root_user(user))
+        {
+            return Some((
+                MatchedField::User,
+                user.to_string(),
+                "User is in protected_users list",
+            ));
+        }
+        None
     }
 
     /// Check if any pattern matches the given text.
@@ -4926,6 +4949,27 @@ mod tests {
 
         let record = make_test_record(1000, 1, "bash", "/bin/bash", "root");
         assert!(filter.is_protected(&record).is_some());
+    }
+
+    #[test]
+    fn numeric_user_protection_uses_uid_without_the_root_session_exception() {
+        let filter = ProtectedFilter::new(&[], &["0".into()], &[], &[])
+            .unwrap()
+            .with_builtin_protection(true);
+        let mut record = make_test_record(1000, 1, "sleep", "sleep 60", "root");
+        record.uid = 0;
+        let matched = filter
+            .is_protected_with_role(&record, super::super::cgroup::CgroupRole::LoginSession)
+            .unwrap();
+        assert_eq!(matched.matched_field, MatchedField::User);
+        assert_eq!(matched.pattern, "0");
+
+        // A directory label cannot substitute for the numeric credential.
+        record.uid = 1000;
+        record.user = "0".into();
+        assert!(filter
+            .is_protected_with_role(&record, super::super::cgroup::CgroupRole::LoginSession)
+            .is_none());
     }
 
     #[test]
