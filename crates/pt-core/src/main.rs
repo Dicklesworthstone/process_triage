@@ -10377,7 +10377,7 @@ impl ScanActivityAccumulator {
 
     fn output(&self, process: &ProcessRecord, requested_samples: u32) -> serde_json::Value {
         let expected_windows = requested_samples.saturating_sub(1);
-        let cpu = (self.cpu_windows > 0).then(|| self.cpu_percent_seconds / self.cpu_seconds);
+        let cpu = (self.cpu_windows > 0).then_some(self.cpu_percent_seconds / self.cpu_seconds);
         let io = self.io_windows > 0;
         serde_json::json!({
             "pid": process.pid.0,
@@ -10391,8 +10391,8 @@ impl ScanActivityAccumulator {
             "cpu_complete": expected_windows > 0
                 && self.samples_observed == requested_samples
                 && self.cpu_windows == expected_windows,
-            "read_bytes_per_second": io.then(|| self.io_read_bytes as f64 / self.io_seconds),
-            "write_bytes_per_second": io.then(|| self.io_write_bytes as f64 / self.io_seconds),
+            "read_bytes_per_second": io.then_some(self.io_read_bytes as f64 / self.io_seconds),
+            "write_bytes_per_second": io.then_some(self.io_write_bytes as f64 / self.io_seconds),
             "io_read_bytes": io.then_some(self.io_read_bytes),
             "io_write_bytes": io.then_some(self.io_write_bytes),
             "io_window_seconds": io.then_some(self.io_seconds),
@@ -33253,6 +33253,8 @@ mod process_tree_safety_tests {
 
     #[test]
     fn manager_refusals_cover_direct_actions_and_preserve_exact_restart_exemptions() {
+        use pt_core::decision::Action;
+
         for action in [
             Action::Kill,
             Action::Restart,
@@ -33329,6 +33331,8 @@ mod process_tree_safety_tests {
 
     #[test]
     fn manager_prediction_preserves_prior_refusals_and_stays_out_of_executable_plans() {
+        use pt_core::decision::Action;
+
         let policy = pt_core::config::Policy::default();
         let (_, mut candidates, mut inputs) = fdr_fixture(&[(100, 1, 0.001), (300, 1, 0.001)]);
         candidates[0] = supervisor_prediction_candidate(Some("managed by runsv"));

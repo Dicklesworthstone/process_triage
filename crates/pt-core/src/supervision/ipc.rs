@@ -353,17 +353,20 @@ fn read_socket_paths_with_scan(
                     } else {
                         if inet.is_none() {
                             inet = Some(match scan {
-                                Some(snapshot) => snapshot.inet_table_for(pid, namespace, handle)?,
+                                Some(snapshot) => {
+                                    snapshot.inet_table_for(pid, namespace, handle)?
+                                }
                                 None => {
                                     #[cfg(test)]
                                     LIVE_INET_READS.set(LIVE_INET_READS.get() + 1);
-                                    let current = read_inet_socket_inodes(pid).map_err(|source| {
-                                        IpcError::IoError {
-                                            pid,
-                                            path: format!("/proc/{pid}/net TCP/UDP tables"),
-                                            source,
-                                        }
-                                    })?;
+                                    let current =
+                                        read_inet_socket_inodes(pid).map_err(|source| {
+                                            IpcError::IoError {
+                                                pid,
+                                                path: format!("/proc/{pid}/net TCP/UDP tables"),
+                                                source,
+                                            }
+                                        })?;
                                     Arc::new(current)
                                 }
                             });

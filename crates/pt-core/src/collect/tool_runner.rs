@@ -1267,8 +1267,8 @@ pub fn run_ssh_tool(
     if let Some(m) = max_output {
         config.max_output_bytes = m;
     }
-    let mut spec = ToolSpec::new("ssh", args.iter().map(|s| (*s).to_string()).collect())
-        .with_process_group();
+    let mut spec =
+        ToolSpec::new("ssh", args.iter().map(|s| (*s).to_string()).collect()).with_process_group();
     for key in [
         "HOME",
         "USER",
@@ -2004,8 +2004,7 @@ wait
             // OpenSSH expands percent tokens before invoking the proxy shell.
             // Quote paths for both that expansion and the subsequent shell.
             let quote = |path: &Path| {
-                format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"))
-                    .replace('%', "%%")
+                format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''")).replace('%', "%%")
             };
             let proxy = format!(
                 "ProxyCommand=sh {} {} {mode}",
