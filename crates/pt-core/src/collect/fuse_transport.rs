@@ -1778,7 +1778,7 @@ fn confirm_non_transport_sockets(
         }
     }
     for table in [
-        "tcp", "tcp6", "udp", "udp6", "udplite", "udplite6", "raw", "raw6",
+        "tcp", "tcp6", "udp", "udp6", "udplite", "udplite6", "raw", "raw6", "netlink", "packet",
     ] {
         if remaining.is_empty() {
             break;
@@ -1791,7 +1791,10 @@ fn confirm_non_transport_sockets(
             MAX_NETWORK_TABLE_BYTES,
         );
         if let Ok(bytes) = bytes {
-            if let Some(observed) = inet_socket_inodes(&bytes) {
+            if let Some(observed) = std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|content| super::network::protocol_socket_inodes(content, table).ok())
+            {
                 remaining.retain(|inode| !observed.contains(inode));
             }
         }
@@ -1845,23 +1848,6 @@ fn unix_socket_kinds(bytes: &[u8]) -> Option<HashMap<u64, bool>> {
         }
     }
     Some(sockets)
-}
-
-fn inet_socket_inodes(bytes: &[u8]) -> Option<BTreeSet<u64>> {
-    let mut rows = std::str::from_utf8(bytes).ok()?.lines();
-    let header: Vec<_> = rows.next()?.split_ascii_whitespace().collect();
-    if header.first() != Some(&"sl") || !header.contains(&"inode") {
-        return None;
-    }
-    let mut inodes = BTreeSet::new();
-    for row in rows {
-        let inode = row.split_ascii_whitespace().nth(9)?.parse::<u64>().ok()?;
-        // TIME_WAIT entries may have no owning descriptor.
-        if inode != 0 {
-            inodes.insert(inode);
-        }
-    }
-    Some(inodes)
 }
 
 /// A budget may expire inside the last owner's descriptor or protection check.
@@ -4062,6 +4048,52 @@ mod tests {
     }
 
     #[test]
+    fn kernel_protocol_fallback_requires_an_exact_positive_row() {
+        let fixture = tempfile::tempdir().unwrap();
+        let process = fixture.path();
+        fixture_stat(process, 42, 100);
+        let leader = fixture_task(process, 42, 100);
+        std::os::unix::fs::symlink("socket:[43]", leader.join("fd/3")).unwrap();
+        std::os::unix::fs::symlink("socket:[44]", leader.join("fd/4")).unwrap();
+        let target = fixture_sockets(process);
+        assert_eq!(
+            target.sockets.keys().copied().collect::<Vec<_>>(),
+            vec![43, 44]
+        );
+        let net = process.join("net");
+        std::fs::create_dir(&net).unwrap();
+        let header = "sk Eth Pid Groups Rmem Wmem Dump Locks Drops Inode\n";
+        let row = "0 0 100 00000000 0 0 0 2 0 43\n";
+        std::fs::write(net.join("netlink"), format!("{header}{row}")).unwrap();
+        let check = |inodes| {
+            confirm_non_transport_sockets(&target, &inodes, Instant::now() + Duration::from_secs(1))
+        };
+        assert!(check(BTreeSet::from([43])).is_ok());
+        assert!(check(BTreeSet::from([43, 44])).is_err());
+        // The inode-shaped tenth field alone cannot establish an IP socket.
+        std::fs::write(
+            net.join("tcp"),
+            "sl inode\n0: invalid invalid zz - - - - - 44\n",
+        )
+        .unwrap();
+        assert!(check(BTreeSet::from([44])).is_err());
+        std::fs::write(net.join("netlink"), format!("{header}{row}truncated\n")).unwrap();
+        assert!(check(BTreeSet::from([43])).is_err());
+        std::fs::write(
+            net.join("packet"),
+            "sk RefCnt Type Proto Iface R Rmem User Inode\n0 3 3 0800 1 1 0 1000 44\n",
+        )
+        .unwrap();
+        assert!(check(BTreeSet::from([44])).is_ok());
+        std::fs::write(
+            net.join("unix"),
+            "Num RefCount Protocol Flags Type St Inode Path\n0: 2 0 0 0001 03 44\n",
+        )
+        .unwrap();
+        assert!(check(BTreeSet::from([44])).is_err());
+    }
+
+    #[test]
     fn protocol_fallback_requires_positive_well_formed_inode_evidence() {
         let header = "Num RefCount Protocol Flags Type St Inode Path\n";
         let sockets = unix_socket_kinds(
@@ -4109,9 +4141,17 @@ mod tests {
         )
         .is_none());
         assert!(unix_socket_kinds(b"").is_none());
-        let inet = b"sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n0: 0100007F:1234 0100007F:4321 01 0:0 0:0 0 1000 0 500 1\n1: 0100007F:1234 0:0 06 0:0 0:0 0 1000 0 0 1\n";
-        assert_eq!(inet_socket_inodes(inet), Some(BTreeSet::from([500])));
-        assert!(inet_socket_inodes(b"sl inode\n0: malformed\n").is_none());
+        let inet = "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n0: 0100007F:1234 0100007F:4321 01 0:0 0:0 0 1000 0 500 1\n1: 0100007F:1234 00000000:0000 06 0:0 0:0 0 1000 0 0 1\n";
+        assert_eq!(
+            super::super::network::protocol_socket_inodes(inet, "tcp").unwrap(),
+            HashSet::from([500])
+        );
+        assert!(super::super::network::protocol_socket_inodes(inet, "tcp6").is_err());
+        assert!(super::super::network::protocol_socket_inodes(
+            &inet.replace("timeout inode", "inode timeout"),
+            "tcp"
+        )
+        .is_err());
     }
 
     #[test]

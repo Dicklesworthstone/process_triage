@@ -478,28 +478,7 @@ impl NetworkTables {
                 tables.unix_by_inode.insert(socket.inode, socket);
             }
         }
-        for (name, ipv6) in [
-            ("raw", false),
-            ("raw6", true),
-            ("udplite", false),
-            ("udplite6", true),
-        ] {
-            if let Some(content) =
-                read_optional_socket_table(&net_dir.join(name), &mut remaining_bytes)?
-            {
-                validate_inet_table(&content, ipv6)?;
-                tables
-                    .other_inodes
-                    .extend(inet_table_inodes(content.as_bytes())?);
-            }
-        }
-        for name in ["netlink", "packet"] {
-            if let Some(content) =
-                read_optional_socket_table(&net_dir.join(name), &mut remaining_bytes)?
-            {
-                tables.other_inodes.extend(named_inode_table(&content)?);
-            }
-        }
+        tables.other_inodes = auxiliary_socket_inodes(net_dir, &mut remaining_bytes)?;
         let mut observed = HashSet::new();
         for &inode in tables
             .tcp_by_inode
@@ -1119,12 +1098,28 @@ fn inet_table_inodes<R: BufRead>(reader: R) -> std::io::Result<HashSet<u64>> {
     let header = lines
         .next()
         .ok_or_else(|| invalid("missing TCP/UDP table header"))??;
-    let fields: Vec<_> = header.split_whitespace().collect();
-    if fields.first() != Some(&"sl")
-        || !fields.contains(&"local_address")
-        || !(fields.contains(&"rem_address") || fields.contains(&"remote_address"))
-        || !fields.contains(&"inode")
-    {
+    // procfs names the remote column differently for IPv4 and IPv6.
+    // Rows combine queue and timer pairs. Their inode is at row index nine
+    // only when the kernel header declares the expected column order.
+    let columns = header.split_ascii_whitespace().map(|column| match column {
+        "remote_address" => "rem_address",
+        other => other,
+    });
+    let expected = [
+        "sl",
+        "local_address",
+        "rem_address",
+        "st",
+        "tx_queue",
+        "rx_queue",
+        "tr",
+        "tm->when",
+        "retrnsmt",
+        "uid",
+        "timeout",
+        "inode",
+    ];
+    if !columns.take(expected.len()).eq(expected) {
         return Err(invalid("invalid TCP/UDP table header"));
     }
     for line in lines {
@@ -1202,26 +1197,89 @@ fn validate_inet_table(content: &str, ipv6: bool) -> std::io::Result<HashSet<u64
     Ok(inodes)
 }
 
-fn named_inode_table(content: &str) -> std::io::Result<HashSet<u64>> {
+/// Positive inode evidence for protocols outside the TCP, UDP and Unix tables.
+/// Missing protocol modules add no evidence. Validate every present table
+/// within one byte budget before returning its descriptor identities.
+pub(crate) fn auxiliary_socket_inodes(
+    net_dir: &Path,
+    remaining_bytes: &mut usize,
+) -> std::io::Result<HashSet<u64>> {
+    let mut inodes = HashSet::new();
+    for name in ["raw", "raw6", "udplite", "udplite6", "netlink", "packet"] {
+        let path = net_dir.join(name);
+        let Some(content) = read_optional_socket_table(&path, remaining_bytes)? else {
+            continue;
+        };
+        let parsed = protocol_socket_inodes(&content, name)
+            .map_err(|err| std::io::Error::new(err.kind(), format!("{}: {err}", path.display())))?;
+        for inode in parsed {
+            if !inodes.insert(inode) {
+                return Err(invalid_network(
+                    "socket inode appears in multiple protocol tables",
+                ));
+            }
+        }
+    }
+    Ok(inodes)
+}
+
+/// Classify a non-Unix socket only from a complete, validated protocol table.
+pub(crate) fn protocol_socket_inodes(content: &str, name: &str) -> std::io::Result<HashSet<u64>> {
+    match name {
+        "tcp" | "udp" | "raw" | "udplite" => validate_inet_table(content, false),
+        "tcp6" | "udp6" | "raw6" | "udplite6" => validate_inet_table(content, true),
+        "netlink" | "packet" => kernel_socket_table(content, name),
+        _ => Err(invalid_network("unrecognized socket table")),
+    }
+}
+
+fn kernel_socket_table(content: &str, name: &str) -> std::io::Result<HashSet<u64>> {
+    let columns: &[&str] = match name {
+        "netlink" => &[
+            "sk", "Eth", "Pid", "Groups", "Rmem", "Wmem", "Dump", "Locks", "Drops", "Inode",
+        ],
+        "packet" => &[
+            "sk", "RefCnt", "Type", "Proto", "Iface", "R", "Rmem", "User", "Inode",
+        ],
+        _ => return Err(invalid_network("unrecognized kernel socket table")),
+    };
     let mut lines = content.lines();
-    let header: Vec<_> = lines
+    let header = lines
         .next()
-        .ok_or_else(|| invalid_network("missing socket table header"))?
-        .split_whitespace()
-        .collect();
-    let inode_column = header
-        .iter()
-        .position(|column| column.eq_ignore_ascii_case("inode"))
-        .ok_or_else(|| invalid_network("missing socket inode column"))?;
+        .ok_or_else(|| invalid_network("missing socket table header"))?;
+    if !header.split_ascii_whitespace().eq(columns.iter().copied()) {
+        return Err(invalid_network("unexpected kernel socket table columns"));
+    }
     let mut inodes = HashSet::new();
     for line in lines.filter(|line| !line.trim().is_empty()) {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        if fields.len() != header.len() {
-            return Err(invalid_network("truncated kernel socket table row"));
+        let mut fields = line.split_ascii_whitespace();
+        let inode = fields
+            .next_back()
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or_else(|| invalid_network("invalid kernel socket inode"))?;
+        for column in &columns[..columns.len() - 1] {
+            let field = fields
+                .next()
+                .ok_or_else(|| invalid_network("truncated kernel socket table row"))?;
+            let valid = match *column {
+                "sk" | "Groups" | "Proto" => u64::from_str_radix(field, 16).is_ok(),
+                // Older netlink tables print the dump callback as a kernel
+                // pointer. Newer kernels expose its running flag instead.
+                "Dump" => {
+                    matches!(field, "0" | "1")
+                        || (matches!(field.len(), 8 | 16)
+                            && field.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                }
+                "Iface" => field.parse::<i32>().is_ok(),
+                _ => field.parse::<u64>().is_ok(),
+            };
+            if !valid {
+                return Err(invalid_network("invalid kernel socket table row"));
+            }
         }
-        let inode = fields[inode_column]
-            .parse::<u64>()
-            .map_err(|_| invalid_network("invalid kernel socket inode"))?;
+        if fields.next().is_some() {
+            return Err(invalid_network("unexpected kernel socket table field"));
+        }
         if inode != 0 && !inodes.insert(inode) {
             return Err(invalid_network("duplicate kernel socket inode"));
         }
@@ -1792,6 +1850,42 @@ mod tests {
     }
 
     #[test]
+    fn auxiliary_inode_evidence_requires_complete_valid_tables_within_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let header = "sk Eth Pid Groups Rmem Wmem Dump Locks Drops Inode\n";
+        let row = "0000000000000000 0 100 0000000a 0 0 0 2 0 43\n";
+        let netlink = format!("{header}{row}0 0 0 0 0 0 0 2 0 0\n");
+        let packet = "sk RefCnt Type Proto Iface R Rmem User Inode\n0 3 3 86dd -1 1 0 1000 44\n";
+        let read = |mut budget: usize| auxiliary_socket_inodes(root.path(), &mut budget);
+        assert!(read(0).unwrap().is_empty());
+        fs::write(root.path().join("netlink"), &netlink).unwrap();
+        fs::write(root.path().join("packet"), packet).unwrap();
+        let old_dump = format!("{header}0 0 100 00000000 0 0 ffffffffabcd0123 2 0 45\n");
+        assert_eq!(
+            kernel_socket_table(&old_dump, "netlink").unwrap(),
+            HashSet::from([45])
+        );
+        let budget = netlink.len() + packet.len();
+        assert_eq!(read(budget).unwrap(), HashSet::from([43, 44]));
+        assert!(read(budget - 1).is_err());
+        fs::write(
+            root.path().join("packet"),
+            packet.replace("1000 44", "1000 43"),
+        )
+        .unwrap();
+        assert!(read(budget).is_err());
+        for malformed in [
+            format!("{header}{row}{row}"),
+            format!("{header}{row}truncated\n"),
+            format!("{header}{}", row.replace("0000000a", "invalid")),
+            format!("{header}{}", row.replace("0 43", "0 1 43")),
+            netlink.replace("Drops Inode", "Inode Drops"),
+        ] {
+            assert!(kernel_socket_table(&malformed, "netlink").is_err());
+        }
+    }
+
+    #[test]
     fn malformed_tables_never_authorize_partial_network_evidence() {
         let root = tempfile::tempdir().unwrap();
         let namespace = root.path().join("namespace");
@@ -1806,7 +1900,7 @@ mod tests {
         assert!(snapshot.get_process_info_checked(100).is_err());
         assert!(snapshot.observe_process(100).is_err());
         assert!(validate_inet_table(&format!("{tcp}truncated\n"), false).is_err());
-        assert!(named_inode_table("Inode\n42\ninvalid\n").is_err());
+        assert!(kernel_socket_table("Inode\n42\ninvalid\n", "netlink").is_err());
     }
 
     #[test]

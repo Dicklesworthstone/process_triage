@@ -5,8 +5,8 @@
 use super::types::{EvidenceType, SupervisionEvidence, SupervisorCategory};
 #[cfg(target_os = "linux")]
 use crate::collect::network::{
-    parse_proc_net_unix, read_inet_socket_inodes, read_network_process_identity,
-    read_task_network_inventory, revalidate_network_observation,
+    auxiliary_socket_inodes, parse_proc_net_unix, read_inet_socket_inodes,
+    read_network_process_identity, read_task_network_inventory, revalidate_network_observation,
     NetworkNamespace as ObservedNetworkNamespace, NETWORK_MAX_DESCRIPTORS, NETWORK_MAX_TASKS,
 };
 #[cfg(target_os = "linux")]
@@ -334,11 +334,7 @@ fn read_socket_paths_with_scan(
                 } else {
                     None
                 };
-                // TCP/UDP descriptors are not in the Unix table. Resolve them
-                // through one scan-scoped namespace inventory, rather than
-                // reparsing every protocol table for each descriptor. Live
-                // action checks intentionally continue to collect fresh proof.
-                let mut inet = None;
+                let mut unresolved = Vec::new();
                 for &inode in socket_inodes {
                     let observed = match table.get(&inode) {
                         Some(None) if unnamed.is_some() => {
@@ -351,30 +347,35 @@ fn read_socket_paths_with_scan(
                             sockets.push(path.clone());
                         }
                     } else {
-                        if inet.is_none() {
-                            inet = Some(match scan {
-                                Some(snapshot) => {
-                                    snapshot.inet_table_for(pid, namespace, handle)?
-                                }
-                                None => {
-                                    #[cfg(test)]
-                                    LIVE_INET_READS.set(LIVE_INET_READS.get() + 1);
-                                    let current =
-                                        read_inet_socket_inodes(pid).map_err(|source| {
-                                            IpcError::IoError {
-                                                pid,
-                                                path: format!("/proc/{pid}/net TCP/UDP tables"),
-                                                source,
-                                            }
-                                        })?;
-                                    Arc::new(current)
-                                }
-                            });
-                        }
-                        if !inet.as_ref().is_some_and(|table| table.contains(&inode)) {
-                            return Err(IpcError::UnclassifiedSocket { pid, inode });
-                        }
+                        unresolved.push(inode);
                     }
+                }
+                // Most non-Unix descriptors are TCP or UDP. Read the other
+                // protocol tables only for inodes that still lack positive proof.
+                for protocols in [ProtocolTables::Inet, ProtocolTables::Auxiliary] {
+                    if unresolved.is_empty() {
+                        break;
+                    }
+                    let table = match scan {
+                        Some(snapshot) => {
+                            snapshot.protocol_table_for(pid, namespace, handle, protocols)?
+                        }
+                        None => {
+                            #[cfg(test)]
+                            if matches!(protocols, ProtocolTables::Inet) {
+                                LIVE_INET_READS.set(LIVE_INET_READS.get() + 1);
+                            }
+                            Arc::new(protocols.read(pid).map_err(|source| IpcError::IoError {
+                                pid,
+                                path: protocols.source(pid),
+                                source,
+                            })?)
+                        }
+                    };
+                    unresolved.retain(|inode| !table.contains(inode));
+                }
+                if let Some(inode) = unresolved.first() {
+                    return Err(IpcError::UnclassifiedSocket { pid, inode: *inode });
                 }
             }
             sockets.sort_unstable();
@@ -453,13 +454,42 @@ struct ScanUnixSocketPaths {
 }
 
 #[cfg(target_os = "linux")]
-type ObservedInetSocketInodes = Result<Arc<HashSet<u64>>, (std::io::ErrorKind, String)>;
+type ObservedSocketInodes = Result<Arc<HashSet<u64>>, (std::io::ErrorKind, String)>;
 
 #[cfg(target_os = "linux")]
 struct ScanUnixSocketTable {
     _namespace: fs::File,
     table: Arc<UnixSocketPaths>,
-    inet: OnceLock<ObservedInetSocketInodes>,
+    inet: OnceLock<ObservedSocketInodes>,
+    auxiliary: OnceLock<ObservedSocketInodes>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum ProtocolTables {
+    Inet,
+    Auxiliary,
+}
+
+#[cfg(target_os = "linux")]
+impl ProtocolTables {
+    fn source(self, pid: u32) -> String {
+        let protocols = match self {
+            Self::Inet => "TCP/UDP",
+            Self::Auxiliary => "raw/UDP-Lite/netlink/packet",
+        };
+        format!("/proc/{pid}/net {protocols} tables")
+    }
+
+    fn read(self, pid: u32) -> std::io::Result<HashSet<u64>> {
+        match self {
+            Self::Inet => read_inet_socket_inodes(pid),
+            Self::Auxiliary => {
+                let mut budget = 16 * 1024 * 1024;
+                auxiliary_socket_inodes(&PathBuf::from(format!("/proc/{pid}/net")), &mut budget)
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -501,26 +531,35 @@ impl ScanUnixSocketPaths {
             _namespace: namespace_handle,
             table,
             inet: OnceLock::new(),
+            auxiliary: OnceLock::new(),
         });
         tables.insert(namespace, Arc::clone(&entry));
         Ok(entry)
     }
 
-    fn inet_table_for(
+    fn protocol_table_for(
         &self,
         pid: u32,
         namespace: NetworkNamespace,
         handle: &fs::File,
+        protocols: ProtocolTables,
     ) -> Result<Arc<HashSet<u64>>, IpcError> {
         let entry = self.entry_for(pid, namespace, handle)?;
-        let observed = entry.inet.get_or_init(|| {
+        let slot = match protocols {
+            ProtocolTables::Inet => &entry.inet,
+            ProtocolTables::Auxiliary => &entry.auxiliary,
+        };
+        let observed = slot.get_or_init(|| {
             #[cfg(test)]
-            self.inet_table_reads
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if matches!(protocols, ProtocolTables::Inet) {
+                self.inet_table_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             // Cache failures too: one malformed namespace must not trigger the
             // same expensive parse for every candidate. Namespace changes poison
             // this view instead of saving tables under the wrong namespace key.
-            read_inet_socket_inodes(pid)
+            protocols
+                .read(pid)
                 .and_then(|table| {
                     check_network_namespace(pid, namespace)
                         .map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -533,7 +572,7 @@ impl ScanUnixSocketPaths {
             Ok(table) => Ok(Arc::clone(table)),
             Err((kind, reason)) => Err(IpcError::IoError {
                 pid,
-                path: format!("/proc/{pid}/net TCP/UDP tables"),
+                path: protocols.source(pid),
                 source: std::io::Error::new(*kind, reason.clone()),
             }),
         }
@@ -1153,7 +1192,80 @@ mod tests {
             assert!(tables
                 .values()
                 .all(|entry| entry.inet.get().unwrap().is_ok()));
+            assert!(tables.values().all(|entry| entry.auxiliary.get().is_none()));
             assert!(live.scan.is_none());
+        }
+
+        #[test]
+        fn live_and_scan_classify_udp_lite_with_fresh_and_cached_proof() {
+            use std::os::fd::FromRawFd;
+
+            let bound = || -> std::io::Result<OwnedFd> {
+                // SAFETY: socket takes scalar arguments and supplies an owned fd on success.
+                let raw = unsafe {
+                    libc::socket(
+                        libc::AF_INET,
+                        libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+                        libc::IPPROTO_UDPLITE,
+                    )
+                };
+                if raw < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // SAFETY: the descriptor was just returned by socket and has no other owner.
+                let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+                let address = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as libc::sa_family_t,
+                    sin_port: 0,
+                    sin_addr: libc::in_addr {
+                        s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+                    },
+                    sin_zero: [0; 8],
+                };
+                // SAFETY: the address and length match the live AF_INET descriptor.
+                if unsafe {
+                    libc::bind(
+                        fd.as_raw_fd(),
+                        std::ptr::from_ref(&address).cast(),
+                        std::mem::size_of_val(&address) as _,
+                    )
+                } < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(fd)
+            };
+            let first = match bound() {
+                Ok(fd) => fd,
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(
+                            libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT | libc::EPERM | libc::EACCES
+                        )
+                    ) =>
+                {
+                    eprintln!("UDP-Lite fixture unavailable: {error}");
+                    return;
+                }
+                Err(error) => panic!("create UDP-Lite fixture: {error}"),
+            };
+            let old = SocketChild::with_socket(first, Stdio::null());
+            let scan = IpcAnalyzer::for_scan();
+            let live = IpcAnalyzer::new();
+            assert!(!scan.analyze(old.pid()).unwrap().is_supervised);
+            assert!(!live.analyze(old.pid()).unwrap().is_supervised);
+            let later = SocketChild::with_socket(bound().unwrap(), Stdio::null());
+            assert!(
+                matches!(scan.analyze(later.pid()), Err(IpcError::UnclassifiedSocket { pid, .. }) if pid == later.pid())
+            );
+            assert!(!live.analyze(later.pid()).unwrap().is_supervised);
+            assert!(
+                !IpcAnalyzer::for_scan()
+                    .analyze(later.pid())
+                    .unwrap()
+                    .is_supervised
+            );
         }
 
         #[test]
