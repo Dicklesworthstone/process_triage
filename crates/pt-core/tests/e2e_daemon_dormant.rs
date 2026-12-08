@@ -1578,11 +1578,16 @@ fn daemon_sighup_disabled_config_stops_before_another_tick() {
         let mut child = start_daemon_foreground(&config_dir, &data_dir);
         let pid_path = daemon_pid_path(&data_dir);
         let state_path = daemon_state_path(&data_dir);
+        // The daemon ticks at once and checkpoints state mid-tick (memory
+        // forecast), so the state file can exist before the first tick is
+        // counted. Take the baseline only after that tick completes, while the
+        // daemon sleeps out its 60 s interval; a tick in flight at SIGHUP may
+        // finish, but no new tick may start.
         wait_for(
             &mut child,
-            Duration::from_secs(10),
+            Duration::from_secs(30),
             "disabled_reload_started",
-            |_| pid_path.exists() && state_path.exists(),
+            |_| pid_path.exists() && state_path.exists() && state_tick_count(&state_path) >= 1,
         );
         let ticks_before_disable = state_tick_count(&state_path);
         let mut disabled = if native_format {
