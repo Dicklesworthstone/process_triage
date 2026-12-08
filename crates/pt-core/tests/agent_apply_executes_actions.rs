@@ -6543,7 +6543,12 @@ fn agent_apply_total_blast_radius_budget_refuses_kills_past_the_cap() {
         config_dir.path(),
         &s,
         &targets.join(","),
-        &["--max-total-blast-radius", &(budget_mb * 2.0).to_string()],
+        &[
+            "--max-total-blast-radius",
+            &(budget_mb * 2.0).to_string(),
+            "--max-kills",
+            "2",
+        ],
     );
     let outcomes = json["outcomes"].as_array().expect("outcomes");
     let statuses: Vec<(u64, &str)> = outcomes
@@ -6592,6 +6597,59 @@ fn agent_apply_total_blast_radius_budget_refuses_kills_past_the_cap() {
         .find(|v| u64::from(v.pid) == refused[0])
         .expect("refused pid is one of ours");
     assert!(survivor.alive(), "a refused target must survive");
+
+    // Narrowing the original approval to its last live identity must retain
+    // both previous charges, even though those identities are now absent.
+    let survivor_target = format!(
+        "{}:{}",
+        survivor.pid,
+        live_identity(survivor.pid).start_id.0
+    );
+    for (step, preview, narrow) in [
+        ("resume-preview", true, true),
+        ("resume-confirm", false, true),
+        ("resume-after-narrowing", false, false),
+    ] {
+        let mut args = vec!["--format", "json"];
+        if preview {
+            args.push("--dry-run");
+        }
+        args.extend([
+            "agent",
+            "apply",
+            "--session",
+            &s,
+            "--resume",
+            "--yes",
+            "--settle",
+            "0",
+        ]);
+        if narrow {
+            args.extend(["--targets", &survivor_target]);
+        }
+        let (_, resumed) =
+            recorded_action_command(data_dir.path(), config_dir.path(), &s, step, &args);
+        let rows = resumed["outcomes"].as_array().expect("resumed outcomes");
+        assert_eq!(rows.len(), 1, "{resumed}");
+        assert_eq!(rows[0]["pid"], survivor.pid, "{resumed}");
+        assert_eq!(rows[0]["status"], "blocked_by_constraints", "{resumed}");
+        let violations = rows[0]["violations"].as_array().expect("budget violations");
+        for expected in ["max_total_blast_radius", "max_kills"] {
+            assert!(
+                violations.iter().any(|row| row["constraint"] == expected),
+                "{resumed}"
+            );
+        }
+        assert!(
+            survivor.alive(),
+            "resuming spent an already exhausted approval"
+        );
+    }
+
+    // A separate explicit approval gets its own run budget.
+    let (status, fresh) = apply(data_dir.path(), config_dir.path(), &s, &survivor_target);
+    assert_eq!(status, "success", "{fresh}");
+    assert!(!survivor.alive());
 }
 
 /// Live WS11.2 acceptance. These Linux fixtures exercise the real planner,

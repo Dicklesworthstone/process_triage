@@ -48496,6 +48496,76 @@ struct ApplyScope {
     plan_sha256: String,
     action_ids: std::collections::BTreeSet<String>,
     limits: ApplyScopeLimits,
+    /// The journal prefix before this approval. Narrowing a resume keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    budget_start: Option<ApplyBudgetStart>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApplyBudgetStart {
+    bytes: usize,
+    sha256: String,
+}
+
+impl ApplyBudgetStart {
+    fn after(journal: &[u8]) -> Self {
+        Self {
+            bytes: journal.len(),
+            sha256: hex::encode(Sha256::digest(journal)),
+        }
+    }
+
+    fn first_record(&self, journal: &[u8]) -> Result<usize, String> {
+        let prefix = journal
+            .get(..self.bytes)
+            .ok_or("the saved budget journal was truncated")?;
+        if (!prefix.is_empty() && !prefix.ends_with(b"\n"))
+            || hex::encode(Sha256::digest(prefix)) != self.sha256
+        {
+            return Err("the action history preceding this approval has changed".into());
+        }
+        let content = std::str::from_utf8(prefix)
+            .map_err(|_| "the saved budget history is not valid UTF-8")?;
+        Ok(content
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count())
+    }
+}
+
+/// Charge each completed destructive attempt inside the original approval,
+/// including actions outside a subsequent narrower selection. Never count
+/// simulated outcomes, the admission itself, or a proven nondelivery.
+fn restore_approved_budget(
+    plan: &Plan,
+    outcomes: &[pt_core::verify::SavedActionOutcome],
+    checker: &ConstraintChecker,
+) -> Result<(), String> {
+    let destructive: HashMap<&str, Action> = plan
+        .actions
+        .iter()
+        .filter(|action| action_uses_kill_budget(action))
+        .map(|action| (action.action_id.as_str(), action.action))
+        .collect();
+    for outcome in outcomes {
+        let Some(&action) = destructive.get(outcome.action_id.as_str()) else {
+            continue;
+        };
+        if !outcome.charged_destructive_attempt(action) {
+            continue;
+        }
+        let bytes = match outcome.delivery.budget_rss_bytes {
+            Some(bytes) => bytes,
+            None if checker.constraints().max_total_blast_radius_mb.is_none() => 0,
+            None => return Err(format!(
+                "cannot resume the cumulative blast radius budget: earlier control {} has no recorded RSS; review the remaining targets for a new approval",
+                outcome.action_id
+            )),
+        };
+        checker.record_action(bytes, true);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -49429,7 +49499,13 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
 
     // Build robot constraints from policy + CLI overrides
     let build_constraints = |policy: &pt_core::config::Policy| {
-        RuntimeRobotConstraints::from_policy(&policy.robot_mode)
+        let mut limits = RuntimeRobotConstraints::from_policy(&policy.robot_mode);
+        if args.resume {
+            // The guardrail enforcer starts a new per-invocation counter. The
+            // resumed checker must also retain that ceiling across the approval.
+            limits.max_kills = limits.max_kills.min(policy.guardrails.max_kills_per_run);
+        }
+        limits
             .with_min_posterior(args.min_posterior)
             .with_max_blast_radius_mb(args.max_blast_radius)
             .with_max_total_blast_radius_mb(args.max_total_blast_radius)
@@ -49452,6 +49528,33 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
     let recorded_checker = recorded_policy
         .as_ref()
         .map(|policy| ConstraintChecker::new(build_constraints(policy)));
+    let journal = outcomes_snapshot.as_deref().unwrap_or_default();
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        allow(unused_variables)
+    )]
+    let budget_start = if args.resume {
+        // Legacy scopes predate approval boundaries. Count the entire session
+        // rather than granting a second budget for previously delivered controls.
+        let start = prior_scope
+            .as_ref()
+            .and_then(|scope| scope.budget_start.clone())
+            .unwrap_or_else(|| ApplyBudgetStart::after(&[]));
+        let first = match start.first_record(journal) {
+            Ok(first) => first,
+            Err(reason) => return refuse_scope(reason),
+        };
+        for applicable in std::iter::once(&checker).chain(recorded_checker.iter()) {
+            if let Err(reason) =
+                restore_approved_budget(&plan, &saved_outcomes[first..], applicable)
+            {
+                return refuse_scope(reason);
+            }
+        }
+        start
+    } else {
+        ApplyBudgetStart::after(journal)
+    };
     let mut constraints_summary = constraints.active_constraints_summary();
     if let Some(policy) = &recorded_policy {
         constraints_summary.extend(
@@ -50261,6 +50364,7 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                 plan_sha256: hex::encode(Sha256::digest(plan_content.as_bytes())),
                 action_ids: selected_ids.clone(),
                 limits: ApplyScopeLimits::from_args(args),
+                budget_start: Some(budget_start),
             };
             if let Err(error) = pt_core::session::write_json_pretty(&scope_path, &approved) {
                 return refuse_scope(format!("cannot persist approval before actuation: {error}"));
@@ -51036,6 +51140,9 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                             continue;
                         }
                     };
+                if action_uses_kill_budget(action) {
+                    execution_evidence["budget_rss_bytes"] = serde_json::json!(current_rss_bytes);
+                }
                 execution_evidence["resource_run_id"] =
                     serde_json::json!(resource_run.as_ref().map(|run| &run.run_id));
                 if deadline_expired() {
@@ -52359,6 +52466,68 @@ mod apply_resume_receipt_tests {
             "executed_at": "2026-11-05T12:01:00Z",
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn approval_budget_replays_each_delivery_and_preserves_legacy_uncertainty() {
+        let old = b"{\"previous_run\":true}\n\n";
+        let start = ApplyBudgetStart::after(old);
+        let mut extended = old.to_vec();
+        extended.extend_from_slice(b"{\"current_run\":true}\n");
+        assert_eq!(start.first_record(&extended).unwrap(), 1);
+        assert!(start.first_record(&old[..old.len() - 1]).is_err());
+        extended[3] ^= 1;
+        assert!(start.first_record(&extended).is_err());
+
+        let mut kill = action("a", 101, 40);
+        kill.action = Action::Kill;
+        let plan = plan(&[kill]);
+        let receipt =
+            |status: &str, delivery: Option<bool>, bytes: Option<u64>| -> SavedActionOutcome {
+                serde_json::from_value(serde_json::json!({
+                    "action_id": "a", "pid": 101, "action": "kill", "status": status,
+                    "kill_signal_delivered": delivery, "budget_rss_bytes": bytes
+                }))
+                .unwrap()
+            };
+        let checker = |limit| {
+            ConstraintChecker::new(
+                RuntimeRobotConstraints::disabled().with_max_total_blast_radius_mb(limit),
+            )
+        };
+        let mut preview = receipt("timeout", None, None);
+        preview.preview = Some("dry_run".into());
+        let mut unknown = receipt("timeout", Some(false), Some(1 << 20));
+        unknown.delivery.signal_delivery_unknown = Some(true);
+        let mut restart = receipt("failed", Some(false), Some(2 << 20));
+        restart.action = Some(Action::Restart);
+        restart.delivery.supervisor_restart_attempted = Some(true);
+        assert!(restart.charged_destructive_attempt(Action::Restart));
+        restart.delivery.supervisor_restart_attempted = Some(false);
+        assert!(!restart.charged_destructive_attempt(Action::Restart));
+        let mut preflight = receipt("timeout", None, Some(1024));
+        preflight.control_started = Some(false);
+        let outcomes = [
+            receipt("execution_started", None, Some(1 << 20)),
+            receipt("success", Some(true), Some(1 << 20)),
+            receipt("failed", Some(true), Some(2 << 20)),
+            receipt("success", Some(false), Some(4 << 20)),
+            receipt("blocked_by_constraints", None, None),
+            preview,
+            preflight,
+            unknown,
+        ];
+        let measured = checker(Some(4.0));
+        restore_approved_budget(&plan, &outcomes, &measured).unwrap();
+        let metrics = measured.current_metrics();
+        assert_eq!(metrics.current_kills, 3);
+        assert_eq!(metrics.accumulated_blast_radius_mb, 4.0);
+
+        let legacy = [receipt("success", None, None)];
+        assert!(restore_approved_budget(&plan, &legacy, &measured).is_err());
+        let count_only = checker(None);
+        restore_approved_budget(&plan, &legacy, &count_only).unwrap();
+        assert_eq!(count_only.current_metrics().current_kills, 1);
     }
 
     #[test]

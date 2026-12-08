@@ -66,6 +66,9 @@ pub struct SavedActionOutcome {
 /// cannot undo signal delivery or withdraw a request from a service manager.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct DestructiveDeliveryEvidence {
+    /// The exact RSS charged by the admitting robot constraint checker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_rss_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kill_signal_delivered: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,6 +88,30 @@ impl DestructiveDeliveryEvidence {
         } else {
             None
         }
+    }
+}
+
+impl SavedActionOutcome {
+    /// Called on validated history for a kill or supervisor restart. Old
+    /// terminal receipts may lack an explicit delivery flag. Charge conservatively
+    /// when such a receipt records success or an admitted attempt.
+    pub fn charged_destructive_attempt(&self, action: Action) -> bool {
+        if self.preview.is_some()
+            || self.control_started == Some(false)
+            || !(self.status == "success" || is_failed_attempt(&self.status))
+        {
+            return false;
+        }
+        if self.delivery.signal_delivery_unknown == Some(true) {
+            return true;
+        }
+        let delivered = match action {
+            Action::Kill => self.delivery.kill_signal_delivered,
+            Action::Restart => self.delivery.supervisor_restart_attempted,
+            _ => return false,
+        };
+        delivered
+            .unwrap_or(self.status == "success" || self.status == "failed" || self.action.is_some())
     }
 }
 
@@ -990,6 +1017,7 @@ pub fn validate_execution_replay(
 /// success cannot resolve a later interrupted attempt at the same PID.
 fn same_execution_attempt(started: &SavedActionOutcome, outcome: &SavedActionOutcome) -> bool {
     started.action_id == outcome.action_id
+        && started.delivery.budget_rss_bytes == outcome.delivery.budget_rss_bytes
         && started.pid == outcome.pid
         && started.action == outcome.action
         && started.target == outcome.target
