@@ -347,21 +347,28 @@ fn executable_document(host_id: &str, session_id: &str, pids: &[u32]) -> Value {
 }
 
 fn create_bound_fleet_fixture() -> String {
+    create_bound_fleet_fixture_with_hosts(Vec::new())
+}
+
+fn create_bound_fleet_fixture_with_hosts(extra: Vec<HostScanResult>) -> String {
     let document = executable_document("machine-alpha", &SessionId::new().0, &[1001, 1002]);
+    let mut results = vec![HostScanResult {
+        host: "fixture.invalid".into(),
+        success: true,
+        plan: Some(parse_remote_plan(&document.to_string()).unwrap()),
+        error: None,
+        duration_ms: 1,
+        provenance: None,
+    }];
+    results.extend(extra);
+    let successful = results.iter().filter(|result| result.success).count();
     let scan = FleetScanResult {
-        total_hosts: 1,
-        successful: 1,
-        failed: 0,
+        total_hosts: results.len(),
+        successful,
+        failed: results.len() - successful,
         duration_ms: 1,
         provenance_aggregate: None,
-        results: vec![HostScanResult {
-            host: "fixture.invalid".into(),
-            success: true,
-            plan: Some(parse_remote_plan(&document.to_string()).unwrap()),
-            error: None,
-            duration_ms: 1,
-            provenance: None,
-        }],
+        results,
     };
     let id = SessionId::new();
     let store = SessionStore::from_env().unwrap();
@@ -770,7 +777,14 @@ fn fleet_verify_observes_only_approved_actions_and_preserves_apply_history() {
     use std::os::unix::fs::PermissionsExt;
 
     with_temp_data_dir(|dir| {
-        let session_id = create_bound_fleet_fixture();
+        let session_id = create_bound_fleet_fixture_with_hosts(vec![HostScanResult {
+            host: "offline.invalid".into(),
+            success: false,
+            plan: None,
+            error: Some("planning transport unavailable".into()),
+            duration_ms: 1,
+            provenance: None,
+        }]);
         let store = SessionStore::from_env().unwrap();
         let handle = store.open(&SessionId::parse(&session_id).unwrap()).unwrap();
         let fleet: pt_core::session::fleet::FleetSession =
@@ -832,6 +846,8 @@ fn fleet_verify_observes_only_approved_actions_and_preserves_apply_history() {
                     "verify",
                     "--session",
                     &session_id,
+                    "--hosts",
+                    "fixture.invalid",
                     "--parallel",
                     "2",
                     "--check-respawn",
@@ -851,6 +867,10 @@ fn fleet_verify_observes_only_approved_actions_and_preserves_apply_history() {
         let verified = run(0);
         assert_eq!(verified["command"], "agent fleet verify");
         assert_eq!(verified["status"], "verified");
+        assert_eq!(
+            verified["excluded_hosts"],
+            serde_json::json!(["offline.invalid"])
+        );
         assert_eq!(verified["read_only"], true);
         assert_eq!(verified["automatic_retry"], false);
         assert_eq!(verified["report"]["verified_hosts"], 1);

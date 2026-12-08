@@ -140,6 +140,39 @@ pub struct PreparedHostApply {
     pub error: Option<String>,
 }
 
+/// Narrow an already reconstructed fleet. Host names are the exact retained
+/// SSH endpoints. Preserve planning order even when the caller lists them
+/// differently; no new inventory lookup or dependency calculation is involved.
+pub fn select_prepared_hosts(
+    prepared: Vec<PreparedHostApply>,
+    requested: &[String],
+) -> Result<(Vec<PreparedHostApply>, Vec<String>), String> {
+    if requested.is_empty() {
+        return Ok((prepared, Vec::new()));
+    }
+    let mut names = HashSet::new();
+    for name in requested {
+        if name.is_empty() || !names.insert(name.as_str()) {
+            return Err("--hosts contains an empty or repeated endpoint".into());
+        }
+    }
+    let mut selected = Vec::new();
+    let mut excluded = Vec::new();
+    for host in prepared {
+        if names.remove(host.host.as_str()) {
+            selected.push(host);
+        } else {
+            excluded.push(host.host);
+        }
+    }
+    if let Some(missing) = requested.iter().find(|name| names.contains(name.as_str())) {
+        return Err(format!(
+            "--hosts endpoint {missing:?} is absent from the retained fleet plan"
+        ));
+    }
+    Ok((selected, excluded))
+}
+
 /// Approve only the exact reversible tier saved by an explicit pressure goal.
 /// Re-run the shared selector against retained evidence: --targets selects every
 /// action for a PID/start pair, so no extra stage or later tier may remain.
@@ -1429,6 +1462,46 @@ mod tests {
     use pt_common::StartId;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+
+    #[test]
+    fn explicit_host_selection_preserves_retained_order_and_requires_exact_membership() {
+        let fleet = || {
+            ["worker-a", "worker-b", "workstation"]
+                .map(|name| PreparedHostApply {
+                    host: name.into(),
+                    request: None,
+                    error: Some("unavailable".into()),
+                })
+                .to_vec()
+        };
+        let names = |entries: &[&str]| {
+            entries
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let (all, excluded) = select_prepared_hosts(fleet(), &[]).unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(excluded.is_empty());
+        let (selected, excluded) =
+            select_prepared_hosts(fleet(), &names(&["workstation", "worker-a"])).unwrap();
+        assert_eq!(
+            selected
+                .iter()
+                .map(|host| host.host.as_str())
+                .collect::<Vec<_>>(),
+            ["worker-a", "workstation"]
+        );
+        assert_eq!(excluded, ["worker-b"]);
+        for invalid in [
+            vec![""],
+            vec!["worker-*"],
+            vec!["worker-b", "unknown"],
+            vec!["worker-a", "worker-a"],
+        ] {
+            assert!(select_prepared_hosts(fleet(), &names(&invalid)).is_err());
+        }
+    }
 
     fn remote_document(host: &str, rows: &[(u32, f64)]) -> Value {
         let mut actions = Vec::new();

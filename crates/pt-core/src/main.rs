@@ -42,7 +42,8 @@ use pt_core::events::{
 use pt_core::exit_codes::ExitCode;
 use pt_core::fleet::apply::{
     bind_fleet_execution, execute_fleet_apply_journaled, prepare_fleet_apply,
-    validate_apply_binding, ApplyBindingReceipt, FleetApplyConfig, FleetApplyEvent,
+    select_prepared_hosts, validate_apply_binding, ApplyBindingReceipt, FleetApplyConfig,
+    FleetApplyEvent,
 };
 use pt_core::fleet::discovery::{
     FleetDiscoveryConfig, InventoryProvider, ProviderRegistry, SshConfigInventoryProvider,
@@ -1204,6 +1205,10 @@ struct AgentFleetVerifyArgs {
     /// Fleet session ID (also accepted as --session)
     #[arg(long, alias = "session")]
     fleet_session: String,
+
+    /// Verify only these exact SSH endpoint names from the retained fleet plan
+    #[arg(long, value_delimiter = ',', value_name = "HOST")]
+    hosts: Vec<String>,
 
     /// Max concurrent read-only host connections
     #[arg(long, default_value = "4", value_parser = clap::value_parser!(u32).range(1..=32))]
@@ -20301,7 +20306,9 @@ fn run_agent_fleet_verify(global: &GlobalOpts, args: &AgentFleetVerifyArgs) -> E
     };
     // Re-derive the selected actions from retained evidence, rather than trusting
     // caller-supplied PIDs or an incomplete apply receipt.
-    let prepared = match prepare_fleet_apply(&fleet) {
+    let (prepared, excluded_hosts) = match prepare_fleet_apply(&fleet)
+        .and_then(|prepared| select_prepared_hosts(prepared, &args.hosts))
+    {
         Ok(prepared) => prepared,
         Err(error) => return output_agent_error(global, "fleet verify", &error),
     };
@@ -20343,6 +20350,7 @@ fn run_agent_fleet_verify(global: &GlobalOpts, args: &AgentFleetVerifyArgs) -> E
         "report_path": report_path.display().to_string(),
         "limits": config,
         "scope": "approved_actions_in_retained_fleet_plan",
+        "excluded_hosts": excluded_hosts,
         "history_note": "Fresh observations and remote execution evidence do not rewrite historical apply receipts or identify which coordinator attempt completed an action. Missing execution evidence remains unresolved; verification never authorizes a retry.",
         "report": report,
     });
@@ -20361,6 +20369,9 @@ fn run_agent_fleet_verify(global: &GlobalOpts, args: &AgentFleetVerifyArgs) -> E
         OutputFormat::Exitcode => {}
         _ => {
             println!("# Fleet Verification: {}", fleet.fleet_session_id);
+            if !excluded_hosts.is_empty() {
+                println!("Outside this verification: {}", excluded_hosts.join(", "));
+            }
             println!(
                 "{} verified hosts, {} incomplete, {} unavailable, {} without approved actions",
                 report.verified_hosts,
