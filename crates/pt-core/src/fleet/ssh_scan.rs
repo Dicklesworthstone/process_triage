@@ -1215,7 +1215,8 @@ where
             provenance: None,
         },
     );
-    let results = complete_scan_results(hosts, collected);
+    let mut results = complete_scan_results(hosts, collected);
+    exclude_duplicate_remote_hosts(&mut results);
     let successful = results.iter().filter(|r| r.success).count();
     let failed = results.iter().filter(|r| !r.success).count();
 
@@ -1333,6 +1334,40 @@ fn complete_scan_results(
         .collect()
 }
 
+/// Two SSH aliases can return separate plans for the same machine. Neither
+/// observation can count as an independent host in a pooled decision.
+fn exclude_duplicate_remote_hosts(results: &mut [HostScanResult]) {
+    let mut by_identity = std::collections::HashMap::<&str, Vec<usize>>::new();
+    for (index, result) in results.iter().enumerate() {
+        if let Some(id) = result
+            .plan
+            .as_ref()
+            .and_then(|plan| plan.document.as_ref())
+            .and_then(|doc| doc["host_id"].as_str())
+            .filter(|id| !id.is_empty())
+        {
+            by_identity.entry(id).or_default().push(index);
+        }
+    }
+    let collisions: Vec<_> = by_identity
+        .into_values()
+        .filter(|indices| indices.len() > 1)
+        .collect();
+    for indices in collisions {
+        let reason = format!(
+            "{} endpoints, including {} and {}, reported the same remote host identity; select one alias and replan",
+            indices.len(), results[indices[0]].host, results[indices[1]].host
+        );
+        for index in indices {
+            let result = &mut results[index];
+            result.success = false;
+            result.error = Some(reason.clone());
+            result.plan = None;
+            result.provenance = None;
+        }
+    }
+}
+
 /// Convert a HostScanResult into a HostInput for fleet session aggregation.
 pub fn scan_result_to_host_input(result: &HostScanResult) -> crate::session::fleet::HostInput {
     use crate::session::fleet::{CandidateInfo, HostInput};
@@ -1414,6 +1449,36 @@ fn failed_host_health(result: &HostScanResult) -> HostHealth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fleet_pool_excludes_every_alias_of_a_repeated_host_before_aggregation() {
+        let hosts = ["dev", "dev-vpn", "independent", "dev-lan"].map(str::to_string);
+        let report = ssh_scan_fleet_with(&hosts, &SshScanConfig::default(), |host, _| {
+            let mut plan = parse_remote_plan(PLAN_JSON).unwrap();
+            let id = if host == "independent" { "other" } else { "same" };
+            plan.document.as_mut().unwrap()["host_id"] = serde_json::json!(id);
+            HostScanResult {
+                host: host.into(),
+                success: true,
+                plan: Some(plan),
+                error: None,
+                duration_ms: 1,
+                provenance: None,
+            }
+        });
+        assert_eq!((report.successful, report.failed), (1, 3));
+        for result in &report.results {
+            let input = scan_result_to_host_input(result);
+            if result.host == "independent" {
+                assert!(result.success);
+                assert_eq!(input.candidates.len(), 2);
+            } else {
+                assert!(input.candidates.is_empty());
+                assert!(result.plan.is_none());
+                assert!(result.error.as_deref().unwrap().contains("3 endpoints"));
+            }
+        }
+    }
 
     #[test]
     fn default_config() {
