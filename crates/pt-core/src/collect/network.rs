@@ -1052,24 +1052,12 @@ pub fn parse_proc_net_unix_content(content: &str) -> std::io::Result<Vec<UnixSoc
     parse_proc_net_unix_reader(content.as_bytes())
 }
 
-/// Prove that an otherwise unclassified descriptor inode belongs to TCP/UDP.
-/// A missing or malformed table never establishes absence.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 pub(crate) fn has_inet_socket_inode(pid: u32, inode: u64) -> std::io::Result<bool> {
-    for protocol in ["tcp", "udp", "tcp6", "udp6"] {
-        let path = format!("/proc/{pid}/net/{protocol}");
-        let contextual = |source: std::io::Error| {
-            std::io::Error::new(source.kind(), format!("{path}: {source}"))
-        };
-        let file = fs::File::open(&path).map_err(contextual)?;
-        if inet_table_has_inode(BufReader::new(file), inode).map_err(contextual)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(read_inet_socket_inodes(pid)?.contains(&inode))
 }
 
-/// Read one bounded TCP/UDP inode inventory for a scan's network namespace.
+/// Read one bounded TCP/UDP inode inventory for the target's network namespace.
 /// Every present table is validated before it can establish a socket's protocol.
 /// Missing protocol modules are permitted, but an inode absent from this set
 /// remains unclassified; an empty set never proves that a process has no IPC.
@@ -1108,19 +1096,12 @@ fn read_inet_socket_inodes_from(
     Ok(inodes)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 fn inet_table_has_inode<R: BufRead>(reader: R, inode: u64) -> std::io::Result<bool> {
-    Ok(inet_table_inodes_until(reader, Some(inode))?.contains(&inode))
+    Ok(inet_table_inodes(reader)?.contains(&inode))
 }
 
 fn inet_table_inodes<R: BufRead>(reader: R) -> std::io::Result<HashSet<u64>> {
-    inet_table_inodes_until(reader, None)
-}
-
-fn inet_table_inodes_until<R: BufRead>(
-    reader: R,
-    required_inode: Option<u64>,
-) -> std::io::Result<HashSet<u64>> {
     let invalid = |reason: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, reason);
     let mut inodes = HashSet::new();
     let mut lines = reader.lines();
@@ -1181,11 +1162,6 @@ fn inet_table_inodes_until<R: BufRead>(
         // TIME_WAIT rows can carry inode zero; they have no owning descriptor.
         if observed != 0 && !inodes.insert(observed) {
             return Err(invalid("duplicate TCP/UDP socket inode"));
-        }
-        // Supervision only needs positive proof of this inode's protocol.
-        // Whole-snapshot validation passes None and always reads every row.
-        if required_inode == Some(observed) {
-            return Ok(inodes);
         }
     }
     Ok(inodes)

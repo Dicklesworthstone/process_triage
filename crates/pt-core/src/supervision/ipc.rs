@@ -5,8 +5,8 @@
 use super::types::{EvidenceType, SupervisionEvidence, SupervisorCategory};
 #[cfg(target_os = "linux")]
 use crate::collect::network::{
-    has_inet_socket_inode, parse_proc_net_unix, read_inet_socket_inodes,
-    read_network_process_identity, read_task_network_inventory, revalidate_network_observation,
+    parse_proc_net_unix, read_inet_socket_inodes, read_network_process_identity,
+    read_task_network_inventory, revalidate_network_observation,
     NetworkNamespace as ObservedNetworkNamespace, NETWORK_MAX_DESCRIPTORS, NETWORK_MAX_TASKS,
 };
 #[cfg(target_os = "linux")]
@@ -22,8 +22,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::sync::{Arc, Mutex, OnceLock};
-#[cfg(target_os = "linux")]
-use std::time::{Duration, Instant};
+#[cfg(all(target_os = "linux", test))]
+use std::time::Duration;
 use thiserror::Error;
 
 /// Errors from IPC detection.
@@ -296,13 +296,12 @@ impl IpcDatabase {
 /// Read socket paths connected by a process.
 #[cfg(target_os = "linux")]
 pub fn read_socket_paths(pid: u32) -> Result<Vec<String>, IpcError> {
-    read_socket_paths_with_refresh(pid, false, None)
+    read_socket_paths_with_scan(pid, None)
 }
 
 #[cfg(target_os = "linux")]
-fn read_socket_paths_with_refresh(
+fn read_socket_paths_with_scan(
     pid: u32,
-    refresh: bool,
     scan: Option<&ScanUnixSocketPaths>,
 ) -> Result<Vec<String>, IpcError> {
     let before = read_required_proc_stat(pid)?;
@@ -311,18 +310,10 @@ fn read_socket_paths_with_refresh(
         inspect_socket_inventory(pid, &process_dir, |socket_inodes, namespace, handle| {
             let mut sockets = Vec::new();
             if !socket_inodes.is_empty() {
-                let mut table = match scan {
+                let table = match scan {
                     Some(snapshot) => snapshot.table_for(pid, namespace, handle)?,
-                    None => unix_socket_paths_by_inode(pid, refresh)?,
+                    None => read_unix_socket_paths(pid)?,
                 };
-                if scan.is_none()
-                    && !refresh
-                    && socket_inodes
-                        .iter()
-                        .any(|inode| table.get(inode).is_none_or(|path| path.is_none()))
-                {
-                    table = unix_socket_paths_by_inode(pid, true)?;
-                }
                 // An unnamed Unix socket can acquire a supervisor path without changing
                 // its inode. Refresh those uncertain entries before admitting a negative,
                 // but retain the original scan view for every other inode. In particular,
@@ -339,7 +330,7 @@ fn read_socket_paths_with_refresh(
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     #[cfg(not(test))]
                     let _ = snapshot;
-                    Some(unix_socket_paths_by_inode(pid, true)?)
+                    Some(read_unix_socket_paths(pid)?)
                 } else {
                     None
                 };
@@ -360,21 +351,24 @@ fn read_socket_paths_with_refresh(
                             sockets.push(path.clone());
                         }
                     } else {
-                        let known_inet = if let Some(snapshot) = scan {
-                            if inet.is_none() {
-                                inet = Some(snapshot.inet_table_for(pid, namespace, handle)?);
-                            }
-                            inet.as_ref().is_some_and(|table| table.contains(&inode))
-                        } else {
-                            has_inet_socket_inode(pid, inode).map_err(|source| {
-                                IpcError::IoError {
-                                    pid,
-                                    path: format!("/proc/{pid}/net TCP/UDP tables"),
-                                    source,
+                        if inet.is_none() {
+                            inet = Some(match scan {
+                                Some(snapshot) => snapshot.inet_table_for(pid, namespace, handle)?,
+                                None => {
+                                    #[cfg(test)]
+                                    LIVE_INET_READS.set(LIVE_INET_READS.get() + 1);
+                                    let current = read_inet_socket_inodes(pid).map_err(|source| {
+                                        IpcError::IoError {
+                                            pid,
+                                            path: format!("/proc/{pid}/net TCP/UDP tables"),
+                                            source,
+                                        }
+                                    })?;
+                                    Arc::new(current)
                                 }
-                            })?
-                        };
-                        if !known_inet {
+                            });
+                        }
+                        if !inet.as_ref().is_some_and(|table| table.contains(&inode)) {
                             return Err(IpcError::UnclassifiedSocket { pid, inode });
                         }
                     }
@@ -432,17 +426,18 @@ fn inspect_socket_inventory(
     Ok(paths)
 }
 
-/// How long one parse of /proc/net/unix is reused.
-#[cfg(target_os = "linux")]
-const UNIX_TABLE_TTL: Duration = Duration::from_secs(2);
-
 #[cfg(target_os = "linux")]
 type NetworkNamespace = (u64, u64);
 
 #[cfg(target_os = "linux")]
 type UnixSocketPaths = HashMap<u64, Option<String>>;
 
-/// Scan evidence is scoped to the detector, never the action-time global cache.
+#[cfg(all(target_os = "linux", test))]
+thread_local! {
+    static LIVE_INET_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Scan evidence is scoped to the detector. Live checks never share a table.
 /// Keep each namespace open so its inode cannot be recycled while a view is used.
 #[cfg(target_os = "linux")]
 #[derive(Default)]
@@ -576,43 +571,6 @@ fn read_unix_socket_paths(pid: u32) -> Result<Arc<UnixSocketPaths>, IpcError> {
     Ok(Arc::new(table))
 }
 
-/// A successful table in one observed network namespace. Cached positives can
-/// conservatively block; the analyzer refreshes before admitting a negative.
-#[cfg(target_os = "linux")]
-struct CachedUnixSocketPaths {
-    namespace: NetworkNamespace,
-    parsed_at: Instant,
-    table: Arc<UnixSocketPaths>,
-}
-
-#[cfg(target_os = "linux")]
-fn unix_socket_paths_by_inode(pid: u32, refresh: bool) -> Result<Arc<UnixSocketPaths>, IpcError> {
-    static CACHE: Mutex<Option<CachedUnixSocketPaths>> = Mutex::new(None);
-    let namespace_path = format!("/proc/{pid}/ns/net");
-    let namespace = fs::metadata(&namespace_path).map_err(|source| IpcError::IoError {
-        pid,
-        path: namespace_path.clone(),
-        source,
-    })?;
-    let namespace = (namespace.dev(), namespace.ino());
-    let mut cached = CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(entry) = cached.as_ref() {
-        if !refresh && entry.namespace == namespace && entry.parsed_at.elapsed() < UNIX_TABLE_TTL {
-            return Ok(Arc::clone(&entry.table));
-        }
-    }
-    let table = read_unix_socket_paths(pid)?;
-    check_network_namespace(pid, namespace)?;
-    *cached = Some(CachedUnixSocketPaths {
-        namespace,
-        parsed_at: Instant::now(),
-        table: Arc::clone(&table),
-    });
-    Ok(table)
-}
-
 #[cfg(not(target_os = "linux"))]
 pub fn read_socket_paths(pid: u32) -> Result<Vec<String>, IpcError> {
     Err(IpcError::Unsupported(pid))
@@ -660,20 +618,15 @@ impl IpcAnalyzer {
 
     /// Analyze a process for supervision via IPC.
     pub fn analyze(&self, pid: u32) -> Result<IpcResult, IpcError> {
+        // Action checks need a current view even when cached evidence names a
+        // supervisor: another socket may now identify a human-supervised agent.
         #[cfg(target_os = "linux")]
-        if let Some(snapshot) = self.scan.as_ref() {
-            let sockets = read_socket_paths_with_refresh(pid, false, Some(snapshot))?;
+        if let Some(snapshot) = &self.scan {
+            let sockets = read_socket_paths_with_scan(pid, Some(snapshot))?;
             return Ok(self.analyze_sockets(&sockets));
         }
         let sockets = read_socket_paths(pid)?;
-        let result = self.analyze_sockets(&sockets);
-        #[cfg(target_os = "linux")]
-        if !result.is_supervised {
-            // A cached positive can conservatively block; absence needs a fresh table.
-            let sockets = read_socket_paths_with_refresh(pid, true, None)?;
-            return Ok(self.analyze_sockets(&sockets));
-        }
-        Ok(result)
+        Ok(self.analyze_sockets(&sockets))
     }
 
     /// Analyze a list of socket paths.
@@ -1161,7 +1114,9 @@ mod tests {
             for child in &children {
                 for _ in 0..2 {
                     let observed = scan.analyze(child.pid()).unwrap();
+                    let before = LIVE_INET_READS.get();
                     let current = live.analyze(child.pid()).unwrap();
+                    assert_eq!(LIVE_INET_READS.get() - before, 1);
                     assert!(!observed.is_supervised);
                     assert_eq!(observed.is_supervised, current.is_supervised);
                     assert_eq!(observed.matched_sockets, current.matched_sockets);
@@ -1300,32 +1255,30 @@ mod tests {
         }
     }
 
-    /// A unix socket an owned child holds is found through the shared inode table, and
-    /// repeated lookups within the TTL reuse one parse.
+    /// A scan shares a table across observations. Each live check sees new binds.
     #[cfg(target_os = "linux")]
     #[test]
     fn bound_socket_path_found_through_shared_table() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pt-ipc-test.sock");
         let child = scan_tests::SocketChild::new(&path);
-        // The cache may hold a table from before the bind; let it expire.
-        std::thread::sleep(UNIX_TABLE_TTL + Duration::from_millis(50));
-
         let sockets = read_socket_paths(child.pid()).unwrap();
         let wanted = path.to_string_lossy().to_string();
         assert!(sockets.contains(&wanted), "{wanted} not in {sockets:?}");
 
-        let first = unix_socket_paths_by_inode(child.pid(), false).unwrap();
-        let second = unix_socket_paths_by_inode(child.pid(), false).unwrap();
-        assert!(Arc::ptr_eq(&first, &second), "parsed twice within the TTL");
+        let scan = ScanUnixSocketPaths::default();
+        let (namespace, handle) = open_network_namespace(child.pid()).unwrap();
+        let first = scan.table_for(child.pid(), namespace, &handle).unwrap();
+        let second = scan.table_for(child.pid(), namespace, &handle).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
 
-        // A bind after the warm table must not disappear into cached absence.
+        // A bind after the first observation must not disappear into cached absence.
         let later = dir.path().join("pt-later.sock");
         let later_child = scan_tests::SocketChild::new(&later);
         assert!(read_socket_paths(later_child.pid())
             .unwrap()
             .contains(&later.to_string_lossy().to_string()));
-        let error = unix_socket_paths_by_inode(u32::MAX, true).unwrap_err();
+        let error = read_unix_socket_paths(u32::MAX).unwrap_err();
         assert!(matches!(error, IpcError::IoError { pid, .. } if pid == u32::MAX));
     }
 
