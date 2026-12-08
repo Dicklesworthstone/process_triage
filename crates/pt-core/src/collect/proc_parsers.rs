@@ -863,6 +863,20 @@ fn has_ascii_suffix(path: &str, suffix: &str) -> bool {
 
 /// Detect if a file path is a critical file for safety gates.
 pub(crate) fn detect_critical_file(fd: u32, path: &str) -> Option<CriticalFile> {
+    let (category, strength, rule_id) = critical_path_rule(path)?;
+    Some(CriticalFile {
+        fd,
+        path: path.to_owned(),
+        category,
+        strength,
+        rule_id: rule_id.to_owned(),
+    })
+}
+
+/// Shared classification for known writer FDs and writable, shared mappings.
+pub(crate) fn critical_path_rule(
+    path: &str,
+) -> Option<(CriticalFileCategory, DetectionStrength, &'static str)> {
     // SQLite WAL and journal files - HARD block (active transaction in progress)
     let is_sqlite_wal = has_ascii_suffix(path, "-wal")
         || has_ascii_suffix(path, "-shm")
@@ -873,13 +887,11 @@ pub(crate) fn detect_critical_file(fd: u32, path: &str) -> Option<CriticalFile> 
         || has_ascii_suffix(path, ".db-journal");
 
     if is_sqlite_wal {
-        return Some(CriticalFile {
-            fd,
-            path: path.to_string(),
-            category: CriticalFileCategory::SqliteWal,
-            strength: DetectionStrength::Hard,
-            rule_id: "sqlite_wal_journal".to_string(),
-        });
+        return Some((
+            CriticalFileCategory::SqliteWal,
+            DetectionStrength::Hard,
+            "sqlite_wal_journal",
+        ));
     }
 
     // Git rebase/merge in progress markers - HARD block
@@ -893,13 +905,11 @@ pub(crate) fn detect_critical_file(fd: u32, path: &str) -> Option<CriticalFile> 
         if metadata_path.ends_with(".lock")
             && (metadata_path.starts_with("refs/") || metadata_path.starts_with("logs/refs/"))
         {
-            return Some(CriticalFile {
-                fd,
-                path: path.to_string(),
-                category: CriticalFileCategory::GitLock,
-                strength: DetectionStrength::Hard,
-                rule_id: "git_lock_file".to_string(),
-            });
+            return Some((
+                CriticalFileCategory::GitLock,
+                DetectionStrength::Hard,
+                "git_lock_file",
+            ));
         }
         let rebase_merge_markers = [
             "/rebase-merge/",
@@ -911,13 +921,11 @@ pub(crate) fn detect_critical_file(fd: u32, path: &str) -> Option<CriticalFile> 
         ];
         for marker in &rebase_merge_markers {
             if path.contains(marker) {
-                return Some(CriticalFile {
-                    fd,
-                    path: path.to_string(),
-                    category: CriticalFileCategory::GitRebase,
-                    strength: DetectionStrength::Hard,
-                    rule_id: "git_rebase_merge".to_string(),
-                });
+                return Some((
+                    CriticalFileCategory::GitRebase,
+                    DetectionStrength::Hard,
+                    "git_rebase_merge",
+                ));
             }
         }
 
@@ -931,25 +939,21 @@ pub(crate) fn detect_critical_file(fd: u32, path: &str) -> Option<CriticalFile> 
         ];
         for pattern in &git_lock_patterns {
             if path.ends_with(pattern) {
-                return Some(CriticalFile {
-                    fd,
-                    path: path.to_string(),
-                    category: CriticalFileCategory::GitLock,
-                    strength: DetectionStrength::Hard,
-                    rule_id: "git_lock_file".to_string(),
-                });
+                return Some((
+                    CriticalFileCategory::GitLock,
+                    DetectionStrength::Hard,
+                    "git_lock_file",
+                ));
             }
         }
 
         // Git objects being written - SOFT (could be read-only pack access)
         if path.contains("/objects/") && has_ascii_suffix(path, ".lock") {
-            return Some(CriticalFile {
-                fd,
-                path: path.to_string(),
-                category: CriticalFileCategory::GitLock,
-                strength: DetectionStrength::Soft,
-                rule_id: "git_objects_lock".to_string(),
-            });
+            return Some((
+                CriticalFileCategory::GitLock,
+                DetectionStrength::Soft,
+                "git_objects_lock",
+            ));
         }
     }
 
@@ -966,13 +970,11 @@ pub(crate) fn detect_critical_file(fd: u32, path: &str) -> Option<CriticalFile> 
     ];
     for (pattern, rule) in &system_pkg_locks {
         if path.starts_with(pattern) || path.contains(pattern) {
-            return Some(CriticalFile {
-                fd,
-                path: path.to_string(),
-                category: CriticalFileCategory::SystemPackageLock,
-                strength: DetectionStrength::Hard,
-                rule_id: rule.to_string(),
-            });
+            return Some((
+                CriticalFileCategory::SystemPackageLock,
+                DetectionStrength::Hard,
+                rule,
+            ));
         }
     }
 
@@ -986,13 +988,11 @@ pub(crate) fn detect_critical_file(fd: u32, path: &str) -> Option<CriticalFile> 
     ];
     for (pattern, rule) in &node_pkg_patterns {
         if path.contains(pattern) {
-            return Some(CriticalFile {
-                fd,
-                path: path.to_string(),
-                category: CriticalFileCategory::NodePackageLock,
-                strength: DetectionStrength::Hard,
-                rule_id: rule.to_string(),
-            });
+            return Some((
+                CriticalFileCategory::NodePackageLock,
+                DetectionStrength::Hard,
+                rule,
+            ));
         }
     }
 
@@ -1004,13 +1004,11 @@ pub(crate) fn detect_critical_file(fd: u32, path: &str) -> Option<CriticalFile> 
     ];
     for (pattern, rule) in &cargo_patterns {
         if path.contains(pattern) {
-            return Some(CriticalFile {
-                fd,
-                path: path.to_string(),
-                category: CriticalFileCategory::CargoLock,
-                strength: DetectionStrength::Hard,
-                rule_id: rule.to_string(),
-            });
+            return Some((
+                CriticalFileCategory::CargoLock,
+                DetectionStrength::Hard,
+                rule,
+            ));
         }
     }
 
@@ -1018,26 +1016,22 @@ pub(crate) fn detect_critical_file(fd: u32, path: &str) -> Option<CriticalFile> 
     let db_extensions = [".db", ".sqlite", ".sqlite3", ".ldb", ".mdb"];
     for ext in &db_extensions {
         if has_ascii_suffix(path, ext) {
-            return Some(CriticalFile {
-                fd,
-                path: path.to_string(),
-                category: CriticalFileCategory::DatabaseWrite,
-                strength: DetectionStrength::Soft,
-                rule_id: "database_file".to_string(),
-            });
+            return Some((
+                CriticalFileCategory::DatabaseWrite,
+                DetectionStrength::Soft,
+                "database_file",
+            ));
         }
     }
 
     // Generic lock files - SOFT (may be stale)
     if has_ascii_suffix(path, ".lock") || has_ascii_suffix(path, ".lck") || path.contains("/lock/")
     {
-        return Some(CriticalFile {
-            fd,
-            path: path.to_string(),
-            category: CriticalFileCategory::AppLock,
-            strength: DetectionStrength::Soft,
-            rule_id: "generic_lock_file".to_string(),
-        });
+        return Some((
+            CriticalFileCategory::AppLock,
+            DetectionStrength::Soft,
+            "generic_lock_file",
+        ));
     }
 
     // Any other open write handle is noteworthy but lower priority

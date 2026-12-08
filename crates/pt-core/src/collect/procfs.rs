@@ -35,6 +35,63 @@ pub(crate) fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, &'stati
     Ok(bytes)
 }
 
+/// Kernel-supplied fields from a single Linux /proc/PID/maps row. Pathnames
+/// may contain spaces; only the first five columns are whitespace-delimited.
+pub(crate) struct MapRow<'a> {
+    pub range: &'a str,
+    pub major: u32,
+    pub minor: u32,
+    pub inode: u64,
+    pub path: &'a str,
+    pub writable_shared: bool,
+}
+
+pub(crate) fn parse_map_row(line: &str) -> Result<MapRow<'_>, &'static str> {
+    let mut remainder = line;
+    let mut fields = [""; 5];
+    for field in &mut fields {
+        remainder = remainder.trim_start_matches([' ', '\t']);
+        let end = remainder.find([' ', '\t']).unwrap_or(remainder.len());
+        if end == 0 {
+            return Err("disk_mapping_table_invalid");
+        }
+        *field = &remainder[..end];
+        remainder = &remainder[end..];
+    }
+    let (start, end) = fields[0]
+        .split_once('-')
+        .ok_or("disk_mapping_range_invalid")?;
+    let start = u64::from_str_radix(start, 16).map_err(|_| "disk_mapping_range_invalid")?;
+    let end = u64::from_str_radix(end, 16).map_err(|_| "disk_mapping_range_invalid")?;
+    let (major, minor) = fields[3]
+        .split_once(':')
+        .ok_or("disk_mapping_device_invalid")?;
+    let major = u32::from_str_radix(major, 16).map_err(|_| "disk_mapping_device_invalid")?;
+    let minor = u32::from_str_radix(minor, 16).map_err(|_| "disk_mapping_device_invalid")?;
+    let inode = fields[4]
+        .parse::<u64>()
+        .map_err(|_| "disk_mapping_inode_invalid")?;
+    if start >= end || fields[1].len() != 4 || u64::from_str_radix(fields[2], 16).is_err() {
+        return Err("disk_mapping_table_invalid");
+    }
+    let permissions = fields[1].as_bytes();
+    if !matches!(permissions[0], b'r' | b'-')
+        || !matches!(permissions[1], b'w' | b'-')
+        || !matches!(permissions[2], b'x' | b'-')
+        || !matches!(permissions[3], b'p' | b's')
+    {
+        return Err("disk_mapping_permissions_invalid");
+    }
+    Ok(MapRow {
+        range: fields[0],
+        major,
+        minor,
+        inode,
+        path: remainder.trim_start_matches([' ', '\t']),
+        writable_shared: permissions[1] == b'w' && permissions[3] == b's',
+    })
+}
+
 /// Pin a known directory, including a procfs descriptor/cwd link. Arbitrary
 /// user paths must instead be walked with `FilesystemGuard::resolve_directory`.
 pub(crate) fn open_directory(path: &Path) -> Result<File, &'static str> {

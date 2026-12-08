@@ -1442,6 +1442,9 @@ pub struct DescriptorSafetyEvidence {
     /// Present only when a complete lock inspection was requested.
     pub has_locked_files: Option<bool>,
     pub critical_writes: Vec<crate::collect::CriticalFile>,
+    /// Hard transaction evidence from a shared writable mapping. It may
+    /// outlive all numeric FDs, so it is separate from the writer count.
+    pub critical_mapping_reason: Option<String>,
 }
 
 impl DescriptorSafetyEvidence {
@@ -1451,6 +1454,9 @@ impl DescriptorSafetyEvidence {
     }
 
     pub(super) fn critical_write_reason(&self) -> Option<String> {
+        if let Some(reason) = &self.critical_mapping_reason {
+            return Some(reason.clone());
+        }
         let file = self
             .critical_writes
             .iter()
@@ -2168,6 +2174,14 @@ where
             phase: "task identities or descriptor tables",
         });
     }
+    // Closing an FD does not release a MAP_SHARED write mapping. Inspect the
+    // process's shared address space inside the same birth bracket, including
+    // when no numeric writable descriptor required a metadata probe.
+    let maps_path = std::path::PathBuf::from(format!("/proc/{pid}/maps"));
+    descriptor_inspection_deadline(deadline, "file mappings")?;
+    let maps = crate::collect::procfs::read_bounded(&maps_path, 2 * 1024 * 1024)
+        .map_err(|error| descriptor_inspection_unavailable("file mappings", error))?;
+    evidence.critical_mapping_reason = critical_mapping_reason(&maps, deadline)?;
     if read_io_birth(pid)
         .map_err(|error| descriptor_inspection_unavailable("process identity recheck", error))?
         != birth
@@ -2179,6 +2193,49 @@ where
     evidence.has_locked_files = has_locked_files;
     descriptor_inspection_deadline(deadline, "final descriptor identity recheck")?;
     Ok(evidence)
+}
+
+#[cfg(target_os = "linux")]
+fn critical_mapping_reason(
+    maps: &[u8],
+    deadline: Instant,
+) -> Result<Option<String>, DescriptorInspectionError> {
+    let malformed = || DescriptorInspectionError::Malformed {
+        phase: "file mappings",
+    };
+    if maps.last() != Some(&b'\n') {
+        return Err(malformed());
+    }
+    let mut reason = None;
+    for line in maps[..maps.len() - 1].split(|&byte| byte == b'\n') {
+        descriptor_inspection_deadline(deadline, "file mappings")?;
+        // Non-UTF-8 filenames can still contain ASCII transaction markers.
+        // Lossy decoding leaves those markers and the kernel's columns intact.
+        let line = String::from_utf8_lossy(line);
+        let mapping = crate::collect::procfs::parse_map_row(&line).map_err(|_| malformed())?;
+        if reason.is_some()
+            || !mapping.writable_shared
+            || mapping.inode == 0
+            || !mapping.path.starts_with('/')
+        {
+            continue;
+        }
+        let path = mapping
+            .path
+            .strip_suffix(" (deleted)")
+            .unwrap_or(mapping.path);
+        if let Some((category, crate::collect::DetectionStrength::Hard, rule)) =
+            crate::collect::proc_parsers::critical_path_rule(path)
+        {
+            reason = Some(format!(
+                "process has a shared writable mapping of critical file '{}' (rule: {}): {}",
+                mapping.path,
+                rule,
+                category.remediation_hint()
+            ));
+        }
+    }
+    Ok(reason)
 }
 
 #[cfg(target_os = "linux")]
@@ -6326,6 +6383,7 @@ mod tests {
                     open_write_fds: 2,
                     cwd_deleted: None,
                     has_locked_files: None,
+                    critical_mapping_reason: None,
                     critical_writes: vec![crate::collect::proc_parsers::detect_critical_file(
                         3,
                         "/work/.git/index.lock",
@@ -10592,6 +10650,79 @@ while True:
                     assert!(holder.child.try_wait().unwrap().is_none());
                 }
             }
+        }
+
+        #[test]
+        fn critical_mapping_gate_keeps_closed_fd_evidence_and_excludes_private_or_read_only_maps() {
+            let root = tempfile::tempdir().unwrap();
+            for (filename, permissions, sharing, expected) in [
+                ("transaction cache-shm", 3, 1, true),
+                ("transaction cache-shm", 1, 1, false),
+                ("transaction cache-shm", 3, 2, false),
+                ("generic.log", 3, 1, false),
+            ] {
+                let path = root.path().join(filename);
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&path)
+                    .unwrap();
+                file.set_len(4096).unwrap();
+                // A native mapping holds the file after closing its last FD;
+                // Python's high-level mmap on older versions duplicates the FD.
+                let script = format!(
+                    r#"exec python3 -c '
+import ctypes as c, os, sys
+lib = c.CDLL(None, use_errno=True)
+lib.mmap.restype = c.c_void_p
+address = lib.mmap(None, 4096, {permissions}, {sharing}, 2, 0)
+assert address != c.c_void_p(-1).value, c.get_errno()
+os.close(2)
+print("ready", flush=True)
+sys.stdin.buffer.read(1)'
+"#
+                );
+                let (mut holder, ready) = session_child(&script, file, false);
+                assert_eq!(ready, "ready\n");
+                let pid = holder.child.id();
+                assert!(std::fs::read_dir(format!("/proc/{pid}/fd"))
+                    .unwrap()
+                    .all(|entry| std::fs::read_link(entry.unwrap().path()).unwrap() != path));
+                let identity = crate::action::dispatch::read_cgroup_identity(pid).unwrap();
+                let observed = descriptor_safety_evidence(&identity).unwrap();
+                assert_eq!(observed.open_write_fds, 0);
+                assert!(observed.critical_writes.is_empty());
+                assert_eq!(
+                    observed
+                        .critical_write_reason()
+                        .is_some_and(|reason| reason.contains("shared writable mapping")
+                            && reason.contains("sqlite_wal_journal")),
+                    expected
+                );
+                let mut provider = lock_only_provider();
+                provider.config.block_if_locked_files = false;
+                assert_eq!(provider.check_data_loss(pid).is_passed(), !expected);
+                assert_eq!(provider.check_suspension_locks(pid).is_passed(), !expected);
+                assert!(holder.child.try_wait().unwrap().is_none());
+            }
+        }
+
+        #[test]
+        fn incomplete_or_unreadable_mapping_evidence_cannot_clear_a_target() {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let positive = b"1000-2000 rw-s 00000000 08:34 42 /dir/txn-shm (deleted)\n";
+            assert!(critical_mapping_reason(positive, deadline)
+                .unwrap()
+                .unwrap()
+                .contains("sqlite_wal_journal"));
+            let mut malformed = positive.to_vec();
+            malformed.extend_from_slice(b"bad trailing row\n");
+            for fragment in [&b""[..], &positive[..positive.len() - 1], &malformed] {
+                assert!(critical_mapping_reason(fragment, deadline).is_err());
+            }
+            assert!(critical_mapping_reason(positive, Instant::now()).is_err());
         }
 
         #[test]

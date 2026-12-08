@@ -4744,6 +4744,9 @@ fn action_file_policy_facts(
         destructive && enforcer.requires_cwd_evidence(),
     )
     .map_err(|error| format!("descriptor safety evidence unavailable: {error}"))?;
+    if let Some(reason) = observed.critical_mapping_reason {
+        return Err(reason);
+    }
     Ok(ActionFilePolicyFacts {
         open_write_fds: destructive.then_some(observed.open_write_fds),
         has_locked_files: observed.has_locked_files,
