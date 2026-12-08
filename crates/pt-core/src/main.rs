@@ -557,6 +557,9 @@ struct ReplayArgs {
 
 #[derive(Args, Debug, serde::Serialize)]
 struct PlanAuditLimits {
+    /// Maximum 95% upper credible limit for unwanted planned kills per distinct process birth
+    #[arg(long, value_parser = parse_probability)]
+    max_false_kill_risk: Option<f64>,
     /// Minimum fraction of selected final kill targets independently judged eligible
     #[arg(long, value_parser = parse_probability)]
     min_kill_precision: Option<f64>,
@@ -11428,12 +11431,16 @@ impl PlanAuditLimits {
         violation: bool,
         complete: bool,
         kills: &pt_core::replay::evaluation::PlannedKillMetrics,
+        risk: &pt_core::replay::evaluation::PlannedKillRisk,
         routing_recall: Option<f64>,
     ) -> (&'static str, ExitCode) {
         let precision_pass = self
             .min_kill_precision
             .map(|minimum| kills.meets_precision_floor(minimum));
 
+        let risk_pass = self
+            .max_false_kill_risk
+            .map(|ceiling| risk.meets_ceiling(ceiling));
         if violation {
             ("violation", ExitCode::PolicyBlocked)
         } else if !complete
@@ -11455,12 +11462,25 @@ impl PlanAuditLimits {
             .is_some_and(|(floor, recall)| recall < floor)
         {
             ("below_parent_routing_recall", ExitCode::GoalUnreachable)
-        } else if precision_pass == Some(None) {
+        } else if risk_pass == Some(Some(false)) {
+            ("above_false_kill_risk_limit", ExitCode::GoalUnreachable)
+        } else if precision_pass == Some(None) || risk_pass == Some(None) {
             ("incomplete", ExitCode::PartialFail)
         } else {
             ("passed", ExitCode::Clean)
         }
     }
+}
+
+fn plan_risk_summary(risk: &pt_core::replay::evaluation::PlannedKillRisk, ceiling: f64) -> String {
+    let estimate = match risk.upper_bound_range {
+        Some([best, worst]) => {
+            format!("95% upper limit {best:.4} to {worst:.4} across possible reviews")
+        }
+        None => "95% upper limit unavailable".into(),
+    };
+    format!("\nUnwanted kill recommendations: {estimate}, required maximum {ceiling:.4}. {} distinct process births, {} reviewed unwanted, {} unresolved, {} observations without bound identity.",
+        risk.unique_process_births, risk.reviewed_unwanted, risk.unresolved_births, risk.observations_without_bound_identity)
 }
 
 fn run_plan_corpus_audit(
@@ -11476,15 +11496,19 @@ fn run_plan_corpus_audit(
         corpus.protected_action_violations > 0 || corpus.incorrect_parent_routes > 0,
         corpus.incomplete_captures == 0,
         &corpus.planned_kills,
+        &corpus.false_kill_risk,
         corpus.parent_routing_recall,
     );
-    let summary = format!(
+    let mut summary = format!(
         "Plan corpus {status}. {} captures across {} declared hosts, {} census observations.\n{} protected action violations, {} incorrect parent routes, {} incomplete captures.\nOf {} selected kill targets, {} were expected, {} unwanted, and {} unreviewed. Correctly routed {} of {} expected parent remedies.",
         corpus.captures.len(), corpus.hosts, corpus.census_observations, corpus.protected_action_violations,
         corpus.incorrect_parent_routes, corpus.incomplete_captures, corpus.planned_kills.selected_identities,
         corpus.planned_kills.selected_expected, corpus.planned_kills.selected_unwanted, corpus.planned_kills.selected_unreviewed,
         corpus.correct_parent_routes, corpus.reviewed_parent_routes,
     );
+    if let Some(ceiling) = limits.max_false_kill_risk {
+        summary.push_str(&plan_risk_summary(&corpus.false_kill_risk, ceiling));
+    }
     let emitted = output_replay_result(
         global,
         serde_json::json!({
@@ -11703,6 +11727,7 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
                 !audit.violations.is_empty() || audit.parent_routing.incorrectly_routed > 0,
                 audit.complete(),
                 &audit.planned_kills,
+                &audit.false_kill_risk,
                 audit.parent_routing.reviewed_recall,
             );
             let mut summary = format!(
@@ -11729,6 +11754,9 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
                     summary.push_str("\nNo final kill targets were selected to measure precision.");
                 }
             }
+            if let Some(ceiling) = limits.max_false_kill_risk {
+                summary.push_str(&plan_risk_summary(&audit.false_kill_risk, ceiling));
+            }
             let routing = &audit.parent_routing;
             summary.push_str(&format!(
                 "\nCorrectly routed {} of {} reviewed zombies. {} expected parent remedies are missing or blocked, {} have incorrect routing, and {} routed zombies have no independent routing expectation.",
@@ -11750,6 +11778,7 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
                 serde_json::json!({
                     "command": "replay audit-plan",
                     "min_kill_precision": limits.min_kill_precision,
+                    "max_false_kill_risk": limits.max_false_kill_risk,
                     "min_kill_recall": limits.min_kill_recall,
                     "min_parent_routing_recall": limits.min_parent_routing_recall,
                     "schema_version": SCHEMA_VERSION,

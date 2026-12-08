@@ -272,6 +272,38 @@ Unreviewed kill targets widen the precision bounds. A process observed in two
 distinct sessions contributes once to each session. Host counts and training or
 holdout membership reflect the reviewers' declarations.
 
+### Measure the risk of an unwanted final kill
+
+Both `replay audit-plan` and `replay audit-corpus` accept
+`--max-false-kill-risk`. For example, this command checks a 1% ceiling on a
+declared holdout corpus.
+
+```bash
+pt-core replay audit-corpus --manifest /private/holdout.json \
+  --max-false-kill-risk 0.01 --format json
+```
+
+The `false_kill_risk` report measures selection for an executable final kill.
+Each distinct process birth counts once, including across sessions. Any reviewed
+unwanted selection makes that birth an error. If every selection of a birth was
+reviewed as appropriate it counts as a success. Other births remain unresolved.
+
+The report uses a uniform Beta(1,1) prior. Given `n` distinct births and `k`
+errors, it computes the 95th percentile of Beta(1+k, 1+n-k). Outstanding reviews
+produce two possible upper limits by treating all unresolved births as successes
+and then as errors. The ceiling passes only when even the higher upper limit
+meets it. A crossing range, an empty selection, or an identity that cannot be
+bound to a captured boot gives an incomplete result (exit 3). If even the lower
+limit exceeds the ceiling, the audit reports `above_false_kill_risk_limit`
+(exit 5). Existing protected-process violations still take precedence.
+
+For example, 298 independent, fully reviewed process births with zero errors
+put the 95% upper limit just below 1%. Repeating the same 298 targets in another
+capture leaves that limit unchanged. The posterior assumes exchangeable trials
+and independent reviews. Sampling many processes from a single workload can
+limit how well the estimate transfers to other hosts. The audit is offline
+and leaves robot thresholds and policies unchanged.
+
 ## Independent review of a saved production plan
 
 The fleet harness can measure the final recommendations and executable stages that

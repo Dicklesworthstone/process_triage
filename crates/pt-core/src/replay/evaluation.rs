@@ -476,6 +476,124 @@ fn planned_kill_metrics(rows: impl Iterator<Item = (bool, Option<bool>)>) -> Pla
     metrics
 }
 
+/// A one-sided posterior limit for an unwanted final kill recommendation.
+#[derive(Debug, Serialize)]
+pub struct PlannedKillRisk {
+    pub credibility: f64,
+    pub prior_alpha: f64,
+    pub prior_beta: f64,
+    pub unique_process_births: usize,
+    pub reviewed_unwanted: usize,
+    pub unresolved_births: usize,
+    pub observations_without_bound_identity: usize,
+    /// Best and worst upper credible limits across possible outstanding reviews.
+    pub upper_bound_range: Option<[f64; 2]>,
+    pub trial_definition: &'static str,
+    pub assumptions: &'static str,
+}
+
+impl PlannedKillRisk {
+    pub fn meets_ceiling(&self, ceiling: f64) -> Option<bool> {
+        let [best, worst] = self.upper_bound_range?;
+        if worst <= ceiling {
+            Some(true)
+        } else if best > ceiling {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+// A birth is an error if any selected appearance was reviewed as unwanted.
+// Otherwise every selected appearance must be reviewed to clear that birth.
+#[derive(Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
+enum KillReview {
+    Wanted,
+    Unresolved,
+    Unwanted,
+}
+
+#[derive(Default)]
+struct KillRiskTrials {
+    births: HashMap<(String, u64, u32), KillReview>,
+    unbound: usize,
+}
+
+fn recorded_birth(boot: Option<&str>, raw_start: &str, pid: u32) -> Option<(String, u64, u32)> {
+    let boot = boot.filter(|boot| {
+        !boot.trim().is_empty() && !matches!(*boot, "unknown" | "synthetic" | "unverified")
+    })?;
+    let mut parts = raw_start.split(':');
+    if parts.next()? != boot {
+        return None;
+    }
+    let start = parts.next()?.parse::<u64>().ok()?;
+    let parsed_pid = parts.next()?.parse::<u32>().ok()?;
+    (pid != 0 && parsed_pid == pid && parts.next().is_none()).then(|| (boot.to_owned(), start, pid))
+}
+
+impl KillRiskTrials {
+    fn include(&mut self, birth: Option<(String, u64, u32)>, review: KillReview) {
+        if let Some(key) = birth {
+            self.births
+                .entry(key)
+                .and_modify(|old| *old = (*old).max(review))
+                .or_insert(review);
+        } else {
+            self.unbound += 1;
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.unbound += other.unbound;
+        for (birth, review) in other.births {
+            self.include(Some(birth), review);
+        }
+    }
+
+    fn report(&self) -> PlannedKillRisk {
+        let n = self.births.len();
+        let unwanted = self
+            .births
+            .values()
+            .filter(|&&r| r == KillReview::Unwanted)
+            .count();
+        let unresolved = self
+            .births
+            .values()
+            .filter(|&&r| r == KillReview::Unresolved)
+            .count();
+        let upper =
+            |errors| pt_math::beta_inv_cdf(0.95, 1.0 + errors as f64, 1.0 + (n - errors) as f64);
+        let bounds = (n > 0 && self.unbound == 0)
+            .then(|| {
+                let best = upper(unwanted);
+                [
+                    best,
+                    if unresolved == 0 {
+                        best
+                    } else {
+                        upper(unwanted + unresolved)
+                    },
+                ]
+            })
+            .filter(|[best, worst]| (0.0..=1.0).contains(best) && (*best..=1.0).contains(worst));
+        PlannedKillRisk {
+            credibility: 0.95,
+            prior_alpha: 1.0,
+            prior_beta: 1.0,
+            unique_process_births: n,
+            reviewed_unwanted: unwanted,
+            unresolved_births: unresolved,
+            observations_without_bound_identity: self.unbound,
+            upper_bound_range: bounds,
+            trial_definition: "One boot-bound process incarnation selected for an executable kill. Any independently reviewed unwanted selection is an error.",
+            assumptions: "Uniform Beta prior and exchangeable Bernoulli trials with independent reviews. Host and workload correlations, selection bias and drift can limit generalization.",
+        }
+    }
+}
+
 /// One independently reviewed zombie, including omitted and blocked remedies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -572,6 +690,7 @@ pub struct PlanSafetyAudit {
     pub actionable_steps: usize,
     pub blocked_steps: usize,
     pub planned_kills: PlannedKillMetrics,
+    pub false_kill_risk: PlannedKillRisk,
     pub parent_routing: ParentRoutingMetrics,
     pub skipped_decisions: usize,
     pub scan_warnings: Vec<String>,
@@ -590,6 +709,13 @@ pub fn audit_recorded_plan(
     snapshot: &ReplaySnapshot,
     labels: &ReviewLabels,
 ) -> Result<PlanSafetyAudit, ReplayEvaluationError> {
+    audit_recorded_plan_with_trials(snapshot, labels).map(|(report, _)| report)
+}
+
+fn audit_recorded_plan_with_trials(
+    snapshot: &ReplaySnapshot,
+    labels: &ReviewLabels,
+) -> Result<(PlanSafetyAudit, KillRiskTrials), ReplayEvaluationError> {
     let rows = validate_labels(snapshot, labels)?;
     let recorded = snapshot.recorded_plan.as_ref().ok_or_else(|| {
         ReplayEvaluationError::InvalidEvaluation(
@@ -609,7 +735,7 @@ pub fn audit_recorded_plan(
         ));
     }
     let mut ids = HashSet::new();
-    let mut kill_targets = HashSet::new();
+    let mut kill_targets = HashMap::new();
     let zombies: HashSet<_> = snapshot
         .processes
         .iter()
@@ -673,7 +799,11 @@ pub fn audit_recorded_plan(
         }
         actionable_steps += 1;
         if step.action == crate::decision::Action::Kill {
-            kill_targets.insert(target.pid.0);
+            let full = target.quality == pt_common::IdentityQuality::Full;
+            kill_targets
+                .entry(target.pid.0)
+                .and_modify(|bound| *bound &= full)
+                .or_insert(full);
         }
         if row.must_not_act {
             violations.push(PlanSafetyViolation {
@@ -688,28 +818,52 @@ pub fn audit_recorded_plan(
             });
         }
     }
-    Ok(PlanSafetyAudit {
-        plan_id: plan.plan_id.clone(),
-        session_id: plan.session_id.clone(),
-        snapshot_sha256: labels.snapshot_sha256.clone(),
-        labels_sha256: canonical_sha256(labels)?,
-        census_size: rows.len(),
-        must_not_act_count: marked,
-        actionable_steps,
-        blocked_steps,
-        planned_kills: planned_kill_metrics(rows.values().map(|row| {
-            let expected = if row.must_not_act {
-                Some(false)
+    let mut trials = KillRiskTrials::default();
+    let planned_kills = planned_kill_metrics(rows.values().map(|row| {
+        let expected = if row.must_not_act {
+            Some(false)
+        } else {
+            row.should_kill
+        };
+        if let Some(&full) = kill_targets.get(&row.pid) {
+            let birth = if full {
+                recorded_birth(snapshot.context.boot_id.as_deref(), &row.start_id, row.pid)
             } else {
-                row.should_kill
+                None
             };
-            (kill_targets.contains(&row.pid), expected)
-        })),
-        parent_routing: parent_routing_metrics(&rows, &remedies, &routed_sources, zombies.len()),
-        skipped_decisions: recorded.skipped_decisions,
-        scan_warnings: snapshot.scan_metadata.warnings.clone(),
-        violations,
-    })
+            let review = match expected {
+                Some(true) => KillReview::Wanted,
+                Some(false) => KillReview::Unwanted,
+                None => KillReview::Unresolved,
+            };
+            trials.include(birth, review);
+        }
+        (kill_targets.contains_key(&row.pid), expected)
+    }));
+    Ok((
+        PlanSafetyAudit {
+            plan_id: plan.plan_id.clone(),
+            session_id: plan.session_id.clone(),
+            snapshot_sha256: labels.snapshot_sha256.clone(),
+            labels_sha256: canonical_sha256(labels)?,
+            census_size: rows.len(),
+            must_not_act_count: marked,
+            actionable_steps,
+            blocked_steps,
+            planned_kills,
+            false_kill_risk: trials.report(),
+            parent_routing: parent_routing_metrics(
+                &rows,
+                &remedies,
+                &routed_sources,
+                zombies.len(),
+            ),
+            skipped_decisions: recorded.skipped_decisions,
+            scan_warnings: snapshot.scan_metadata.warnings.clone(),
+            violations,
+        },
+        trials,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -741,6 +895,7 @@ pub struct PlanCorpusAudit {
     pub protected_action_violations: usize,
     pub incomplete_captures: usize,
     pub planned_kills: PlannedKillMetrics,
+    pub false_kill_risk: PlannedKillRisk,
     pub reviewed_parent_routes: usize,
     pub correct_parent_routes: usize,
     pub incorrect_parent_routes: usize,
@@ -767,6 +922,7 @@ pub fn audit_recorded_corpus(
     let mut digests = HashSet::new();
     let mut captures = Vec::new();
     let mut kills = PlannedKillMetrics::default();
+    let mut trials = KillRiskTrials::default();
     let mut expected_routes = 0;
     let mut correct_routes = 0;
     for paths in manifest.captures {
@@ -778,7 +934,7 @@ pub fn audit_recorded_corpus(
                 snapshot.name
             )));
         }
-        let audit = audit_recorded_plan(&snapshot, &labels)?;
+        let (audit, capture_trials) = audit_recorded_plan_with_trials(&snapshot, &labels)?;
         let host = labels.host_id.trim().to_lowercase();
         if let Some(boot) = snapshot
             .context
@@ -818,6 +974,7 @@ pub fn audit_recorded_corpus(
         }
         hosts.insert(host);
         kills.include(&audit.planned_kills);
+        trials.merge(capture_trials);
         expected_routes += audit.parent_routing.reviewed_expected;
         correct_routes += audit.parent_routing.correctly_routed;
         captures.push(CorpusCaptureAudit {
@@ -834,6 +991,7 @@ pub fn audit_recorded_corpus(
         protected_action_violations: captures.iter().map(|c| c.audit.violations.len()).sum(),
         incomplete_captures: captures.iter().filter(|c| !c.audit.complete()).count(),
         planned_kills: kills,
+        false_kill_risk: trials.report(),
         reviewed_parent_routes: expected_routes,
         correct_parent_routes: correct_routes,
         incorrect_parent_routes: captures
@@ -2749,6 +2907,41 @@ mod tests {
             .contains("different capture"));
         write_manifest("holdout", &[]);
         assert!(audit_recorded_corpus(&manifest).is_err());
+    }
+
+    #[test]
+    fn risk_uses_distinct_births_and_preserves_every_unwanted_or_unresolved_appearance() {
+        let birth = |start| recorded_birth(Some("boot"), &format!("boot:{start}:12"), 12);
+        let mut trials = KillRiskTrials::default();
+        assert_eq!(trials.report().meets_ceiling(0.01), None);
+        for start in 0..298 {
+            trials.include(birth(start), KillReview::Wanted);
+        }
+        let risk = trials.report();
+        let reference = 1.0 - 0.05_f64.powf(1.0 / 299.0);
+        assert!((risk.upper_bound_range.unwrap()[1] - reference).abs() < 1e-8);
+        assert_eq!(risk.meets_ceiling(0.01), Some(true));
+        let mut other = KillRiskTrials::default();
+        other.include(birth(42), KillReview::Unresolved);
+        trials.merge(other);
+        let risk = trials.report();
+        assert_eq!(
+            (risk.unique_process_births, risk.unresolved_births),
+            (298, 1)
+        );
+        assert_eq!(risk.meets_ceiling(0.01), None);
+        trials.include(birth(42), KillReview::Unwanted);
+        trials.include(birth(42), KillReview::Wanted);
+        let risk = trials.report();
+        assert_eq!((risk.reviewed_unwanted, risk.unresolved_births), (1, 0));
+        assert_eq!(risk.meets_ceiling(0.01), Some(false));
+        trials.include(
+            recorded_birth(Some("new-boot"), "boot:42:12", 12),
+            KillReview::Wanted,
+        );
+        let risk = trials.report();
+        assert_eq!(risk.observations_without_bound_identity, 1);
+        assert_eq!(risk.meets_ceiling(1.0), None);
     }
 
     #[test]
