@@ -278,109 +278,130 @@ pub fn assess_goal(
     snapshots: Result<(&MetricSnapshot, &MetricSnapshot), &'static str>,
     port_occupied: impl Fn(u16) -> Option<bool>,
 ) -> Option<GoalAttainment> {
-    let (parts, any) = match goal {
-        Goal::Relieve(_) | Goal::PressureBelow(_) => return None,
-        Goal::Target(_) => (std::slice::from_ref(goal), false),
-        Goal::And(parts) => (parts.as_slice(), false),
-        Goal::Or(parts) => (parts.as_slice(), true),
-    };
-    let mut targets = Vec::with_capacity(parts.len());
-    for part in parts {
-        let Goal::Target(target) = part else {
-            return None;
-        };
-        let (metric, observation) = match (target.metric, target.comparator) {
-            (Metric::Cpu, Comparator::ReduceBelow) => (GoalMetric::Cpu, "after_busy_cpu_fraction"),
-            (Metric::ProcessCount, Comparator::ReduceBelow) => {
-                (GoalMetric::ProcessCount, "after_process_count")
-            }
-            (Metric::Memory, _) => (GoalMetric::Memory, "available_memory_increase_bytes"),
-            (Metric::AvailableMemory, _) => (GoalMetric::Memory, "after_available_memory_bytes"),
-            (Metric::Disk, _) => (GoalMetric::Disk, "available_disk_increase_bytes"),
-            (Metric::Cpu, _) => (GoalMetric::Cpu, "busy_cpu_reduction_fraction"),
-            (Metric::FileDescriptors, _) => (GoalMetric::FileDescriptors, "fd_count_reduction"),
-            (Metric::ProcessCount, _) => (GoalMetric::ProcessCount, "process_count_reduction"),
-            (Metric::Port, _) => (GoalMetric::Port, "after_port_occupied"),
-        };
-        let outcome = snapshots.and_then(|(before, after)| {
-            if !target.value.is_finite() || target.value < 0.0 {
-                return Err("Invalid goal threshold");
-            }
-            if target.metric != Metric::AvailableMemory
-                && matches!(
-                    target.comparator,
-                    Comparator::AtLeast | Comparator::GreaterThan
-                )
-            {
-                return Err("Absolute lower bounds require an available-memory target");
-            }
-            if !before.timestamp.is_finite()
-                || !after.timestamp.is_finite()
-                || after.timestamp <= before.timestamp
-            {
-                return Err("The execution observation window is unordered");
-            }
-            if target.metric == Metric::AvailableMemory {
-                let floor = target.available_memory_floor()?;
-                // Keep the paired execution window requirement. A saved
-                // prediction or an unbound later reading cannot fill a hole.
-                before
-                    .available_memory_bytes
-                    .ok_or("No host available-memory observation before application")?;
-                let observed = after
-                    .available_memory_bytes
-                    .ok_or("No host available-memory observation after application")?;
-                return Ok((serde_json::json!(observed), observed >= floor));
-            }
-            if metric == GoalMetric::Port {
-                let occupied = target
-                    .port
-                    .and_then(&port_occupied)
-                    .ok_or("No comparable binding observation for this port")?;
-                return Ok((serde_json::Value::Bool(occupied), !occupied));
-            }
-            let amount = match (target.metric, target.comparator) {
-                (Metric::ProcessCount, Comparator::ReduceBelow) => Amount::Count(i128::from(
-                    after
-                        .process_count
-                        .ok_or("No complete process census after application")?,
-                )),
-                (Metric::Cpu, Comparator::ReduceBelow) => Amount::Fraction(
-                    after
-                        .total_cpu_frac
-                        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
-                        .ok_or("No valid host CPU window after application")?,
-                ),
-                _ => observed_amount(metric, None, before, after)?,
-            };
-            let met = match (amount, target.comparator) {
-                (Amount::Count(n), Comparator::ReduceBelow) => n <= target.value.floor() as i128,
-                (Amount::Count(n), _) => n >= target.value.ceil() as i128,
-                (Amount::Fraction(v), Comparator::ReduceBelow) => v <= target.value,
-                (Amount::Fraction(v), _) => v >= target.value,
-            };
-            Ok((amount.json(), met))
-        });
-        let (observed, met, unavailable_reason) = match outcome {
-            Ok((value, met)) => (Some(value), Some(met), None),
-            Err(reason) => (None, None, Some(reason)),
-        };
-        targets.push(TargetAttainment {
-            target: target.clone(),
-            observation,
-            observed,
-            met,
-            unavailable_reason,
-        });
-    }
-    let met = if targets.iter().any(|target| target.met == Some(any)) {
-        Some(any)
-    } else if !targets.is_empty() && targets.iter().all(|target| target.met.is_some()) {
-        Some(!any)
-    } else {
-        None
-    };
+    let mut targets = Vec::new();
+    let met = assess_node(goal, &mut |target| {
+        let attainment = assess_target(target, snapshots, &port_occupied);
+        let met = attainment.met;
+        targets.push(attainment);
+        met
+    })?;
     Some(GoalAttainment { met, targets })
+}
+
+// The outer option excludes pressure-only requests, whose outcomes use a
+// separate assessment. The inner option represents missing resource evidence.
+fn assess_node(
+    goal: &Goal,
+    measure: &mut impl FnMut(&ResourceTarget) -> Option<bool>,
+) -> Option<Option<bool>> {
+    let (parts, decisive) = match goal {
+        Goal::Target(target) => return Some(measure(target)),
+        Goal::And(parts) => (parts, false),
+        Goal::Or(parts) => (parts, true),
+        Goal::Relieve(_) | Goal::PressureBelow(_) => return None,
+    };
+    let mut any_decisive = false;
+    let mut complete = !parts.is_empty();
+    for part in parts {
+        let met = assess_node(part, measure)?;
+        any_decisive |= met == Some(decisive);
+        complete &= met.is_some();
+    }
+    Some(if any_decisive {
+        Some(decisive)
+    } else {
+        complete.then_some(!decisive)
+    })
+}
+
+fn assess_target(
+    target: &ResourceTarget,
+    snapshots: Result<(&MetricSnapshot, &MetricSnapshot), &'static str>,
+    port_occupied: &impl Fn(u16) -> Option<bool>,
+) -> TargetAttainment {
+    let (metric, observation) = match (target.metric, target.comparator) {
+        (Metric::Cpu, Comparator::ReduceBelow) => (GoalMetric::Cpu, "after_busy_cpu_fraction"),
+        (Metric::ProcessCount, Comparator::ReduceBelow) => {
+            (GoalMetric::ProcessCount, "after_process_count")
+        }
+        (Metric::Memory, _) => (GoalMetric::Memory, "available_memory_increase_bytes"),
+        (Metric::AvailableMemory, _) => (GoalMetric::Memory, "after_available_memory_bytes"),
+        (Metric::Disk, _) => (GoalMetric::Disk, "available_disk_increase_bytes"),
+        (Metric::Cpu, _) => (GoalMetric::Cpu, "busy_cpu_reduction_fraction"),
+        (Metric::FileDescriptors, _) => (GoalMetric::FileDescriptors, "fd_count_reduction"),
+        (Metric::ProcessCount, _) => (GoalMetric::ProcessCount, "process_count_reduction"),
+        (Metric::Port, _) => (GoalMetric::Port, "after_port_occupied"),
+    };
+    let outcome = snapshots.and_then(|(before, after)| {
+        if !target.value.is_finite() || target.value < 0.0 {
+            return Err("Invalid goal threshold");
+        }
+        if target.metric != Metric::AvailableMemory
+            && matches!(
+                target.comparator,
+                Comparator::AtLeast | Comparator::GreaterThan
+            )
+        {
+            return Err("Absolute lower bounds require an available-memory target");
+        }
+        if !before.timestamp.is_finite()
+            || !after.timestamp.is_finite()
+            || after.timestamp <= before.timestamp
+        {
+            return Err("The execution observation window is unordered");
+        }
+        if target.metric == Metric::AvailableMemory {
+            let floor = target.available_memory_floor()?;
+            // Keep the paired execution window requirement. A saved
+            // prediction or an unbound later reading cannot fill a hole.
+            before
+                .available_memory_bytes
+                .ok_or("No host available-memory observation before application")?;
+            let observed = after
+                .available_memory_bytes
+                .ok_or("No host available-memory observation after application")?;
+            return Ok((serde_json::json!(observed), observed >= floor));
+        }
+        if metric == GoalMetric::Port {
+            let occupied = target
+                .port
+                .and_then(port_occupied)
+                .ok_or("No comparable binding observation for this port")?;
+            return Ok((serde_json::Value::Bool(occupied), !occupied));
+        }
+        let amount = match (target.metric, target.comparator) {
+            (Metric::ProcessCount, Comparator::ReduceBelow) => Amount::Count(i128::from(
+                after
+                    .process_count
+                    .ok_or("No complete process census after application")?,
+            )),
+            (Metric::Cpu, Comparator::ReduceBelow) => Amount::Fraction(
+                after
+                    .total_cpu_frac
+                    .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                    .ok_or("No valid host CPU window after application")?,
+            ),
+            _ => observed_amount(metric, None, before, after)?,
+        };
+        let met = match (amount, target.comparator) {
+            (Amount::Count(n), Comparator::ReduceBelow) => n <= target.value.floor() as i128,
+            (Amount::Count(n), _) => n >= target.value.ceil() as i128,
+            (Amount::Fraction(v), Comparator::ReduceBelow) => v <= target.value,
+            (Amount::Fraction(v), _) => v >= target.value,
+        };
+        Ok((amount.json(), met))
+    });
+    let (observed, met, unavailable_reason) = match outcome {
+        Ok((value, met)) => (Some(value), Some(met), None),
+        Err(reason) => (None, None, Some(reason)),
+    };
+    TargetAttainment {
+        target: target.clone(),
+        observation,
+        observed,
+        met,
+        unavailable_reason,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -738,6 +759,41 @@ mod tests {
             })
             .unwrap();
             assert_eq!(report.met, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn saved_grouped_request_measures_each_original_leaf_once() {
+        let before = make_before();
+        let after = make_after_good();
+        for (text, expected) in [
+            (
+                "(free port 80 OR free port 443) AND free port 53",
+                Some(false),
+            ),
+            ("(free port 80 AND free port 53) OR free port 443", None),
+            (
+                "(free port 53 AND free port 443) OR free port 80",
+                Some(true),
+            ),
+        ] {
+            let goal = super::super::goal_parser::parse_goal(text).unwrap();
+            let report = assess_goal(&goal, Ok((&before, &after)), |port| match port {
+                80 => Some(false),
+                53 => Some(true),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(report.met, expected, "{text}");
+            assert_eq!(report.targets.len(), 3);
+            assert_eq!(
+                report
+                    .targets
+                    .iter()
+                    .filter(|target| target.met.is_none())
+                    .count(),
+                1
+            );
         }
     }
 

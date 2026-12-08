@@ -2237,11 +2237,14 @@ pt agent plan --goal "available-mem >= 4GB" --format json
 pt agent plan --goal "release port 8080" --format json
 pt agent plan --goal "free port 3000" --format json
 pt agent plan --goal "free 100 FDs" --format json
+pt agent plan --goal "(free 1GB RAM AND free 20 FDs) OR free port 3000" --format json
 pt agent plan --goal "free 10 processes" --format json
 pt agent plan --goal "processes < 100" --format json
 pt agent plan --goal "free-disk 4GB on /var" --format json
 pt agent plan --goal "CPU < 80%" --window-ms 1000 --format json
 ```
+
+Use parentheses to mix `AND` and `OR`. In the grouped example, freeing port 3000 satisfies the request on its own. The other alternative requires both memory and descriptors. The planner compares complete alternatives under the same action budget. Apply and verify evaluate the original expression using measured outcomes. Grouped requests can expand to at most 64 alternatives and 512 target occurrences.
 
 The optimizer searches for a low-loss combination of kills: bounded branch-and-bound for a single goal, with a greedy fallback when its work budget is exhausted, and greedy selection for combined goals. Only candidates whose final, identity-bound action is an unblocked direct `kill` contribute to the forecast. Policy refusals, review decisions, and kill budgets are applied before the final goal summary is calculated.
 

@@ -115,6 +115,99 @@ impl Goal {
         }
     }
 
+    /// Each alternative is one complete set of simultaneous requirements.
+    /// Expand only the optimizer's working set. Keep the original tree for
+    /// evidence, the saved request, and post-apply measurement.
+    pub fn resource_alternatives(&self) -> Result<Vec<Vec<&ResourceTarget>>, GoalParseError> {
+        // Preserve the size and linear cost of existing flat requests.
+        if let Self::And(parts) | Self::Or(parts) = self {
+            let flat: Option<Vec<_>> = parts
+                .iter()
+                .map(|part| match part {
+                    Self::Target(target) => Some(target),
+                    _ => None,
+                })
+                .collect();
+            if let Some(targets) = flat.filter(|targets| !targets.is_empty()) {
+                return Ok(if matches!(self, Self::And(_)) {
+                    vec![targets]
+                } else {
+                    targets.into_iter().map(|target| vec![target]).collect()
+                });
+            }
+        }
+        self.expand_alternatives(0)
+    }
+
+    fn expand_alternatives(
+        &self,
+        depth: usize,
+    ) -> Result<Vec<Vec<&ResourceTarget>>, GoalParseError> {
+        let too_large = || {
+            GoalParseError::Ambiguous(
+                "Grouped goals support up to 64 alternatives and 512 expanded targets".into(),
+            )
+        };
+        let parts = match self {
+            Self::Target(target) => return Ok(vec![vec![target]]),
+            Self::And(parts) | Self::Or(parts) if !parts.is_empty() => parts,
+            _ => {
+                return Err(GoalParseError::UnrecognizedFormat(
+                    "expected a resource target".into(),
+                ))
+            }
+        };
+        if depth >= MAX_GOAL_DEPTH || parts.len() > 512 {
+            return Err(too_large());
+        }
+        let conjunction = matches!(self, Self::And(_));
+        let mut branches = if conjunction {
+            vec![Vec::new()]
+        } else {
+            Vec::new()
+        };
+        for part in parts {
+            let child = part.expand_alternatives(depth + 1)?;
+            let terms: usize = branches.iter().map(Vec::len).sum();
+            let child_terms: usize = child.iter().map(Vec::len).sum();
+            if conjunction {
+                if branches.len() * child.len() > 64
+                    || terms * child.len() + child_terms * branches.len() > 512
+                {
+                    return Err(too_large());
+                }
+                let mut combined = Vec::with_capacity(branches.len() * child.len());
+                for prefix in &branches {
+                    for suffix in &child {
+                        let mut branch = prefix.clone();
+                        branch.extend_from_slice(suffix);
+                        combined.push(branch);
+                    }
+                }
+                branches = combined;
+            } else {
+                if branches.len() + child.len() > 64 || terms + child_terms > 512 {
+                    return Err(too_large());
+                }
+                branches.extend(child);
+            }
+        }
+        Ok(branches)
+    }
+
+    /// Visit each target once in the order written by the operator.
+    pub fn visit_targets(&self, visit: &mut impl FnMut(&ResourceTarget)) {
+        match self {
+            Self::Target(target) => visit(target),
+            Self::And(parts) | Self::Or(parts) => {
+                for part in parts {
+                    part.visit_targets(visit);
+                }
+            }
+            Self::Relieve(_) | Self::PressureBelow(_) => {}
+        }
+    }
+
     /// Canonical string representation for telemetry/caching.
     pub fn canonical(&self) -> String {
         match self {
@@ -318,9 +411,9 @@ impl std::fmt::Display for GoalParseError {
 /// - "free-disk 4 GB on /data" (one filesystem per goal request)
 /// - Composition: "free 4GB RAM AND release port 3000"
 ///
-/// Composition uses only AND or only OR in a request; mixed operators and
-/// parenthesized expressions are unsupported. Every target consumes its full
-/// input, so unknown qualifiers cannot silently change the requested cleanup.
+/// Use parentheses when mixing operators, for example
+/// "(free 1GB RAM AND free 20 FDs) OR release port 3000".
+/// Unknown qualifiers and ambiguous ungrouped combinations are rejected.
 pub fn parse_goal(input: &str) -> Result<Goal, GoalParseError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -384,42 +477,18 @@ pub fn parse_goal(input: &str) -> Result<Goal, GoalParseError> {
         }
     }
 
-    // Only flat conjunctions or flat disjunctions have defined optimizer
-    // semantics. Never resolve mixed operators by silently dropping a branch.
-    // Quoted disk paths may contain either word without composing the goal.
-    let and_parts = split_preserving_case(trimmed, " AND ");
-    let or_parts = split_preserving_case(trimmed, " OR ");
-    if and_parts.len() > 1 && or_parts.len() > 1 {
-        return Err(GoalParseError::Ambiguous(
-            "Mixed AND/OR goals are unsupported; use only AND or only OR in a request".to_string(),
-        ));
+    let goal = parse_resource_expression(trimmed, 0)?;
+    goal.disk_target()?;
+    // Refuse a combinatorial request at parse time, before collecting evidence.
+    if let Goal::And(parts) | Goal::Or(parts) = &goal {
+        if parts.iter().any(|part| !matches!(part, Goal::Target(_))) {
+            goal.resource_alternatives()?;
+        }
     }
-    if and_parts.len() > 1 {
-        let goals: Result<Vec<Goal>, GoalParseError> = and_parts
-            .iter()
-            .map(|p| parse_single_goal(p.trim()).map(Goal::Target))
-            .collect();
-        let goals = goals?;
-        validate_disk_target_count(&goals)?;
-        return Ok(Goal::And(goals));
-    }
-
-    if or_parts.len() > 1 {
-        let goals: Result<Vec<Goal>, GoalParseError> = or_parts
-            .iter()
-            .map(|p| parse_single_goal(p.trim()).map(Goal::Target))
-            .collect();
-        let goals = goals?;
-        validate_disk_target_count(&goals)?;
-        return Ok(Goal::Or(goals));
-    }
-
-    parse_single_goal(trimmed).map(Goal::Target)
+    Ok(goal)
 }
 
-fn validate_disk_target_count(goals: &[Goal]) -> Result<(), GoalParseError> {
-    disk_target_in(goals).map(|_| ())
-}
+const MAX_GOAL_DEPTH: usize = 16;
 
 fn disk_target_in(goals: &[Goal]) -> Result<Option<&ResourceTarget>, GoalParseError> {
     let mut found = None;
@@ -437,40 +506,83 @@ fn disk_target_in(goals: &[Goal]) -> Result<Option<&ResourceTarget>, GoalParseEr
     Ok(found)
 }
 
-/// Split a string on a separator (case-insensitive) but preserve original case.
-fn split_preserving_case<'a>(input: &'a str, sep: &str) -> Vec<&'a str> {
-    // Preserve byte offsets into the original string. Unicode case folding can
-    // change its length (for example, the ligature ﬃ becomes three letters).
-    let upper_input = input.to_ascii_uppercase();
-    let upper_sep = sep.to_ascii_uppercase();
+/// Split only at the current grouping level, preserving literal path bytes.
+fn parse_resource_expression(input: &str, depth: usize) -> Result<Goal, GoalParseError> {
+    if depth > MAX_GOAL_DEPTH {
+        return Err(GoalParseError::Ambiguous(
+            "Goal nesting exceeds 16 levels".into(),
+        ));
+    }
+    let input = input.trim();
+    let bytes = input.as_bytes();
     let mut parts = Vec::new();
+    let mut operator = None;
     let mut start = 0;
-
+    let mut nesting = 0;
+    let mut wrapped = false;
     let mut quoted = false;
     let mut escaped = false;
-    for (pos, byte) in input.bytes().enumerate() {
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let byte = bytes[pos];
         if escaped {
             escaped = false;
-            continue;
-        }
-        if quoted && byte == b'\\' {
+        } else if quoted && byte == b'\\' {
             escaped = true;
-            continue;
-        }
-        if byte == b'"' {
+        } else if byte == b'"' {
             quoted = !quoted;
-            continue;
+        } else if !quoted {
+            if byte == b'(' && (nesting != 0 || input[start..pos].trim().is_empty()) {
+                nesting += 1;
+            } else if byte == b')' && nesting != 0 {
+                nesting -= 1;
+                wrapped =
+                    nesting == 0 && start == 0 && input.starts_with('(') && pos + 1 == bytes.len();
+            } else if nesting == 0 && byte == b' ' {
+                let rest = &bytes[pos..];
+                let separator =
+                    [b" AND ".as_slice(), b" OR ".as_slice()]
+                        .into_iter()
+                        .find(|word| {
+                            rest.get(..word.len())
+                                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(word))
+                        });
+                if let Some(word) = separator {
+                    let conjunction = word == b" AND ";
+                    if operator.is_some_and(|prev| prev != conjunction) {
+                        return Err(GoalParseError::Ambiguous(
+                            "Use parentheses when combining AND and OR in a goal".into(),
+                        ));
+                    }
+                    operator = Some(conjunction);
+                    parts.push(&input[start..pos]);
+                    pos += word.len();
+                    start = pos;
+                    continue;
+                }
+            }
         }
-        if !quoted
-            && pos >= start
-            && upper_input.as_bytes().get(pos..pos + upper_sep.len()) == Some(upper_sep.as_bytes())
-        {
-            parts.push(&input[start..pos]);
-            start = pos + sep.len();
-        }
+        pos += 1;
     }
-    parts.push(&input[start..]);
-    parts
+    if nesting != 0 {
+        return Err(GoalParseError::UnrecognizedFormat(input.into()));
+    }
+    if let Some(conjunction) = operator {
+        parts.push(&input[start..]);
+        let children = parts
+            .into_iter()
+            .map(|part| parse_resource_expression(part, depth))
+            .collect::<Result<_, _>>()?;
+        Ok(if conjunction {
+            Goal::And(children)
+        } else {
+            Goal::Or(children)
+        })
+    } else if wrapped {
+        parse_resource_expression(&input[1..input.len() - 1], depth + 1)
+    } else {
+        parse_single_goal(input).map(Goal::Target)
+    }
 }
 
 fn parse_single_goal(input: &str) -> Result<ResourceTarget, GoalParseError> {
@@ -1289,7 +1401,6 @@ mod tests {
             "free 50 file descriptors OR free 20% CPU AND free 4GB RAM",
             "release port 3000 AND free 100 FDs OR free 4GB RAM",
             "free 4GB RAM and release port 3000 or free 100 FDs",
-            "free 4GB RAM OR (release port 3000 AND free 100 FDs)",
         ] {
             assert!(
                 matches!(parse_goal(input), Err(GoalParseError::Ambiguous(_))),
@@ -1334,13 +1445,50 @@ mod tests {
             "free 4GB RAM AND AND free 100 FDs",
             "free 100 FDs OR OR free 4GB RAM",
             "free 4GB RAM AND OR release port 3000",
-            "free 4GB RAM AND (free 100 FDs)",
-            "(free 4GB RAM OR free 100 FDs)",
+            "free 4GB RAM AND (free 100 FDs",
+            "(free 4GB RAM OR free 100 FDs))",
+            "(free 4GB RAM) trailing",
+            "() OR free 4GB RAM",
             "free 4GB RAM garbage AND free 100 FDs",
             "release port 3000 OR free 100 file descriptors trailing",
         ] {
             assert!(parse_goal(input).is_err(), "accepted {input:?}");
         }
+    }
+
+    #[test]
+    fn grouped_goals_expand_complete_branches_and_preserve_path_bytes() {
+        let disk = r#"free-disk 1GB on "/Data/(Build) OR Cache""#;
+        let goal = parse_goal(&format!(
+            "(free port 80 OR free port 443) AND ({disk} OR free 2 FDs)"
+        ))
+        .unwrap();
+        let alternatives = goal.resource_alternatives().unwrap();
+        assert_eq!(alternatives.len(), 4);
+        for (branch, (port, metric)) in alternatives.iter().zip([
+            (80, Metric::Disk),
+            (80, Metric::FileDescriptors),
+            (443, Metric::Disk),
+            (443, Metric::FileDescriptors),
+        ]) {
+            assert_eq!(branch.len(), 2);
+            assert_eq!(branch[0].port, Some(port));
+            assert_eq!(branch[1].metric, metric);
+        }
+        assert_eq!(
+            goal.disk_target().unwrap().unwrap().disk_path.as_deref(),
+            Some("/Data/(Build) OR Cache")
+        );
+        assert!(parse_goal(&format!("({disk} AND free 1 FD) OR {disk}")).is_err());
+        let large = std::iter::repeat_n("(free port 80 OR free port 443)", 7)
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        assert!(matches!(
+            parse_goal(&large),
+            Err(GoalParseError::Ambiguous(_))
+        ));
+        let deep = format!("{}free 1 FD{}", "(".repeat(20), ")".repeat(20));
+        assert!(parse_goal(&deep).is_err());
     }
 
     #[test]

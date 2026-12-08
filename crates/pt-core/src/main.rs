@@ -12133,43 +12133,6 @@ fn resource_goal_from_target(
     Ok((goal, warnings))
 }
 
-fn build_resource_goals(
-    goal: &Goal,
-    current_cpu_pct: f64,
-    resources: &GoalResourceSnapshot,
-) -> Result<(Vec<ResourceGoal>, Vec<String>), String> {
-    let mut warnings = Vec::new();
-    let mut goals = Vec::new();
-    match goal {
-        Goal::Relieve(_) | Goal::PressureBelow(_) => {
-            return Err(format!(
-                "pressure relief requires an executable plan; use agent plan --goal {} or run --goal {}",
-                goal.canonical(),
-                goal.canonical()
-            ));
-        }
-        Goal::Target(t) => {
-            let (g, mut w) = resource_goal_from_target(t, current_cpu_pct, resources)?;
-            warnings.append(&mut w);
-            goals.push(g);
-        }
-        Goal::And(parts) => {
-            for sub in parts {
-                let Goal::Target(t) = sub else {
-                    return Err("nested composite goals not supported".to_string());
-                };
-                let (g, mut w) = resource_goal_from_target(t, current_cpu_pct, resources)?;
-                warnings.append(&mut w);
-                goals.push(g);
-            }
-        }
-        Goal::Or(_) => {
-            return Err("OR goals require selection strategy".to_string());
-        }
-    }
-    Ok((goals, warnings))
-}
-
 fn parse_kill_loss(candidate: &serde_json::Value) -> Option<f64> {
     let entry = candidate
         .get("expected_loss")?
@@ -12532,6 +12495,13 @@ fn build_goal_plan_from_candidates(
     resources: &GoalResourceSnapshot,
     max_actions: usize,
 ) -> Result<GoalPlanOutput, String> {
+    if goal.relief_scope().is_some() {
+        return Err(format!(
+            "pressure relief requires an executable plan; use agent plan --goal {} or run --goal {}",
+            goal.canonical(),
+            goal.canonical()
+        ));
+    }
     let _ = goal.disk_target().map_err(|error| error.to_string())?;
     let mut warnings = resources.warnings.clone();
     let unknown_loss = candidates
@@ -12601,28 +12571,21 @@ fn build_goal_plan_from_candidates(
             ));
         }
     }
-    let available_memory_targets: Vec<_> = match goal {
-        Goal::Target(_) => std::slice::from_ref(goal),
-        Goal::And(parts) | Goal::Or(parts) => parts.as_slice(),
-        _ => &[],
-    }
-    .iter()
-    .filter_map(|goal| match goal {
-        Goal::Target(target) if target.metric == Metric::AvailableMemory => {
+    let mut available_memory_targets = Vec::new();
+    goal.visit_targets(&mut |target| {
+        if target.metric == Metric::AvailableMemory {
             let floor = target.available_memory_floor().ok();
             let observed = resources.available_memory_bytes();
-            Some(serde_json::json!({
+            available_memory_targets.push(serde_json::json!({
                 "target": target,
                 "comparison": target.comparator.to_string(),
                 "target_bytes": floor.map(|_| target.value as u64),
                 "minimum_available_bytes": floor,
                 "required_recovery_bytes": floor.zip(observed).map(|(floor, available)| floor.saturating_sub(available)),
                 "met_at_plan": floor.zip(observed).map(|(floor, available)| available >= floor),
-            }))
+            }));
         }
-        _ => None,
-    })
-    .collect();
+    });
     let resource_observations = serde_json::json!({
         "basis": "observed_snapshot",
         "port_scope": "current_network_namespace",
@@ -12672,123 +12635,104 @@ fn build_goal_plan_from_candidates(
             "process_contribution": "process_tick_delta_divided_by_host_total_tick_delta",
         })),
     });
-    let (goals, mut w) = match goal {
-        Goal::Or(parts) => {
-            let mut best: Option<(OptimizationResult, Vec<ResourceGoal>)> = None;
-            let mut best_score = -1.0;
-            for sub in parts {
-                let Goal::Target(t) = sub else {
-                    continue;
-                };
-                let (g, mut w) = match resource_goal_from_target(t, current_cpu_pct, resources) {
-                    Ok(value) => value,
-                    Err(error)
-                        if t.metric == Metric::Disk
-                            && t.comparator == Comparator::FreeAtLeast
-                            && t.value.is_finite()
-                            && (0.0..u64::MAX as f64).contains(&t.value) =>
-                    {
-                        warnings.push(format!("disk_branch_unavailable: {error}"));
-                        continue;
-                    }
-                    Err(error)
-                        if goal_requires_cpu_baseline(sub)
-                            && (!current_cpu_pct.is_finite() || current_cpu_pct < 0.0)
-                            && t.value.is_finite()
-                            && (0.0..=1.0).contains(&t.value) =>
-                    {
-                        warnings.push(format!("cpu_reduce_below_baseline_unavailable: {error}"));
-                        continue;
-                    }
-                    Err(error)
-                        if t.metric == Metric::AvailableMemory
-                            && t.available_memory_floor().is_ok() =>
-                    {
-                        warnings.push(format!("available_memory_branch_unavailable: {error}"));
-                        continue;
-                    }
-                    Err(error)
-                        if t.metric == Metric::ProcessCount
-                            && t.comparator == Comparator::ReduceBelow
-                            && resources.process_count.is_none()
-                            && t.value.is_finite()
-                            && (0.0..=f64::from(u32::MAX)).contains(&t.value)
-                            && t.value.fract() == 0.0 =>
-                    {
-                        warnings.push(format!("process_count_baseline_unavailable: {error}"));
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
-                warnings.append(&mut w);
-                let goals = vec![g.clone()];
-                let opt_candidates = build_opt_candidates_for_goals(candidates, &goals, resources);
-                let result = optimize_holder_sets_with_limit(opt_candidates, &goals, max_actions);
-                let achieved = result
-                    .goal_achievement
-                    .first()
-                    .map(|g| {
-                        if g.target > 0.0 {
-                            // Once an OR branch is satisfied, overshooting it
-                            // must not outrank a cheaper satisfied branch.
-                            (g.achieved / g.target).clamp(0.0, 1.0)
-                        } else {
-                            1.0
-                        }
-                    })
-                    .unwrap_or(0.0);
-                let score = if result.feasible {
-                    1.0 + achieved
-                } else {
-                    achieved
-                };
-                if score > best_score
-                    || (score - best_score).abs() < 1e-9
-                        && best.as_ref().is_none_or(|(best_result, _)| {
-                            result.total_loss < best_result.total_loss
-                                || (result.total_loss == best_result.total_loss
-                                    && result.selected.len() < best_result.selected.len())
-                        })
+    let alternatives = goal
+        .resource_alternatives()
+        .map_err(|err| err.to_string())?;
+    let has_alternatives = alternatives.len() > 1 || matches!(goal, Goal::Or(_));
+    let mut best: Option<(OptimizationResult, Vec<ResourceGoal>)> = None;
+    let mut best_score = -1.0;
+    'branch: for branch in alternatives {
+        let mut goals = Vec::with_capacity(branch.len());
+        for t in branch {
+            let (g, mut w) = match resource_goal_from_target(t, current_cpu_pct, resources) {
+                Ok(value) => value,
+                Err(error) if !has_alternatives => return Err(error),
+                Err(error)
+                    if t.metric == Metric::Disk
+                        && t.comparator == Comparator::FreeAtLeast
+                        && t.value.is_finite()
+                        && (0.0..u64::MAX as f64).contains(&t.value) =>
                 {
-                    best_score = score;
-                    best = Some((result, goals));
+                    warnings.push(format!("disk_branch_unavailable: {error}"));
+                    continue 'branch;
                 }
-            }
-            let Some((result, goals)) = best else {
-                return Err("no valid OR goal candidates".to_string());
+                Err(error)
+                    if t.metric == Metric::Cpu
+                        && t.comparator == Comparator::ReduceBelow
+                        && !(0.0..=100.0).contains(&current_cpu_pct)
+                        && t.value.is_finite()
+                        && (0.0..=1.0).contains(&t.value) =>
+                {
+                    warnings.push(format!("cpu_reduce_below_baseline_unavailable: {error}"));
+                    continue 'branch;
+                }
+                Err(error)
+                    if t.metric == Metric::AvailableMemory
+                        && t.available_memory_floor().is_ok() =>
+                {
+                    warnings.push(format!("available_memory_branch_unavailable: {error}"));
+                    continue 'branch;
+                }
+                Err(error)
+                    if t.metric == Metric::ProcessCount
+                        && t.comparator == Comparator::ReduceBelow
+                        && resources.process_count.is_none()
+                        && t.value.is_finite()
+                        && (0.0..=f64::from(u32::MAX)).contains(&t.value)
+                        && t.value.fract() == 0.0 =>
+                {
+                    warnings.push(format!("process_count_baseline_unavailable: {error}"));
+                    continue 'branch;
+                }
+                Err(error) => return Err(error),
             };
-            return Ok(GoalPlanOutput {
-                goals,
-                selected_pids: result
-                    .selected
-                    .iter()
-                    .filter_map(|s| s.id.parse::<u32>().ok())
-                    .collect(),
-                result,
-                strategy: "or_best".to_string(),
-                warnings,
-                resource_observations,
-                relief: None,
-            });
+            warnings.append(&mut w);
+            goals.push(g);
         }
-        _ => build_resource_goals(goal, current_cpu_pct, resources)?,
+        let opt_candidates = build_opt_candidates_for_goals(candidates, &goals, resources);
+        let result = optimize_holder_sets_with_limit(opt_candidates, &goals, max_actions);
+        // All satisfied alternatives have equal attainment. Rank them by
+        // loss and action count, including targets met within numerical tolerance.
+        let score = if result.feasible {
+            2.0
+        } else {
+            result
+                .goal_achievement
+                .iter()
+                .map(|g| {
+                    if g.target > 0.0 {
+                        (g.achieved / g.target).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    }
+                })
+                .reduce(f64::min)
+                .unwrap_or(0.0)
+        };
+        if score > best_score + 1e-9
+            || (score - best_score).abs() < 1e-9
+                && best.as_ref().is_none_or(|(best_result, _)| {
+                    result.total_loss < best_result.total_loss
+                        || (result.total_loss == best_result.total_loss
+                            && result.selected.len() < best_result.selected.len())
+                })
+        {
+            best_score = score;
+            best = Some((result, goals));
+        }
+    }
+    let Some((result, goals)) = best else {
+        return Err("no valid OR goal candidates".to_string());
     };
-    warnings.append(&mut w);
-
-    let opt_candidates = build_opt_candidates_for_goals(candidates, &goals, resources);
-    let result = optimize_holder_sets_with_limit(opt_candidates, &goals, max_actions);
-
-    let selected_pids = result
-        .selected
-        .iter()
-        .filter_map(|s| s.id.parse::<u32>().ok())
-        .collect();
-
     Ok(GoalPlanOutput {
         goals,
+        selected_pids: result
+            .selected
+            .iter()
+            .filter_map(|s| s.id.parse::<u32>().ok())
+            .collect(),
         result,
-        selected_pids,
-        strategy: "and".to_string(),
+        strategy: if has_alternatives { "or_best" } else { "and" }.to_string(),
         warnings,
         resource_observations,
         relief: None,
@@ -13280,6 +13224,15 @@ mod executable_goal_tests {
         ActionConfidence, ActionRationale, ActionRouting, ActionTimeouts, GatesSummary, PlanAction,
     };
 
+    fn measured_requirements(
+        goal: &Goal,
+        current_cpu_pct: f64,
+        resources: &GoalResourceSnapshot,
+    ) -> Result<(Vec<ResourceGoal>, Vec<String>), String> {
+        let output = build_goal_plan_from_candidates("", goal, current_cpu_pct, &[], resources, 0)?;
+        Ok((output.goals, output.warnings))
+    }
+
     fn fixture(rows: &[(u32, u64, f64)]) -> (Vec<serde_json::Value>, Plan) {
         let mut candidates = Vec::new();
         let actions: Vec<_> = rows
@@ -13469,7 +13422,7 @@ mod executable_goal_tests {
             .warnings
             .iter()
             .any(|warning| warning.starts_with("process_count_baseline_unavailable")));
-        assert!(build_resource_goals(
+        assert!(measured_requirements(
             &parse_goal("processes < 100 AND free 1 process").unwrap(),
             f64::NAN,
             &resources,
@@ -14501,6 +14454,8 @@ mod executable_goal_tests {
         for goal_str in [
             "free 1MB RAM OR free port 3000",
             "free port 3000 OR free 1MB RAM",
+            "(free 1MB RAM AND free 1 process) OR free port 3000",
+            "free port 3000 OR (free 1MB RAM AND free 1 process)",
         ] {
             for missing_loss in [false, true] {
                 let goal = parse_goal(goal_str).unwrap();
@@ -15740,23 +15695,54 @@ mod executable_goal_tests {
     }
 
     #[test]
+    fn grouped_plan_requires_every_constraint_in_the_selected_alternative() {
+        let text = "(free 10MB RAM OR CPU <= 30% OR available-mem >= 20MB) AND free 2 processes";
+        let goal = parse_goal(text).unwrap();
+        let (mut candidates, plan) = fixture(&[(100, 10, 0.0), (200, 0, 0.0)]);
+        let resources = memory_resources(&plan, &[(100, 10 * MIB), (200, 0)]);
+        let plan_output = build_goal_plan_from_executable_actions(
+            text,
+            &goal,
+            f64::NAN,
+            &mut candidates,
+            &plan,
+            &resources,
+        )
+        .unwrap();
+        assert!(plan_output.result.feasible);
+        assert_eq!(plan_output.strategy, "or_best");
+        assert_eq!(plan_output.goals.len(), 2);
+        assert_eq!(
+            plan_output.resource_observations["available_memory"]["targets"][0]
+                ["minimum_available_bytes"],
+            20 * MIB
+        );
+        assert_eq!(plan_output.selected_pids.len(), 2);
+        assert!(plan_output
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("cpu_reduce_below_baseline_unavailable")));
+        let limited =
+            build_goal_plan_from_candidates(text, &goal, f64::NAN, &candidates, &resources, 1)
+                .unwrap();
+        assert!(!limited.result.feasible);
+        assert_eq!(limited.goals[1].target, 2.0);
+    }
+
+    #[test]
     fn cpu_goal_requires_host_window_without_affecting_memory_goals() {
         let goal = parse_goal("reduce CPU below 50%").unwrap();
-        assert!(goal_requires_cpu_baseline(&goal));
-        assert!(goal_requires_cpu_baseline(&Goal::And(vec![goal.clone()])));
-        assert!(goal_requires_cpu_baseline(&Goal::Or(vec![goal.clone()])));
         for missing in [f64::NAN, f64::INFINITY, -1.0, 800.0] {
-            let error =
-                build_resource_goals(&goal, missing, &GoalResourceSnapshot::default()).unwrap_err();
+            let error = measured_requirements(&goal, missing, &GoalResourceSnapshot::default())
+                .unwrap_err();
             assert!(error.contains("measured host CPU window"), "{error}");
         }
         let (goals, _) =
-            build_resource_goals(&goal, 100.0, &GoalResourceSnapshot::default()).unwrap();
+            measured_requirements(&goal, 100.0, &GoalResourceSnapshot::default()).unwrap();
         assert_eq!(goals[0].target, 50.0);
 
         let memory = parse_goal("free 100MB RAM").unwrap();
-        assert!(!goal_requires_cpu_baseline(&memory));
-        assert!(build_resource_goals(&memory, f64::NAN, &GoalResourceSnapshot::default()).is_ok());
+        assert!(measured_requirements(&memory, f64::NAN, &GoalResourceSnapshot::default()).is_ok());
 
         let (candidates, plan) = fixture(&[(100, 1000, 0.0)]);
         let resources = memory_resources(&plan, &[(100, 1000 * MIB)]);
@@ -15778,7 +15764,7 @@ mod executable_goal_tests {
             .any(|warning| warning.starts_with("cpu_reduce_below_baseline_unavailable")));
         let required = Goal::And(vec![goal.clone(), memory]);
         assert!(
-            build_resource_goals(&required, f64::NAN, &GoalResourceSnapshot::default()).is_err()
+            measured_requirements(&required, f64::NAN, &GoalResourceSnapshot::default()).is_err()
         );
 
         for invalid in [f64::NAN, f64::INFINITY, -1.0, 1.01, f64::MAX] {
@@ -15788,7 +15774,7 @@ mod executable_goal_tests {
             };
             target.value = invalid;
             assert!(
-                build_resource_goals(&invalid_goal, 100.0, &GoalResourceSnapshot::default())
+                measured_requirements(&invalid_goal, 100.0, &GoalResourceSnapshot::default())
                     .is_err()
             );
         }
@@ -15904,18 +15890,26 @@ fn build_goal_advisory_from_scan(
         resources.mark_census_incomplete();
     }
 
-    let (goals, mut warnings) = match build_resource_goals(goal, total_cpu_pct, &resources) {
-        Ok(v) => v,
-        Err(err) => {
-            return serde_json::json!({
-                "goal": goal_str,
-                "parsed": goal.canonical(),
-                "error": err,
-                "host_pressure": host_pressure,
-            });
-        }
-    };
-    warnings.extend(resources.warnings.iter().cloned());
+    // Choose between resource branches using inventory alone. An empty action
+    // set can establish that a threshold is already met without promising recovery.
+    let output =
+        match build_goal_plan_from_candidates(goal_str, goal, total_cpu_pct, &[], &resources, 0) {
+            Ok(output) => output,
+            Err(err) => {
+                return serde_json::json!({
+                    "goal": goal_str,
+                    "parsed": goal.canonical(),
+                    "error": err,
+                    "host_pressure": host_pressure,
+                });
+            }
+        };
+    let GoalPlanOutput {
+        goals,
+        mut warnings,
+        strategy,
+        ..
+    } = output;
     warnings.push("scan_only_no_action_selection".to_string());
     let observed_private_memory_bytes = if resources.private_memory.is_empty() {
         None
@@ -15948,6 +15942,7 @@ fn build_goal_advisory_from_scan(
         "goal": goal_str,
         "parsed": goal.canonical(),
         "basis": "inventory_without_action_selection",
+        "strategy": strategy,
         "host_pressure": host_pressure,
         "observed_resources": {
             "memory_basis": "private_clean_plus_private_dirty",
@@ -41868,17 +41863,6 @@ mod planning_pressure_tests {
         let mut disabled = candidate(3, 5, "renice", "renice", 0.1);
         disabled["pressure_decision"]["applied"] = serde_json::json!(false);
         assert_eq!(candidate_pressure_relief(&disabled), 0.0);
-    }
-}
-
-fn goal_requires_cpu_baseline(goal: &Goal) -> bool {
-    match goal {
-        Goal::Relieve(_) | Goal::PressureBelow(_) => false,
-        Goal::Target(target) => {
-            matches!(target.metric, Metric::Cpu)
-                && matches!(target.comparator, Comparator::ReduceBelow)
-        }
-        Goal::And(parts) | Goal::Or(parts) => parts.iter().any(goal_requires_cpu_baseline),
     }
 }
 
