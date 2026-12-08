@@ -26997,7 +26997,7 @@ fn validate_daemon_memory_plan_document(
     risk: &CgroupMemoryRisk,
 ) -> Result<CgroupMemoryPlanningScope, String> {
     risk.validate()?;
-    let scope = saved_memory_planning_scope(document)?
+    let (scope, _) = saved_memory_planning_scope(document)?
         .ok_or("published memory plan has no bound cgroup observation")?;
     if scope.scope_id != risk.scope_id
         || scope.path != risk.path
@@ -40068,7 +40068,7 @@ impl ScopedMemoryPlanning {
 /// into current scope evidence. Every saved surface must name the same control.
 fn saved_memory_planning_scope(
     document: &serde_json::Value,
-) -> Result<Option<CgroupMemoryPlanningScope>, String> {
+) -> Result<Option<(CgroupMemoryPlanningScope, CgroupMemoryRisk)>, String> {
     let raw = document
         .get("memory_scope")
         .filter(|value| !value.is_null());
@@ -40109,13 +40109,14 @@ fn saved_memory_planning_scope(
             "saved memory review disagrees about its goal, physical control or finite limit".into(),
         );
     }
-    Ok(Some(scope))
+    Ok(Some((scope, request)))
 }
 
 /// Revalidate every selected incarnation, including its current ancestor
 /// membership. Observing another member never proves this target's placement.
 fn refresh_memory_action_scope(
     scope: &CgroupMemoryPlanningScope,
+    risk: &CgroupMemoryRisk,
     targets: &[ProcessIdentity],
 ) -> Result<CgroupMemoryPlanningScope, String> {
     if targets.is_empty() {
@@ -40135,9 +40136,7 @@ fn refresh_memory_action_scope(
             target.pid.0
         )
             })?;
-        if refreshed.is_none() {
-            refreshed = Some(scope.refresh_from_usage(usage)?);
-        }
+        refreshed = Some(scope.refresh_for_action(risk, usage)?);
     }
     refreshed.ok_or_else(|| "memory action scope could not be refreshed".into())
 }
@@ -45988,9 +45987,13 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         .unwrap_or_else(|| serde_json::json!([]));
 
     // Build complete plan output with structured JSON format
-    if let Some(scoped) = &pressure.memory_scope {
+    if let Some((scoped, risk)) = pressure
+        .memory_scope
+        .as_ref()
+        .zip(requested_memory_scope.as_ref())
+    {
         let targets = resource_observation_targets(&action_plan.actions.iter().collect::<Vec<_>>());
-        if let Err(error) = refresh_memory_action_scope(&scoped.scope, &targets) {
+        if let Err(error) = refresh_memory_action_scope(&scoped.scope, risk, &targets) {
             eprintln!("agent plan: memory scope changed before publication: {error}");
             return ExitCode::PolicyBlocked;
         }
@@ -49987,9 +49990,9 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                 continue;
             }
 
-            if let Some(scope) = &memory_scope {
+            if let Some((scope, risk)) = &memory_scope {
                 if let Err(reason) =
-                    refresh_memory_action_scope(scope, std::slice::from_ref(&action.target))
+                    refresh_memory_action_scope(scope, risk, std::slice::from_ref(&action.target))
                 {
                     blocked_by_prechecks += 1;
                     checkpoint_outcome!(serde_json::json!({
@@ -50458,14 +50461,14 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
             }
             // Persist exactly what was selected before any control is admitted.
             // A confirmed, narrower resume becomes the maximum scope of its successor.
-            if let Some(scope) = &memory_scope {
+            if let Some((scope, risk)) = &memory_scope {
                 let targets: Vec<_> = actions_to_apply
                     .iter()
                     .filter(|action| !completed_action_ids.contains(&action.action_id))
                     .map(|action| action.target.clone())
                     .collect();
                 if !targets.is_empty() {
-                    if let Err(error) = refresh_memory_action_scope(scope, &targets) {
+                    if let Err(error) = refresh_memory_action_scope(scope, risk, &targets) {
                         return refuse_scope(format!(
                             "memory scope changed before execution: {error}"
                         ));
@@ -50521,9 +50524,13 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                     {
                         return Err(ActionError::Timeout);
                     }
-                    if let Some(scope) = &callback_memory_scope {
-                        refresh_memory_action_scope(scope, std::slice::from_ref(&action.target))
-                            .map_err(ActionError::Failed)?;
+                    if let Some((scope, risk)) = &callback_memory_scope {
+                        refresh_memory_action_scope(
+                            scope,
+                            risk,
+                            std::slice::from_ref(&action.target),
+                        )
+                        .map_err(ActionError::Failed)?;
                         if apply_deadline
                             .is_some_and(|deadline| std::time::Instant::now() >= deadline)
                         {
@@ -51152,10 +51159,12 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                     ));
                     break;
                 }
-                if let Some(scope) = &memory_scope {
-                    if let Err(reason) =
-                        refresh_memory_action_scope(scope, std::slice::from_ref(&action.target))
-                    {
+                if let Some((scope, risk)) = &memory_scope {
+                    if let Err(reason) = refresh_memory_action_scope(
+                        scope,
+                        risk,
+                        std::slice::from_ref(&action.target),
+                    ) {
                         blocked_by_prechecks += 1;
                         checkpoint_outcome!(serde_json::json!({
                             "action_id": action.action_id,
@@ -51328,20 +51337,22 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                     checkpoint_outcome!(outcome);
                     break;
                 }
-                if let Some(scope) = &memory_scope {
-                    if let Err(reason) =
-                        refresh_memory_action_scope(scope, std::slice::from_ref(&action.target))
-                            .and_then(|observed| {
-                                if deadline_expired() {
-                                    Err(
+                if let Some((scope, risk)) = &memory_scope {
+                    if let Err(reason) = refresh_memory_action_scope(
+                        scope,
+                        risk,
+                        std::slice::from_ref(&action.target),
+                    )
+                    .and_then(|observed| {
+                        if deadline_expired() {
+                            Err(
                                 "operation deadline expired while revalidating the memory scope"
                                     .into(),
                             )
-                                } else {
-                                    Ok(observed)
-                                }
-                            })
-                    {
+                        } else {
+                            Ok(observed)
+                        }
+                    }) {
                         if action_uses_kill_budget(action) {
                             if let Err(error) = enforcer.finish_kill_accounting(false) {
                                 accounting_error = Some(error.to_string());

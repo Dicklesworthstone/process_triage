@@ -611,6 +611,60 @@ impl CgroupMemoryRisk {
         Ok(())
     }
 
+    /// Check the reason for intervening against the newly observed charge.
+    /// At a live breach the finite control itself supplies the evidence. Below
+    /// the limit only a recent physical episode can justify this saved review.
+    fn confirm_charge_at(
+        &self,
+        observed: &CgroupMemoryPlanningScope,
+        planned_charge: u64,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        self.validate()?;
+        if !self.evidence_current
+            || self.headroom_bytes != self.limit_bytes.saturating_sub(self.current_bytes)
+        {
+            return Err("memory forecast lacks current, consistent limit evidence".into());
+        }
+        let at_limit = self.current_bytes > 0 && self.current_bytes >= self.limit_bytes;
+        let projected = self.forecast.as_ref().is_some_and(|forecast| {
+            self.limit_bytes > 0
+                && self.samples >= MEMORY_FORECAST_MIN_SAMPLES
+                && self.span_seconds >= MEMORY_FORECAST_MIN_SPAN_SECS as f64
+                && forecast.nominal_interval_bytes_at_horizon[0] >= self.limit_bytes as f64
+                && forecast.predicted_bytes_at_horizon
+                    >= forecast.nominal_interval_bytes_at_horizon[0]
+                && forecast.predicted_bytes_at_horizon
+                    <= forecast.nominal_interval_bytes_at_horizon[1]
+        });
+        if !(at_limit || (self.source == "forecast" && projected)) {
+            return Err("memory episode no longer establishes a current limit risk".into());
+        }
+        if !observed.evidence_current
+            || observed.scope_id != self.scope_id
+            || observed.path != self.path
+            || observed.control != self.control
+            || observed.limit_bytes != self.limit_bytes
+            || self.observed_at_ms == 0
+            || self.observed_at_ms > observed.observed_at_ms
+        {
+            return Err(
+                "memory action lacks a matching live observation of the reviewed control".into(),
+            );
+        }
+        memory_planning_fresh(observed.observed_at_ms, now_ms)?;
+        if observed.current_bytes > 0 && observed.current_bytes >= self.limit_bytes {
+            return Ok(());
+        }
+        memory_planning_fresh(self.observed_at_ms, now_ms)?;
+        if observed.recovery_deficit_bytes() == 0
+            && (!projected || observed.current_bytes < self.current_bytes.max(planned_charge))
+        {
+            return Err("fresh scope usage no longer supports the recorded memory risk".into());
+        }
+        Ok(())
+    }
+
     pub fn interrupt_observations(&mut self) {
         self.evidence_current = false;
         self.forecast = None;
@@ -725,27 +779,7 @@ impl CgroupMemoryPlanningScope {
         usage: &CgroupResourceUsage,
         now_ms: u64,
     ) -> Result<Self, String> {
-        risk.validate()?;
         memory_planning_fresh(risk.observed_at_ms, now_ms)?;
-        if !risk.evidence_current
-            || risk.headroom_bytes != risk.limit_bytes.saturating_sub(risk.current_bytes)
-        {
-            return Err("memory forecast lacks current, consistent limit evidence".into());
-        }
-        let at_limit = risk.current_bytes > 0 && risk.current_bytes >= risk.limit_bytes;
-        let projected = risk.forecast.as_ref().is_some_and(|forecast| {
-            risk.limit_bytes > 0
-                && risk.samples >= MEMORY_FORECAST_MIN_SAMPLES
-                && risk.span_seconds >= MEMORY_FORECAST_MIN_SPAN_SECS as f64
-                && forecast.nominal_interval_bytes_at_horizon[0] >= risk.limit_bytes as f64
-                && forecast.predicted_bytes_at_horizon
-                    >= forecast.nominal_interval_bytes_at_horizon[0]
-                && forecast.predicted_bytes_at_horizon
-                    <= forecast.nominal_interval_bytes_at_horizon[1]
-        });
-        if !(at_limit || (risk.source == "forecast" && projected)) {
-            return Err("memory episode no longer establishes a current limit risk".into());
-        }
         let binding = usage
             .binding
             .as_ref()
@@ -765,10 +799,7 @@ impl CgroupMemoryPlanningScope {
             evidence_current: false,
         };
         let refreshed = scope.refresh_from_usage_at(usage, now_ms)?;
-        let below_recovery_band = refreshed.recovery_deficit_bytes() == 0;
-        if below_recovery_band && (!projected || refreshed.current_bytes < risk.current_bytes) {
-            return Err("fresh scope usage no longer supports the recorded memory risk".into());
-        }
+        risk.confirm_charge_at(&refreshed, risk.current_bytes, now_ms)?;
         Ok(refreshed)
     }
 
@@ -916,6 +947,19 @@ impl CgroupMemoryPlanningScope {
         refreshed.evidence_current = true;
         refreshed.validate()?;
         Ok(refreshed)
+    }
+
+    /// Admit an action only while the original risk and the fresh observation
+    /// still justify intervention. Measurement-only callers may observe recovery.
+    pub fn refresh_for_action(
+        &self,
+        risk: &CgroupMemoryRisk,
+        usage: &CgroupResourceUsage,
+    ) -> Result<Self, String> {
+        let now_ms = memory_planning_now_ms()?;
+        let observed = self.refresh_from_usage_at(usage, now_ms)?;
+        risk.confirm_charge_at(&observed, self.current_bytes, now_ms)?;
+        Ok(observed)
     }
 
     pub fn refresh(&self) -> Result<Self, String> {
@@ -2039,6 +2083,85 @@ mod cgroup_memory_forecast_tests {
         let witness = &usage.binding.as_ref().unwrap().witness;
         let target = ProcessIdentity::new(witness.pid, witness.start_id.clone(), witness.uid);
         (report.active_risks[0].clone(), usage, target)
+    }
+
+    #[test]
+    fn apply_requires_a_live_breach_or_a_recent_corroborated_episode() {
+        let risk = CgroupMemoryRisk {
+            scope_id: "test-boot:1:2:3:4:5:6:memory.max".into(),
+            path: "/workers".into(),
+            control: "memory.max".into(),
+            severity: Severity::Warn,
+            source: "forecast".into(),
+            evidence_current: true,
+            observed_at_ms: 1_000,
+            current_bytes: 70,
+            limit_bytes: 100,
+            headroom_bytes: 30,
+            samples: 5,
+            span_seconds: 180.0,
+            forecast: Some(CgroupMemoryForecast {
+                horizon_seconds: 600,
+                growth_bytes_per_second: 0.1,
+                estimated_seconds_to_limit: 300.0,
+                predicted_bytes_at_horizon: 130.0,
+                nominal_interval_bytes_at_horizon: [110.0, 150.0],
+                nominal_standard_deviations: 2,
+            }),
+            explanation: String::new(),
+        };
+        let mut observed = CgroupMemoryPlanningScope {
+            scope_id: risk.scope_id.clone(),
+            path: risk.path.clone(),
+            control: risk.control.clone(),
+            limit_bytes: 100,
+            current_bytes: 76,
+            observed_at_ms: 2_000,
+            witness: ProcessIdentity::new(42, StartId::from_linux("test-boot", 1, 42), 1000),
+            evidence_current: true,
+        };
+        // It was 75 at planning. The forecast is young and still supported.
+        assert!(risk.confirm_charge_at(&observed, 75, 2_000).is_ok());
+        observed.current_bytes = 72;
+        assert!(risk.confirm_charge_at(&observed, 75, 2_000).is_err());
+        observed.current_bytes = 92;
+        observed.observed_at_ms = 1_001 + MEMORY_PLANNING_MAX_AGE_MS;
+        let now = observed.observed_at_ms;
+        assert!(risk.confirm_charge_at(&observed, 75, now).is_err());
+        observed.current_bytes = 100;
+        assert!(risk.confirm_charge_at(&observed, 75, now).is_ok());
+        observed.evidence_current = false;
+        assert!(risk.confirm_charge_at(&observed, 75, now).is_err());
+        observed.evidence_current = true;
+        observed.path.push_str("/replacement");
+        assert!(risk.confirm_charge_at(&observed, 75, now).is_err());
+        observed.path = risk.path.clone();
+        assert!(risk
+            .confirm_charge_at(&observed, 75, now + MEMORY_PLANNING_MAX_AGE_MS + 1)
+            .is_err());
+
+        let mut breach = risk;
+        breach.source = "observed_limit".into();
+        breach.current_bytes = 100;
+        breach.headroom_bytes = 0;
+        breach.forecast = None;
+        for control in ["memory.high", "memory.max", "memory.swap.max"] {
+            breach.scope_id = format!("test-boot:1:2:3:4:5:6:{control}");
+            breach.control = control.into();
+            observed.scope_id = breach.scope_id.clone();
+            observed.control = control.into();
+            observed.observed_at_ms = 3_000;
+            observed.current_bytes = 84;
+            assert!(
+                breach.confirm_charge_at(&observed, 100, 3_000).is_err(),
+                "{control}"
+            );
+            observed.current_bytes = 85;
+            assert!(
+                breach.confirm_charge_at(&observed, 100, 3_000).is_ok(),
+                "{control}"
+            );
+        }
     }
 
     #[test]
