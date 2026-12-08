@@ -1,6 +1,6 @@
 //! MCP tool implementations.
 //!
-//! Tools expose scanning, planning, explanations and explicit human feedback.
+//! Tools expose scanning, planning, verification, explanations and explicit human feedback.
 
 use crate::collect::protected::{ProtectedFilter, ProtectedMatch};
 use crate::collect::tool_runner::{ToolConfig, ToolOutput, ToolRunner, ToolSpec};
@@ -824,6 +824,114 @@ fn label_command_args(params: &serde_json::Value) -> Result<Vec<String>, String>
     Ok(args)
 }
 
+/// Verification observes a saved execution; it never accepts actions or target
+/// overrides. Keep the CLI's complete evidence instead of synthesizing success
+/// from an empty or abbreviated outcome inventory.
+struct VerifyRequest {
+    session: String,
+    args: Vec<String>,
+    timeout: Duration,
+    budget: usize,
+    check_respawn: bool,
+    expected_host_id: Option<String>,
+    expected_plan_sha256: Option<String>,
+}
+
+impl VerifyRequest {
+    fn parse(params: &serde_json::Value) -> Result<Self, String> {
+        let object = params
+            .as_object()
+            .ok_or("pt_verify arguments must be an object")?;
+        for key in object.keys() {
+            if !matches!(
+                key.as_str(),
+                "session"
+                    | "wait_secs"
+                    | "check_respawn"
+                    | "expected_host_id"
+                    | "expected_plan_sha256"
+                    | "timeout_secs"
+                    | "max_response_bytes"
+            ) {
+                return Err(format!("unknown pt_verify argument: {key}"));
+            }
+        }
+        let session = params["session"]
+            .as_str()
+            .filter(|session| session.is_ascii())
+            .and_then(pt_common::SessionId::parse)
+            .ok_or("session must be a valid session ID, not a path")?
+            .0;
+        let timeout = plan_timeout(params)?;
+        let budget = byte_budget(params, MAX_PLAN_BYTES)?;
+        let wait_secs = match params.get("wait_secs") {
+            None => 0,
+            Some(value) => value
+                .as_u64()
+                .filter(|wait| *wait < timeout.as_secs())
+                .ok_or("wait_secs must be a nonnegative integer below timeout_secs")?,
+        };
+        let check_respawn = params.get("check_respawn").map_or(Ok(false), |value| {
+            value.as_bool().ok_or("check_respawn must be a boolean")
+        })?;
+        let expected_host_id = params
+            .get("expected_host_id")
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|host| {
+                        !host.is_empty()
+                            && host.len() <= 256
+                            && host.trim() == *host
+                            && !host.chars().any(char::is_control)
+                    })
+                    .map(str::to_string)
+                    .ok_or("expected_host_id must be a nonempty host ID of at most 256 bytes without control characters")
+            })
+            .transpose()?;
+        let expected_plan_sha256 = params
+            .get("expected_plan_sha256")
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|digest| {
+                        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                    .map(str::to_string)
+                    .ok_or("expected_plan_sha256 must be a 64-character SHA256 digest")
+            })
+            .transpose()?;
+        if expected_host_id.is_some() != expected_plan_sha256.is_some() {
+            return Err(
+                "expected_host_id and expected_plan_sha256 must be supplied together".into(),
+            );
+        }
+        let mut args = vec![
+            "agent".to_string(),
+            "verify".to_string(),
+            "--format=json".to_string(),
+            format!("--session={session}"),
+            format!("--wait={wait_secs}"),
+        ];
+        if check_respawn {
+            args.push("--check-respawn".to_string());
+        }
+        if let (Some(host), Some(digest)) = (&expected_host_id, &expected_plan_sha256) {
+            args.push(format!("--expected-host-id={host}"));
+            args.push(format!("--expected-plan-sha256={digest}"));
+        }
+        Ok(Self {
+            session,
+            args,
+            timeout,
+            budget,
+            check_respawn,
+            expected_host_id,
+            expected_plan_sha256,
+        })
+    }
+}
+
 /// Build the list of available MCP tool definitions.
 pub fn tool_definitions() -> Vec<ToolDefinition> {
     vec![
@@ -1047,6 +1155,52 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "pt_verify".to_string(),
+            description: "Observe the outcomes of a saved session through the canonical CLI verifier. \
+                          Never signals processes or applies or restores controls; records normal \
+                          verification evidence. Returns the complete report, including unverified \
+                          or unknown outcomes and historical goal/resource measurements. A successful \
+                          tool call means a complete observation, not that every planned action ran \
+                          or the resource goal was met. Increase max_response_bytes if the complete \
+                          report exceeds the response budget."
+                .to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "session": {
+                        "type": "string",
+                        "description": "Saved session ID; verification uses its recorded plan and execution evidence, never a fresh plan"
+                    },
+                    "wait_secs": {
+                        "type": "integer", "minimum": 0, "maximum": MAX_PLAN_TIMEOUT_SECS - 1, "default": 0,
+                        "description": "Wait for termination; with check_respawn, observe after the full window. Must be strictly below timeout_secs"
+                    },
+                    "check_respawn": {
+                        "type": "boolean", "default": false,
+                        "description": "Check replacements against recorded successful kills; ambiguous or missing lineage stays unknown"
+                    },
+                    "expected_host_id": {
+                        "type": "string", "minLength": 1, "maxLength": 256,
+                        "description": "Require this retained host identity; must accompany expected_plan_sha256"
+                    },
+                    "expected_plan_sha256": {
+                        "type": "string", "pattern": "^[0-9a-fA-F]{64}$",
+                        "description": "Require the retained canonical plan digest; must accompany expected_host_id"
+                    },
+                    "timeout_secs": {
+                        "type": "integer", "minimum": 1, "maximum": MAX_PLAN_TIMEOUT_SECS, "default": DEFAULT_PLAN_TIMEOUT_SECS,
+                        "description": "Total worker deadline including startup, observations and output collection"
+                    },
+                    "max_response_bytes": {
+                        "type": "integer", "minimum": MIN_BYTES, "maximum": MAX_PLAN_BYTES, "default": DEFAULT_BYTES,
+                        "description": "Byte budget including MCP escaping. Oversized reports return an explicit error; no outcome or unknown evidence is silently omitted"
+                    }
+                },
+                "required": ["session"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
             name: "pt_label".to_string(),
             description: "Record an explicitly user-confirmed kill/spare verdict using \
                           the same durable learning and shadow-label path as pt agent label. \
@@ -1154,6 +1308,7 @@ pub fn call_tool(name: &str, params: &serde_json::Value) -> Result<Vec<ToolConte
         "pt_scan" => tool_scan(params),
         "pt_explain" => tool_explain(params),
         "pt_plan" => tool_plan(params),
+        "pt_verify" => tool_verify(params),
         "pt_label" => tool_label(params),
         "pt_history" => tool_history(params),
         "pt_signatures" => tool_signatures(params),
@@ -1606,6 +1761,165 @@ fn tool_plan(params: &serde_json::Value) -> Result<Vec<ToolContent>, String> {
         content_type: "text".to_string(),
         text: options.render(&document, stdout)?,
     }])
+}
+
+/// Reuse the canonical verifier's locked execution receipts and current
+/// observations. Verification records evidence, but never executes remediation.
+fn tool_verify(params: &serde_json::Value) -> Result<Vec<ToolContent>, String> {
+    let request = VerifyRequest::parse(params)?;
+    let config = crate::config::resolve_config_dir(&crate::mcp::config_options())
+        .map_err(|error| format!("cannot resolve verification config directory: {error}"))?;
+    let executable =
+        std::env::current_exe().map_err(|error| format!("cannot locate pt-core: {error}"))?;
+    let spec = agent_worker_spec(&executable, &config, request.args.clone(), request.timeout)?;
+    let output = run_agent_worker(&spec, "agent verify")?;
+    Ok(vec![ToolContent {
+        content_type: "text".to_string(),
+        text: parse_verify_worker_output(&output, &request)?,
+    }])
+}
+
+fn parse_verify_worker_output(
+    output: &ToolOutput,
+    request: &VerifyRequest,
+) -> Result<String, String> {
+    if output.timed_out {
+        return Err("agent verify timed out; no complete verification report was returned".into());
+    }
+    if output.truncated {
+        return Err(
+            "agent verify output was truncated; no complete verification report was returned"
+                .into(),
+        );
+    }
+    // Exit 3 is a complete observation of failed, partial or unknown effects.
+    // Other failures must not make a valid JSON prefix appear trustworthy.
+    if !matches!(output.exit_code, Some(0 | 3)) {
+        let detail = output
+            .stderr_str()
+            .lines()
+            .rev()
+            .take(5)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (detail, shortened, _) = command_preview(&detail, false);
+        return Err(format!(
+            "agent verify failed (exit {:?}): {detail}{}",
+            output.exit_code,
+            if shortened { "..." } else { "" },
+        ));
+    }
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("agent verify returned invalid JSON: {error}"))?;
+    if document["command"] != "agent verify"
+        || document["session_id"].as_str() != Some(request.session.as_str())
+        || !document["schema_version"]
+            .as_str()
+            .is_some_and(pt_common::schema::is_compatible)
+        || document["host_id"].as_str().is_none_or(str::is_empty)
+        || !document["error"].is_null()
+    {
+        return Err("agent verify returned an invalid or different session identity".into());
+    }
+    if let (Some(host), Some(digest)) = (&request.expected_host_id, &request.expected_plan_sha256) {
+        let binding = &document["verification_binding"];
+        if document["host_id"].as_str() != Some(host.as_str())
+            || binding["host_id"].as_str() != Some(host.as_str())
+            || binding["session_id"].as_str() != Some(request.session.as_str())
+            || !binding["plan_sha256"]
+                .as_str()
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(digest))
+        {
+            return Err("agent verify returned a different retained host or plan binding".into());
+        }
+    }
+    let window = &document["verification"];
+    let timestamp = |key: &str| {
+        window[key]
+            .as_str()
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+            .ok_or_else(|| format!("agent verify returned no valid {key} timestamp"))
+    };
+    if timestamp("completed_at")? < timestamp("requested_at")? {
+        return Err("agent verify returned a backwards observation window".into());
+    }
+    let outcomes = document["action_outcomes"]
+        .as_array()
+        .ok_or("agent verify returned no action observation inventory")?;
+    let mut ids = std::collections::HashSet::new();
+    let mut verified = 0usize;
+    for record in outcomes {
+        let id = record["action_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or("agent verify returned an observation without an action ID")?;
+        if !ids.insert(id) {
+            return Err("agent verify repeated an action observation".into());
+        }
+        serde_json::from_value::<crate::decision::Action>(record["action"].clone())
+            .map_err(|_| "agent verify returned an unknown action")?;
+        if record["target"]["pid"]
+            .as_u64()
+            .is_none_or(|pid| pid == 0 || pid > u64::from(u32::MAX))
+            || record["target"]["uid"]
+                .as_u64()
+                .is_none_or(|uid| uid > u64::from(u32::MAX))
+            || record["target"]["start_id"]
+                .as_str()
+                .is_none_or(str::is_empty)
+        {
+            return Err("agent verify returned an incomplete process identity".into());
+        }
+        let confirmation = match record["outcome"].as_str() {
+            Some(
+                "confirmed_dead" | "confirmed_stopped" | "confirmed_effect" | "confirmed_restored",
+            ) => Some(true),
+            Some("execution_uncertain") => None,
+            Some(
+                "restoration_unverified"
+                | "effect_not_observed"
+                | "still_running"
+                | "respawned"
+                | "pid_reused"
+                | "unsupported",
+            ) => Some(false),
+            _ => return Err("agent verify returned an unknown verification outcome".into()),
+        };
+        if record["verified"].as_bool() != confirmation
+            || (confirmation.is_none() && !record["verified"].is_null())
+        {
+            return Err("agent verify returned contradictory verification evidence".into());
+        }
+        verified += usize::from(confirmation == Some(true));
+    }
+    let expected_status = if verified == outcomes.len() {
+        "success"
+    } else if verified == 0 {
+        "failure"
+    } else {
+        "partial_success"
+    };
+    if window["overall_status"].as_str() != Some(expected_status)
+        || output.exit_code != Some(if expected_status == "success" { 0 } else { 3 })
+        || document["follow_up_needed"].as_bool() != Some(verified != outcomes.len())
+        || (request.check_respawn && document["respawn_check"]["enabled"] != true)
+    {
+        return Err("agent verify returned inconsistent observation counts or exit status".into());
+    }
+    // Retain every field and explicit null. In particular, an empty successful
+    // inventory does not establish an unexecuted plan's resource goal.
+    let text = document.to_string();
+    let required = result_size(&text);
+    if required > request.budget {
+        return Err(format!(
+            "complete agent verify report requires {required} bytes, exceeding max_response_bytes={}; increase the budget (maximum {MAX_PLAN_BYTES}) to retrieve all outcomes and unknown evidence",
+            request.budget,
+        ));
+    }
+    Ok(text)
 }
 
 /// Keep the CLI worker's configured policy and storage location while preventing
@@ -2110,6 +2424,240 @@ fn tool_capabilities(_params: &serde_json::Value) -> Result<Vec<ToolContent>, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn worker_verification_document(session: &str) -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": pt_common::SCHEMA_VERSION,
+            "command": "agent verify",
+            "session_id": session,
+            "host_id": "verification-host",
+            "verification_binding": null,
+            "verification": {
+                "requested_at": "2026-11-20T12:00:00Z",
+                "completed_at": "2026-11-20T12:00:01Z",
+                "overall_status": "success",
+            },
+            "action_outcomes": [],
+            "follow_up_needed": false,
+            "goal_attainment": {
+                "goal": "free 1GB RAM", "scope": "individual_saved_apply_windows",
+                "runs": [], "unavailable_reason": "No validated execution windows",
+            },
+            "resource_delta": null,
+            "resource_observation_source": "saved_apply_windows",
+        })
+    }
+
+    #[test]
+    fn verification_requests_pin_the_session_and_reject_control_or_ambiguous_arguments() {
+        let session = pt_common::SessionId::new().0;
+        let digest = "AB".repeat(32);
+        let request = VerifyRequest::parse(&serde_json::json!({
+            "session": session, "wait_secs": 7, "check_respawn": true,
+            "timeout_secs": 9, "max_response_bytes": 8192,
+            "expected_host_id": "retained-host", "expected_plan_sha256": digest,
+        }))
+        .unwrap();
+        assert_eq!(request.session, session);
+        assert_eq!(request.timeout, Duration::from_secs(9));
+        assert_eq!(request.budget, 8192);
+        assert_eq!(
+            request.args,
+            [
+                "agent",
+                "verify",
+                "--format=json",
+                &format!("--session={session}"),
+                "--wait=7",
+                "--check-respawn",
+                "--expected-host-id=retained-host",
+                &format!("--expected-plan-sha256={digest}"),
+            ]
+        );
+        let defaults = VerifyRequest::parse(&serde_json::json!({"session": session})).unwrap();
+        assert!(!defaults.check_respawn);
+        assert_eq!(
+            defaults.timeout,
+            Duration::from_secs(DEFAULT_PLAN_TIMEOUT_SECS)
+        );
+        assert_eq!(defaults.budget, DEFAULT_BYTES);
+        assert!(defaults.args.iter().any(|argument| argument == "--wait=0"));
+        for invalid in [
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!({"session": "../other-session"}),
+            serde_json::json!({"session": 42}),
+            serde_json::json!({"session": session, "yes": true}),
+            serde_json::json!({"session": session, "execute": true}),
+            serde_json::json!({"session": session, "action": "kill"}),
+            serde_json::json!({"session": session, "pids": [42]}),
+            serde_json::json!({"session": session, "wait_secs": -1}),
+            serde_json::json!({"session": session, "wait_secs": 0.5}),
+            serde_json::json!({"session": session, "wait_secs": null}),
+            serde_json::json!({"session": session, "wait_secs": 120}),
+            serde_json::json!({"session": session, "wait_secs": 1, "timeout_secs": 1}),
+            serde_json::json!({"session": session, "timeout_secs": 0}),
+            serde_json::json!({"session": session, "timeout_secs": 601}),
+            serde_json::json!({"session": session, "check_respawn": "true"}),
+            serde_json::json!({"session": session, "expected_host_id": "retained-host"}),
+            serde_json::json!({"session": session, "expected_plan_sha256": digest}),
+            serde_json::json!({"session": session, "expected_host_id": "bad\nhost", "expected_plan_sha256": digest}),
+            serde_json::json!({"session": session, "expected_host_id": "host", "expected_plan_sha256": "ff"}),
+            serde_json::json!({"session": session, "max_response_bytes": 4095}),
+            serde_json::json!({"session": session, "max_response_bytes": MAX_PLAN_BYTES + 1}),
+        ] {
+            assert!(
+                VerifyRequest::parse(&invalid).is_err(),
+                "accepted {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn verification_keeps_unexecuted_unknown_and_partial_observations_complete() {
+        let session = pt_common::SessionId::new().0;
+        let request = VerifyRequest::parse(&serde_json::json!({"session": session})).unwrap();
+        let mut document = worker_verification_document(&session);
+        let mut output = label_worker_output(&document);
+        let parsed = parse_verify_worker_output(&output, &request).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&parsed).unwrap(),
+            document
+        );
+        assert!(document["goal_attainment"]["met"].is_null());
+
+        document["action_outcomes"] = serde_json::json!([{
+            "action_id": "uncertain-control", "action": "throttle",
+            "target": {"pid": 42, "uid": 1000, "start_id": "boot:123:42"},
+            "outcome": "execution_uncertain", "verified": null,
+            "actual": "no_terminal_receipt", "note": "Current control state is unknown",
+        }]);
+        document["verification"]["overall_status"] = serde_json::json!("failure");
+        document["follow_up_needed"] = serde_json::json!(true);
+        output.stdout = document.to_string().into_bytes();
+        output.exit_code = Some(3);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                &parse_verify_worker_output(&output, &request).unwrap()
+            )
+            .unwrap(),
+            document,
+        );
+        document["action_outcomes"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "action_id": "confirmed-kill", "action": "kill",
+                "target": {"pid": 43, "uid": 1000, "start_id": "boot:124:43"},
+                "outcome": "confirmed_dead", "verified": true,
+            }));
+        document["verification"]["overall_status"] = serde_json::json!("partial_success");
+        output.stdout = document.to_string().into_bytes();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                &parse_verify_worker_output(&output, &request).unwrap()
+            )
+            .unwrap(),
+            document,
+        );
+        output.exit_code = Some(0);
+        assert!(parse_verify_worker_output(&output, &request).is_err());
+    }
+
+    #[test]
+    fn verification_rejects_unfinished_inconsistent_or_misbound_worker_reports() {
+        let session = pt_common::SessionId::new().0;
+        let request = VerifyRequest::parse(&serde_json::json!({
+            "session": session, "check_respawn": true,
+            "expected_host_id": "verification-host", "expected_plan_sha256": "AB".repeat(32),
+        }))
+        .unwrap();
+        let mut document = worker_verification_document(&session);
+        document["verification_binding"] = serde_json::json!({
+            "host_id": "verification-host", "session_id": session, "plan_sha256": "ab".repeat(32),
+        });
+        document["respawn_check"] = serde_json::json!({"enabled": true, "unknown_count": 0});
+        let original = label_worker_output(&document);
+        assert!(parse_verify_worker_output(&original, &request).is_ok());
+        for (path, value) in [
+            ("/command", serde_json::json!("agent apply")),
+            (
+                "/session_id",
+                serde_json::json!(pt_common::SessionId::new().0),
+            ),
+            ("/schema_version", serde_json::json!("invalid")),
+            ("/host_id", serde_json::json!("different-host")),
+            (
+                "/verification_binding/session_id",
+                serde_json::json!(pt_common::SessionId::new().0),
+            ),
+            (
+                "/verification_binding/plan_sha256",
+                serde_json::json!("ff".repeat(32)),
+            ),
+            (
+                "/verification/completed_at",
+                serde_json::json!("2026-11-19T12:00:00Z"),
+            ),
+            ("/verification/overall_status", serde_json::json!("failure")),
+            ("/action_outcomes", serde_json::Value::Null),
+            ("/follow_up_needed", serde_json::json!(true)),
+            ("/respawn_check/enabled", serde_json::json!(false)),
+        ] {
+            let mut invalid = document.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            let mut output = original.clone();
+            output.stdout = invalid.to_string().into_bytes();
+            assert!(
+                parse_verify_worker_output(&output, &request).is_err(),
+                "accepted {path}"
+            );
+        }
+        for exit_code in [None, Some(1), Some(3), Some(20), Some(124)] {
+            let mut output = original.clone();
+            output.exit_code = exit_code;
+            assert!(parse_verify_worker_output(&output, &request).is_err());
+        }
+        let mut output = original.clone();
+        output.timed_out = true;
+        assert!(parse_verify_worker_output(&output, &request)
+            .unwrap_err()
+            .contains("timed out"));
+        output = original;
+        output.truncated = true;
+        assert!(parse_verify_worker_output(&output, &request)
+            .unwrap_err()
+            .contains("truncated"));
+    }
+
+    #[test]
+    fn verification_budget_includes_transport_escaping_without_eliding_evidence() {
+        let session = pt_common::SessionId::new().0;
+        let mut document = worker_verification_document(&session);
+        document["goal_attainment"]["unavailable_reason"] =
+            serde_json::json!("\"\\\n雪".repeat(1000));
+        let required = result_size(&document.to_string());
+        let output = label_worker_output(&document);
+        let too_small = VerifyRequest::parse(&serde_json::json!({
+            "session": session, "max_response_bytes": required - 1,
+        }))
+        .unwrap();
+        let error = parse_verify_worker_output(&output, &too_small).unwrap_err();
+        assert!(
+            error.contains(&format!("requires {required} bytes")),
+            "{error}"
+        );
+        let enough = VerifyRequest::parse(&serde_json::json!({
+            "session": session, "max_response_bytes": required,
+        }))
+        .unwrap();
+        let complete = parse_verify_worker_output(&output, &enough).unwrap();
+        assert_eq!(result_size(&complete), required);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&complete).unwrap(),
+            document
+        );
+    }
 
     fn worker_plan_document(count: usize) -> serde_json::Value {
         serde_json::json!({
@@ -3852,7 +4400,7 @@ mod tests {
     #[test]
     fn tool_definitions_count() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 7);
+        assert_eq!(defs.len(), 8);
     }
 
     #[test]

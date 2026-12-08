@@ -208,8 +208,8 @@ fn tools_list_returns_all_tools() {
     let tools = result["tools"].as_array().unwrap();
     assert_eq!(
         tools.len(),
-        7,
-        "expected 7 tools (scan, explain, plan, label, history, signatures, capabilities)"
+        8,
+        "expected 8 tools (scan, explain, plan, verify, label, history, signatures, capabilities)"
     );
 }
 
@@ -277,6 +277,7 @@ fn tools_list_includes_expected_tools() {
     assert!(names.contains(&"pt_scan"));
     assert!(names.contains(&"pt_explain"));
     assert!(names.contains(&"pt_plan"));
+    assert!(names.contains(&"pt_verify"));
     assert!(names.contains(&"pt_label"));
     assert!(names.contains(&"pt_history"));
     assert!(names.contains(&"pt_signatures"));
@@ -862,7 +863,7 @@ fn full_mcp_conversation_flow() {
     let resp = send_rpc(&mut s, 2, "tools/list", serde_json::json!({}));
     let result = assert_success(&resp);
     let tools = result["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 8);
 
     // 4. List resources
     let resp = send_rpc(&mut s, 3, "resources/list", serde_json::json!({}));

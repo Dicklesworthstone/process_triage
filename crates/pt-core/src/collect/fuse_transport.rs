@@ -3103,8 +3103,10 @@ mod tests {
         let remote = socket_inode(pid, 9).unwrap();
         let row =
             format!("u_str ESTAB 0 0 * {local} * {remote} users:((\"peer\",pid={owner_pid},fd=9))");
-        let mut ordinary = crate::config::policy::Policy::default();
-        ordinary.guardrails = explicit_peer_guardrails();
+        let ordinary = crate::config::policy::Policy {
+            guardrails: explicit_peer_guardrails(),
+            ..Default::default()
+        };
         let mut protected = ordinary.clone();
         protected.guardrails.never_kill_pid.push(owner_pid);
         for (current, recorded) in [(&ordinary, &protected), (&protected, &ordinary)] {
