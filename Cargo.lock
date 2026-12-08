@@ -4196,6 +4196,7 @@ dependencies = [
  "pt-telemetry",
  "rand 0.10.4",
  "regex",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",

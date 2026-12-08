@@ -1089,7 +1089,16 @@ fn visible_peer_hints(
     deadline: Instant,
     remaining: &mut usize,
 ) -> Option<BTreeSet<u64>> {
+    use rustix::fs::{open, readlinkat_raw, Mode, OFlags, RawDir};
+    use std::ffi::OsStr;
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt;
+
     let mut hints = BTreeSet::new();
+    // A socket link has at most 29 bytes ("socket:[" + 20 digits + "]").
+    // Longer filesystem paths cannot be sockets. Never follow a link to decide.
+    let mut link = [0u8; 32];
+    let mut entries = [MaybeUninit::uninit(); 8192];
     let tasks = match std::fs::read_dir(path.join("task")) {
         Ok(tasks) => tasks,
         Err(error) if hidden_or_gone(&error) => return Some(hints),
@@ -1098,21 +1107,37 @@ fn visible_peer_hints(
     for task in tasks {
         census_visit(deadline, remaining)?;
         let task = task.ok()?;
-        let descriptors = match std::fs::read_dir(task.path().join("fd")) {
-            Ok(descriptors) => descriptors,
-            Err(error) if hidden_or_gone(&error) => continue,
+        let fd_dir = match open(
+            task.path().join("fd"),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(error) if hidden_or_gone(&error.into()) => continue,
             Err(_) => return None,
         };
-        for descriptor in descriptors {
-            census_visit(deadline, remaining)?;
+        // Resolve each numeric link relative to the directory being enumerated.
+        // This avoids resolving the entire procfs path and allocating a path
+        // and link buffer for every FD on every visible thread on the host.
+        let mut descriptors = RawDir::new(&fd_dir, &mut entries);
+        while let Some(descriptor) = descriptors.next() {
             let descriptor = descriptor.ok()?;
-            let link = match std::fs::read_link(descriptor.path()) {
-                Ok(link) => link,
-                Err(error) if hidden_or_gone(&error) => continue,
+            let name = descriptor.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            census_visit(deadline, remaining)?;
+            let len = match readlinkat_raw(&fd_dir, name, &mut link[..]) {
+                Ok(len) => len,
+                Err(error) if hidden_or_gone(&error.into()) => continue,
                 Err(_) => return None,
             };
-            if let Some(inode) = socket_link_inode(&link).filter(|inode| wanted.contains(inode)) {
-                hints.insert(inode);
+            if len < link.len() {
+                let path = Path::new(OsStr::from_bytes(&link[..len]));
+                if let Some(inode) = socket_link_inode(path).filter(|inode| wanted.contains(inode))
+                {
+                    hints.insert(inode);
+                }
             }
         }
     }
@@ -2074,6 +2099,26 @@ mod tests {
         mark_incomplete_owner(&mut table, 900);
         assert!(table.incomplete_owners.contains(&100));
         assert!(!table.incomplete_owners.contains(&900));
+    }
+
+    #[test]
+    fn coarse_census_reads_complete_socket_links_and_accounts_for_every_fd() {
+        use std::os::unix::fs::symlink;
+
+        let process = tempfile::tempdir().unwrap();
+        let table = process.path().join("task/42/fd");
+        std::fs::create_dir_all(&table).unwrap();
+        symlink(format!("socket:[{}]", u64::MAX), table.join("7")).unwrap();
+        symlink(format!("socket:[41]{}", "x".repeat(256)), table.join("8")).unwrap();
+        let wanted = BTreeSet::from([u64::MAX, 41]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut remaining = 3;
+        assert_eq!(
+            visible_peer_hints(process.path(), &wanted, deadline, &mut remaining),
+            Some(BTreeSet::from([u64::MAX]))
+        );
+        assert_eq!(remaining, 0);
+        assert!(visible_peer_hints(process.path(), &wanted, deadline, &mut 2).is_none());
     }
 
     #[test]
