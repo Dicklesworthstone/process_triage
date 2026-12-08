@@ -165,6 +165,9 @@ impl ResourceTarget {
     pub fn canonical(&self) -> String {
         match self.metric {
             Metric::Memory => format!("memory {} {:.0} bytes", self.comparator, self.value),
+            Metric::AvailableMemory => {
+                format!("available-mem {} {:.0}B", self.comparator, self.value)
+            }
             Metric::Cpu => format!("cpu {} {:.2}%", self.comparator, self.value * 100.0),
             Metric::Port => format!("release port {}", self.port.unwrap_or(0)),
             Metric::FileDescriptors => format!("fds {} {:.0}", self.comparator, self.value),
@@ -179,12 +182,42 @@ impl ResourceTarget {
             }
         }
     }
+
+    /// Inclusive byte floor for an absolute available-memory request. Keep the
+    /// original threshold and comparison in the AST, and convert strict bounds
+    /// only when doing arithmetic on the discrete byte measurement. Restrict
+    /// inputs to exactly representable integers before feeding the optimizer.
+    pub fn available_memory_floor(&self) -> Result<u64, &'static str> {
+        if self.metric != Metric::AvailableMemory
+            || !self.value.is_finite()
+            || self.value < 0.0
+            || self.value >= (1_u64 << 53) as f64
+            || self.value.fract() != 0.0
+            || self.port.is_some()
+            || self.disk_path.is_some()
+        {
+            return Err(
+                "available-memory targets require an exact nonnegative byte threshold below 2^53",
+            );
+        }
+        let bytes = self.value as u64;
+        match self.comparator {
+            Comparator::AtLeast => Ok(bytes),
+            Comparator::GreaterThan => bytes
+                .checked_add(1)
+                .filter(|floor| *floor < 1_u64 << 53)
+                .ok_or("strict available-memory target exceeds the exact byte range"),
+            _ => Err("available-memory targets require > or >="),
+        }
+    }
 }
 
 /// Resource metric type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Metric {
     Memory,
+    /// Host capacity available after actions, rather than a recovery delta.
+    AvailableMemory,
     Cpu,
     Port,
     FileDescriptors,
@@ -201,6 +234,10 @@ pub enum Comparator {
     ReduceBelow,
     /// Release (exact match, for ports).
     Release,
+    /// An absolute observed amount at least this threshold (>=).
+    AtLeast,
+    /// An absolute observed amount strictly greater than this threshold (>).
+    GreaterThan,
 }
 
 impl std::fmt::Display for Comparator {
@@ -209,6 +246,8 @@ impl std::fmt::Display for Comparator {
             Self::FreeAtLeast => write!(f, "free>="),
             Self::ReduceBelow => write!(f, "<="),
             Self::Release => write!(f, "release"),
+            Self::AtLeast => write!(f, ">="),
+            Self::GreaterThan => write!(f, ">"),
         }
     }
 }
@@ -239,7 +278,7 @@ impl std::fmt::Display for GoalParseError {
             Self::UnrecognizedFormat(s) => {
                 write!(
                     f,
-                    "Unrecognized goal format: \"{}\". Try: \"relieve\", \"cpu-pressure\", \"mem-pressure\", \"io-pressure\", \"free 4GB RAM\", \"free-disk 4GB on /data\", \"reduce CPU below 50%\", \"release port 3000\", \"free 100 FDs\", \"free 10 processes\", \"processes < 100\"",
+                    "Unrecognized goal format: \"{}\". Try: \"relieve\", \"cpu-pressure\", \"mem-pressure\", \"io-pressure\", \"free 4GB RAM\", \"available-mem >= 4GB\", \"free-disk 4GB on /data\", \"reduce CPU below 50%\", \"release port 3000\", \"free 100 FDs\", \"free 10 processes\", \"processes < 100\"",
                     s
                 )
             }
@@ -264,6 +303,7 @@ impl std::fmt::Display for GoalParseError {
 /// - "swap < 512MiB" or "swap <= 0B" (whole-host used swap)
 /// - "free 4GB RAM"
 /// - "free 500MB memory"
+/// - "available-mem > 4GB" or "available-mem >= 4 GB" (observed host MemAvailable)
 /// - "reduce CPU below 50%"
 /// - "CPU < 50%" or "CPU <= 50%" (whole-host capacity)
 /// - "free 20% CPU"
@@ -309,7 +349,7 @@ pub fn parse_goal(input: &str) -> Result<Goal, GoalParseError> {
                 .or_else(|| rest.strip_prefix('<').map(|v| (v, false)))
                 .ok_or_else(|| GoalParseError::UnrecognizedFormat(trimmed.into()))?;
             if scope == ReliefGoal::Swap {
-                let bytes = parse_swap_bytes(value.trim())?;
+                let bytes = parse_exact_bytes(value.trim())?;
                 if bytes == 0 && !inclusive {
                     return Err(GoalParseError::InvalidNumber(value.trim().into()));
                 }
@@ -446,6 +486,29 @@ fn parse_single_goal(input: &str) -> Result<ResourceTarget, GoalParseError> {
 
     if tokens.is_empty() {
         return Err(GoalParseError::EmptyInput);
+    }
+
+    if let Some(rest) = lower.strip_prefix("available-mem") {
+        let rest = rest.trim_start();
+        let (amount, comparator) = rest
+            .strip_prefix(">=")
+            .map(|amount| (amount, Comparator::AtLeast))
+            .or_else(|| {
+                rest.strip_prefix('>')
+                    .map(|amount| (amount, Comparator::GreaterThan))
+            })
+            .ok_or_else(|| GoalParseError::UnrecognizedFormat(input.to_string()))?;
+        let target = ResourceTarget {
+            metric: Metric::AvailableMemory,
+            value: parse_exact_bytes(amount.trim())? as f64,
+            comparator,
+            port: None,
+            disk_path: None,
+        };
+        target
+            .available_memory_floor()
+            .map_err(|_| GoalParseError::InvalidNumber(amount.trim().to_string()))?;
+        return Ok(target);
     }
 
     // "release port <N>" / "free port <N>"
@@ -653,7 +716,7 @@ fn parse_cpu_fraction(amount: &str) -> Result<f64, GoalParseError> {
 }
 
 /// Parse an exact byte threshold representable in saved host metric windows.
-fn parse_swap_bytes(input: &str) -> Result<u64, GoalParseError> {
+fn parse_exact_bytes(input: &str) -> Result<u64, GoalParseError> {
     let invalid = || GoalParseError::InvalidNumber(input.to_owned());
     let end = input
         .find(|c: char| !c.is_ascii_digit() && c != '.')
@@ -713,6 +776,83 @@ fn parse_memory_amount(s: &str) -> Result<f64, GoalParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn available_memory_goals_preserve_exact_absolute_bounds_and_compose() {
+        for (input, bytes, comparator, floor) in [
+            (
+                "available-mem > 4GB",
+                4_294_967_296_u64,
+                Comparator::GreaterThan,
+                4_294_967_297_u64,
+            ),
+            (
+                "AVAILABLE-MEM>=1.5 GiB",
+                1_610_612_736,
+                Comparator::AtLeast,
+                1_610_612_736,
+            ),
+            ("available-mem >= 0B", 0, Comparator::AtLeast, 0),
+            ("available-mem > 0B", 0, Comparator::GreaterThan, 1),
+            (
+                "available-mem >= 9007199254740991B",
+                (1_u64 << 53) - 1,
+                Comparator::AtLeast,
+                (1_u64 << 53) - 1,
+            ),
+        ] {
+            let goal = parse_goal(input).unwrap();
+            let Goal::Target(target) = &goal else {
+                panic!("absolute target")
+            };
+            assert_eq!(target.metric, Metric::AvailableMemory);
+            assert_eq!(target.value, bytes as f64);
+            assert_eq!(target.comparator, comparator);
+            assert_eq!(target.available_memory_floor(), Ok(floor));
+            assert_eq!(parse_goal(&goal.canonical()).unwrap(), goal);
+            assert_eq!(
+                serde_json::from_value::<Goal>(serde_json::to_value(&goal).unwrap()).unwrap(),
+                goal
+            );
+        }
+        assert!(
+            matches!(parse_goal("available-mem >= 4GB AND free port 8080"), Ok(Goal::And(parts)) if parts.len() == 2)
+        );
+        assert!(
+            matches!(parse_goal("free 2 processes OR available-mem > 4GB"), Ok(Goal::Or(parts)) if parts.len() == 2)
+        );
+    }
+
+    #[test]
+    fn available_memory_goals_reject_lossy_and_invalid_thresholds() {
+        for input in [
+            "available-mem > -1GB",
+            "available-mem >= NaNB",
+            "available-mem >= infB",
+            "available-mem >= 0.1B",
+            "available-mem >= 9007199254740992B",
+            "available-mem > 9007199254740991B",
+            "available-mem >= 18446744073709551616B",
+            "available-mem >= 1GB trailing",
+            "available-mem <= 1GB",
+            "available-memory >= 1GB",
+        ] {
+            assert!(parse_goal(input).is_err(), "{input}");
+        }
+        let Goal::Target(mut target) = parse_goal("available-mem >= 1GB").unwrap() else {
+            panic!("target")
+        };
+        for value in [-1.0, f64::NAN, f64::INFINITY, 0.5, (1_u64 << 53) as f64] {
+            target.value = value;
+            assert!(target.available_memory_floor().is_err());
+        }
+        target.value = 1.0;
+        target.comparator = Comparator::FreeAtLeast;
+        assert!(
+            target.available_memory_floor().is_err(),
+            "typed targets also preserve absolute semantics"
+        );
+    }
 
     #[test]
     fn disk_goals_bind_one_preserved_path_and_roundtrip() {

@@ -295,6 +295,7 @@ pub fn assess_goal(
                 (GoalMetric::ProcessCount, "after_process_count")
             }
             (Metric::Memory, _) => (GoalMetric::Memory, "available_memory_increase_bytes"),
+            (Metric::AvailableMemory, _) => (GoalMetric::Memory, "after_available_memory_bytes"),
             (Metric::Disk, _) => (GoalMetric::Disk, "available_disk_increase_bytes"),
             (Metric::Cpu, _) => (GoalMetric::Cpu, "busy_cpu_reduction_fraction"),
             (Metric::FileDescriptors, _) => (GoalMetric::FileDescriptors, "fd_count_reduction"),
@@ -305,11 +306,31 @@ pub fn assess_goal(
             if !target.value.is_finite() || target.value < 0.0 {
                 return Err("Invalid goal threshold");
             }
+            if target.metric != Metric::AvailableMemory
+                && matches!(
+                    target.comparator,
+                    Comparator::AtLeast | Comparator::GreaterThan
+                )
+            {
+                return Err("Absolute lower bounds require an available-memory target");
+            }
             if !before.timestamp.is_finite()
                 || !after.timestamp.is_finite()
                 || after.timestamp <= before.timestamp
             {
                 return Err("The execution observation window is unordered");
+            }
+            if target.metric == Metric::AvailableMemory {
+                let floor = target.available_memory_floor()?;
+                // Keep the paired execution window requirement. A saved
+                // prediction or an unbound later reading cannot fill a hole.
+                before
+                    .available_memory_bytes
+                    .ok_or("No host available-memory observation before application")?;
+                let observed = after
+                    .available_memory_bytes
+                    .ok_or("No host available-memory observation after application")?;
+                return Ok((serde_json::json!(observed), observed >= floor));
             }
             if metric == GoalMetric::Port {
                 let occupied = target
@@ -590,6 +611,86 @@ fn diagnose_causes(outcomes: &[ActionOutcome], class: DiscrepancyClass) -> Vec<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn available_memory_attainment_uses_measured_capacity_not_recovery_or_forecasts() {
+        let mut before = make_before();
+        before.available_memory_bytes = Some(90);
+        for (goal_text, after_bytes, expected) in [
+            ("available-mem >= 100B", 100, true),
+            ("available-mem > 100B", 100, false),
+            ("available-mem > 100B", 101, true),
+            ("available-mem >= 100B", 99, false),
+        ] {
+            let goal = super::super::goal_parser::parse_goal(goal_text).unwrap();
+            let mut after = make_after_good();
+            after.available_memory_bytes = Some(after_bytes);
+            let report = assess_goal(&goal, Ok((&before, &after)), |_| None).unwrap();
+            assert_eq!(report.met, Some(expected), "{goal_text}, {after_bytes}");
+            assert_eq!(
+                report.targets[0].observed,
+                Some(serde_json::json!(after_bytes))
+            );
+            assert_eq!(
+                report.targets[0].observation,
+                "after_available_memory_bytes"
+            );
+        }
+        // Capacity can remain sufficient even while another workload consumes
+        // memory. Conversely, a positive recovery need not reach the threshold.
+        before.available_memory_bytes = Some(200);
+        let mut after = make_after_good();
+        after.available_memory_bytes = Some(150);
+        let goal = super::super::goal_parser::parse_goal("available-mem >= 100B").unwrap();
+        assert_eq!(
+            assess_goal(&goal, Ok((&before, &after)), |_| None)
+                .unwrap()
+                .met,
+            Some(true)
+        );
+        before.available_memory_bytes = Some(0);
+        after.available_memory_bytes = Some(99);
+        assert_eq!(
+            assess_goal(&goal, Ok((&before, &after)), |_| None)
+                .unwrap()
+                .met,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn available_memory_attainment_retains_unknown_windows_and_or_semantics() {
+        let mut before = make_before();
+        let mut after = make_after_good();
+        after.available_memory_bytes = None;
+        for (text, expected) in [
+            ("available-mem >= 4GB", None),
+            ("available-mem >= 4GB OR free port 4040", Some(true)),
+            ("available-mem >= 4GB AND free port 8080", Some(false)),
+        ] {
+            let goal = super::super::goal_parser::parse_goal(text).unwrap();
+            let report =
+                assess_goal(&goal, Ok((&before, &after)), |port| Some(port == 8080)).unwrap();
+            assert_eq!(report.met, expected, "{text}");
+            assert!(report.targets[0].observed.is_none());
+            assert!(report.targets[0].unavailable_reason.is_some());
+        }
+        let goal = super::super::goal_parser::parse_goal("available-mem >= 0B").unwrap();
+        after.available_memory_bytes = Some(100);
+        before.available_memory_bytes = None;
+        assert_eq!(
+            assess_goal(&goal, Ok((&before, &after)), |_| None)
+                .unwrap()
+                .met,
+            None
+        );
+        assert_eq!(
+            assess_goal(&goal, Err("no executed attempt"), |_| None)
+                .unwrap()
+                .met,
+            None
+        );
+    }
 
     #[test]
     fn requested_threshold_is_independent_of_a_correct_forecast() {

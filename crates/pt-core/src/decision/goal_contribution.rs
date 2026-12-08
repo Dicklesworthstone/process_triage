@@ -52,6 +52,9 @@ pub struct PortGoalResources {
 #[derive(Debug, Clone, Default)]
 pub struct GoalResourceSnapshot {
     pub processes: BTreeMap<u32, ProcessGoalResources>,
+    /// Host memory from the same pressure snapshot used by the planner. A
+    /// process census or sum of RSS values cannot substitute for MemAvailable.
+    pub host_memory: Option<crate::collect::pressure::MemInfo>,
     /// Full process-table count before candidate, age, protection or output
     /// filtering. None means not requested or an incomplete census, never zero.
     pub process_count: Option<u64>,
@@ -107,6 +110,16 @@ impl PressureTarget {
 }
 
 impl GoalResourceSnapshot {
+    /// A partial or inconsistent host reading cannot authorize a recovery
+    /// deficit. Zero available bytes is a valid reading when total RAM is known.
+    pub fn available_memory_bytes(&self) -> Option<u64> {
+        let memory = self.host_memory?;
+        let total = memory.total.filter(|bytes| *bytes > 0)?;
+        memory
+            .available
+            .filter(|bytes| *bytes <= total && *bytes < 1_u64 << 53)
+    }
+
     /// Collect only the extra evidence required by the goal. Memory and CPU
     /// goals incur no descriptor or socket-table work here.
     pub fn collect(goal: &Goal, population: &[ProcessRecord]) -> Self {
@@ -364,7 +377,7 @@ fn requested_resources(
         Goal::Relieve(_) | Goal::PressureBelow(_) => {}
         Goal::Target(target) => match target.metric {
             Metric::FileDescriptors => *need_fds = true,
-            Metric::Memory => *need_memory = true,
+            Metric::Memory | Metric::AvailableMemory => *need_memory = true,
             Metric::ProcessCount => *need_processes = true,
             Metric::Port => {
                 if let Some(port) = target.port {
@@ -1145,6 +1158,34 @@ pub fn estimate_fd_contribution(candidate: &ContributionCandidate) -> GoalContri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn available_memory_baseline_requires_complete_consistent_host_readings() {
+        use crate::collect::pressure::MemInfo;
+        assert_eq!(
+            GoalResourceSnapshot::default().available_memory_bytes(),
+            None
+        );
+        for (total, available, expected) in [
+            (Some(100), Some(0), Some(0)),
+            (Some(100), Some(100), Some(100)),
+            (Some(100), Some(101), None),
+            (Some(0), Some(0), None),
+            (None, Some(10), None),
+            (Some(100), None, None),
+            (Some(1_u64 << 53), Some(1_u64 << 53), None),
+        ] {
+            let snapshot = GoalResourceSnapshot {
+                host_memory: Some(MemInfo {
+                    total,
+                    available,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(snapshot.available_memory_bytes(), expected);
+        }
+    }
 
     #[cfg(target_os = "linux")]
     mod socket_goal_resources {

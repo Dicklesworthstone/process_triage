@@ -1631,6 +1631,85 @@ mod plan_options {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn available_memory_goal_persists_the_planning_baseline_and_empty_satisfied_plan() {
+        let data_dir = tempdir().unwrap();
+        let goal = "available-mem >= 0B";
+        let output = pt_core_fast()
+            .env("PROCESS_TRIAGE_DATA", data_dir.path())
+            .env("PROCESS_TRIAGE_RETENTION", "off")
+            .args([
+                "--format",
+                "json",
+                "agent",
+                "plan",
+                "--goal",
+                goal,
+                "--window-ms",
+                "0",
+                "--threshold",
+                "0",
+                "--max-candidates",
+                "5",
+                "--sample-size",
+                TEST_SAMPLE_SIZE,
+            ])
+            .assert()
+            .code(predicate::in_iter([0, 1]))
+            .get_output()
+            .stdout
+            .clone();
+        let json: Value = serde_json::from_slice(&output).expect("plan JSON");
+        assert_eq!(json["goal"], goal);
+        assert_eq!(json["goal_summary"]["goal"], goal);
+        assert_eq!(json["goal_summary"]["achievable"], true);
+        assert_eq!(json["goal_summary"]["targets"][0]["target"], 0.0);
+        assert_eq!(json["actions"], serde_json::json!([]));
+        assert_eq!(json["goal_summary"]["selected_pids"], serde_json::json!([]));
+        for candidate in json["candidates"].as_array().expect("candidates") {
+            assert_eq!(candidate["goal_selected"], false);
+            assert_eq!(candidate["plan_action_ids"], serde_json::json!([]));
+        }
+
+        let capacity = &json["goal_summary"]["resource_observations"]["available_memory"];
+        let measured = &json["system_state"]["pressure"]["meminfo"];
+        let total = measured["total"].as_u64().expect("observed MemTotal");
+        let available = measured["available"]
+            .as_u64()
+            .expect("observed MemAvailable");
+        assert!(total > 0 && available <= total);
+        assert_eq!(capacity["observed_available_bytes"], available);
+        assert_eq!(capacity["observed_total_bytes"], total);
+        assert_eq!(capacity["basis"], "host_meminfo_memavailable");
+        assert_eq!(capacity["scope"], "whole_host");
+        assert_eq!(capacity["guaranteed_recovery"], false);
+        let target = &capacity["targets"][0];
+        assert_eq!(target["target"]["metric"], "AvailableMemory");
+        assert_eq!(target["target"]["comparator"], "AtLeast");
+        assert_eq!(target["comparison"], ">=");
+        assert_eq!(target["target_bytes"], 0);
+        assert_eq!(target["minimum_available_bytes"], 0);
+        assert_eq!(target["required_recovery_bytes"], 0);
+        assert_eq!(target["met_at_plan"], true);
+
+        let session = data_dir
+            .path()
+            .join("sessions")
+            .join(json["session_id"].as_str().expect("session ID"));
+        let saved_state: Value =
+            serde_json::from_slice(&std::fs::read(session.join("scan/system_state.json")).unwrap())
+                .unwrap();
+        let saved_plan: Value =
+            serde_json::from_slice(&std::fs::read(session.join("decision/plan.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved_state, json["system_state"]);
+        assert_eq!(saved_plan["system_state"], saved_state);
+        assert_eq!(saved_plan["goal"], goal);
+        assert_eq!(saved_plan["goal_summary"], json["goal_summary"]);
+        assert_eq!(saved_plan["actions"], serde_json::json!([]));
+    }
+
     /// Goal selection and projected recovery must agree with the final
     /// executable kill plan, including each target's process incarnation.
     #[test]

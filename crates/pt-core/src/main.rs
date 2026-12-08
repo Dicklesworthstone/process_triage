@@ -10073,6 +10073,10 @@ fn build_tui_rows(
             Ok(parsed) => {
                 let mut resources = GoalResourceSnapshot::collect(&parsed, population);
                 resources.pressure_baseline = pressure.goal_pressure_baseline(&parsed);
+                resources.host_memory = pressure
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.meminfo);
                 if !census_complete {
                     resources.mark_census_incomplete();
                 }
@@ -10768,7 +10772,14 @@ fn run_scan(global: &GlobalOpts, args: &ScanArgs) -> ExitCode {
             .as_deref()
             .zip(parsed_goal.as_ref())
             .zip(sampled.scan.as_ref())
-            .map(|((goal_str, goal), result)| build_goal_advisory_from_scan(goal_str, goal, result))
+            .map(|((goal_str, goal), result)| {
+                // Plain scan has no saved planning host snapshot. Capture one
+                // reading only when an absolute capacity goal needs it, and
+                // retain that same reading with the inventory advisory.
+                let host_pressure = goal_requests_metric(goal, Metric::AvailableMemory)
+                    .then(pt_core::collect::pressure::read_pressure_snapshot);
+                build_goal_advisory_from_scan(goal_str, goal, result, host_pressure.as_ref())
+            })
     } else {
         None
     };
@@ -11939,6 +11950,14 @@ fn resource_goal_from_target(
     if !target.value.is_finite() || target.value < 0.0 {
         return Err("goal target must be finite and non-negative".to_string());
     }
+    if target.metric != Metric::AvailableMemory
+        && matches!(
+            target.comparator,
+            Comparator::AtLeast | Comparator::GreaterThan
+        )
+    {
+        return Err("absolute lower bounds require an available-memory target".into());
+    }
     let mut warnings = Vec::new();
     let goal = match target.metric {
         Metric::Memory => ResourceGoal {
@@ -11946,6 +11965,28 @@ fn resource_goal_from_target(
             target: target.value / (1024.0 * 1024.0),
             weight: 1.0,
         },
+        Metric::AvailableMemory => {
+            let floor = target.available_memory_floor()?;
+            let available = resources.available_memory_bytes().ok_or(
+                "available-memory goal requires valid observed host MemAvailable and MemTotal from the planning snapshot",
+            )?;
+            if resources
+                .host_memory
+                .and_then(|memory| memory.total)
+                .is_some_and(|total| floor > total)
+            {
+                return Err("available-memory target exceeds observed host MemTotal".into());
+            }
+            let required = floor.saturating_sub(available);
+            if required == 0 {
+                warnings.push("available_memory_target_already_met".into());
+            }
+            ResourceGoal {
+                resource: "memory_mb".into(),
+                target: required as f64 / (1024.0 * 1024.0),
+                weight: 1.0,
+            }
+        }
         Metric::Cpu => {
             let target_pct = target.value * 100.0;
             if !target_pct.is_finite() || target_pct > 100.0 {
@@ -11971,6 +12012,9 @@ fn resource_goal_from_target(
                         warnings.push("cpu_host_measurement_unavailable".to_string());
                     }
                     target_pct
+                }
+                Comparator::AtLeast | Comparator::GreaterThan => {
+                    return Err("CPU goals require a reduction or upper bound".into());
                 }
             };
             ResourceGoal {
@@ -12040,7 +12084,7 @@ fn resource_goal_from_target(
                     }
                     required
                 }
-                Comparator::Release => {
+                Comparator::Release | Comparator::AtLeast | Comparator::GreaterThan => {
                     return Err(
                         "process-count goals require a count to free or an upper bound".into(),
                     );
@@ -12491,7 +12535,8 @@ fn build_goal_plan_from_candidates(
         ));
     }
     let requests_cpu = goal_requests_metric(goal, Metric::Cpu);
-    let requests_memory = goal_requests_metric(goal, Metric::Memory);
+    let requests_available_memory = goal_requests_metric(goal, Metric::AvailableMemory);
+    let requests_memory = goal_requests_metric(goal, Metric::Memory) || requests_available_memory;
     let requests_disk = goal_requests_metric(goal, Metric::Disk);
     let requests_processes = goal_requests_metric(goal, Metric::ProcessCount);
     if requests_disk {
@@ -12544,6 +12589,28 @@ fn build_goal_plan_from_candidates(
             ));
         }
     }
+    let available_memory_targets: Vec<_> = match goal {
+        Goal::Target(_) => std::slice::from_ref(goal),
+        Goal::And(parts) | Goal::Or(parts) => parts.as_slice(),
+        _ => &[],
+    }
+    .iter()
+    .filter_map(|goal| match goal {
+        Goal::Target(target) if target.metric == Metric::AvailableMemory => {
+            let floor = target.available_memory_floor().ok();
+            let observed = resources.available_memory_bytes();
+            Some(serde_json::json!({
+                "target": target,
+                "comparison": target.comparator.to_string(),
+                "target_bytes": floor.map(|_| target.value as u64),
+                "minimum_available_bytes": floor,
+                "required_recovery_bytes": floor.zip(observed).map(|(floor, available)| floor.saturating_sub(available)),
+                "met_at_plan": floor.zip(observed).map(|(floor, available)| available >= floor),
+            }))
+        }
+        _ => None,
+    })
+    .collect();
     let resource_observations = serde_json::json!({
         "basis": "observed_snapshot",
         "port_scope": "current_network_namespace",
@@ -12573,6 +12640,15 @@ fn build_goal_plan_from_candidates(
             "unit": "MiB",
             "observed_processes": resources.private_memory.len(),
             "excludes": ["shared_pages", "swap", "private_hugetlb"],
+            "guaranteed_recovery": false,
+        })),
+        "available_memory": requests_available_memory.then(|| serde_json::json!({
+            "basis": "host_meminfo_memavailable",
+            "observed_available_bytes": resources.available_memory_bytes(),
+            "observed_total_bytes": resources.host_memory.and_then(|memory| memory.total),
+            "targets": available_memory_targets,
+            "scope": "whole_host",
+            "recovery_basis": "private_clean_plus_private_dirty",
             "guaranteed_recovery": false,
         })),
         "cpu": requests_cpu.then(|| serde_json::json!({
@@ -12610,6 +12686,13 @@ fn build_goal_plan_from_candidates(
                             && (0.0..=1.0).contains(&t.value) =>
                     {
                         warnings.push(format!("cpu_reduce_below_baseline_unavailable: {error}"));
+                        continue;
+                    }
+                    Err(error)
+                        if t.metric == Metric::AvailableMemory
+                            && t.available_memory_floor().is_ok() =>
+                    {
+                        warnings.push(format!("available_memory_branch_unavailable: {error}"));
                         continue;
                     }
                     Err(error)
@@ -13771,6 +13854,151 @@ mod executable_goal_tests {
                 })
                 .collect(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn available_memory_goal_selects_only_the_observed_deficit_and_final_safe_actions() {
+        for (text, extra_byte, feasible) in [
+            ("available-mem >= 150MB", 0_u64, true),
+            ("available-mem > 150MB", 1, false),
+        ] {
+            let goal = parse_goal(text).unwrap();
+            let (mut candidates, mut plan) = fixture(&[(100, 9999, 0.0), (200, 9999, 0.0)]);
+            let mut resources = memory_resources(&plan, &[(100, 50 * MIB), (200, 100 * MIB)]);
+            resources.host_memory = Some(pt_core::collect::pressure::MemInfo {
+                total: Some(1024 * MIB),
+                available: Some(100 * MIB),
+                ..Default::default()
+            });
+            plan.actions[1].blocked = true;
+            let output = finalize_goal_action_plan(
+                Some(&goal),
+                f64::NAN,
+                &mut candidates,
+                &mut plan,
+                &resources,
+                &[],
+                false,
+            )
+            .unwrap();
+            assert_eq!(output.selected_pids, [100]);
+            assert_eq!(output.result.feasible, feasible);
+            assert_eq!(
+                output.goals[0].target,
+                50.0 + extra_byte as f64 / MIB as f64
+            );
+            assert_eq!(output.result.total_contributions, [50.0]);
+            assert_eq!(
+                output.result.goal_achievement[0].shortfall,
+                extra_byte as f64 / MIB as f64
+            );
+            assert_eq!(plan.actions.len(), 1);
+            assert_eq!(plan.actions[0].target.pid.0, 100);
+            let summary = goal_summary_json(text, &goal, &output);
+            assert_eq!(summary["goal"], text);
+            let capacity = &summary["resource_observations"]["available_memory"];
+            assert_eq!(capacity["observed_available_bytes"], 100 * MIB);
+            assert_eq!(capacity["observed_total_bytes"], 1024 * MIB);
+            assert_eq!(capacity["targets"][0]["target_bytes"], 150 * MIB);
+            assert_eq!(
+                capacity["targets"][0]["required_recovery_bytes"],
+                50 * MIB + extra_byte
+            );
+            assert_eq!(capacity["targets"][0]["met_at_plan"], false);
+            assert_eq!(capacity["guaranteed_recovery"], false);
+        }
+    }
+
+    #[test]
+    fn already_available_capacity_removes_all_saved_goal_actions() {
+        let goal = parse_goal("available-mem >= 100MB").unwrap();
+        let (mut candidates, mut plan) = fixture(&[(100, 100, 0.0)]);
+        let resources = GoalResourceSnapshot {
+            host_memory: Some(pt_core::collect::pressure::MemInfo {
+                total: Some(1024 * MIB),
+                available: Some(100 * MIB),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let output = finalize_goal_action_plan(
+            Some(&goal),
+            f64::NAN,
+            &mut candidates,
+            &mut plan,
+            &resources,
+            &[],
+            false,
+        )
+        .unwrap();
+        assert!(output.result.feasible);
+        assert_eq!(output.goals[0].target, 0.0);
+        assert!(output
+            .warnings
+            .iter()
+            .any(|warning| warning == "available_memory_target_already_met"));
+        assert_empty_saved_goal_plan(&plan, &candidates);
+    }
+
+    #[test]
+    fn unavailable_memory_capacity_refuses_actions_but_preserves_independent_or_goals() {
+        let goal = parse_goal("available-mem >= 100MB").unwrap();
+        for host_memory in [
+            None,
+            Some(pt_core::collect::pressure::MemInfo {
+                available: Some(200 * MIB),
+                ..Default::default()
+            }),
+            Some(pt_core::collect::pressure::MemInfo {
+                total: Some(200 * MIB),
+                ..Default::default()
+            }),
+            Some(pt_core::collect::pressure::MemInfo {
+                total: Some(100 * MIB),
+                available: Some(101 * MIB),
+                ..Default::default()
+            }),
+            Some(pt_core::collect::pressure::MemInfo {
+                total: Some(99 * MIB),
+                available: Some(0),
+                ..Default::default()
+            }),
+        ] {
+            let (mut candidates, mut plan) = fixture(&[(100, 9999, 0.0)]);
+            let mut resources = memory_resources(&plan, &[(100, 20 * MIB)]);
+            resources.host_memory = host_memory;
+            assert!(finalize_goal_action_plan(
+                Some(&goal),
+                f64::NAN,
+                &mut candidates,
+                &mut plan,
+                &resources,
+                &[],
+                false,
+            )
+            .is_err());
+            assert_empty_saved_goal_plan(&plan, &candidates);
+
+            let alternative = parse_goal("available-mem >= 100MB OR free 10MB RAM").unwrap();
+            let (mut candidates, mut plan) = fixture(&[(100, 9999, 0.0)]);
+            let output = finalize_goal_action_plan(
+                Some(&alternative),
+                f64::NAN,
+                &mut candidates,
+                &mut plan,
+                &resources,
+                &[],
+                false,
+            )
+            .unwrap();
+            assert!(output.result.feasible);
+            assert_eq!(output.goals[0].target, 10.0);
+            assert_eq!(output.selected_pids, [100]);
+            assert!(output
+                .warnings
+                .iter()
+                .any(|warning| warning.starts_with("available_memory_branch_unavailable:")));
         }
     }
 
@@ -14945,6 +15173,88 @@ mod executable_goal_tests {
     }
 
     #[test]
+    fn scan_available_memory_advisory_uses_its_retained_host_snapshot_without_recovery_credit() {
+        use pt_core::collect::pressure::{MemInfo, PressureSnapshot};
+        let result = ScanResult {
+            processes: Vec::new(),
+            metadata: pt_core::collect::ScanMetadata {
+                scan_type: "quick".into(),
+                platform: std::env::consts::OS.into(),
+                boot_id: None,
+                started_at: "1970-01-01T00:00:01Z".into(),
+                duration_ms: 1,
+                process_count: 0,
+                warnings: Vec::new(),
+            },
+        };
+        let host = PressureSnapshot {
+            sampled_at_ms: 1234,
+            cpus: 2,
+            cpu: None,
+            memory: None,
+            io: None,
+            irq: None,
+            load: None,
+            meminfo: Some(MemInfo {
+                total: Some(1024 * MIB),
+                available: Some(100 * MIB),
+                ..Default::default()
+            }),
+            vmstat: None,
+            file_handles: None,
+            unavailable: Vec::new(),
+        };
+        for (text, deficit) in [
+            ("available-mem >= 100MB", 0_u64),
+            ("available-mem > 100MB", 1),
+            ("available-mem >= 150MB", 50 * MIB),
+        ] {
+            let goal = parse_goal(text).unwrap();
+            let advisory = build_goal_advisory_from_scan(text, &goal, &result, Some(&host));
+            assert_eq!(
+                advisory["host_pressure"],
+                serde_json::to_value(&host).unwrap()
+            );
+            assert_eq!(
+                advisory["observed_resources"]["available_memory_bytes"],
+                100 * MIB
+            );
+            assert_eq!(
+                advisory["observed_resources"]["total_memory_bytes"],
+                1024 * MIB
+            );
+            assert_eq!(advisory["basis"], "inventory_without_action_selection");
+            assert_eq!(
+                advisory["achievements"][0]["target"],
+                deficit as f64 / MIB as f64
+            );
+            assert_eq!(
+                advisory["achievements"][0]["shortfall"],
+                deficit as f64 / MIB as f64
+            );
+            assert_eq!(advisory["achievements"][0]["achieved"], 0.0);
+            assert_eq!(advisory["achievements"][0]["met"], deficit == 0);
+            assert_eq!(advisory["observed_resources"]["guaranteed_recovery"], false);
+        }
+        let mut partial = host;
+        partial.meminfo.as_mut().unwrap().total = None;
+        let text = "available-mem >= 0B";
+        let goal = parse_goal(text).unwrap();
+        for host_pressure in [None, Some(&partial)] {
+            let advisory = build_goal_advisory_from_scan(text, &goal, &result, host_pressure);
+            assert!(advisory["error"]
+                .as_str()
+                .unwrap()
+                .contains("MemAvailable and MemTotal"));
+            assert_eq!(
+                advisory["host_pressure"],
+                serde_json::to_value(host_pressure).unwrap()
+            );
+            assert!(advisory["achievements"].is_null());
+        }
+    }
+
+    #[test]
     fn scan_inventory_cannot_claim_memory_recovery_from_large_rss() {
         let pid = u32::MAX;
         let result = ScanResult {
@@ -14980,7 +15290,7 @@ mod executable_goal_tests {
         };
         let goal_str = "free 100MB RAM";
         let advisory =
-            build_goal_advisory_from_scan(goal_str, &parse_goal(goal_str).unwrap(), &result);
+            build_goal_advisory_from_scan(goal_str, &parse_goal(goal_str).unwrap(), &result, None);
         assert_eq!(advisory["basis"], "inventory_without_action_selection");
         assert_eq!(advisory["achievements"][0]["achieved"], 0.0);
         assert_eq!(advisory["achievements"][0]["shortfall"], 100.0);
@@ -15571,11 +15881,13 @@ fn build_goal_advisory_from_scan(
     goal_str: &str,
     goal: &Goal,
     result: &ScanResult,
+    host_pressure: Option<&pt_core::collect::pressure::PressureSnapshot>,
 ) -> serde_json::Value {
     // A one-shot inventory has no host or per-process counter interval. Lifetime
     // percentages cannot establish current utilization or attainable CPU relief.
     let total_cpu_pct = f64::NAN;
     let mut resources = GoalResourceSnapshot::collect(goal, &result.processes);
+    resources.host_memory = host_pressure.and_then(|snapshot| snapshot.meminfo);
     if !result.metadata.warnings.is_empty() {
         resources.mark_census_incomplete();
     }
@@ -15587,6 +15899,7 @@ fn build_goal_advisory_from_scan(
                 "goal": goal_str,
                 "parsed": goal.canonical(),
                 "error": err,
+                "host_pressure": host_pressure,
             });
         }
     };
@@ -15623,8 +15936,11 @@ fn build_goal_advisory_from_scan(
         "goal": goal_str,
         "parsed": goal.canonical(),
         "basis": "inventory_without_action_selection",
+        "host_pressure": host_pressure,
         "observed_resources": {
             "memory_basis": "private_clean_plus_private_dirty",
+            "available_memory_bytes": resources.available_memory_bytes(),
+            "total_memory_bytes": resources.host_memory.and_then(|memory| memory.total),
             "private_memory_bytes": observed_private_memory_bytes,
             "private_memory_processes": resources.private_memory.len(),
             "disk_mount": resources.disk_mount,
@@ -41066,6 +41382,58 @@ mod planning_pressure_tests {
     }
 
     #[test]
+    fn historical_available_memory_attainment_replays_absolute_bounds_and_execution_evidence() {
+        use pt_core::verify::relief::{compare_resource_windows, ResourceEvidenceBinding};
+        let mut delta =
+            compare_resource_windows(&goal_test_window(1000, 200), &goal_test_window(2000, 100));
+        delta.binding = Some(ResourceEvidenceBinding {
+            run_id: "capacity-run".into(),
+            action_ids: vec!["kill-capacity".into()],
+            boot_id: "11111111-1111-4111-8111-111111111111".into(),
+            execution_clock_resolution_ns: 10_000_000,
+            timing_validation: "execution_tick_interval_overlaps_inter_window_gap".into(),
+        });
+        for (goal, met) in [
+            ("available-mem >= 100B", true),
+            ("available-mem > 100B", false),
+        ] {
+            // Preserve old plan-document discovery too: no new persisted field
+            // is required to replay the original request.
+            let document = serde_json::json!({"args": {"goal": goal}});
+            let report =
+                historical_goal_attainment(&document, std::slice::from_ref(&delta)).unwrap();
+            assert_eq!(report["goal"], goal);
+            let run = &report["runs"][0];
+            assert_eq!(run["run_id"], "capacity-run");
+            assert_eq!(run["action_ids"], serde_json::json!(["kill-capacity"]));
+            assert_eq!(run["met"], met);
+            assert_eq!(
+                run["targets"][0]["observation"],
+                "after_available_memory_bytes"
+            );
+            assert_eq!(run["targets"][0]["observed"], 100);
+            assert!(
+                saved_goal_attainment(&document, Err("not executed"), &[], None).unwrap()["met"]
+                    .is_null()
+            );
+
+            let mut missing = delta.clone();
+            missing.available_memory_bytes.after = None;
+            missing.available_memory_bytes.delta = None;
+            let unknown = historical_goal_attainment(&document, &[missing]).unwrap();
+            assert!(unknown["runs"][0]["met"].is_null());
+            assert!(unknown["runs"][0]["targets"][0]["observed"].is_null());
+            assert!(unknown["runs"][0]["targets"][0]["unavailable_reason"].is_string());
+            let mut unbound = delta.clone();
+            unbound.binding = None;
+            assert_eq!(
+                historical_goal_attainment(&document, &[unbound]).unwrap()["runs"],
+                serde_json::json!([])
+            );
+        }
+    }
+
+    #[test]
     fn pressure_goal_reports_scoped_and_mixed_changes_from_each_executed_window() {
         use pt_core::collect::pressure::{PsiLine, PsiResource};
         use pt_core::verify::relief::{compare_resource_windows, ResourceEvidenceBinding};
@@ -44594,6 +44962,10 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
                     }
                 } else {
                     goal_resources = GoalResourceSnapshot::collect(&goal, &scan_result.processes);
+                    goal_resources.host_memory = pressure
+                        .snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.meminfo);
                     if !scan_result.metadata.warnings.is_empty() {
                         goal_resources.mark_census_incomplete();
                     }
@@ -44842,10 +45214,10 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
         .map(|action| action.target.pid.0)
         .collect();
     let executable_kill_pids: HashSet<u32> = kill_candidates.iter().copied().collect();
-    if !parsed_goal
-        .as_ref()
-        .is_some_and(|goal| goal_requests_metric(goal, Metric::Memory))
-    {
+    if !parsed_goal.as_ref().is_some_and(|goal| {
+        goal_requests_metric(goal, Metric::Memory)
+            || goal_requests_metric(goal, Metric::AvailableMemory)
+    }) {
         // Plans without a memory goal need only measure their final kill
         // targets. Memory-goal plans retain the exact evidence used to select
         // their actions so the top-level estimate agrees with the forecast.
