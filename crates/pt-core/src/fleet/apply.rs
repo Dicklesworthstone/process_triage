@@ -859,6 +859,69 @@ pub fn remote_apply_args(
     )
 }
 
+/// Only the fields that can contradict a remote execution claim. Older
+/// receipts may omit delivery flags. An explicit negative is still evidence.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub(super) struct RemoteControlEvidence {
+    #[serde(default)]
+    status: String,
+    action: Option<Action>,
+    control_started: Option<bool>,
+    preview: Option<String>,
+    kill_signal_delivered: Option<bool>,
+    signal_delivery_unknown: Option<bool>,
+    supervisor_restart_attempted: Option<bool>,
+}
+
+impl RemoteControlEvidence {
+    pub(super) fn successful(&self) -> bool {
+        self.status == "success"
+    }
+    pub(super) fn signaled(&self) -> bool {
+        self.kill_signal_delivered == Some(true)
+    }
+
+    pub(super) fn can_confirm(&self, approved_action: Option<Action>) -> bool {
+        let action = approved_action.or(self.action);
+        let signaled = self.kill_signal_delivered == Some(true);
+        // Fleet selects only direct controls. A manager restart, a preview,
+        // or an unknown delivery cannot establish a real success or refusal.
+        if self.supervisor_restart_attempted == Some(true)
+            || self.signal_delivery_unknown == Some(true)
+            || self.preview.is_some()
+        {
+            return false;
+        }
+        if self.status == "success" {
+            return self.control_started != Some(false)
+                && !(action == Some(Action::Kill) && self.kill_signal_delivered == Some(false))
+                && (!signaled || action == Some(Action::Kill));
+        }
+        let failed_in_runner = matches!(
+            self.status.as_str(),
+            "failed"
+                | "timeout"
+                | "permission_denied"
+                | "process_not_found"
+                | "identity_mismatch"
+                | "identity_check_failed"
+        );
+        if signaled {
+            // A runner can lose identity or time out after TERM. Preserve
+            // that receipt as a partial effect without counting a success.
+            return failed_in_runner
+                && action == Some(Action::Kill)
+                && self.control_started != Some(false);
+        }
+        self.control_started != Some(true)
+            || (failed_in_runner
+                && !matches!(
+                    self.status.as_str(),
+                    "identity_check_failed" | "identity_mismatch"
+                ))
+    }
+}
+
 /// Reconcile the host's durable successes without charging them to this attempt.
 /// The host clock validates original execution timestamps; its current process
 /// state is deliberately not inferred from historical completion receipts.
@@ -892,12 +955,20 @@ fn resumed_completion_ids(
     // a clockless remote kill remains unknown rather than inheriting this
     // coordinator's native platform rules. Direct reversible receipts are
     // portable. Routed restart/zombie receipts are outside fleet approval.
-    for outcome in &saved {
+    for (outcome, wire) in saved
+        .iter()
+        .zip(value.as_array().expect("decoded a receipt array"))
+    {
         let action = request
             .actions
             .iter()
             .find(|action| action.action_id == outcome.action_id)
             .ok_or("resumed receipt is outside the approved action selection")?;
+        let controls = RemoteControlEvidence::deserialize(wire)
+            .map_err(|error| format!("invalid historical control evidence: {error}"))?;
+        if !controls.can_confirm(Some(action.action)) {
+            return Err("historical completion contradicts the recorded control delivery".into());
+        }
         if action.routing != ActionRouting::Direct
             || action.original_zombie_target.is_some()
             || action.supervisor_restart.is_some()
@@ -1009,7 +1080,10 @@ fn interpret_remote_result(prepared: &PreparedHostApply, output: ToolOutput) -> 
     result.already_completed_actions = completed.len();
     if outcomes.is_empty() && output.exit_code == Some(0) && document["note"] == "nothing_to_do" {
         result.status = if completed.is_empty() {
-            HostApplyStatus::NoActions
+            result.error = Some(
+                "remote no-op supplied no completion receipts for the approved selection".into(),
+            );
+            HostApplyStatus::Unknown
         } else if completed.len() == request.actions.len() {
             HostApplyStatus::AlreadyApplied
         } else {
@@ -1046,6 +1120,7 @@ fn interpret_remote_result(prepared: &PreparedHostApply, output: ToolOutput) -> 
     let mut successes = 0;
     let mut delivered = 0;
     let mut refused = 0;
+    let mut uncertain_control = false;
     for outcome in outcomes {
         let Some(action) = outcome["action_id"]
             .as_str()
@@ -1061,13 +1136,15 @@ fn interpret_remote_result(prepared: &PreparedHostApply, output: ToolOutput) -> 
             result.error = Some("remote outcome has a duplicate action or mismatched PID".into());
             return result;
         }
-        let success = outcome["status"].as_str() == Some("success");
-        let signaled = outcome["kill_signal_delivered"].as_bool() == Some(true);
-        if signaled && action.action != Action::Kill {
-            result.error =
-                Some("remote receipt reports a kill signal for a non-kill action".into());
-            return result;
-        }
+        let control = match RemoteControlEvidence::deserialize(outcome) {
+            Ok(control) if control.can_confirm(Some(action.action)) => control,
+            _ => {
+                uncertain_control = true;
+                continue;
+            }
+        };
+        let success = control.status == "success";
+        let signaled = control.kill_signal_delivered == Some(true);
         if success || signaled {
             let identity: Option<ProcessIdentity> =
                 serde_json::from_value(outcome["target"].clone()).ok();
@@ -1081,18 +1158,16 @@ fn interpret_remote_result(prepared: &PreparedHostApply, output: ToolOutput) -> 
         successes += usize::from(success);
         delivered += usize::from(signaled);
         refused += usize::from(matches!(
-            outcome["status"].as_str(),
-            Some(
-                "blocked_by_plan"
-                    | "blocked_by_policy"
-                    | "blocked_by_constraints"
-                    | "precheck_blocked"
-                    | "identity_mismatch"
-                    | "identity_check_failed"
-                    | "dry_run"
-                    | "shadow"
-                    | "unsupported_platform"
-            )
+            control.status.as_str(),
+            "blocked_by_plan"
+                | "blocked_by_policy"
+                | "blocked_by_constraints"
+                | "precheck_blocked"
+                | "identity_mismatch"
+                | "identity_check_failed"
+                | "dry_run"
+                | "shadow"
+                | "unsupported_platform"
         ));
     }
     result.successful_actions = successes;
@@ -1115,7 +1190,9 @@ fn interpret_remote_result(prepared: &PreparedHostApply, output: ToolOutput) -> 
         HostApplyStatus::Unknown
     };
     if result.status.is_failure() {
-        result.error = Some(if seen.len() < actions.len() {
+        result.error = Some(if uncertain_control {
+            "remote control delivery is unknown or contradicts the reported outcome; inspect the remote receipt before retrying".into()
+        } else if seen.len() < actions.len() {
             format!(
                 "remote response omitted {} approved action outcome(s); their completion is unknown; inspect the remote receipt before retrying",
                 actions.len() - seen.len()
@@ -1196,7 +1273,9 @@ where
     let preflight_refusal = preflight_refusal.or_else(|| {
         let limit = config.max_total_kills?;
         (approved_kills > limit as usize).then(|| {
-            format!("{approved_kills} approved kills exceed fleet-wide limit {limit}; no hosts started")
+            format!(
+                "{approved_kills} approved kills exceed fleet-wide limit {limit}; no hosts started"
+            )
         })
     });
     let mut report = FleetApplyReport {
@@ -2254,7 +2333,7 @@ mod tests {
         output.stdout = serde_json::to_vec(&response).unwrap();
         output.exit_code = Some(0);
         let resumed = interpret_remote_result(&prepared[0], output.clone());
-        assert_eq!(resumed.status, HostApplyStatus::NoActions);
+        assert_eq!(resumed.status, HostApplyStatus::Unknown);
         assert_eq!(resumed.successful_actions, 0);
         assert_eq!(resumed.selected_targets, request.targets);
 
@@ -2831,7 +2910,11 @@ mod tests {
                 assert!(report.hosts.iter().all(|host| {
                     host.status == HostApplyStatus::Blocked
                         && !host.attempted
-                        && host.error.as_deref().unwrap().contains("fleet-wide limit 1")
+                        && host
+                            .error
+                            .as_deref()
+                            .unwrap()
+                            .contains("fleet-wide limit 1")
                 }));
             }
         }
@@ -3202,9 +3285,88 @@ mod tests {
         }))
         .unwrap();
         let result = interpret_remote_result(&prepared[0], output);
-        assert_eq!(result.status, HostApplyStatus::NoActions);
+        assert_eq!(result.status, HostApplyStatus::Unknown);
         assert_eq!(result.successful_actions, 0);
         assert_eq!(result.kill_signals_delivered, 0);
+    }
+
+    #[test]
+    fn contradictory_remote_delivery_never_confirms_success_or_preflight_refusal() {
+        let fleet = retained_fleet(vec![(
+            "alpha",
+            remote_document("alpha", &[(101, 0.999), (102, 0.999)]),
+        )]);
+        let prepared = prepare_fleet_apply(&fleet).unwrap();
+        let request = prepared[0].request.as_ref().unwrap();
+        for (status, field, value) in [
+            ("success", "control_started", serde_json::json!(false)),
+            (
+                "success",
+                "signal_delivery_unknown",
+                serde_json::json!(true),
+            ),
+            ("success", "kill_signal_delivered", serde_json::json!(false)),
+            ("success", "preview", serde_json::json!("shadow")),
+            (
+                "success",
+                "supervisor_restart_attempted",
+                serde_json::json!(true),
+            ),
+            (
+                "blocked_by_policy",
+                "signal_delivery_unknown",
+                serde_json::json!(true),
+            ),
+            (
+                "precheck_blocked",
+                "kill_signal_delivered",
+                serde_json::json!(true),
+            ),
+            (
+                "precheck_blocked",
+                "control_started",
+                serde_json::json!(true),
+            ),
+            ("failed", "kill_signal_delivered", serde_json::json!("true")),
+        ] {
+            let mut output =
+                result_output(request, status, if status == "success" { 2 } else { 4 });
+            let mut document: Value = serde_json::from_slice(&output.stdout).unwrap();
+            for row in document["outcomes"].as_array_mut().unwrap() {
+                row[field] = value.clone();
+            }
+            output.stdout = serde_json::to_vec(&document).unwrap();
+            let unknown = interpret_remote_result(&prepared[0], output.clone());
+            assert_eq!(unknown.status, HostApplyStatus::Unknown, "{status} {field}");
+            assert_eq!(
+                (unknown.successful_actions, unknown.kill_signals_delivered),
+                (0, 0)
+            );
+            let valid = result_output(request, "success", 2);
+            let valid: Value = serde_json::from_slice(&valid.stdout).unwrap();
+            document["outcomes"][0] = valid["outcomes"][0].clone();
+            output.stdout = serde_json::to_vec(&document).unwrap();
+            let partial = interpret_remote_result(&prepared[0], output);
+            assert_eq!(partial.status, HostApplyStatus::Partial, "{status} {field}");
+            assert_eq!(
+                (partial.successful_actions, partial.kill_signals_delivered),
+                (1, 1)
+            );
+        }
+        for (flag, value) in [
+            ("control_started", false),
+            ("signal_delivery_unknown", true),
+            ("supervisor_restart_attempted", true),
+            ("kill_signal_delivered", false),
+        ] {
+            let mut output = resumed_output(request, &[0, 1], &[], "success", 0);
+            let mut document: Value = serde_json::from_slice(&output.stdout).unwrap();
+            document["resumed_outcomes"][0][flag] = value.into();
+            output.stdout = serde_json::to_vec(&document).unwrap();
+            let unknown = interpret_remote_result(&prepared[0], output);
+            assert_eq!(unknown.status, HostApplyStatus::Unknown, "{flag}");
+            assert_eq!(unknown.already_completed_actions, 0);
+        }
     }
 
     #[test]

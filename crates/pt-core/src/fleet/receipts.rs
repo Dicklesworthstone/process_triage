@@ -1,5 +1,5 @@
 //! Read durable coordinator receipts without connecting to any fleet host.
-use super::apply::{ApplyBindingReceipt, HostApplyStatus};
+use super::apply::{ApplyBindingReceipt, HostApplyStatus, RemoteControlEvidence};
 use crate::decision::Action;
 use pt_common::ProcessIdentity;
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,134 @@ struct Observation {
     #[serde(default)]
     already_completed_actions: usize,
     kill_signals_delivered: usize,
+    #[serde(
+        default,
+        rename = "remote_response",
+        deserialize_with = "inspect_remote_response"
+    )]
+    controls: ControlSummary,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ControlSummary {
+    uncertain: bool,
+    successes: usize,
+    historical: usize,
+    signals: usize,
+}
+
+impl ControlSummary {
+    fn uncertain() -> Self {
+        Self {
+            uncertain: true,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ControlFields {
+    Response,
+    Outcomes { historical: bool },
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for ControlFields {
+    type Value = ControlSummary;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+// Other remote response fields can contain large scans or arbitrary diagnostics.
+// Discard them while streaming. Only one outcome is inspected at a time.
+impl<'de> serde::de::Visitor<'de> for ControlFields {
+    type Value = ControlSummary;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a remote response or action outcome array")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut summary = ControlSummary::default();
+        while let Some(key) = map.next_key::<String>()? {
+            if matches!(self, Self::Response)
+                && matches!(key.as_str(), "outcomes" | "resumed_outcomes")
+            {
+                let counts = map.next_value_seed(Self::Outcomes {
+                    historical: key == "resumed_outcomes",
+                })?;
+                summary.uncertain |= counts.uncertain;
+                summary.successes += counts.successes;
+                summary.historical += counts.historical;
+                summary.signals += counts.signals;
+            } else {
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        summary.uncertain |= !matches!(self, Self::Response);
+        Ok(summary)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut rows: A) -> Result<Self::Value, A::Error> {
+        let Self::Outcomes { historical } = self else {
+            while rows.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            return Ok(ControlSummary::uncertain());
+        };
+        let mut summary = ControlSummary::default();
+        while let Some(row) = rows.next_element::<serde_json::Value>()? {
+            match RemoteControlEvidence::deserialize(&row) {
+                Ok(control) if control.can_confirm(None) => {
+                    if control.successful() {
+                        if historical {
+                            summary.historical += 1;
+                        } else {
+                            summary.successes += 1;
+                        }
+                    }
+                    if !historical && control.signaled() {
+                        summary.signals += 1;
+                    }
+                }
+                _ => summary.uncertain = true,
+            }
+        }
+        Ok(summary)
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        // A transport error with no parsed response is a legitimate local outcome.
+        Ok(if matches!(self, Self::Response) {
+            ControlSummary::default()
+        } else {
+            ControlSummary::uncertain()
+        })
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(ControlSummary::uncertain())
+    }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(ControlSummary::uncertain())
+    }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(ControlSummary::uncertain())
+    }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(ControlSummary::uncertain())
+    }
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(ControlSummary::uncertain())
+    }
+}
+
+fn inspect_remote_response<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ControlSummary, D::Error> {
+    serde::de::DeserializeSeed::deserialize(ControlFields::Response, deserializer)
 }
 
 #[derive(Deserialize)]
@@ -322,9 +450,28 @@ fn read_attempt(path: &Path, attempt_id: &str, session: &str) -> AttemptStatus {
         // record also prevents proving that a missing host was never admitted.
         let never_admitted =
             tracks_admission && !admitted.contains(&host) && attempt.receipt_error.is_none();
+        // Reinterpret the two misleading dispositions older coordinators could
+        // publish. Keep their original journal and independently verified hosts.
+        let uncertain = result.is_some_and(|r| {
+            (r.status == HostApplyStatus::NoActions
+                && (r.attempted
+                    || request
+                        .as_ref()
+                        .is_some_and(|approved| !approved.actions.is_empty())))
+                || (r.controls.uncertain
+                    && (matches!(
+                        r.status,
+                        HostApplyStatus::Applied
+                            | HostApplyStatus::AlreadyApplied
+                            | HostApplyStatus::Blocked
+                    ) || r.successful_actions > r.controls.successes
+                        || r.kill_signals_delivered > r.controls.signals
+                        || r.already_completed_actions > r.controls.historical))
+        });
+        let confirmed = result.filter(|_| !uncertain);
         attempt.hosts.push(HostStatus {
             remote_session_id: request.map(|r| r.binding.session_id),
-            status: result.map(|r| r.status).unwrap_or(if never_admitted {
+            status: confirmed.map(|r| r.status).unwrap_or(if never_admitted {
                 HostApplyStatus::NotStarted
             } else {
                 HostApplyStatus::Unknown
@@ -332,13 +479,13 @@ fn read_attempt(path: &Path, attempt_id: &str, session: &str) -> AttemptStatus {
             attempted: result
                 .map(|r| r.attempted)
                 .or(never_admitted.then_some(false)),
-            successful_actions: result
+            successful_actions: confirmed
                 .map(|r| r.successful_actions)
                 .or(never_admitted.then_some(0)),
-            already_completed_actions: result
+            already_completed_actions: confirmed
                 .map(|r| r.already_completed_actions)
                 .or(never_admitted.then_some(0)),
-            kill_signals_delivered: result
+            kill_signals_delivered: confirmed
                 .map(|r| r.kill_signals_delivered)
                 .or(never_admitted.then_some(0)),
             host,
@@ -545,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn final_report_can_recover_lost_host_rows_and_remote_no_actions() {
+    fn final_report_recovers_lost_host_rows_but_not_an_unexplained_remote_noop() {
         let hosts = [
             observation("a", "applied", 1, 1),
             observation("b", "no_actions", 0, 0),
@@ -555,7 +702,9 @@ mod tests {
         assert!(status.finished);
         assert_eq!(status.receipt_error.as_deref(), Some("write failed"));
         assert_eq!(status.hosts[1].attempted, Some(true));
-        assert_eq!(status.hosts[1].status, HostApplyStatus::NoActions);
+        assert_eq!(status.hosts[0].status, HostApplyStatus::Applied);
+        assert_eq!(status.hosts[1].status, HostApplyStatus::Unknown);
+        assert_eq!(status.hosts[1].successful_actions, None);
     }
 
     #[test]
@@ -607,7 +756,64 @@ mod tests {
         assert!(attempt.receipt_error.is_some());
         assert!(!attempt.finished);
         assert_eq!(attempt.hosts[0].successful_actions, None);
-        assert_eq!(attempt.hosts[1].successful_actions, Some(0));
+        assert_eq!(attempt.hosts[1].successful_actions, None);
+    }
+
+    #[test]
+    fn empty_local_selections_and_unusable_remote_output_remain_distinct() {
+        let mut start = intent();
+        start["hosts"][0]["request"]["targets"] = json!([]);
+        start["hosts"][0]["request"]["actions"] = json!([]);
+        let mut empty = observation("a", "no_actions", 0, 0);
+        empty["selected_targets"] = json!([]);
+        empty["attempted"] = json!(false);
+        for response in [
+            json!("unrecognized"),
+            json!({"outcomes":{"error":"incomplete"}}),
+        ] {
+            let mut remote = observation("b", "unknown", 0, 0);
+            remote["remote_response"] = response;
+            let status = replay(&[start.clone(), result(&empty), result(&remote)], &[]);
+            assert!(status.receipt_error.is_none());
+            assert_eq!(status.hosts[0].status, HostApplyStatus::NoActions);
+            assert_eq!(status.hosts[0].attempted, Some(false));
+            assert_eq!(status.hosts[1].status, HostApplyStatus::Unknown);
+            assert_eq!(status.hosts[1].attempted, Some(true));
+        }
+    }
+
+    #[test]
+    fn old_delivery_contradictions_do_not_confirm_fleet_history() {
+        for (status, successes, signals, rows) in [
+            (
+                "applied",
+                1,
+                1,
+                json!([{"action":"kill","status":"success","kill_signal_delivered":true,"signal_delivery_unknown":true}]),
+            ),
+            (
+                "blocked",
+                0,
+                0,
+                json!([{"status":"precheck_blocked","control_started":true}]),
+            ),
+            (
+                "partial",
+                0,
+                1,
+                json!([{"action":"kill","status":"precheck_blocked","kill_signal_delivered":true}]),
+            ),
+        ] {
+            let mut old = observation("a", status, successes, signals);
+            old["remote_response"] = json!({"outcomes":rows});
+            let sibling = observation("b", "applied", 1, 1);
+            let status = replay(&[intent(), result(&old), result(&sibling)], &[]);
+            assert!(status.receipt_error.is_none());
+            assert_eq!(status.hosts[0].status, HostApplyStatus::Unknown);
+            assert_eq!(status.hosts[0].attempted, Some(true));
+            assert_eq!(status.hosts[0].successful_actions, None);
+            assert_eq!(status.hosts[1].status, HostApplyStatus::Applied);
+        }
     }
 
     #[test]

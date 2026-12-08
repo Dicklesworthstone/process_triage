@@ -1455,7 +1455,11 @@ mod tests {
         let hosts = ["dev", "dev-vpn", "independent", "dev-lan"].map(str::to_string);
         let report = ssh_scan_fleet_with(&hosts, &SshScanConfig::default(), |host, _| {
             let mut plan = parse_remote_plan(PLAN_JSON).unwrap();
-            let id = if host == "independent" { "other" } else { "same" };
+            let id = if host == "independent" {
+                "other"
+            } else {
+                "same"
+            };
             plan.document.as_mut().unwrap()["host_id"] = serde_json::json!(id);
             HostScanResult {
                 host: host.into(),
