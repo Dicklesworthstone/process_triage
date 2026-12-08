@@ -814,8 +814,7 @@ fn collect_linux_goal_resources(
     if !need_fds && snapshot.ports.is_empty() {
         return snapshot;
     }
-    let inspect_sockets = !snapshot.ports.is_empty();
-    let bindings = if inspect_sockets {
+    let bindings = if !snapshot.ports.is_empty() {
         match collect_port_bindings(&snapshot.ports) {
             Ok(bindings) => Some(bindings),
             Err(error) => {
@@ -828,6 +827,11 @@ fn collect_linux_goal_resources(
     } else {
         None
     };
+    // Descriptor tables can identify an owner only after a bound socket
+    // was observed. Empty observations still get the stability check below.
+    let inspect_sockets = bindings
+        .as_ref()
+        .is_some_and(|ports| ports.values().any(|inodes| !inodes.is_empty()));
     let mut incomplete = inspect_sockets
         && !std::fs::read_to_string("/proc/mounts")
             .ok()
@@ -847,8 +851,10 @@ fn collect_linux_goal_resources(
                 population.iter().map(|process| process.pid.0).collect()
             }
         }
-    } else {
+    } else if need_fds {
         population.iter().map(|process| process.pid.0).collect()
+    } else {
+        Default::default()
     };
     let mut observed_sockets = Vec::new();
     let mut unavailable = 0usize;
