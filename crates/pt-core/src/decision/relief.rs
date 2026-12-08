@@ -70,7 +70,9 @@ impl ReliefGoal {
         }
     }
 
-    fn includes(self, resource: &str) -> bool {
+    /// Resources whose modeled cost belongs to this relief request. Load can
+    /// reflect either CPU contention or blocked I/O; swap uses memory demand.
+    pub fn includes(self, resource: &str) -> bool {
         self == Self::All
             || matches!(
                 (self, resource),

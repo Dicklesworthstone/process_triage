@@ -1571,7 +1571,7 @@ use pt_core::decision::{
     goal_optimizer::{
         optimize_holder_sets_with_limit, OptCandidate, OptimizationResult, ResourceGoal,
     },
-    goal_parser::{parse_goal, Comparator, Goal, Metric, ResourceTarget},
+    goal_parser::{parse_goal, Comparator, Goal, Metric, PressureTarget, ResourceTarget},
     relief::{select_relief_plan, select_relief_plan_with_swap_target, ReliefGoal, ReliefPlan},
     ConstraintChecker, RobotCandidate, RuntimeRobotConstraints,
 };
@@ -3638,7 +3638,9 @@ fn score_tui_rows(
     let (system_state, _) =
         collect_planning_activity(&mut scorer, population, window_ms, census_complete, false);
     scorer.prepare_agent_activity(population, census_complete);
-    let pressure = PlanningPressure::from_system_state(&system_state);
+    let planning_goal = goal_str.and_then(|goal| parse_goal(goal).ok());
+    let pressure =
+        PlanningPressure::from_system_state(&system_state).with_goal(planning_goal.as_ref());
     let probe_advice = if probe_budget.is_zero() {
         HashMap::new()
     } else {
@@ -40037,9 +40039,64 @@ struct PlanningPressure {
     severity: pt_core::decision::pressure_regime::ResourceSeverity,
     unavailable: Vec<String>,
     memory_scope: Option<ScopedMemoryPlanning>,
+    /// Decision objective only. Keep the physical host assessment unchanged for
+    /// diagnostics, responsible-unit attribution and later goal verification.
+    goal: Option<Goal>,
 }
 
 impl PlanningPressure {
+    /// Scope the cost model before both probe advice and candidate decisions.
+    /// Filtering a global winner afterward can discard the requested resource's
+    /// useful remedy when a different resource had the larger pressure cost.
+    fn with_goal(mut self, goal: Option<&Goal>) -> Self {
+        self.goal = goal.filter(|goal| goal.relief_scope().is_some()).cloned();
+        self
+    }
+
+    fn condition_for_goal(&self, mut context: PressureContext) -> PressureContext {
+        let Some(scope) = self.goal.as_ref().and_then(Goal::relief_scope) else {
+            return context;
+        };
+        if scope == ReliefGoal::All {
+            return context;
+        }
+        for (resource, severity) in [
+            ("cpu", &mut context.severity.cpu),
+            ("memory", &mut context.severity.memory),
+            ("io", &mut context.severity.io),
+        ] {
+            if !scope.includes(resource) {
+                *severity = 0.0;
+            }
+        }
+        context.severity.fd = 0.0;
+        if let Some(Goal::PressureBelow(target @ PressureTarget::Psi { percent, .. })) = &self.goal
+        {
+            // An explicit PSI bound may be tighter than the generic regime's
+            // warning band. Use the observed stall fraction as a bounded cost
+            // floor only while that exact bound is unmet. It is not a forecast
+            // of how much an intervention will improve the host metric.
+            let observed = self
+                .snapshot
+                .as_ref()
+                .filter(|_| percent.is_finite() && (0.0..=100.0).contains(percent))
+                .and_then(|snapshot| target.observation(snapshot));
+            let severity = match scope {
+                ReliefGoal::Cpu => Some(&mut context.severity.cpu),
+                ReliefGoal::Memory => Some(&mut context.severity.memory),
+                ReliefGoal::Io => Some(&mut context.severity.io),
+                ReliefGoal::All | ReliefGoal::Load | ReliefGoal::Swap => None,
+            };
+            if let Some(severity) = severity {
+                *severity = match observed {
+                    Some(observed) if !target.meets(observed) => (*severity).max(observed / 100.0),
+                    _ => 0.0,
+                };
+            }
+        }
+        context
+    }
+
     fn goal_pressure_baseline(&self, goal: &Goal) -> Option<(ReliefGoal, f64)> {
         let Goal::PressureBelow(target) = goal else {
             return None;
@@ -40122,6 +40179,7 @@ impl PlanningPressure {
             severity,
             unavailable,
             memory_scope: None,
+            goal: None,
         }
     }
 
@@ -40159,7 +40217,7 @@ impl PlanningPressure {
         activity: Option<&pt_core::collect::ProcessActivity>,
     ) -> PressureContext {
         if let Some(scope) = &self.memory_scope {
-            return scope.for_process(process, activity);
+            return self.condition_for_goal(scope.for_process(process, activity));
         }
         let mut unavailable = self.unavailable.clone();
         let activity = activity.filter(|sample| {
@@ -40222,12 +40280,12 @@ impl PlanningPressure {
                 "I/O share requires matching storage-byte measurements from a complete, active process sampling cohort".to_string(),
             );
         }
-        PressureContext {
+        self.condition_for_goal(PressureContext {
             severity: self.severity,
             shares: ResourceShares { cpu, memory, io },
             observed_cpu_percent,
             unavailable,
-        }
+        })
     }
 }
 
@@ -40340,6 +40398,7 @@ mod planning_pressure_tests {
             io_accounting: None,
             unavailable: Vec::new(),
             memory_scope: None,
+            goal: None,
         }
     }
 
@@ -40373,6 +40432,347 @@ mod planning_pressure_tests {
                 }),
                 ..ProcessPressureActivity::default()
             }),
+        }
+    }
+
+    fn goal_remedy_from_context(
+        pressure: &PlanningPressure,
+        process: &ProcessRecord,
+        sample: &ProcessActivity,
+        policy: &pt_core::config::Policy,
+        feasibility: &ActionFeasibility,
+    ) -> (
+        pt_core::decision::load_aware::PressureDecisionInputs,
+        serde_json::Value,
+        Plan,
+    ) {
+        let prepared = prepare_pressure_decision(
+            &pt_core::inference::ClassScores {
+                useful: 0.0,
+                useful_bad: 1.0,
+                abandoned: 0.0,
+                zombie: 0.0,
+            },
+            policy,
+            feasibility,
+            &pressure.for_process(process, Some(sample)),
+        )
+        .unwrap();
+        let identity = process.identity();
+        let candidate = serde_json::json!({
+            "pid": process.pid.0,
+            "start_id": process.start_id,
+            "uid": process.uid,
+            "state": process.state.to_string(),
+            "recommended_action": prepared.decision.optimal_action,
+            "action_target": identity,
+            "pressure_decision": prepared.report,
+        });
+        let plan = generate_plan(&DecisionBundle {
+            session_id: SessionId("pt-20261208-120000-goal".into()),
+            policy: policy.clone(),
+            candidates: vec![DecisionCandidate {
+                identity,
+                ppid: Some(process.ppid.0),
+                decision: prepared.decision.clone(),
+                blocked_reasons: Vec::new(),
+                stage_pause_before_kill: false,
+                process_state: Some(process.state),
+                parent_identity: None,
+                d_state_diagnostics: None,
+                supervisor_restart: None,
+                memory_cap: None,
+            }],
+            generated_at: Some("2026-12-08T12:00:00Z".into()),
+        });
+        (prepared, candidate, plan)
+    }
+
+    #[test]
+    fn requested_cpu_relief_reaches_the_plan_despite_a_stronger_memory_remedy() {
+        use pt_core::collect::pressure::parse_psi;
+
+        let process = process();
+        let mut sample = activity(&process);
+        sample.cpu_percent = Some(100.0);
+        let mut snapshot = host().snapshot.unwrap();
+        snapshot.cpu = parse_psi("some avg10=30.0 avg60=30.0 avg300=30.0 total=1000");
+        snapshot.memory = parse_psi("some avg10=20.0 avg60=20.0 avg300=20.0 total=1000");
+        let system = system_state_from_pressure(snapshot, None, None);
+        let mut policy = pt_core::config::Policy::default();
+        policy.load_aware.enabled = true;
+        policy.load_aware.pressure.kappa = 10.0;
+        policy.load_aware.pressure.cap_memory_relief = 1.0;
+        let feasibility = ActionFeasibility {
+            disabled: [
+                Action::Pause,
+                Action::Freeze,
+                Action::Throttle,
+                Action::Quarantine,
+            ]
+            .into_iter()
+            .map(|action| pt_core::decision::DisabledAction {
+                action,
+                reason: "this workload only permits priority and memory-cap remedies".into(),
+            })
+            .collect(),
+        };
+        let global = PlanningPressure::from_system_state(&system);
+        let (global_decision, _, _) =
+            goal_remedy_from_context(&global, &process, &sample, &policy, &feasibility);
+        assert_eq!(global_decision.decision.optimal_action, Action::CapMemory);
+
+        let goal = parse_goal("cpu-pressure").unwrap();
+        let scoped = PlanningPressure::from_system_state(&system).with_goal(Some(&goal));
+        let (decision, mut candidate, mut plan) =
+            goal_remedy_from_context(&scoped, &process, &sample, &policy, &feasibility);
+        assert_eq!(decision.decision.optimal_action, Action::Renice);
+        assert_eq!(decision.report.evidence_only_action, Action::Keep);
+        assert_eq!(decision.report.severity.memory, 0.0);
+        assert_eq!(
+            scoped.severity, global.severity,
+            "the host diagnosis is unchanged"
+        );
+        assert!(!decision.feasibility.is_allowed(Action::Kill));
+        assert!(!decision.feasibility.is_allowed(Action::Restart));
+        let original_id = plan.actions[0].action_id.clone();
+        let output = finalize_goal_action_plan(
+            Some(&goal),
+            f64::NAN,
+            std::slice::from_mut(&mut candidate),
+            &mut plan,
+            &GoalResourceSnapshot::default(),
+            std::slice::from_ref(&process),
+            false,
+        )
+        .unwrap();
+        assert_eq!(output.selected_pids, [process.pid.0]);
+        assert_eq!(plan.actions.len(), 1);
+        assert_eq!(plan.actions[0].action_id, original_id);
+        assert_eq!(plan.actions[0].action, Action::Renice);
+        assert_eq!(candidate["goal_selected"], true);
+
+        // Probe advice receives the same adjusted policy and eligibility as the
+        // eventual candidate, including the original destructive-action gate.
+        let probe = probe_advice_for_inputs(
+            &pt_core::inference::ClassScores {
+                useful: 0.0,
+                useful_bad: 1.0,
+                abandoned: 0.0,
+                zombie: 0.0,
+            },
+            &decision.policy,
+            &decision.feasibility,
+            &pt_core::decision::ProbeCostModel::default(),
+        );
+        assert!(probe.is_some());
+    }
+
+    #[test]
+    fn io_relief_chooses_the_io_remedy_while_load_retains_both_resource_costs() {
+        use pt_core::collect::pressure::{parse_psi, process_io_window};
+
+        let process = process();
+        let sample = activity(&process);
+        let mut snapshot = host().snapshot.unwrap();
+        snapshot.cpu = parse_psi("some avg10=30.0 avg60=30.0 avg300=30.0 total=1000");
+        snapshot.io = parse_psi("some avg10=15.0 avg60=15.0 avg300=15.0 total=1000");
+        let mut system = system_state_from_pressure(snapshot, None, None);
+        system["io_accounting"] = serde_json::json!(process_io_window(
+            std::slice::from_ref(&process),
+            [sample.clone()],
+            true
+        )
+        .unwrap());
+        let mut policy = pt_core::config::Policy::default();
+        policy.load_aware.enabled = true;
+        policy.load_aware.pressure.kappa = 10.0;
+        policy.load_aware.pressure.renice_cpu_relief = 1.0;
+        policy.load_aware.pressure.pause_cpu_relief = 0.0;
+        policy.load_aware.pressure.pause_io_relief = 0.5;
+        let feasibility = ActionFeasibility::allow_all();
+        let global = PlanningPressure::from_system_state(&system);
+        let (baseline, _, _) =
+            goal_remedy_from_context(&global, &process, &sample, &policy, &feasibility);
+        assert_eq!(baseline.decision.optimal_action, Action::Renice);
+
+        let goal = parse_goal("io-pressure").unwrap();
+        let scoped = PlanningPressure::from_system_state(&system).with_goal(Some(&goal));
+        let (decision, mut candidate, mut plan) =
+            goal_remedy_from_context(&scoped, &process, &sample, &policy, &feasibility);
+        assert_eq!(decision.decision.optimal_action, Action::Pause);
+        assert_eq!(decision.report.evidence_only_action, Action::Keep);
+        let output = finalize_goal_action_plan(
+            Some(&goal),
+            f64::NAN,
+            std::slice::from_mut(&mut candidate),
+            &mut plan,
+            &GoalResourceSnapshot::default(),
+            std::slice::from_ref(&process),
+            false,
+        )
+        .unwrap();
+        assert_eq!(output.selected_pids, [process.pid.0]);
+        assert_eq!(plan.actions[0].action, Action::Pause);
+
+        for request in ["load-ratio < 1", "relieve", "free 1GB RAM"] {
+            let goal = parse_goal(request).unwrap();
+            let pressure = PlanningPressure::from_system_state(&system).with_goal(Some(&goal));
+            let (decision, _, _) =
+                goal_remedy_from_context(&pressure, &process, &sample, &policy, &feasibility);
+            assert_eq!(
+                serde_json::to_value(decision.report).unwrap(),
+                serde_json::to_value(&baseline.report).unwrap(),
+                "{request} must retain the original cost model"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_psi_bounds_plan_below_warning_without_overriding_evidence_or_policy() {
+        use pt_core::collect::pressure::parse_psi;
+
+        let process = process();
+        for (case, request) in [
+            ("unmet", "cpu-pressure < 1%"),
+            ("strict_equality", "cpu-pressure < 8%"),
+            ("already_met", "cpu-pressure <= 8%"),
+            ("missing", "cpu-pressure < 1%"),
+            ("invalid", "cpu-pressure < 1%"),
+            ("disabled", "cpu-pressure < 1%"),
+            ("zero_weight", "cpu-pressure < 1%"),
+            ("changed_identity", "cpu-pressure < 1%"),
+            ("protected", "cpu-pressure < 1%"),
+            ("review", "cpu-pressure < 1%"),
+        ] {
+            let goal = parse_goal(request).unwrap();
+            let mut snapshot = host().snapshot.unwrap();
+            snapshot.cpu = match case {
+                "missing" => None,
+                "invalid" => parse_psi("some avg10=101.0 avg60=8.0 avg300=8.0 total=1000"),
+                _ => parse_psi("some avg10=8.0 avg60=8.0 avg300=8.0 total=1000"),
+            };
+            // A separate, worse pressure resource must not authorize this goal.
+            snapshot.memory = parse_psi("some avg10=20.0 avg60=20.0 avg300=20.0 total=1000");
+            let system = system_state_from_pressure(snapshot, None, None);
+            let pressure = PlanningPressure::from_system_state(&system).with_goal(Some(&goal));
+            assert_eq!(
+                pressure.severity.cpu, 0.0,
+                "{case}: still below generic warning"
+            );
+            assert_eq!(pressure.severity.memory, 1.0);
+            let mut sample = activity(&process);
+            if case == "changed_identity" {
+                sample.start_id = StartId::from_linux("pressure-test", 101, process.pid.0);
+            }
+            let mut policy = pt_core::config::Policy::default();
+            policy.load_aware.enabled = case != "disabled";
+            policy.load_aware.pressure.kappa = if case == "zero_weight" { 0.0 } else { 10.0 };
+            policy.loss_matrix.useful_bad.renice = Some(0.01);
+            let (decision, mut candidate, mut plan) = goal_remedy_from_context(
+                &pressure,
+                &process,
+                &sample,
+                &policy,
+                &ActionFeasibility::allow_all(),
+            );
+            let modeled_remedy =
+                matches!(case, "unmet" | "strict_equality" | "protected" | "review");
+            assert_eq!(
+                decision.decision.optimal_action,
+                if modeled_remedy {
+                    Action::Renice
+                } else {
+                    Action::Keep
+                },
+                "{case}"
+            );
+            assert_eq!(decision.report.evidence_only_action, Action::Keep, "{case}");
+            assert_eq!(decision.report.severity.memory, 0.0, "{case}");
+            if modeled_remedy {
+                assert_eq!(decision.report.severity.cpu, 0.08, "{case}");
+                assert!(!decision.feasibility.is_allowed(Action::Kill), "{case}");
+                assert!(!decision.feasibility.is_allowed(Action::Restart), "{case}");
+            }
+            if case == "protected" {
+                candidate["policy_blocked"] = serde_json::json!(true);
+            } else if case == "review" {
+                candidate["recommended_action"] = serde_json::json!("review");
+            }
+            let result = finalize_goal_action_plan(
+                Some(&goal),
+                f64::NAN,
+                std::slice::from_mut(&mut candidate),
+                &mut plan,
+                &GoalResourceSnapshot {
+                    pressure_baseline: pressure.goal_pressure_baseline(&goal),
+                    ..Default::default()
+                },
+                std::slice::from_ref(&process),
+                false,
+            );
+            if matches!(case, "missing" | "invalid") {
+                assert!(result.is_err(), "{case}");
+                assert!(plan.actions.is_empty(), "{case}");
+                continue;
+            }
+            let output = result.unwrap();
+            if matches!(case, "unmet" | "strict_equality") {
+                assert_eq!(output.selected_pids, [process.pid.0], "{case}");
+                assert_eq!(plan.actions.len(), 1, "{case}");
+                assert_eq!(plan.actions[0].action, Action::Renice, "{case}");
+                assert!(goal_summary_json(request, &goal, &output)["achievable"].is_null());
+            } else {
+                assert!(output.selected_pids.is_empty(), "{case}");
+                assert!(plan.actions.is_empty(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_psi_cost_uses_the_requested_observation_and_keeps_stronger_regimes() {
+        use pt_core::collect::pressure::parse_psi;
+
+        let process = process();
+        let sample = activity(&process);
+        let mut snapshot = host().snapshot.unwrap();
+        snapshot.cpu = parse_psi("some avg10=8.0 avg60=8.0 avg300=8.0 total=1000");
+        snapshot.memory = parse_psi("some avg10=4.0 avg60=4.0 avg300=4.0 total=1000");
+        snapshot.io = parse_psi("some avg10=2.0 avg60=2.0 avg300=2.0 total=1000");
+        let system = system_state_from_pressure(snapshot, None, None);
+        for (request, expected) in [
+            ("cpu-pressure < 1%", [0.08, 0.0, 0.0]),
+            ("mem-pressure < 1%", [0.0, 0.04, 0.0]),
+            ("io-pressure < 1%", [0.0, 0.0, 0.02]),
+        ] {
+            let goal = parse_goal(request).unwrap();
+            let mut pressure = PlanningPressure::from_system_state(&system).with_goal(Some(&goal));
+            let context = pressure.for_process(&process, Some(&sample));
+            assert_eq!(
+                [
+                    context.severity.cpu,
+                    context.severity.memory,
+                    context.severity.io,
+                ],
+                expected,
+                "{request}"
+            );
+            pressure.severity = ResourceSeverity {
+                cpu: 0.9,
+                memory: 0.9,
+                io: 0.9,
+                fd: 0.0,
+            };
+            let context = pressure.for_process(&process, Some(&sample));
+            assert_eq!(
+                [
+                    context.severity.cpu,
+                    context.severity.memory,
+                    context.severity.io,
+                ],
+                expected.map(|value| if value > 0.0 { 0.9 } else { 0.0 }),
+                "{request}: a tighter goal never reduces existing pressure cost"
+            );
         }
     }
 
@@ -44033,7 +44433,9 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             activity_observed_at_ms,
         )
     });
-    let mut pressure = PlanningPressure::from_system_state(&system_state);
+    let planning_goal = args.goal.as_deref().and_then(|goal| parse_goal(goal).ok());
+    let mut pressure =
+        PlanningPressure::from_system_state(&system_state).with_goal(planning_goal.as_ref());
     if let Some(risk) = &requested_memory_scope {
         match ScopedMemoryPlanning::collect(risk, &scan_result.processes) {
             Ok(scope) => {
