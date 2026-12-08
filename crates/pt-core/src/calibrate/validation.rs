@@ -2847,18 +2847,25 @@ mod tests {
     #[test]
     fn ambiguous_outcomes_do_not_change_labeled_reports() {
         let mut observations = Vec::new();
-        for i in 0..10 {
+        for i in 0..10u32 {
             // Include genuine false positives and false negatives so excluding
             // unknown exits cannot accidentally erase the supported errors.
-            for (identity, probability, hint) in [
-                (format!("kill_{i}"), 0.2, "user_killed"),
-                (format!("spare_{i}"), 0.8, "user_spared"),
+            // An explicit verdict binds only to the prediction of the same
+            // process birth (d4d96a2), so each labeled process has its own PID
+            // and the birth ID its prediction carries.
+            for (pid, identity, probability, hint) in [
+                (1000 + 2 * i, format!("kill_{i}"), 0.2, "user_killed"),
+                (1001 + 2 * i, format!("spare_{i}"), 0.8, "user_spared"),
             ] {
-                let exit = shadow_exit_observation(
+                let mut exit = shadow_exit_observation(
                     &identity,
                     probability,
-                    serde_json::json!({"outcome_hint": hint}),
+                    serde_json::json!({
+                        "outcome_hint": hint,
+                        "process_birth_id": format!("{pid:064x}"),
+                    }),
                 );
+                exit.pid = pid;
                 observations.push(human_label_prediction(
                     exit.timestamp - Duration::seconds(1),
                     exit.pid,

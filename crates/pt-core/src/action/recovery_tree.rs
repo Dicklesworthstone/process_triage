@@ -1626,6 +1626,8 @@ mod tests {
             FailureCategory::ProcessProtected,
             FailureCategory::ProcessProtected,
             FailureCategory::PreCheckBlocked,
+            // CheckSuspensionLocks (efdf6ed) keeps its exact persisted cause.
+            FailureCategory::PreCheckBlocked,
             FailureCategory::PreCheckBlocked,
             FailureCategory::PreCheckBlocked,
             FailureCategory::PreCheckBlocked,

@@ -3777,11 +3777,20 @@ mod tests {
             assert_eq!(after[0].attempt_id, record.attempt_id);
         }
 
-        let mut untouched = target.clone();
+        // A known-unsent receipt is by definition an aborted pause with a
+        // recorded cause (validate_record), so a freeze inserted as NotApplied
+        // is rejected. Record a genuine aborted pause of an owned child.
+        let (_child, mut untouched) = owned_renice_target();
+        untouched.action = Action::Pause;
         untouched.action_id = "not-applied".into();
-        journal
-            .insert(&untouched, freeze_operation(), ReversalStatus::NotApplied)
-            .unwrap();
+        let prepared = journal.prepare_signal_stop(&untouched, false).unwrap();
+        assert!(prepared
+            .abort_signal_stop(failed("refused before any SIGSTOP attempt"))
+            .is_err());
+        assert_eq!(
+            journal.inspect(&untouched).unwrap()[0].status,
+            ReversalStatus::NotApplied
+        );
         journal.check_retry(&untouched).unwrap();
 
         let mut changed = target;

@@ -1362,7 +1362,11 @@ mod tests {
 
     #[test]
     fn targeted_ps_selection_is_exclusive_and_deduplicated() {
-        for (platform, selector) in [("linux", "-q"), ("macos", "-p")] {
+        // BSD ps takes -ww before the format so args stay untruncated (5c7f807).
+        for (platform, selector, format) in [
+            ("linux", "-q", &["-o"][..]),
+            ("macos", "-p", &["-ww", "-o"][..]),
+        ] {
             let command = build_ps_command(
                 platform,
                 &QuickScanOptions {
@@ -1375,7 +1379,7 @@ mod tests {
                 .get_args()
                 .map(|arg| arg.to_str().unwrap())
                 .collect();
-            assert_eq!(args[0], "-o");
+            assert_eq!(&args[..format.len()], format);
             assert!(!args.contains(&"-e"));
             assert!(!args.contains(&"-eo"));
             assert_eq!(&args[args.len() - 2..], &[selector, "17,23"]);
@@ -1383,7 +1387,8 @@ mod tests {
             let full = build_ps_command(platform, &QuickScanOptions::default())
                 .expect("full-host command");
             let full_args: Vec<_> = full.get_args().map(|arg| arg.to_str().unwrap()).collect();
-            assert_eq!(&full_args[..2], &["-e", "-o"]);
+            assert_eq!(full_args[0], "-e");
+            assert_eq!(&full_args[1..=format.len()], format);
             assert!(!full_args.contains(&"-p"));
             assert!(!full_args.contains(&"-q"));
         }
@@ -1806,7 +1811,13 @@ mod tests {
             .0;
         assert_eq!(row.comm, "unknown");
         assert_eq!(row.cmd, args);
-        assert_eq!(row.start_id, StartId::unverified(row.pid.0));
+        // Each unverified tag carries a fresh nonce (d82d05b), so it never
+        // equals another; check that this one is an unverified tag for the row.
+        assert!(
+            StartId::is_unverified_observation_for(&row.start_id.0, row.pid.0),
+            "{:?}",
+            row.start_id
+        );
         let command = build_ps_command("macos", &QuickScanOptions::default()).unwrap();
         let fields: Vec<_> = command.get_args().collect();
         assert!(fields.iter().any(|field| *field == "-ww"));

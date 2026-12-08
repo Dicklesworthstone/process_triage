@@ -8065,18 +8065,25 @@ mod tests {
                 .unwrap_err()
                 .contains("invalid lock row"));
             std::fs::write(root.join("locks"), "").unwrap();
-            assert!(read_locked_files_from_proc(43, &root)
-                .unwrap_err()
-                .contains("fdinfo"));
+            // The one bound descriptor snapshot (036bf3b) lists the target's
+            // tasks before any fdinfo read, so a missing process fails there.
+            let missing = read_locked_files_from_proc(43, &root).unwrap_err();
+            assert!(
+                missing.starts_with(&root.join("43").display().to_string())
+                    && missing.contains("unavailable during task enumeration"),
+                "{missing}"
+            );
             let fdinfo = root.join("42/task/42/fdinfo");
             assert_eq!(read_locked_files_from_proc(42, &root), Ok(false));
             std::fs::write(fdinfo.join("3"), "pos:\t0\n").unwrap();
             assert!(fdinfo_has_lock("pos:\t0\n")
                 .unwrap_err()
                 .contains("missing descriptor"));
-            assert!(read_locked_files_from_proc(42, &root)
-                .unwrap_err()
-                .contains("fdinfo"));
+            let incomplete = read_locked_files_from_proc(42, &root).unwrap_err();
+            assert!(
+                incomplete.contains("malformed or incomplete descriptor evidence during descriptor access and identity"),
+                "{incomplete}"
+            );
             let complete = "pos:\t0\nflags:\t0100002\nmnt_id:\t1\nino:\t5\n";
             std::fs::write(fdinfo.join("3"), complete).unwrap();
             assert_eq!(read_locked_files_from_proc(42, &root), Ok(false));
@@ -8096,9 +8103,11 @@ mod tests {
             let descriptor = unreadable.join("42/task/42/fdinfo/3");
             std::fs::rename(&descriptor, unreadable.join("retained-fdinfo")).unwrap();
             std::fs::create_dir(descriptor).unwrap();
-            assert!(read_locked_files_from_proc(42, &unreadable)
-                .unwrap_err()
-                .contains("fdinfo"));
+            let directory_error = read_locked_files_from_proc(42, &unreadable).unwrap_err();
+            assert!(
+                directory_error.contains("unavailable during descriptor access and locks"),
+                "{directory_error}"
+            );
         }
 
         #[test]
