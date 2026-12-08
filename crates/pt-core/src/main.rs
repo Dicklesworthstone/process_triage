@@ -29974,6 +29974,7 @@ fn load_daemon_config(
 
 /// The daemon's opt-in cannot stand in for the action policy's authorization.
 /// Only the implemented, budgeted memory.high slice may be armed.
+#[cfg(feature = "daemon")]
 fn validate_daemon_auto_mitigation(
     global: &GlobalOpts,
     path: PathBuf,
