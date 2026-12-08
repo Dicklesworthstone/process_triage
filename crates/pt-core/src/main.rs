@@ -50155,7 +50155,29 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                     }
                 }
                 if action_uses_kill_budget(action) {
-                    if let Err(error) = enforcer.begin_kill_accounting() {
+                    if let Err(error) = enforcer.begin_robot_kill_accounting() {
+                        if let pt_core::decision::rate_limit::RateLimitError::BudgetExceeded(reason) = &error {
+                            blocked_by_prechecks += 1;
+                            checkpoint_outcome!(serde_json::json!({
+                                "action_id": action.action_id,
+                                "pid": action.target.pid.0,
+                                "status": "blocked_by_policy",
+                                "reason": "rate_limit",
+                                "error": reason,
+                            }));
+                            emit_action_event(
+                                pt_core::events::event_names::ACTION_COMPLETE,
+                                action_index,
+                                None,
+                                action,
+                                "blocked_by_policy",
+                                &[],
+                            );
+                            if args.abort_on_unknown {
+                                break;
+                            }
+                            continue;
+                        }
                         accounting_error = Some(error.to_string());
                         blocked_by_prechecks += 1;
                         checkpoint_outcome!(serde_json::json!({

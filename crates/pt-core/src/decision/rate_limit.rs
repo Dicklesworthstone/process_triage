@@ -63,6 +63,9 @@ pub enum RateLimitError {
     #[error("failed to save state: {0}")]
     SaveState(String),
 
+    #[error("kill budget exhausted: {0}")]
+    BudgetExceeded(String),
+
     #[error("kill accounting refused: {0}")]
     KillAccounting(String),
 
@@ -580,12 +583,22 @@ impl SlidingWindowRateLimiter {
         Ok(())
     }
 
-    /// Persist a pending intent before signaling. The caller must check policy
-    /// first; an unresolved intent refuses another action even under force.
+    /// Reserve one unforced kill against the latest budgets before signaling.
+    /// An unresolved intent refuses another action even under force.
     /// The intent records this process, so a run after it dies settles the intent
     /// (see `settle_abandoned_intent`) rather than refusing forever.
     /// Without a configured state file, this guards only this shared instance.
     pub fn begin_kill_accounting(&self) -> Result<(), RateLimitError> {
+        self.begin_kill_accounting_with_override(false, None)
+    }
+
+    /// Recheck the budget and publish the intent in one writer transaction.
+    /// An earlier policy check may predate another writer's delivery.
+    pub fn begin_kill_accounting_with_override(
+        &self,
+        force: bool,
+        override_per_run: Option<u32>,
+    ) -> Result<(), RateLimitError> {
         let mut state = self
             .state
             .write()
@@ -593,6 +606,9 @@ impl SlidingWindowRateLimiter {
         let _lock = self.lock_for_update(&mut state)?;
         if state.persistent.pending_kill_intent || state.owns_kill_intent {
             return Err(self.pending_intent_refusal(&state));
+        }
+        if let Some(block) = self.check_internal(&state, force, override_per_run)?.block_reason {
+            return Err(RateLimitError::BudgetExceeded(block.message));
         }
         state.persistent.pending_kill_intent = true;
         state.persistent.pending_kill_owner = IntentOwner::current();
@@ -1203,6 +1219,38 @@ mod tests {
         assert_eq!(fs::read(&state_path).unwrap(), pending_bytes);
         owner.finish_kill_accounting(false).unwrap();
         assert!(other.check(false).unwrap().allowed);
+    }
+
+    #[test]
+    fn durable_reservation_rechecks_each_window_after_another_writer_spends_it() {
+        for (minute, hour, day) in [(Some(1), None, None), (None, Some(1), None), (None, None, Some(1))] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("rate_limit.json");
+            let config = RateLimitConfig {
+                max_per_run: 10,
+                max_per_minute: minute,
+                max_per_hour: hour,
+                max_per_day: day,
+            };
+            let first = SlidingWindowRateLimiter::new(config.clone(), Some(&path)).unwrap();
+            let second = SlidingWindowRateLimiter::new(config, Some(&path)).unwrap();
+            assert!(first.check(false).unwrap().allowed);
+            assert!(second.check(false).unwrap().allowed);
+            first.begin_kill_accounting().unwrap();
+            first.finish_kill_accounting(true).unwrap();
+
+            let before = fs::read(&path).unwrap();
+            assert!(matches!(
+                second.begin_kill_accounting(),
+                Err(RateLimitError::BudgetExceeded(_))
+            ));
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(second.current_run_count().unwrap(), 0);
+            second.begin_kill_accounting_with_override(true, None).unwrap();
+            assert!(first.begin_kill_accounting_with_override(true, None).is_err());
+            second.finish_kill_accounting(false).unwrap();
+            assert_eq!(second.get_counts().unwrap().day, 1);
+        }
     }
 
     #[test]
