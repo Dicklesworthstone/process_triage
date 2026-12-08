@@ -32011,6 +32011,7 @@ mod process_tree_safety_tests {
             time_ms: Some(1),
             preview: None,
             control_started: None,
+            delivery: Default::default(),
         };
         let mut replacement = rec(200, 10, "sleep 600", ProcessState::Sleeping);
         replacement.start_id = StartId::from_linux("b", 1001, 200);
@@ -32116,6 +32117,7 @@ mod process_tree_safety_tests {
             supervisor_restart: None,
             preview: None,
             control_started: None,
+            delivery: Default::default(),
         };
         let plan = pt_core::plan::Plan {
             plan_id: "tui-respawn-fixture".to_string(),

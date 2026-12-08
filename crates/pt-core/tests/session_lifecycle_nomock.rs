@@ -267,6 +267,7 @@ fn test_verify_plan_with_real_process_nomock() {
         supervisor_restart: None,
         preview: None,
         control_started: None,
+        delivery: Default::default(),
     };
     let report_running = verify_plan(
         &plan,

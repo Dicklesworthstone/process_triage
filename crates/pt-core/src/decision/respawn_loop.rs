@@ -1707,6 +1707,7 @@ mod tests {
                 supervisor_restart: None,
                 preview: None,
                 control_started: None,
+                delivery: Default::default(),
             };
             (
                 action,

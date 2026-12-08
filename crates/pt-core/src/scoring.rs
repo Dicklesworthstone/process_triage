@@ -5174,6 +5174,7 @@ int main(int argc, char **argv) {
                 supervisor_restart: None,
                 preview: None,
                 control_started: None,
+                delivery: Default::default(),
             };
             let replacement_pid = 6000 + index;
             let mut replacement = record(replacement_pid, "sleep", "sleep 600", FOUR_DAYS);

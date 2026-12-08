@@ -58,6 +58,34 @@ pub struct SavedActionOutcome {
     /// started. Such terminal records cannot support intervention measurements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_started: Option<bool>,
+    #[serde(flatten)]
+    pub delivery: DestructiveDeliveryEvidence,
+}
+
+/// Recorded by serial, parallel and interactive apply. A failed postcondition
+/// cannot undo signal delivery or withdraw a request from a service manager.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct DestructiveDeliveryEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_signal_delivered: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_delivery_unknown: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_restart_attempted: Option<bool>,
+}
+
+impl DestructiveDeliveryEvidence {
+    fn description(&self) -> Option<&'static str> {
+        if self.kill_signal_delivered == Some(true) {
+            Some("a destructive signal was delivered")
+        } else if self.supervisor_restart_attempted == Some(true) {
+            Some("a supervisor restart was attempted")
+        } else if self.signal_delivery_unknown == Some(true) {
+            Some("destructive signal delivery could not be determined")
+        } else {
+            None
+        }
+    }
 }
 
 /// Linux boot-relative execution cutoff, in the same units as /proc starttime.
@@ -893,7 +921,8 @@ pub fn executed_action_outcomes_at<'a>(
 }
 
 /// At most one substantive attempt per canonical action. Only a success causes
-/// `apply --resume` to skip the action; failed attempts remain eligible to retry.
+/// `apply --resume` to skip the action. Some failures carry evidence of a
+/// destructive control whose effect is uncertain and prevent replay.
 pub struct ExecutionReplayProgress {
     pub successful: usize,
     pub failed: usize,
@@ -928,6 +957,10 @@ pub fn execution_replay_progress(
         match outcome.status.as_str() {
             "success" => progress.successful += 1,
             "execution_started" => progress.unresolved.push(action.action_id.clone()),
+            _ if outcome.delivery.description().is_some() => {
+                progress.failed += 1;
+                progress.unresolved.push(action.action_id.clone());
+            }
             // recorded_plan_actions already validated all substantive statuses.
             _ => progress.failed += 1,
         }
@@ -987,7 +1020,20 @@ fn recorded_action_outcomes<'a>(
         .map(|action| (action.action_id.as_str(), action))
         .collect();
     let mut latest: HashMap<&str, &SavedActionOutcome> = HashMap::new();
+    // Historic sessions can contain retries after a failed destructive
+    // control. A later refusal alone cannot settle that control's effect.
+    let mut unverified_delivery: HashMap<&str, &SavedActionOutcome> = HashMap::new();
     for outcome in saved {
+        if outcome.delivery.description().is_some()
+            && (outcome.preview.is_some()
+                || outcome.control_started == Some(false)
+                || !(is_failed_attempt(&outcome.status) || outcome.status == "success"))
+        {
+            return Err(VerifyError::InvalidOutcomes(format!(
+                "{} has destructive delivery evidence on an unstarted control",
+                outcome.action_id
+            )));
+        }
         if let Some(mode) = outcome.preview.as_deref() {
             if !matches!(mode, "dry_run" | "shadow")
                 || matches!(outcome.status.as_str(), "success" | "execution_started")
@@ -1044,6 +1090,18 @@ fn recorded_action_outcomes<'a>(
                 outcome.status, outcome.action_id
             )));
         };
+        if ((outcome.delivery.kill_signal_delivered == Some(true)
+            || outcome.delivery.signal_delivery_unknown == Some(true))
+            && action.action != Action::Kill)
+            || (outcome.delivery.supervisor_restart_attempted == Some(true)
+                && (action.action != Action::Restart
+                    || action.routing != crate::plan::ActionRouting::Supervisor))
+        {
+            return Err(VerifyError::InvalidOutcomes(format!(
+                "{} has destructive delivery evidence for a different control",
+                outcome.action_id
+            )));
+        }
         if (outcome.status == "success" || started) && outcome.action != Some(action.action) {
             return Err(VerifyError::InvalidOutcomes(format!(
                 "{} successful execution action kind {:?} does not match plan action {:?}",
@@ -1080,6 +1138,19 @@ fn recorded_action_outcomes<'a>(
                     "{} failed attempt target does not match the plan",
                     outcome.action_id
                 )));
+            }
+            if outcome.delivery.description().is_some()
+                && unverified_delivery
+                    .get(outcome.action_id.as_str())
+                    .is_none_or(|earlier| match (earlier.executed_at, outcome.executed_at) {
+                        // An undated delivery cannot be ordered against a
+                        // later success. Retain that uncertainty.
+                        (_, None) => true,
+                        (Some(previous), Some(current)) => current >= previous,
+                        (None, Some(_)) => false,
+                    })
+            {
+                unverified_delivery.insert(&outcome.action_id, outcome);
             }
             latest.insert(&outcome.action_id, outcome);
             continue;
@@ -1202,15 +1273,28 @@ fn recorded_action_outcomes<'a>(
             is_failed_attempt(&previous.status)
                 || previous.executed_at.is_none_or(|at| executed_at >= at)
         }) {
+            // Only a newer verified success supersedes an uncertain effect.
+            // A stale success can be appended again by a historical writer.
+            if unverified_delivery
+                .get(outcome.action_id.as_str())
+                .is_some_and(|failed| failed.executed_at.is_some_and(|at| executed_at > at))
+            {
+                unverified_delivery.remove(outcome.action_id.as_str());
+            }
             latest.insert(&outcome.action_id, outcome);
         }
     }
     Ok(plan_actions
         .iter()
         .filter_map(|action| {
-            latest
-                .get(action.action_id.as_str())
-                .map(|&outcome| (action, outcome))
+            let id = action.action_id.as_str();
+            let latest = *latest.get(id)?;
+            let outcome = if latest.status == "execution_started" {
+                latest
+            } else {
+                unverified_delivery.get(id).copied().unwrap_or(latest)
+            };
+            Some((action, outcome))
         })
         .collect())
 }
@@ -1680,10 +1764,17 @@ pub fn verify_plan_with_postconditions(
     for ((action, execution), observation) in recorded.into_iter().zip(respawns) {
         if execution.status != "success" {
             any_failed = true;
-            let uncertain = execution.status == "execution_started";
-            recommendations.push(if uncertain {
+            let missing_terminal = execution.status == "execution_started";
+            let delivery = execution.delivery.description();
+            let uncertain = missing_terminal || delivery.is_some();
+            recommendations.push(if missing_terminal {
                 format!(
                     "PID {} execution was admitted but its result was not recorded; do not replay this session. Inspect the live process and create a fresh plan",
+                    action.target.pid.0,
+                )
+            } else if let Some(delivery) = delivery {
+                format!(
+                    "PID {} apply failed after {delivery}. Inspect the target and create a fresh plan before issuing another control",
                     action.target.pid.0,
                 )
             } else {
@@ -1716,14 +1807,18 @@ pub fn verify_plan_with_postconditions(
                 expected_resources_freed: None,
                 respawn_detected: None,
                 expected: Some("successful_execution".to_string()),
-                actual: Some(if uncertain {
+                actual: Some(if missing_terminal {
                     "terminal_outcome_missing".to_string()
+                } else if delivery.is_some() {
+                    "control_effect_unconfirmed".to_string()
                 } else {
                     "failed_attempt".to_string()
                 }),
                 verified: (!uncertain).then_some(false),
-                note: Some(if uncertain {
+                note: Some(if missing_terminal {
                     "The action may or may not have reached the kernel. Current process state cannot establish execution, failure, resource relief, or permission to replay it".to_string()
+                } else if let Some(delivery) = delivery {
+                    format!("Apply reported that {delivery}, but did not verify the intended effect. Replaying this session could repeat the control.")
                 } else {
                     format!(
                         "Apply recorded a {} attempt; its effects and respawns are not established",
@@ -2489,6 +2584,7 @@ mod tests {
             time_ms: Some(50),
             preview: None,
             control_started: None,
+            delivery: Default::default(),
         }
     }
 
@@ -3086,6 +3182,75 @@ mod tests {
         assert!(verified.resource_summary.is_none());
         assert_eq!(verified.follow_up_needed, Some(true));
         assert_eq!(verified.verification.overall_status, "failure");
+    }
+
+    #[test]
+    fn delivered_or_unknown_kill_cannot_be_replayed_after_failed_verification() {
+        let plan = make_plan(vec![make_action(123, Action::Kill)]);
+        let success = execution(&plan.actions[0]);
+        let mut start = success.clone();
+        start.status = "execution_started".into();
+        for flag in ["kill_signal_delivered", "signal_delivery_unknown"] {
+            let mut terminal = serde_json::to_value(&success).unwrap();
+            terminal["status"] = "failed".into();
+            terminal[flag] = true.into();
+            let journal = format!("{}\n{terminal}\n", serde_json::to_string(&start).unwrap());
+            let mut saved = parse_action_outcomes(&journal).unwrap();
+            assert_eq!(serde_json::to_value(&saved[1]).unwrap()[flag], true);
+            // A preflight refusal in an older session and a stale copy of
+            // the successful receipt cannot retroactively prove the effect.
+            saved.push(failed_attempt(&plan.actions[0]));
+            saved.push(success.clone());
+            let progress = execution_replay_progress(&plan, &saved).unwrap();
+            assert_eq!((progress.successful, progress.failed), (0, 1));
+            assert!(progress.ensure_resolved().is_err());
+            assert!(executed_plan_actions(&plan, &saved).unwrap().is_empty());
+            let verified = report(&plan, &saved, &[]);
+            assert_eq!(
+                verified.action_outcomes[0].outcome,
+                VerifyOutcome::ExecutionUncertain
+            );
+            assert_eq!(
+                verified.action_outcomes[0].actual.as_deref(),
+                Some("control_effect_unconfirmed")
+            );
+            assert_eq!(verified.action_outcomes[0].verified, None);
+            assert!(verified.resource_summary.is_none());
+
+            // An independently completed, later historic attempt can
+            // establish success. It is skipped during resume.
+            let mut later = success.clone();
+            later.executed_at = Some(DateTime::from_timestamp(11, 0).unwrap());
+            saved.push(later);
+            assert_eq!(
+                execution_replay_progress(&plan, &saved).unwrap().successful,
+                1
+            );
+            validate_execution_replay(&plan, &saved).unwrap();
+
+            terminal[flag] = false.into();
+            let refused = serde_json::from_value(terminal.clone()).unwrap();
+            validate_execution_replay(&plan, &[start.clone(), refused]).unwrap();
+            terminal[flag] = true.into();
+            terminal["preview"] = "shadow".into();
+            let contradictory = serde_json::from_value(terminal).unwrap();
+            assert!(validate_execution_replay(&plan, &[contradictory]).is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_supervisor_restart_with_a_submission_receipt_refuses_replay() {
+        let action = supervisor_restart_action();
+        let mut failed = execution(&action);
+        failed.status = "failed".into();
+        failed.delivery.supervisor_restart_attempted = Some(true);
+        let plan = make_plan(vec![action]);
+        assert!(validate_execution_replay(&plan, std::slice::from_ref(&failed)).is_err());
+        assert_eq!(
+            report(&plan, &[failed], &[]).action_outcomes[0].outcome,
+            VerifyOutcome::ExecutionUncertain
+        );
     }
 
     #[test]
