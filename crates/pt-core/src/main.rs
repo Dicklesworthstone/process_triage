@@ -4629,14 +4629,14 @@ fn process_policy_candidate(
     // Live policy revalidation precedes the executor's checks in the TUI. It
     // must apply the infrastructure gate before following any writable FD.
     #[cfg(target_os = "linux")]
-    if enforcer.requires_builtin_placement() {
+    if enforcer.requires_peer_protection() {
+        let fuse_server = if enforcer.requires_builtin_placement() {
+            pt_core::collect::protected::holds_fuse_device(proc.pid.0)
+        } else {
+            None
+        };
         if let pt_core::action::prechecks::PreCheckResult::Blocked { reason, .. } =
-            pt_core::action::prechecks::fuse_target_precheck(
-                proc.pid.0,
-                &proc.comm,
-                pt_core::collect::protected::holds_fuse_device(proc.pid.0),
-                action,
-            )
+            enforcer.live_fuse_target_precheck(proc.pid.0, &proc.comm, fuse_server, action)
         {
             return Err(reason);
         }
@@ -4783,14 +4783,14 @@ fn planned_zombie_parent_refusal(
         }
     }
     #[cfg(target_os = "linux")]
-    if protection.filter.builtin_enabled() || enforcer.requires_builtin_placement() {
+    if enforcer.requires_peer_protection() {
+        let fuse_server = if enforcer.requires_builtin_placement() {
+            pt_core::collect::protected::holds_fuse_device(parent.pid.0)
+        } else {
+            None
+        };
         if let pt_core::action::prechecks::PreCheckResult::Blocked { reason, .. } = enforcer
-            .planning_fuse_target_precheck(
-                parent.pid.0,
-                &parent.comm,
-                pt_core::collect::protected::holds_fuse_device(parent.pid.0),
-                Action::Restart,
-            )
+            .planning_fuse_target_precheck(parent.pid.0, &parent.comm, fuse_server, Action::Restart)
         {
             return Some(format!("parent infrastructure protected: {reason}"));
         }
@@ -42382,7 +42382,7 @@ fn candidate_recommendation(
     };
     #[cfg(target_os = "linux")]
     let fuse_refusal =
-        if let Some(subject) = subject.filter(|_| enforcer.requires_builtin_placement()) {
+        if let Some(subject) = subject.filter(|_| enforcer.requires_peer_protection()) {
             match enforcer.planning_fuse_target_precheck(
                 subject.pid.0,
                 &subject.comm,

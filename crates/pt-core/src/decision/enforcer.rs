@@ -458,7 +458,10 @@ impl PolicyEnforcer {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             planning_group_names: Default::default(),
             #[cfg(target_os = "linux")]
-            planning_fuse_peers: Default::default(),
+            planning_fuse_peers: crate::collect::fuse_transport::FusePeerLookup::from_guardrails([
+                &policy.guardrails,
+            ])
+            .map_err(|error| EnforcerError::PolicyInvalid(error.to_string()))?,
             #[cfg(target_os = "linux")]
             planning_fuse_scan: Default::default(),
             protected_categories,
@@ -513,6 +516,15 @@ impl PolicyEnforcer {
             let mut recorded_enforcer = Self::new(recorded, None)?;
             recorded_enforcer.rate_limiter = Arc::clone(&enforcer.rate_limiter);
             enforcer.recorded_policy = Some(Box::new(recorded_enforcer));
+            #[cfg(target_os = "linux")]
+            {
+                enforcer.planning_fuse_peers =
+                    crate::collect::fuse_transport::FusePeerLookup::from_guardrails([
+                        &current.guardrails,
+                        &recorded.guardrails,
+                    ])
+                    .map_err(|error| EnforcerError::PolicyInvalid(error.to_string()))?;
+            }
         }
         Ok(enforcer)
     }
@@ -566,11 +578,37 @@ impl PolicyEnforcer {
     /// start a host-wide peer census. Construct a new enforcer for each scan.
     #[cfg(target_os = "linux")]
     pub fn prepare_planning_fuse_peers(&self, pids: impl IntoIterator<Item = u32>) {
-        if self.requires_builtin_placement() {
+        if self.requires_peer_protection() {
             let _ = self
                 .planning_fuse_scan
-                .set(crate::collect::fuse_transport::FusePeerScan::new(pids));
+                .set(self.planning_fuse_peers.planning_scan(pids));
         }
+    }
+
+    /// Anonymous endpoint dependencies inherit explicit PID and command rules
+    /// from either policy even when built-in infrastructure checks are disabled.
+    #[cfg(target_os = "linux")]
+    pub fn requires_peer_protection(&self) -> bool {
+        self.planning_fuse_peers.requires_inspection()
+    }
+
+    /// Revalidate with a new socket census at the action boundary. Compiled
+    /// policy rules are shared, but planning observations never authorize apply.
+    #[cfg(target_os = "linux")]
+    pub fn live_fuse_target_precheck(
+        &self,
+        pid: u32,
+        comm: &str,
+        evidence: Option<bool>,
+        action: Action,
+    ) -> crate::action::prechecks::PreCheckResult {
+        crate::action::prechecks::fuse_target_precheck_with(
+            pid,
+            comm,
+            evidence,
+            action,
+            &self.planning_fuse_peers.fresh(),
+        )
     }
 
     /// Share a bounded peer observation only for predictions from this scan.
@@ -584,12 +622,17 @@ impl PolicyEnforcer {
         evidence: Option<bool>,
         action: Action,
     ) -> crate::action::prechecks::PreCheckResult {
-        crate::action::prechecks::fuse_target_precheck_with_peer_refusal(evidence, action, || {
-            self.planning_fuse_scan
-                .get()
-                .and_then(|scan| scan.try_refusal(pid, comm))
-                .unwrap_or_else(|| self.planning_fuse_peers.refusal(pid, comm))
-        })
+        crate::action::prechecks::fuse_target_precheck_with_peer_refusal(
+            evidence,
+            action,
+            self.planning_fuse_peers.uses_builtin_protection(),
+            || {
+                self.planning_fuse_scan
+                    .get()
+                    .and_then(|scan| scan.try_refusal(pid, comm))
+                    .unwrap_or_else(|| self.planning_fuse_peers.refusal(pid, comm))
+            },
+        )
     }
 
     /// Retrieve the effective credential group for either applicable policy.

@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const RULE: &str = "builtin.sftp_transport";
@@ -302,6 +302,10 @@ impl Peer {
 enum PeerProtection {
     Fuse(Vec<String>),
     Supervised(String),
+    Policy {
+        rule: &'static str,
+        matched: String,
+    },
     Infrastructure {
         comm: String,
         rule: &'static str,
@@ -328,7 +332,139 @@ impl PeerProtection {
             Self::Supervised(path) => format!(
                 "builtin.peer_transport: anonymous Unix socket peer held by supervised PID {pid} in cgroup {path:?}; inspect its service and transport before taking action"
             ),
+            Self::Policy { rule, matched } => format!(
+                "guardrails.peer_transport: anonymous Unix socket peer held by policy-protected PID {pid}: {rule}: {matched}; inspect its service and transport before taking action"
+            ),
         }
+    }
+}
+
+/// Explicit PID and command rules apply to a verified endpoint holder even
+/// when built-in protection is disabled. These rules never traverse the peer's
+/// own sockets, so policy inheritance cannot recurse around a socket graph.
+struct PeerPolicyRules {
+    protected: super::protected::ProtectedFilter,
+    review: super::protected::ProtectedFilter,
+}
+
+/// Compiled once and shared immutably by a planning batch and fresh live checks.
+/// Multiple policies contribute an additive union: removing a current rule must
+/// not release a dependency protected by the recorded plan's policy.
+struct PeerPolicy {
+    builtin: bool,
+    rules: Vec<PeerPolicyRules>,
+}
+
+impl Default for PeerPolicy {
+    fn default() -> Self {
+        Self {
+            builtin: true,
+            rules: Vec::new(),
+        }
+    }
+}
+
+impl PeerPolicy {
+    fn from_guardrails<'a>(
+        policies: impl IntoIterator<Item = &'a crate::config::policy::Guardrails>,
+    ) -> Result<Self, super::protected::ProtectedFilterError> {
+        let mut builtin = false;
+        let mut rules = Vec::new();
+        for guardrails in policies {
+            builtin |= guardrails.builtin_protection;
+            let protected = super::protected::ProtectedFilter::from_guardrails(guardrails)?;
+            let mut review_rules = guardrails.clone();
+            review_rules.protected_patterns = guardrails.force_review_patterns.clone();
+            let review = super::protected::ProtectedFilter::from_guardrails(&review_rules)?;
+            rules.push(PeerPolicyRules { protected, review });
+        }
+        Ok(Self { builtin, rules })
+    }
+
+    fn requires_inspection(&self) -> bool {
+        self.builtin
+            || self.rules.iter().any(|rules| {
+                !rules.protected.protected_pids().is_empty()
+                    || rules.protected.pattern_count() > 0
+                    || rules.review.pattern_count() > 0
+            })
+    }
+
+    fn command_match(&self, command: &str) -> Option<PeerProtection> {
+        for rules in &self.rules {
+            for (filter, rule) in [
+                (&rules.protected, "guardrails.protected_patterns"),
+                (&rules.review, "guardrails.force_review_patterns"),
+            ] {
+                if let Some(pattern) = filter.matches_any_pattern(command) {
+                    return Some(PeerProtection::Policy {
+                        rule,
+                        matched: pattern.to_string(),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn explicit_protection(&self, pid: u32) -> Result<Option<PeerProtection>, &'static str> {
+        if self
+            .rules
+            .iter()
+            .any(|rules| rules.protected.protected_pids().contains(&pid))
+        {
+            return Ok(Some(PeerProtection::Policy {
+                rule: "guardrails.never_kill_pid",
+                matched: pid.to_string(),
+            }));
+        }
+        if !self
+            .rules
+            .iter()
+            .any(|rules| rules.protected.pattern_count() > 0 || rules.review.pattern_count() > 0)
+        {
+            return Ok(None);
+        }
+        let comm = read_bounded(Path::new(&format!("/proc/{pid}/comm")), 4096)
+            .map_err(|_| "policy peer task name is unavailable")?;
+        let comm = std::str::from_utf8(&comm)
+            .map_err(|_| "policy peer task name is unreadable")?
+            .trim_end();
+        if comm.is_empty() {
+            return Err("policy peer task name is empty");
+        }
+        if let Some(protection) = self.command_match(comm) {
+            return Ok(Some(protection));
+        }
+        let raw = read_bounded(Path::new(&format!("/proc/{pid}/cmdline")), 128 * 1024)
+            .map_err(|_| "policy peer command arguments are unavailable")?;
+        if raw.is_empty() || raw.first() == Some(&0) || !raw.ends_with(&[0]) {
+            return Err("policy peer command arguments are empty or incomplete");
+        }
+        let command = std::str::from_utf8(&raw)
+            .map_err(|_| "policy peer command arguments are unreadable")?
+            .split('\0')
+            .filter(|arg| !arg.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        Ok(self.command_match(&command))
+    }
+
+    fn protection(&self, pid: u32) -> Result<Option<PeerProtection>, &'static str> {
+        let explicit = self.explicit_protection(pid);
+        if matches!(explicit, Ok(Some(_))) || !self.builtin {
+            return explicit;
+        }
+        match protected_endpoint_owner(pid)? {
+            Some(protection) => Ok(Some(protection)),
+            None => explicit,
+        }
+    }
+
+    fn unresolved_transport(&self, pid: u32, comm: &str) -> Option<String> {
+        self.builtin
+            .then(|| unresolved_ssh_refusal(pid, comm))
+            .flatten()
     }
 }
 
@@ -826,6 +962,7 @@ fn index_native_owner(owner: &TargetSockets, targets: &HashMap<u64, u64>, table:
 pub(crate) struct FusePeerScan {
     pids: Vec<u32>,
     state: Mutex<ScanPeerState>,
+    policy: Arc<PeerPolicy>,
 }
 
 #[derive(Default)]
@@ -850,6 +987,7 @@ impl FusePeerScan {
         Self {
             pids: registered,
             state: Mutex::default(),
+            policy: Arc::default(),
         }
     }
 
@@ -861,7 +999,7 @@ impl FusePeerScan {
             comm,
             DESCRIPTOR_BUDGET,
             read_peer_table_for_targets,
-            protected_endpoint_owner,
+            |owner| self.policy.protection(owner),
         )
     }
 
@@ -873,7 +1011,7 @@ impl FusePeerScan {
         read: impl FnOnce(&[&TargetSockets], Instant) -> Option<PeerTable>,
         mut server_protection: impl FnMut(u32) -> Result<Option<PeerProtection>, &'static str>,
     ) -> Option<Option<String>> {
-        if !self.pids.contains(&pid) {
+        if !self.policy.requires_inspection() || !self.pids.contains(&pid) {
             return None;
         }
         // Planning must never wait for another prediction or recover poisoned
@@ -907,6 +1045,7 @@ impl FusePeerScan {
                 Instant::now() + budget,
                 read,
                 &mut server_protection,
+                &self.policy,
             );
             if !batch.has_usable_predictions() {
                 // Unsupported or repeatedly incomplete/over-budget native
@@ -936,6 +1075,7 @@ impl FusePeerScan {
                 batch.table.as_ref(),
                 &mut server_protection,
                 batch.deadline,
+                &self.policy,
             )
         };
         batch.yielded_prediction |= result.is_some();
@@ -1024,6 +1164,7 @@ impl ScanPeerBatch {
         deadline: Instant,
         read: impl FnOnce(&[&TargetSockets], Instant) -> Option<PeerTable>,
         mut server_protection: impl FnMut(u32) -> Result<Option<PeerProtection>, &'static str>,
+        policy: &PeerPolicy,
     ) -> Self {
         let mut entries = BTreeMap::new();
         let mut remaining_descriptors = MAX_DESCRIPTOR_ENTRIES;
@@ -1087,8 +1228,13 @@ impl ScanPeerBatch {
         // candidates beyond either bound retain the existing fresh behavior.
         for pid in pids {
             if let Some(entry) = entries.get_mut(pid) {
-                entry.prediction =
-                    scan_entry_refusal(entry, table.as_ref(), &mut server_protection, deadline);
+                entry.prediction = scan_entry_refusal(
+                    entry,
+                    table.as_ref(),
+                    &mut server_protection,
+                    deadline,
+                    policy,
+                );
             }
         }
         Self {
@@ -1106,6 +1252,7 @@ fn scan_entry_refusal(
     table: Option<&PeerTable>,
     mut server_protection: impl FnMut(u32) -> Result<Option<PeerProtection>, &'static str>,
     deadline: Instant,
+    policy: &PeerPolicy,
 ) -> Option<Option<String>> {
     if Instant::now() >= deadline {
         return None;
@@ -1133,7 +1280,8 @@ fn scan_entry_refusal(
             }
             Err(reason)
                 if reason.starts_with("builtin.fuse_transport:")
-                    || reason.starts_with("builtin.peer_transport:") =>
+                    || reason.starts_with("builtin.peer_transport:")
+                    || reason.starts_with("guardrails.peer_transport:") =>
             {
                 refusal = Some(reason);
             }
@@ -1142,7 +1290,7 @@ fn scan_entry_refusal(
             Err(_) => return None,
         }
     }
-    let refusal = refusal.or_else(|| unresolved_ssh_refusal(target.pid, &entry.comm));
+    let refusal = refusal.or_else(|| policy.unresolved_transport(target.pid, &entry.comm));
     entry.unchanged(deadline).then_some(refusal)
 }
 
@@ -1152,11 +1300,46 @@ fn scan_entry_refusal(
 #[derive(Default)]
 pub(crate) struct FusePeerLookup {
     table: OnceLock<Option<PeerTable>>,
+    policy: Arc<PeerPolicy>,
 }
 
 impl FusePeerLookup {
+    pub(crate) fn from_guardrails<'a>(
+        policies: impl IntoIterator<Item = &'a crate::config::policy::Guardrails>,
+    ) -> Result<Self, super::protected::ProtectedFilterError> {
+        Ok(Self {
+            table: OnceLock::new(),
+            policy: Arc::new(PeerPolicy::from_guardrails(policies)?),
+        })
+    }
+
+    pub(crate) fn requires_inspection(&self) -> bool {
+        self.policy.requires_inspection()
+    }
+
+    pub(crate) fn uses_builtin_protection(&self) -> bool {
+        self.policy.builtin
+    }
+
+    /// An execution cannot inherit a planning census, even when the immutable
+    /// policy rules are shared. A fresh lookup owns its own empty evidence cache.
+    pub(crate) fn fresh(&self) -> Self {
+        Self {
+            table: OnceLock::new(),
+            policy: Arc::clone(&self.policy),
+        }
+    }
+
+    pub(crate) fn planning_scan(&self, pids: impl IntoIterator<Item = u32>) -> FusePeerScan {
+        let mut scan = FusePeerScan::new(pids);
+        scan.policy = Arc::clone(&self.policy);
+        scan
+    }
+
     pub(crate) fn refusal(&self, pid: u32, comm: &str) -> Option<String> {
-        self.refusal_with_reader(pid, comm, read_peer_table, protected_endpoint_owner)
+        self.refusal_with_reader(pid, comm, read_peer_table, |owner| {
+            self.policy.protection(owner)
+        })
     }
 
     #[cfg(test)]
@@ -1177,18 +1360,21 @@ impl FusePeerLookup {
         read: impl FnOnce(&TargetSockets, Instant) -> Option<PeerTable>,
         mut server_protection: impl FnMut(u32) -> Result<Option<PeerProtection>, &'static str>,
     ) -> Option<String> {
+        if !self.policy.requires_inspection() {
+            return None;
+        }
         let deadline = Instant::now() + DESCRIPTOR_BUDGET;
         let Some(target) =
             TargetSockets::collect(Path::new(&format!("/proc/{pid}")), pid, deadline)
         else {
-            return Some(unresolved_ssh_refusal(pid, comm).unwrap_or_else(|| {
+            return Some(self.policy.unresolved_transport(pid, comm).unwrap_or_else(|| {
                 "Unix socket descriptor evidence unavailable, changed, or over budget; refusing without complete infrastructure evidence".to_string()
             }));
         };
         // A process without sockets needs no external peer query. Never refresh
         // this call's deadline during protocol, topology or owner inspection.
         if target.sockets.is_empty() {
-            return unresolved_ssh_refusal(pid, comm);
+            return self.policy.unresolved_transport(pid, comm);
         }
         let namespace_path = directory_path(&target.directory, "ns/net");
         let namespace = File::open(&namespace_path).ok();
@@ -1238,7 +1424,8 @@ impl FusePeerLookup {
             if !unresolved.is_empty() {
                 if let Err(reason) = confirm_non_transport_sockets(&target, &unresolved, deadline) {
                     return Some(
-                        unresolved_ssh_refusal(pid, comm)
+                        self.policy
+                            .unresolved_transport(pid, comm)
                             .unwrap_or_else(|| incomplete_peer_refusal(reason)),
                     );
                 }
@@ -1253,7 +1440,7 @@ impl FusePeerLookup {
                 "socket descriptors, process identity, namespace, or inspection budget changed",
             ));
         }
-        unresolved_ssh_refusal(pid, comm)
+        self.policy.unresolved_transport(pid, comm)
     }
 }
 
@@ -2195,6 +2382,379 @@ mod tests {
         output.read_line(&mut ready).unwrap();
         assert_eq!(ready.trim(), "ready");
         (child, input, output)
+    }
+
+    fn explicit_peer_guardrails() -> crate::config::policy::Guardrails {
+        crate::config::policy::Guardrails {
+            builtin_protection: false,
+            protected_patterns: Vec::new(),
+            force_review_patterns: Vec::new(),
+            protected_users: Vec::new(),
+            never_kill_pid: Vec::new(),
+            never_kill_ppid: Vec::new(),
+            ..Default::default()
+        }
+    }
+
+    fn peer_pattern(pattern: &str) -> crate::config::policy::PatternEntry {
+        crate::config::policy::PatternEntry {
+            pattern: pattern.into(),
+            kind: crate::config::policy::PatternKind::Regex,
+            case_insensitive: false,
+            notes: None,
+        }
+    }
+
+    #[test]
+    fn explicit_peer_rules_protect_verified_holders_with_builtins_disabled() {
+        use crate::action::prechecks::fuse_target_precheck_with;
+        use crate::decision::Action;
+        use std::os::unix::net::UnixStream;
+
+        let (peer, transport) = UnixStream::pair().unwrap();
+        let (mut owner, control, _) = spawn_endpoint_holder(peer, "protected-peer");
+        let (mut helper, input, _) = spawn_endpoint_holder(transport, "pt-helper");
+        let pid = helper.0.id();
+        let owner_pid = owner.0.id();
+        let local = socket_inode(owner_pid, 9).unwrap();
+        let remote = socket_inode(pid, 9).unwrap();
+        let row =
+            format!("u_str ESTAB 0 0 * {local} * {remote} users:((\"peer\",pid={owner_pid},fd=9))");
+
+        for case in ["pid", "comm", "argv", "review"] {
+            let mut guardrails = explicit_peer_guardrails();
+            let rule = match case {
+                "pid" => {
+                    guardrails.never_kill_pid.push(owner_pid);
+                    "guardrails.never_kill_pid"
+                }
+                "comm" => {
+                    guardrails
+                        .protected_patterns
+                        .push(peer_pattern("^protected-peer$"));
+                    "guardrails.protected_patterns"
+                }
+                "argv" => {
+                    // This suffix exists only in the actual NUL-delimited argv,
+                    // not in comm or the topology fixture's owner label.
+                    guardrails
+                        .protected_patterns
+                        .push(peer_pattern("peer-holder protected-peer$"));
+                    "guardrails.protected_patterns"
+                }
+                _ => {
+                    guardrails
+                        .force_review_patterns
+                        .push(peer_pattern("^protected-peer$"));
+                    "guardrails.force_review_patterns"
+                }
+            };
+            let lookup = FusePeerLookup::from_guardrails([&guardrails]).unwrap();
+            assert!(lookup.requires_inspection());
+            assert!(!lookup.uses_builtin_protection());
+            let refusal = lookup
+                .refusal_with(
+                    pid,
+                    "pt-helper",
+                    || Some(index_peers(&row)),
+                    |owner| lookup.policy.protection(owner),
+                )
+                .expect("a verified policy-protected peer must protect its transport");
+            assert!(
+                refusal.contains("guardrails.peer_transport"),
+                "{case}: {refusal}"
+            );
+            assert!(refusal.contains(rule), "{case}: {refusal}");
+            assert!(refusal.contains(&format!("PID {owner_pid}")), "{refusal}");
+
+            let scan = lookup.planning_scan([pid]);
+            let prediction = scan
+                .try_refusal_with(
+                    pid,
+                    "pt-helper",
+                    Duration::from_secs(5),
+                    |_, _| Some(index_peers(&row)),
+                    |owner| lookup.policy.protection(owner),
+                )
+                .flatten()
+                .expect("the planning batch must inherit the same explicit policy");
+            assert!(prediction.contains(rule), "{case}: {prediction}");
+            for action in [
+                Action::Pause,
+                Action::Freeze,
+                Action::Kill,
+                Action::Restart,
+                Action::Renice,
+                Action::Throttle,
+                Action::CapMemory,
+                Action::Quarantine,
+            ] {
+                assert!(
+                    !fuse_target_precheck_with(pid, "pt-helper", None, action, &lookup).is_passed(),
+                    "{case}: {action:?} must preserve the protected dependency"
+                );
+            }
+            let fresh = lookup.fresh();
+            assert!(
+                fresh.table.get().is_none(),
+                "apply cannot inherit the planning census"
+            );
+            for action in [
+                Action::Keep,
+                Action::Resume,
+                Action::Unfreeze,
+                Action::Unquarantine,
+            ] {
+                assert!(
+                    fuse_target_precheck_with(pid, "pt-helper", None, action, &fresh).is_passed()
+                );
+            }
+            assert!(
+                fresh.table.get().is_none(),
+                "recovery must not initiate a census"
+            );
+        }
+        drop((control, input));
+        assert!(owner.0.wait().unwrap().success());
+        assert!(helper.0.wait().unwrap().success());
+    }
+
+    #[test]
+    fn explicit_peer_rules_preserve_ordinary_negative_and_disabled_builtins() {
+        use std::os::unix::net::UnixStream;
+
+        let (peer, transport) = UnixStream::pair().unwrap();
+        let (mut owner, control, _) = spawn_endpoint_holder(peer, "tmux");
+        let (mut helper, input, _) = spawn_endpoint_holder(transport, "pt-helper");
+        let pid = helper.0.id();
+        let owner_pid = owner.0.id();
+        let local = socket_inode(owner_pid, 9).unwrap();
+        let remote = socket_inode(pid, 9).unwrap();
+        let row =
+            format!("u_str ESTAB 0 0 * {local} * {remote} users:((\"peer\",pid={owner_pid},fd=9))");
+        let mut guardrails = explicit_peer_guardrails();
+        let disabled = FusePeerLookup::from_guardrails([&guardrails]).unwrap();
+        assert!(!disabled.requires_inspection());
+        assert!(disabled.refusal(u32::MAX, "ssh").is_none());
+        guardrails
+            .protected_patterns
+            .push(peer_pattern("^unrelated-protected-service$"));
+        let lookup = FusePeerLookup::from_guardrails([&guardrails]).unwrap();
+        assert!(lookup.requires_inspection());
+        assert!(lookup
+            .policy
+            .unresolved_transport(u32::MAX, "ssh")
+            .is_none());
+        assert!(
+            lookup
+                .refusal_with(
+                    pid,
+                    "pt-helper",
+                    || Some(index_peers(&row)),
+                    |owner| { lookup.policy.protection(owner) }
+                )
+                .is_none(),
+            "disabled built-ins must not reclassify tmux as an explicitly protected peer"
+        );
+        let scan = lookup.planning_scan([pid]);
+        assert_eq!(
+            scan.try_refusal_with(
+                pid,
+                "pt-helper",
+                Duration::from_secs(5),
+                |_, _| Some(index_peers(&row)),
+                |owner| lookup.policy.protection(owner),
+            ),
+            Some(None)
+        );
+        let unavailable = lookup
+            .fresh()
+            .refusal_with(
+                pid,
+                "pt-helper",
+                || None,
+                |owner| lookup.policy.protection(owner),
+            )
+            .unwrap();
+        assert!(unavailable.contains("evidence incomplete"), "{unavailable}");
+        drop((control, input));
+        assert!(owner.0.wait().unwrap().success());
+        assert!(helper.0.wait().unwrap().success());
+    }
+
+    #[test]
+    fn explicit_peer_rules_recheck_policy_matches_and_replaced_endpoints() {
+        use std::io::{BufRead, Write};
+        use std::os::unix::net::UnixStream;
+
+        let (peer, transport) = UnixStream::pair().unwrap();
+        // Keep an unreported copy live so replacing the reported FD cannot be
+        // confused with a kernel-confirmed disconnected socket.
+        let retained = peer.try_clone().unwrap();
+        let (mut owner, mut control, mut output) = spawn_endpoint_holder(peer, "protected-peer");
+        let (mut helper, input, _) = spawn_endpoint_holder(transport, "pt-helper");
+        let pid = helper.0.id();
+        let owner_pid = owner.0.id();
+        let local = socket_inode(owner_pid, 9).unwrap();
+        let remote = socket_inode(pid, 9).unwrap();
+        let row =
+            format!("u_str ESTAB 0 0 * {local} * {remote} users:((\"peer\",pid={owner_pid},fd=9))");
+        let mut guardrails = explicit_peer_guardrails();
+        guardrails
+            .protected_patterns
+            .push(peer_pattern("^protected-peer$"));
+        let lookup = FusePeerLookup::from_guardrails([&guardrails]).unwrap();
+        let scan = lookup.planning_scan([pid]);
+        writeln!(control, "ordinary").unwrap();
+        let mut acknowledged = String::new();
+        output.read_line(&mut acknowledged).unwrap();
+        assert_eq!(acknowledged.trim(), "ordinary");
+        assert_eq!(
+            scan.try_refusal_with(
+                pid,
+                "pt-helper",
+                Duration::from_secs(5),
+                |_, _| Some(index_peers(&row)),
+                |owner| lookup.policy.protection(owner),
+            ),
+            Some(None)
+        );
+        writeln!(control, "protected").unwrap();
+        acknowledged.clear();
+        output.read_line(&mut acknowledged).unwrap();
+        assert_eq!(acknowledged.trim(), "protected");
+        let protected = scan
+            .try_refusal_with(
+                pid,
+                "pt-helper",
+                Duration::from_secs(5),
+                |_, _| panic!("a known owner must be rechecked in the existing planning batch"),
+                |owner| lookup.policy.protection(owner),
+            )
+            .flatten()
+            .unwrap();
+        assert!(
+            protected.contains("guardrails.protected_patterns"),
+            "{protected}"
+        );
+        assert!(lookup
+            .refusal_with(
+                pid,
+                "pt-helper",
+                || Some(index_peers(&row)),
+                |owner| lookup.policy.protection(owner),
+            )
+            .unwrap()
+            .contains("guardrails.peer_transport"));
+        writeln!(control, "detached").unwrap();
+        acknowledged.clear();
+        output.read_line(&mut acknowledged).unwrap();
+        assert_eq!(acknowledged.trim(), "detached");
+        let stale = lookup
+            .refusal_with(
+                pid,
+                "pt-helper",
+                || panic!("stale endpoint evidence must refuse without granting a cached negative"),
+                |owner| lookup.policy.protection(owner),
+            )
+            .unwrap();
+        assert!(
+            stale.contains("evidence incomplete") && stale.contains("changed"),
+            "{stale}"
+        );
+        assert!(!stale.contains("guardrails.peer_transport"), "{stale}");
+        assert_eq!(
+            scan.try_refusal_with(
+                pid,
+                "pt-helper",
+                Duration::from_secs(5),
+                |_, _| panic!("changed endpoint requires a fresh caller observation"),
+                |owner| lookup.policy.protection(owner),
+            ),
+            None
+        );
+        drop(retained);
+        drop((control, input));
+        assert!(owner.0.wait().unwrap().success());
+        assert!(helper.0.wait().unwrap().success());
+    }
+
+    #[test]
+    fn explicit_peer_rules_union_current_and_recorded_policies_at_live_boundaries() {
+        use crate::action::prechecks::{
+            LivePreCheckConfig, LivePreCheckProvider, PreCheckProvider, PreCheckResult,
+        };
+        use crate::decision::{Action, PolicyEnforcer};
+        use std::os::unix::net::UnixStream;
+
+        let (peer, transport) = UnixStream::pair().unwrap();
+        let (mut owner, control, _) = spawn_endpoint_holder(peer, "protected-peer");
+        let (mut helper, input, _) = spawn_endpoint_holder(transport, "pt-helper");
+        let pid = helper.0.id();
+        let owner_pid = owner.0.id();
+        let local = socket_inode(owner_pid, 9).unwrap();
+        let remote = socket_inode(pid, 9).unwrap();
+        let row =
+            format!("u_str ESTAB 0 0 * {local} * {remote} users:((\"peer\",pid={owner_pid},fd=9))");
+        let mut ordinary = crate::config::policy::Policy::default();
+        ordinary.guardrails = explicit_peer_guardrails();
+        let mut protected = ordinary.clone();
+        protected.guardrails.never_kill_pid.push(owner_pid);
+        for (current, recorded) in [(&ordinary, &protected), (&protected, &ordinary)] {
+            let lookup =
+                FusePeerLookup::from_guardrails([&current.guardrails, &recorded.guardrails])
+                    .unwrap();
+            let refusal = lookup
+                .refusal_with(
+                    pid,
+                    "pt-helper",
+                    || Some(index_peers(&row)),
+                    |owner| lookup.policy.protection(owner),
+                )
+                .unwrap();
+            assert!(refusal.contains("guardrails.never_kill_pid"), "{refusal}");
+            let enforcer =
+                PolicyEnforcer::new_with_recorded_policy(current, Some(recorded), None).unwrap();
+            assert!(enforcer.requires_peer_protection());
+            assert!(!enforcer.requires_builtin_placement());
+            if live_peer_tools_available() {
+                enforcer.prepare_planning_fuse_peers([pid]);
+                for result in [
+                    enforcer.planning_fuse_target_precheck(pid, "pt-helper", None, Action::Pause),
+                    enforcer.live_fuse_target_precheck(pid, "pt-helper", None, Action::Kill),
+                ] {
+                    assert!(matches!(result, PreCheckResult::Blocked { reason, .. }
+                        if reason.contains("guardrails.never_kill_pid") && reason.contains(&format!("PID {owner_pid}"))));
+                }
+            }
+        }
+        if live_peer_tools_available() {
+            let provider = LivePreCheckProvider::new(
+                Some(&protected.guardrails),
+                LivePreCheckConfig::default(),
+            )
+            .unwrap();
+            assert!(
+                matches!(provider.check_not_protected_for_action(pid, Action::Pause),
+                PreCheckResult::Blocked { reason, .. } if reason.contains("guardrails.never_kill_pid"))
+            );
+            for action in [
+                Action::Keep,
+                Action::Resume,
+                Action::Unfreeze,
+                Action::Unquarantine,
+            ] {
+                assert!(
+                    provider
+                        .check_not_protected_for_action(pid, action)
+                        .is_passed(),
+                    "{action:?}"
+                );
+            }
+        }
+        drop((control, input));
+        assert!(owner.0.wait().unwrap().success());
+        assert!(helper.0.wait().unwrap().success());
     }
 
     #[test]

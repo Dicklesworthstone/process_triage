@@ -904,7 +904,12 @@ pub(crate) fn fuse_target_precheck_with(
     action: Action,
     lookup: &crate::collect::fuse_transport::FusePeerLookup,
 ) -> PreCheckResult {
-    fuse_target_precheck_with_peer_refusal(evidence, action, || lookup.refusal(pid, comm))
+    fuse_target_precheck_with_peer_refusal(
+        evidence,
+        action,
+        lookup.uses_builtin_protection(),
+        || lookup.refusal(pid, comm),
+    )
 }
 
 /// Keep the device and recovery gates ahead of either fresh execution evidence
@@ -914,16 +919,20 @@ pub(crate) fn fuse_target_precheck_with(
 pub(crate) fn fuse_target_precheck_with_peer_refusal(
     evidence: Option<bool>,
     action: Action,
+    builtin_protection: bool,
     peer_refusal: impl FnOnce() -> Option<String>,
 ) -> PreCheckResult {
-    let device = fuse_action_precheck(evidence, action);
-    if !device.is_passed()
-        || matches!(
-            action,
-            Action::Keep | Action::Resume | Action::Unfreeze | Action::Unquarantine
-        )
-    {
-        return device;
+    if matches!(
+        action,
+        Action::Keep | Action::Resume | Action::Unfreeze | Action::Unquarantine
+    ) {
+        return PreCheckResult::Passed;
+    }
+    if builtin_protection {
+        let device = fuse_action_precheck(evidence, action);
+        if !device.is_passed() {
+            return device;
+        }
     }
     match peer_refusal() {
         Some(reason) => PreCheckResult::Blocked {
@@ -3287,6 +3296,9 @@ fn automated_descriptor_observations(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct LivePreCheckProvider {
     protected_filter: Option<ProtectedFilter>,
+    /// Immutable configured rules; every admission uses a fresh peer census.
+    #[cfg(target_os = "linux")]
+    protected_peers: crate::collect::fuse_transport::FusePeerLookup,
     /// Extra policy rules that cannot be waived for unattended execution.
     #[cfg(target_os = "linux")]
     automated_review_filter: Option<ProtectedFilter>,
@@ -3680,6 +3692,9 @@ impl LivePreCheckProvider {
             .map(ProtectedFilter::from_guardrails)
             .transpose()?;
         #[cfg(target_os = "linux")]
+        let protected_peers =
+            crate::collect::fuse_transport::FusePeerLookup::from_guardrails(guardrails)?;
+        #[cfg(target_os = "linux")]
         let automated_review_filter = guardrails
             .map(|guardrails| {
                 let mut review_rules = guardrails.clone();
@@ -3711,6 +3726,8 @@ impl LivePreCheckProvider {
 
         Ok(Self {
             protected_filter,
+            #[cfg(target_os = "linux")]
+            protected_peers,
             #[cfg(target_os = "linux")]
             automated_review_filter,
             #[cfg(target_os = "linux")]
@@ -3817,6 +3834,10 @@ impl LivePreCheckProvider {
     pub fn with_defaults() -> Self {
         let guardrails = Guardrails::default();
         let protected_filter = ProtectedFilter::from_guardrails(&guardrails).ok();
+        #[cfg(target_os = "linux")]
+        let protected_peers =
+            crate::collect::fuse_transport::FusePeerLookup::from_guardrails([&guardrails])
+                .expect("default peer protection patterns must compile");
         let known_supervisors: HashSet<String> = [
             "systemd",
             "init",
@@ -3833,6 +3854,8 @@ impl LivePreCheckProvider {
         .collect();
         Self {
             protected_filter,
+            #[cfg(target_os = "linux")]
+            protected_peers,
             #[cfg(target_os = "linux")]
             automated_review_filter: None,
             #[cfg(target_os = "linux")]
@@ -4243,20 +4266,31 @@ impl LivePreCheckProvider {
                         ),
                     };
                 }
-                // Prefer direct descriptor evidence to ancestry heuristics so
-                // a FUSE server always gets mount-specific remediation.
-                #[cfg(target_os = "linux")]
-                {
-                    let result = fuse_target_precheck(
-                        pid,
-                        &comm,
-                        crate::collect::protected::holds_fuse_device(pid),
-                        action,
-                    );
-                    if !result.is_passed() {
-                        return result;
-                    }
+            }
+
+            // Explicit owner rules also protect anonymous transport helpers
+            // when built-ins are disabled. Direct FUSE evidence is required
+            // only by the built-in policy, and never fabricated as a negative.
+            #[cfg(target_os = "linux")]
+            if self.protected_peers.requires_inspection() {
+                let evidence = if self.protected_peers.uses_builtin_protection() {
+                    crate::collect::protected::holds_fuse_device(pid)
+                } else {
+                    None
+                };
+                let result = fuse_target_precheck_with(
+                    pid,
+                    &comm,
+                    evidence,
+                    action,
+                    &self.protected_peers.fresh(),
+                );
+                if !result.is_passed() {
+                    return result;
                 }
+            }
+
+            if filter.builtin_enabled() {
                 if let Some((daemon_pid, daemon)) =
                     crate::collect::protected::live_service_ancestor(pid)
                 {
@@ -5950,17 +5984,18 @@ mod tests {
         ] {
             for evidence in [Some(true), None] {
                 assert!(
-                    !fuse_target_precheck_with_peer_refusal(evidence, action, || {
+                    !fuse_target_precheck_with_peer_refusal(evidence, action, true, || {
                         panic!("a refused FUSE device must not start a peer observation")
                     })
                     .is_passed()
                 );
             }
             assert!(
-                fuse_target_precheck_with_peer_refusal(Some(false), action, || None).is_passed()
+                fuse_target_precheck_with_peer_refusal(Some(false), action, true, || None)
+                    .is_passed()
             );
             assert!(matches!(
-                fuse_target_precheck_with_peer_refusal(Some(false), action, || {
+                fuse_target_precheck_with_peer_refusal(Some(false), action, true, || {
                     Some("protected peer from this planning observation".to_string())
                 }),
                 PreCheckResult::Blocked { check: PreCheck::CheckNotProtected, reason }
@@ -5975,8 +6010,45 @@ mod tests {
         ] {
             for evidence in [Some(true), Some(false), None] {
                 assert!(
-                    fuse_target_precheck_with_peer_refusal(evidence, action, || {
+                    fuse_target_precheck_with_peer_refusal(evidence, action, true, || {
                         panic!("recovery must not depend on peer observation availability")
+                    })
+                    .is_passed()
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explicit_peer_gate_runs_without_builtin_device_requirements() {
+        for evidence in [Some(true), Some(false), None] {
+            for action in [
+                Action::Pause,
+                Action::Freeze,
+                Action::Kill,
+                Action::CapMemory,
+            ] {
+                assert!(matches!(
+                    fuse_target_precheck_with_peer_refusal(evidence, action, false, || {
+                        Some("guardrails.peer_transport: configured owner remains protected".into())
+                    }),
+                    PreCheckResult::Blocked { reason, .. } if reason.starts_with("guardrails.peer_transport:")
+                ));
+                assert!(
+                    fuse_target_precheck_with_peer_refusal(evidence, action, false, || None)
+                        .is_passed()
+                );
+            }
+            for action in [
+                Action::Keep,
+                Action::Resume,
+                Action::Unfreeze,
+                Action::Unquarantine,
+            ] {
+                assert!(
+                    fuse_target_precheck_with_peer_refusal(evidence, action, false, || {
+                        panic!("recovery cannot depend on policy peer evidence")
                     })
                     .is_passed()
                 );
