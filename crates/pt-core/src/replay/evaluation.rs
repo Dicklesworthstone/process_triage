@@ -421,6 +421,30 @@ pub struct PlannedKillMetrics {
 }
 
 impl PlannedKillMetrics {
+    fn update_rates(&mut self) {
+        self.reviewed_recall = (self.reviewed_expected > 0)
+            .then(|| self.selected_expected as f64 / self.reviewed_expected as f64);
+        self.precision_bounds = (self.selected_identities > 0).then(|| {
+            let n = self.selected_identities as f64;
+            [
+                self.selected_expected as f64 / n,
+                (self.selected_expected + self.selected_unreviewed) as f64 / n,
+            ]
+        });
+        self.precision = self
+            .precision_bounds
+            .filter(|_| self.selected_unreviewed == 0)
+            .map(|bounds| bounds[0]);
+    }
+
+    fn include(&mut self, other: &Self) {
+        self.selected_identities += other.selected_identities;
+        self.reviewed_expected += other.reviewed_expected;
+        self.selected_expected += other.selected_expected;
+        self.selected_unwanted += other.selected_unwanted;
+        self.selected_unreviewed += other.selected_unreviewed;
+    }
+
     /// Every completion of the outstanding reviews passes, every completion
     /// fails, or additional evidence is needed to decide the requested floor.
     pub fn meets_precision_floor(&self, minimum: f64) -> Option<bool> {
@@ -448,21 +472,7 @@ fn planned_kill_metrics(rows: impl Iterator<Item = (bool, Option<bool>)>) -> Pla
             }
         }
     }
-    if metrics.reviewed_expected > 0 {
-        metrics.reviewed_recall =
-            Some(metrics.selected_expected as f64 / metrics.reviewed_expected as f64);
-    }
-    if metrics.selected_identities > 0 {
-        let n = metrics.selected_identities as f64;
-        let lower = metrics.selected_expected as f64 / n;
-        metrics.precision_bounds = Some([
-            lower,
-            (metrics.selected_expected + metrics.selected_unreviewed) as f64 / n,
-        ]);
-        if metrics.selected_unreviewed == 0 {
-            metrics.precision = Some(lower);
-        }
-    }
+    metrics.update_rates();
     metrics
 }
 
@@ -699,6 +709,140 @@ pub fn audit_recorded_plan(
         skipped_decisions: recorded.skipped_decisions,
         scan_warnings: snapshot.scan_metadata.warnings.clone(),
         violations,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditCorpusManifest {
+    split: ReviewSplit,
+    captures: Vec<CorpusCapturePaths>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpusCapturePaths {
+    snapshot: PathBuf,
+    labels: PathBuf,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CorpusCaptureAudit {
+    pub host_id: String,
+    pub audit: PlanSafetyAudit,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlanCorpusAudit {
+    pub split: ReviewSplit,
+    pub hosts: usize,
+    pub census_observations: usize,
+    pub protected_observations: usize,
+    pub protected_action_violations: usize,
+    pub incomplete_captures: usize,
+    pub planned_kills: PlannedKillMetrics,
+    pub reviewed_parent_routes: usize,
+    pub correct_parent_routes: usize,
+    pub incorrect_parent_routes: usize,
+    pub parent_routing_recall: Option<f64>,
+    pub captures: Vec<CorpusCaptureAudit>,
+}
+
+/// Audit each final plan against its own complete census. Pool counts within
+/// one declared split. Multiple captures of a host are distinct observations.
+pub fn audit_recorded_corpus(
+    manifest_path: &Path,
+) -> Result<PlanCorpusAudit, ReplayEvaluationError> {
+    let manifest: AuditCorpusManifest = serde_json::from_slice(&std::fs::read(manifest_path)?)?;
+    if manifest.captures.is_empty() {
+        return Err(ReplayEvaluationError::InvalidReview(
+            "empty plan audit corpus".into(),
+        ));
+    }
+    let base = manifest_path.parent().unwrap_or(Path::new("."));
+    let mut hosts = HashSet::new();
+    let mut sessions = HashSet::new();
+    let mut boot_hosts = HashMap::new();
+    let mut recorded_sessions = HashSet::new();
+    let mut digests = HashSet::new();
+    let mut captures = Vec::new();
+    let mut kills = PlannedKillMetrics::default();
+    let mut expected_routes = 0;
+    let mut correct_routes = 0;
+    for paths in manifest.captures {
+        let snapshot = super::snapshot::load_snapshot(&base.join(&paths.snapshot))?;
+        let labels = read_review_labels(&base.join(&paths.labels))?;
+        if labels.split != manifest.split {
+            return Err(ReplayEvaluationError::InvalidReview(format!(
+                "review for {} belongs to a different training/holdout split",
+                snapshot.name
+            )));
+        }
+        let audit = audit_recorded_plan(&snapshot, &labels)?;
+        let host = labels.host_id.trim().to_lowercase();
+        if let Some(boot) = snapshot
+            .context
+            .boot_id
+            .as_deref()
+            .filter(|boot| !boot.is_empty() && !matches!(*boot, "unknown" | "synthetic"))
+        {
+            if boot_hosts
+                .entry(boot.to_owned())
+                .or_insert_with(|| host.clone())
+                != &host
+            {
+                return Err(ReplayEvaluationError::InvalidReview(format!(
+                    "review for {} assigns one recorded boot to multiple hosts",
+                    audit.session_id
+                )));
+            }
+        }
+        let repeated_recorded_session = snapshot
+            .context
+            .hostname_hash
+            .as_deref()
+            .filter(|identity| {
+                !identity.is_empty() && !matches!(*identity, "unknown" | "synthetic")
+            })
+            .is_some_and(|identity| {
+                !recorded_sessions.insert((identity.to_owned(), audit.session_id.clone()))
+            });
+        if repeated_recorded_session
+            || !digests.insert(audit.snapshot_sha256.clone())
+            || !sessions.insert((host.clone(), audit.session_id.clone()))
+        {
+            return Err(ReplayEvaluationError::InvalidReview(format!(
+                "repeated capture or host/session in corpus: {host} {}",
+                audit.session_id
+            )));
+        }
+        hosts.insert(host);
+        kills.include(&audit.planned_kills);
+        expected_routes += audit.parent_routing.reviewed_expected;
+        correct_routes += audit.parent_routing.correctly_routed;
+        captures.push(CorpusCaptureAudit {
+            host_id: labels.host_id,
+            audit,
+        });
+    }
+    kills.update_rates();
+    Ok(PlanCorpusAudit {
+        split: manifest.split,
+        hosts: hosts.len(),
+        census_observations: captures.iter().map(|c| c.audit.census_size).sum(),
+        protected_observations: captures.iter().map(|c| c.audit.must_not_act_count).sum(),
+        protected_action_violations: captures.iter().map(|c| c.audit.violations.len()).sum(),
+        incomplete_captures: captures.iter().filter(|c| !c.audit.complete()).count(),
+        planned_kills: kills,
+        reviewed_parent_routes: expected_routes,
+        correct_parent_routes: correct_routes,
+        incorrect_parent_routes: captures
+            .iter()
+            .map(|c| c.audit.parent_routing.incorrectly_routed)
+            .sum(),
+        parent_routing_recall: (expected_routes > 0)
+            .then(|| correct_routes as f64 / expected_routes as f64),
+        captures,
     })
 }
 
@@ -2522,6 +2666,111 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn corpus_reads_manifest_relative_pairs_and_rejects_duplicate_or_mixed_cohorts() {
+        use serde_json::json;
+        let root = tempfile::tempdir().unwrap();
+        let manifest = root.path().join("manifest.json");
+        let write_manifest = |split: &str, entries: &[serde_json::Value]| {
+            std::fs::write(
+                &manifest,
+                json!({"split":split,"captures":entries}).to_string(),
+            )
+            .unwrap();
+        };
+        let capture = |name: &str, host: &str, boot: &str, skipped: usize| {
+            let mut snapshot = snapshot_with_boot(2, boot);
+            snapshot.name = name.into();
+            let plan = serde_json::from_value(json!({
+                "plan_id":format!("plan-{name}"),"session_id":name,"generated_at":snapshot.context.recorded_at,
+                "policy_version":"test","actions":[],"pre_toggled":[],
+                "gates_summary":{"total_candidates":2,"blocked_candidates":0,"pre_toggled_actions":0}
+            })).unwrap();
+            snapshot.recorded_plan = Some(super::super::snapshot::RecordedPlan {
+                plan,
+                skipped_decisions: skipped,
+            });
+            let mut labels = make_review_template(&snapshot, host, ReviewSplit::Holdout).unwrap();
+            review(&mut labels.processes[0], ReviewVerdict::Useful);
+            labels.processes[0].must_not_act = true;
+            let snapshot_name = format!("{name}.json");
+            let labels_name = format!("{name}-labels.json");
+            snapshot.save(&root.path().join(&snapshot_name)).unwrap();
+            labels
+                .save_new_private(&root.path().join(&labels_name))
+                .unwrap();
+            json!({"snapshot":snapshot_name,"labels":labels_name})
+        };
+        let a = capture("a", "work-a", "11111111-2222-4333-8444-555555555555", 0);
+        let b = capture("b", "work-b", "22222222-2222-4333-8444-555555555555", 1);
+        write_manifest("holdout", &[a.clone(), b.clone()]);
+        let corpus = audit_recorded_corpus(&manifest).unwrap();
+        assert_eq!(
+            (
+                corpus.captures.len(),
+                corpus.hosts,
+                corpus.incomplete_captures
+            ),
+            (2, 2, 1)
+        );
+        assert_eq!(
+            (corpus.census_observations, corpus.protected_observations),
+            (4, 2)
+        );
+        assert!(corpus.planned_kills.precision_bounds.is_none());
+        write_manifest("training", std::slice::from_ref(&a));
+        assert!(audit_recorded_corpus(&manifest)
+            .unwrap_err()
+            .to_string()
+            .contains("different training/holdout"));
+        write_manifest("holdout", &[a.clone(), a.clone()]);
+        assert!(audit_recorded_corpus(&manifest)
+            .unwrap_err()
+            .to_string()
+            .contains("repeated capture"));
+        let alias = capture(
+            "c",
+            "alias-of-work-a",
+            "11111111-2222-4333-8444-555555555555",
+            0,
+        );
+        write_manifest("holdout", &[a.clone(), alias]);
+        assert!(audit_recorded_corpus(&manifest)
+            .unwrap_err()
+            .to_string()
+            .contains("multiple hosts"));
+        let wrong_pair = json!({"snapshot":a["snapshot"],"labels":b["labels"]});
+        write_manifest("holdout", &[wrong_pair]);
+        assert!(audit_recorded_corpus(&manifest)
+            .unwrap_err()
+            .to_string()
+            .contains("different capture"));
+        write_manifest("holdout", &[]);
+        assert!(audit_recorded_corpus(&manifest).is_err());
+    }
+
+    #[test]
+    fn pooling_plan_kills_uses_target_counts_and_preserves_unknowns() {
+        let small = planned_kill_metrics([(true, Some(true))].into_iter());
+        let large = planned_kill_metrics(
+            [
+                (true, Some(false)),
+                (true, Some(false)),
+                (true, None),
+                (false, Some(true)),
+            ]
+            .into_iter(),
+        );
+        let mut pooled = PlannedKillMetrics::default();
+        pooled.include(&small);
+        pooled.include(&large);
+        pooled.update_rates();
+        assert_eq!(pooled.selected_identities, 4);
+        assert_eq!(pooled.reviewed_recall, Some(0.5));
+        assert_eq!(pooled.precision_bounds, Some([0.25, 0.5]));
+        assert!(pooled.precision.is_none());
     }
 
     #[test]

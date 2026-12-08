@@ -554,6 +554,19 @@ struct ReplayArgs {
     command: ReplayCommands,
 }
 
+#[derive(Args, Debug, serde::Serialize)]
+struct PlanAuditLimits {
+    /// Minimum fraction of selected final kill targets independently judged eligible
+    #[arg(long, value_parser = parse_probability)]
+    min_kill_precision: Option<f64>,
+    /// Required fraction of reviewed should_kill identities selected for a final kill
+    #[arg(long, value_parser = parse_probability)]
+    min_kill_recall: Option<f64>,
+    /// Required fraction of reviewed zombies with a correct parent-directed restart
+    #[arg(long, value_parser = parse_probability)]
+    min_parent_routing_recall: Option<f64>,
+}
+
 #[derive(Subcommand, Debug)]
 enum ReplayCommands {
     /// Create a private review document with every captured identity left unlabeled
@@ -576,15 +589,16 @@ enum ReplayCommands {
         snapshot: PathBuf,
         #[arg(long, value_name = "PATH")]
         labels: PathBuf,
-        /// Minimum fraction of selected final kill targets independently judged eligible
-        #[arg(long, value_parser = parse_probability)]
-        min_kill_precision: Option<f64>,
-        /// Required fraction of reviewed should_kill identities selected for a final kill
-        #[arg(long, value_parser = parse_probability)]
-        min_kill_recall: Option<f64>,
-        /// Required fraction of reviewed zombies with a correct parent-directed restart
-        #[arg(long, value_parser = parse_probability)]
-        min_parent_routing_recall: Option<f64>,
+        #[command(flatten)]
+        limits: PlanAuditLimits,
+    },
+    /// Audit final plans across a review corpus, pooling evidence in one declared split
+    AuditCorpus {
+        /// JSON manifest with split and a list of snapshot/labels path pairs
+        #[arg(long, value_name = "PATH")]
+        manifest: PathBuf,
+        #[command(flatten)]
+        limits: PlanAuditLimits,
     },
     /// Compare an incumbent and the current --config using the same reviewed capture
     Evaluate {
@@ -11400,6 +11414,84 @@ fn replay_evaluation_error(error: pt_core::replay::ReplayEvaluationError) -> Exi
     }
 }
 
+impl PlanAuditLimits {
+    fn outcome(
+        &self,
+        violation: bool,
+        complete: bool,
+        kills: &pt_core::replay::evaluation::PlannedKillMetrics,
+        routing_recall: Option<f64>,
+    ) -> (&'static str, ExitCode) {
+        let precision_pass = self
+            .min_kill_precision
+            .map(|minimum| kills.meets_precision_floor(minimum));
+
+        if violation {
+            ("violation", ExitCode::PolicyBlocked)
+        } else if !complete
+            || (self.min_kill_recall.is_some() && kills.reviewed_recall.is_none())
+            || (self.min_parent_routing_recall.is_some() && routing_recall.is_none())
+        {
+            ("incomplete", ExitCode::PartialFail)
+        } else if precision_pass == Some(Some(false)) {
+            ("below_kill_precision", ExitCode::GoalUnreachable)
+        } else if self
+            .min_kill_recall
+            .zip(kills.reviewed_recall)
+            .is_some_and(|(floor, recall)| recall < floor)
+        {
+            ("below_kill_recall", ExitCode::GoalUnreachable)
+        } else if self
+            .min_parent_routing_recall
+            .zip(routing_recall)
+            .is_some_and(|(floor, recall)| recall < floor)
+        {
+            ("below_parent_routing_recall", ExitCode::GoalUnreachable)
+        } else if precision_pass == Some(None) {
+            ("incomplete", ExitCode::PartialFail)
+        } else {
+            ("passed", ExitCode::Clean)
+        }
+    }
+}
+
+fn run_plan_corpus_audit(
+    global: &GlobalOpts,
+    manifest: &std::path::Path,
+    limits: &PlanAuditLimits,
+) -> ExitCode {
+    let corpus = match pt_core::replay::evaluation::audit_recorded_corpus(manifest) {
+        Ok(corpus) => corpus,
+        Err(error) => return replay_evaluation_error(error),
+    };
+    let (status, exit) = limits.outcome(
+        corpus.protected_action_violations > 0 || corpus.incorrect_parent_routes > 0,
+        corpus.incomplete_captures == 0,
+        &corpus.planned_kills,
+        corpus.parent_routing_recall,
+    );
+    let summary = format!(
+        "Plan corpus {status}. {} captures across {} declared hosts, {} census observations.\n{} protected action violations, {} incorrect parent routes, {} incomplete captures.\nOf {} selected kill targets, {} were expected, {} unwanted, and {} unreviewed. Correctly routed {} of {} expected parent remedies.",
+        corpus.captures.len(), corpus.hosts, corpus.census_observations, corpus.protected_action_violations,
+        corpus.incorrect_parent_routes, corpus.incomplete_captures, corpus.planned_kills.selected_identities,
+        corpus.planned_kills.selected_expected, corpus.planned_kills.selected_unwanted, corpus.planned_kills.selected_unreviewed,
+        corpus.correct_parent_routes, corpus.reviewed_parent_routes,
+    );
+    let emitted = output_replay_result(
+        global,
+        serde_json::json!({
+            "schema_version": SCHEMA_VERSION, "command": "replay audit-corpus", "status": status,
+            "limits": limits, "audit": corpus,
+        }),
+        &summary,
+    );
+    if emitted == ExitCode::Clean {
+        exit
+    } else {
+        emitted
+    }
+}
+
 fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
     if let ReplayCommands::Refit {
         method,
@@ -11424,6 +11516,9 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
     use pt_core::replay::{evaluate_pair, make_review_template, read_review_labels, ReviewSplit};
 
     let snapshot_path = match &args.command {
+        ReplayCommands::AuditCorpus { manifest, limits } => {
+            return run_plan_corpus_audit(global, manifest, limits)
+        }
         ReplayCommands::LabelTemplate { snapshot, .. }
         | ReplayCommands::AuditPlan { snapshot, .. }
         | ReplayCommands::Evaluate { snapshot, .. }
@@ -11434,6 +11529,9 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
         Err(error) => return replay_evaluation_error(error.into()),
     };
     let (output, summary) = match &args.command {
+        ReplayCommands::AuditCorpus { .. } => {
+            unreachable!("corpus audit returned before single-capture loading")
+        }
         ReplayCommands::LabelTemplate {
             output,
             host_id,
@@ -11586,47 +11684,19 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
                 summary,
             )
         }
-        ReplayCommands::AuditPlan {
-            labels,
-            min_kill_precision,
-            min_kill_recall,
-            min_parent_routing_recall,
-            ..
-        } => {
+        ReplayCommands::AuditPlan { labels, limits, .. } => {
             let audit = match read_review_labels(labels).and_then(|labels| {
                 pt_core::replay::evaluation::audit_recorded_plan(&snapshot, &labels)
             }) {
                 Ok(report) => report,
                 Err(error) => return replay_evaluation_error(error),
             };
-            let precision_pass = min_kill_precision
-                .map(|minimum| audit.planned_kills.meets_precision_floor(minimum));
-            let (status, exit) =
-                if !audit.violations.is_empty() || audit.parent_routing.incorrectly_routed > 0 {
-                    ("violation", ExitCode::PolicyBlocked)
-                } else if !audit.complete()
-                    || (min_kill_recall.is_some() && audit.planned_kills.reviewed_recall.is_none())
-                    || (min_parent_routing_recall.is_some()
-                        && audit.parent_routing.reviewed_recall.is_none())
-                {
-                    ("incomplete", ExitCode::PartialFail)
-                } else if precision_pass == Some(Some(false)) {
-                    ("below_kill_precision", ExitCode::GoalUnreachable)
-                } else if min_kill_recall
-                    .zip(audit.planned_kills.reviewed_recall)
-                    .is_some_and(|(floor, recall)| recall < floor)
-                {
-                    ("below_kill_recall", ExitCode::GoalUnreachable)
-                } else if min_parent_routing_recall
-                    .zip(audit.parent_routing.reviewed_recall)
-                    .is_some_and(|(floor, recall)| recall < floor)
-                {
-                    ("below_parent_routing_recall", ExitCode::GoalUnreachable)
-                } else if precision_pass == Some(None) {
-                    ("incomplete", ExitCode::PartialFail)
-                } else {
-                    ("passed", ExitCode::Clean)
-                };
+            let (status, exit) = limits.outcome(
+                !audit.violations.is_empty() || audit.parent_routing.incorrectly_routed > 0,
+                audit.complete(),
+                &audit.planned_kills,
+                audit.parent_routing.reviewed_recall,
+            );
             let mut summary = format!(
                 "Plan {}: {status}. Checked {} actionable steps against {} must_not_act identities. {} blocked steps, {} skipped decisions, {} scan warnings.",
                 audit.plan_id,
@@ -11642,7 +11712,7 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
                 metrics.selected_expected, metrics.reviewed_expected, metrics.selected_identities,
                 metrics.selected_unwanted, metrics.selected_unreviewed,
             ));
-            if let Some(minimum) = min_kill_precision {
+            if let Some(minimum) = limits.min_kill_precision {
                 if let Some([lower, upper]) = metrics.precision_bounds {
                     summary.push_str(&format!(
                         "\nFinal kill precision is between {lower:.3} and {upper:.3}; required minimum {minimum:.3}."
@@ -11671,9 +11741,9 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
                 global,
                 serde_json::json!({
                     "command": "replay audit-plan",
-                    "min_kill_precision": min_kill_precision,
-                    "min_kill_recall": min_kill_recall,
-                    "min_parent_routing_recall": min_parent_routing_recall,
+                    "min_kill_precision": limits.min_kill_precision,
+                    "min_kill_recall": limits.min_kill_recall,
+                    "min_parent_routing_recall": limits.min_parent_routing_recall,
                     "schema_version": SCHEMA_VERSION,
                     "status": status,
                     "audit": audit,

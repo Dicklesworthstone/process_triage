@@ -238,6 +238,40 @@ are missing. A requested recall floor with no routing labels yields an incomplet
 result, as do skipped decisions or scan warnings. The audit describes the saved
 decision and does not establish that a parent restart succeeded.
 
+### Audit several recorded censuses together
+
+Use `pt-core replay audit-corpus` to measure a set of plans against their full
+captured process inventories. Create a manifest beside the capture and review
+files. Relative paths resolve from the manifest directory.
+
+```json
+{
+  "split": "holdout",
+  "captures": [
+    {"snapshot": "build-a.json", "labels": "build-a-reviews.json"},
+    {"snapshot": "build-b.json", "labels": "build-b-reviews.json"}
+  ]
+}
+```
+
+```bash
+pt-core replay audit-corpus --manifest /private/holdout.json \
+  --min-kill-precision 0.95 --min-kill-recall 0.8 --format json
+```
+
+Each review must match its own capture and the manifest's declared split. Every
+capture needs an independently marked protected process. The audit rejects duplicate
+captures, repeated sessions on a declared or recorded host and conflicting host
+names for a known boot. The machine-readable report retains the findings for each capture.
+A protected intervention or wrong parent route anywhere in the corpus fails the
+audit. A skipped decision or scan warning in any capture makes the corpus incomplete.
+
+Precision and recall use pooled counts of process observations. A missed kill
+on a process omitted from a plan still contributes to the recall denominator.
+Unreviewed kill targets widen the precision bounds. A process observed in two
+distinct sessions contributes once to each session. Host counts and training or
+holdout membership reflect the reviewers' declarations.
+
 ## Independent review of a saved production plan
 
 The fleet harness can measure the final recommendations and executable stages that
