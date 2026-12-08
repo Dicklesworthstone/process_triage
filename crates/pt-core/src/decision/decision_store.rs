@@ -2964,7 +2964,21 @@ mod tests {
                 assert!(store
                     .learned_prior_at(comm, unseen, &global(), test_time())
                     .is_none());
+                // Each source must itself move the 0.2 workload prior the agreed
+                // way. Two kills and one spare raise it to (2 + 0.4) / 5 = 0.48,
+                // but one kill and two spares also raise it, to 0.28, so that
+                // source cannot corroborate a spare habit yet.
                 store.record_at(comm, second, verdict, test_time());
+                assert_eq!(
+                    store
+                        .learned_prior_at(comm, unseen, &global(), test_time())
+                        .is_some(),
+                    verdict == Verdict::Kill,
+                );
+                // Five against one lowers it for spares too: 1.4 / 8 = 0.175.
+                for _ in 0..3 {
+                    store.record_at(comm, second, verdict, test_time());
+                }
                 store.save().unwrap();
                 let restored = DecisionStore::load(directory.path()).unwrap();
                 let generalized = restored
@@ -2972,7 +2986,7 @@ mod tests {
                     .expect("two independently reviewed invocations may establish a habit");
                 assert_eq!(generalized.specificity, "broad");
                 assert!(generalized.pattern_key.contains("argv-v3:"));
-                assert_eq!(generalized.effective_sample_count, 11.0);
+                assert_eq!(generalized.effective_sample_count, 14.0);
                 assert_eq!(
                     generalized.abandonment_prior > generalized.base_abandonment_prior,
                     verdict == Verdict::Kill,
