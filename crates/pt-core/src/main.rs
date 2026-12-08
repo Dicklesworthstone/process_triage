@@ -26066,9 +26066,7 @@ fn daemon_restore_mitigations(
     recovered: &std::collections::BTreeSet<RegimeKind>,
     force: bool,
 ) -> Result<Vec<serde_json::Value>, String> {
-    use pt_core::action::reversal::{
-        RestorationStatus, ReversalJournal, ReversalOperation, ReversalStatus, ReversalValue,
-    };
+    use pt_core::action::reversal::{RestorationStatus, ReversalJournal, ReversalStatus};
     use pt_core::daemon::mitigation::{
         MitigationClock, MitigationState, MitigationStore, MitigationUpdate,
     };
@@ -26088,14 +26086,28 @@ fn daemon_restore_mitigations(
     let sessions = SessionStore::at_data_dir(&data_dir);
     let started = std::time::Instant::now();
     let mut observations = Vec::new();
-    for reservation in store
-        .snapshot()?
+    let mut verified_attempts = std::collections::BTreeMap::new();
+    let initial = store.snapshot()?;
+    let clock = MitigationClock::read()?;
+    // Reconcile known due controls first, in their ordinary newest-first undo
+    // order. Other receipts retain their original reconciliation order.
+    let priority: std::collections::HashMap<_, _> = initial
+        .records_due_for_restore(&clock, recovered, force)?
+        .into_iter()
+        .filter(|r| r.clock.boot_id == clock.boot_id && r.receipt_attempt_id.is_some())
+        .enumerate()
+        .map(|(rank, r)| (r.id, rank))
+        .collect();
+    let mut pending: Vec<_> = initial
         .reservations
         .into_iter()
-        .filter(|record| record.is_pending())
-        .take(16)
-    {
-        if started.elapsed() >= Duration::from_secs(2) {
+        .filter(|r| r.is_pending())
+        .collect();
+    pending.sort_by_key(|r| priority.get(&r.id).copied().unwrap_or(usize::MAX));
+    for reservation in pending.into_iter().take(16) {
+        // Keep part of the two-second poll available for restoring the
+        // controls whose receipts this pass can actually verify.
+        if started.elapsed() >= Duration::from_secs(1) {
             break;
         }
         let clock = MitigationClock::read()?;
@@ -26151,48 +26163,20 @@ fn daemon_restore_mitigations(
             }
             continue;
         }
-        if records.len() != 1 {
-            store.update(
-                &reservation.id,
-                MitigationUpdate::Uncertain {
-                    reason: "multiple receipts cannot establish one automatic control owner".into(),
-                    attempt_id: reservation.receipt_attempt_id.clone(),
-                },
-                &clock,
-            )?;
-            continue;
-        }
-        let record = &records[0];
-        if reservation
-            .receipt_attempt_id
-            .as_ref()
-            .is_some_and(|id| *id != record.attempt_id)
-            || !matches!(
-                &record.operation,
-                ReversalOperation::CgroupV2 {
-                    before: ReversalValue::MemoryHigh { .. },
-                    applied: ReversalValue::MemoryHigh { .. },
-                    ..
-                }
-            )
-            || record.freeze_lease.as_ref().is_none_or(|lease| {
-                lease.approved_plan_sha256 != reservation.raw_plan_sha256
-                    || serde_json::to_value(&lease.approved_action).ok()
-                        != serde_json::to_value(&reservation.action).ok()
-            })
-        {
-            store.update(
-                &reservation.id,
-                MitigationUpdate::Uncertain {
-                    reason:
-                        "the receipt does not prove this admitted memory cap and recovery lease"
-                            .into(),
-                    attempt_id: reservation.receipt_attempt_id.clone(),
-                },
-                &clock,
-            )?;
-            continue;
-        }
+        let record = match reservation.inspected_restore_receipt(&records) {
+            Ok(record) => record,
+            Err(reason) => {
+                store.update(
+                    &reservation.id,
+                    MitigationUpdate::Uncertain {
+                        reason: reason.into(),
+                        attempt_id: reservation.receipt_attempt_id.clone(),
+                    },
+                    &clock,
+                )?;
+                continue;
+            }
+        };
         if record
             .restorations
             .iter()
@@ -26206,7 +26190,10 @@ fn daemon_restore_mitigations(
                 &clock,
             )?;
             observations.push(serde_json::json!({"id": reservation.id, "state": "restored", "attempt_id": record.attempt_id}));
-        } else if matches!(
+            continue;
+        }
+        verified_attempts.insert(reservation.id.clone(), record.attempt_id.clone());
+        if matches!(
             record.status,
             ReversalStatus::Applied | ReversalStatus::Verified
         ) {
@@ -26238,9 +26225,10 @@ fn daemon_restore_mitigations(
     }
 
     let clock = MitigationClock::read()?;
-    for reservation in store
-        .snapshot()?
-        .restoration_batch(&clock, recovered, force)?
+    for reservation in
+        store
+            .snapshot()?
+            .restoration_batch(&clock, recovered, force, &verified_attempts)?
     {
         if started.elapsed() >= Duration::from_secs(2) {
             break;

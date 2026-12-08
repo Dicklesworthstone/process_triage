@@ -5,7 +5,7 @@
 //! authorizes restoration. Missing observations, missing storage and uncertain
 //! execution retain their charges instead of creating another spending allowance.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use pt_config::policy::{AutoMitigationAction, AutoMitigationPolicy};
@@ -193,6 +193,46 @@ pub struct MitigationReservation {
 impl MitigationReservation {
     pub fn is_pending(&self) -> bool {
         self.state.is_pending()
+    }
+
+    /// After ReversalJournal::inspect has bound the records to this plan and
+    /// action, require exactly one receipt with the approved recovery lease.
+    pub fn inspected_restore_receipt<'a>(
+        &self,
+        records: &'a [crate::action::reversal::ReversalRecord],
+    ) -> Result<&'a crate::action::reversal::ReversalRecord, &'static str> {
+        use crate::action::reversal::{ReversalOperation, ReversalStatus, ReversalValue};
+        let [record] = records else {
+            return Err("expected exactly one automatic control receipt");
+        };
+        let invalid = "the receipt does not prove this admitted memory cap and recovery lease";
+        let lease = record.freeze_lease.as_ref().ok_or(invalid)?;
+        if self
+            .receipt_attempt_id
+            .as_ref()
+            .is_some_and(|id| id != &record.attempt_id)
+            || !matches!(
+                record.status,
+                ReversalStatus::Applied
+                    | ReversalStatus::Verified
+                    | ReversalStatus::Prepared
+                    | ReversalStatus::Failed
+            )
+            || !matches!(
+                &record.operation,
+                ReversalOperation::CgroupV2 {
+                    before: ReversalValue::MemoryHigh { .. },
+                    applied: ReversalValue::MemoryHigh { .. },
+                    ..
+                }
+            )
+            || lease.approved_plan_sha256 != self.raw_plan_sha256
+            || serde_json::to_value(&lease.approved_action).map_err(|_| invalid)?
+                != serde_json::to_value(&self.action).map_err(|_| invalid)?
+        {
+            return Err(invalid);
+        }
+        Ok(record)
     }
 
     fn validate(&self, host_id: &str) -> Result<(), String> {
@@ -388,19 +428,24 @@ impl MitigationLedger {
         Ok(due)
     }
 
-    /// At most four current-boot controls with an owned receipt can be
-    /// restored per tick. Unresolved records remain available to reconciliation.
+    /// Only restore a reservation and exact attempt verified in this poll,
+    /// even if the ledger retains its receipt ID across an inconclusive read.
     pub fn restoration_batch(
         &self,
         clock: &MitigationClock,
         recovered_regimes: &BTreeSet<RegimeKind>,
         force: bool,
+        verified_attempts: &BTreeMap<String, String>,
     ) -> Result<Vec<MitigationReservation>, String> {
         Ok(self
             .records_due_for_restore(clock, recovered_regimes, force)?
             .into_iter()
             .filter(|record| {
-                record.clock.boot_id == clock.boot_id && record.receipt_attempt_id.is_some()
+                record.clock.boot_id == clock.boot_id
+                    && record
+                        .receipt_attempt_id
+                        .as_ref()
+                        .is_some_and(|id| verified_attempts.get(&record.id) == Some(id))
             })
             .take(4)
             .collect())
@@ -1799,14 +1844,133 @@ mod tests {
                 .len(),
             9
         );
+        let mut verified: BTreeMap<_, _> = ledger
+            .reservations
+            .iter()
+            .filter_map(|r| Some((r.id.clone(), r.receipt_attempt_id.clone()?)))
+            .collect();
         for force in [false, true] {
-            let batch = ledger.restoration_batch(&now, &recovered, force).unwrap();
+            let batch = ledger
+                .restoration_batch(&now, &recovered, force, &verified)
+                .unwrap();
             let pids: Vec<_> = batch
                 .iter()
                 .map(|record| record.action.target.pid.0)
                 .collect();
             assert_eq!(pids, [46, 45, 44, 43]);
         }
+        // Uninspected and changed receipts do not consume the four slots.
+        verified.remove(&ledger.reservations[4].id);
+        verified.insert(ledger.reservations[3].id.clone(), "other-attempt".into());
+        let batch = ledger
+            .restoration_batch(&now, &recovered, true, &verified)
+            .unwrap();
+        assert_eq!(
+            batch
+                .iter()
+                .map(|r| r.action.target.pid.0)
+                .collect::<Vec<_>>(),
+            [44, 43, 42]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retained_attempt_id_requires_one_matching_lease_this_poll() {
+        use crate::action::reversal::{
+            FreezeLease, ReversalOperation, ReversalRecord, ReversalStatus, ReversalValue,
+        };
+        use sha2::{Digest, Sha256};
+        let dir = private_dir();
+        let store = MitigationStore::open(dir.path(), HOST).unwrap();
+        let saved = store.reserve(&policy(), request(42), &clock(1000)).unwrap();
+        let attempt = uuid::Uuid::new_v4().to_string();
+        let saved = store
+            .update(
+                &saved.id,
+                MitigationUpdate::Applied {
+                    attempt_id: attempt.clone(),
+                },
+                &clock(1001),
+            )
+            .unwrap();
+        let cap = saved.action.memory_cap.as_ref().unwrap();
+        let mut record = ReversalRecord {
+            version: 1,
+            sequence: 1,
+            session_id: saved.session_id.clone(),
+            plan_sha256: saved.raw_plan_sha256.clone(),
+            attempt_id: attempt.clone(),
+            action_id: saved.action.action_id.clone(),
+            action: saved.action.action,
+            target: saved.action.target.clone(),
+            routing: saved.action.routing.clone(),
+            original_zombie_target: None,
+            memory_cap: Some(cap.clone()),
+            status: ReversalStatus::Applied,
+            operation: ReversalOperation::CgroupV2 {
+                scope: cap.scope.clone(),
+                before: ReversalValue::MemoryHigh { limit_bytes: None },
+                applied: ReversalValue::MemoryHigh {
+                    limit_bytes: Some(cap.limit_bytes),
+                },
+                verify_timeout_ms: saved.action.timeouts.verify_ms,
+            },
+            detail: None,
+            prepared_at: "2026-01-15T12:00:01Z".into(),
+            updated_at: "2026-01-15T12:00:01Z".into(),
+            restorations: Vec::new(),
+            freeze_lease: Some(FreezeLease {
+                created_boottime_ms: 1000,
+                expires_boottime_ms: saved.expires_boottime_ms,
+                time_namespace_device: 1,
+                time_namespace_inode: 2,
+                approved_action: saved.action.clone(),
+                approved_action_sha256: hex::encode(Sha256::digest(
+                    serde_json::to_vec(&saved.action).unwrap(),
+                )),
+                approved_plan_sha256: saved.raw_plan_sha256.clone(),
+                recovery_attempts: 0,
+                last_recovery_boottime_ms: None,
+            }),
+        };
+        let ledger = store.snapshot().unwrap();
+        let select = |receipts: &[ReversalRecord]| {
+            let mut verified = BTreeMap::new();
+            if let Ok(proof) = saved.inspected_restore_receipt(receipts) {
+                verified.insert(saved.id.clone(), proof.attempt_id.clone());
+            }
+            ledger
+                .restoration_batch(
+                    &clock(saved.expires_boottime_ms),
+                    &BTreeSet::new(),
+                    false,
+                    &verified,
+                )
+                .unwrap()
+                .len()
+        };
+        assert_eq!(select(&[]), 0);
+        let mut second = record.clone();
+        second.attempt_id = uuid::Uuid::new_v4().to_string();
+        assert_eq!(select(std::slice::from_ref(&second)), 0);
+        assert_eq!(select(&[record.clone(), second]), 0);
+        for status in [
+            ReversalStatus::Applied,
+            ReversalStatus::Verified,
+            ReversalStatus::Prepared,
+            ReversalStatus::Failed,
+        ] {
+            record.status = status;
+            assert_eq!(select(std::slice::from_ref(&record)), 1);
+        }
+        record.status = ReversalStatus::NotApplied;
+        assert_eq!(select(std::slice::from_ref(&record)), 0);
+        record.status = ReversalStatus::Applied;
+        record.freeze_lease.as_mut().unwrap().approved_action.order += 1;
+        assert_eq!(select(std::slice::from_ref(&record)), 0);
+        record.freeze_lease = None;
+        assert_eq!(select(std::slice::from_ref(&record)), 0);
     }
 
     #[cfg(target_os = "linux")]
