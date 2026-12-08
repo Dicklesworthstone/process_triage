@@ -2402,4 +2402,47 @@ mod bundle_extraction {
         assert_eq!(value["status"], "ok");
         assert!(value["verification"].is_null());
     }
+
+    /// The bundle-reader fuzz seeds exist so mutations reach manifest validation
+    /// and per-file checksums. A seed the current reader rejects would quietly
+    /// confine the fuzzer to the ZIP header. libFuzzer's own corpus additions
+    /// have no extension, so only the committed .ptb seeds are held to this.
+    #[test]
+    fn fuzz_corpus_bundle_seeds_open_and_verify() {
+        let case = retained_case();
+        let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/corpus/bundle_reader");
+        let mut seeds: Vec<_> = fs::read_dir(&corpus)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "ptb"))
+            .collect();
+        seeds.sort();
+        let names: Vec<_> = seeds
+            .iter()
+            .map(|seed| seed.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        for required in ["minimal.ptb", "provenance.ptb"] {
+            assert!(names.iter().any(|name| name == required), "{names:?}");
+        }
+        for (seed, name) in seeds.iter().zip(&names) {
+            let (output, value) = inspect(&case, seed, true);
+            assert!(output.status.success(), "{name}: {value}");
+            assert_eq!(value["status"], "ok", "{name}");
+            assert_eq!(value["verification"]["verified"], true, "{name}");
+            assert_eq!(
+                value["verification"]["failures"],
+                serde_json::json!([]),
+                "{name}"
+            );
+            assert!(
+                value["bundle"]["file_count"].as_u64().unwrap() > 0,
+                "{name}"
+            );
+            assert_eq!(
+                value["bundle"]["provenance"].is_object(),
+                name == "provenance.ptb",
+                "{name}: {value}"
+            );
+        }
+    }
 }
