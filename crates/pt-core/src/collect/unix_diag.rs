@@ -157,6 +157,15 @@ pub(crate) fn collect_unix_diag(
     deadline: Instant,
     max_entries: usize,
 ) -> Result<UnixSocketTable, UnixDiagError> {
+    collect_diag(deadline, max_entries, request, UnixSocketTable::new())
+}
+
+fn collect_diag<B: AsRef<[u8]>, T: DiagnosticRows>(
+    deadline: Instant,
+    max_entries: usize,
+    build_request: impl FnOnce(u32, u32) -> B,
+    rows: T,
+) -> Result<T, UnixDiagError> {
     check_deadline(deadline)?;
     if max_entries == 0 || max_entries > MAX_DUMP_ENTRIES {
         return Err(UnixDiagError::EntryLimit);
@@ -210,7 +219,8 @@ pub(crate) fn collect_unix_diag(
         .fetch_add(1, Ordering::Relaxed)
         .wrapping_add(1)
         .max(1);
-    let bytes = request(sequence, local.nl_pid);
+    let request = build_request(sequence, local.nl_pid);
+    let bytes = request.as_ref();
     let kernel = netlink_address();
     loop {
         check_deadline(deadline)?;
@@ -242,7 +252,7 @@ pub(crate) fn collect_unix_diag(
         break;
     }
 
-    let mut parser = DumpParser::new(sequence, local.nl_pid, max_entries);
+    let mut parser = DumpParser::with_rows(sequence, local.nl_pid, max_entries, rows);
     let mut buffer = vec![0u8; RECEIVE_BYTES];
     let mut received_bytes = 0usize;
     while !parser.done {
@@ -288,6 +298,122 @@ pub(crate) fn collect_unix_diag(
     }
     check_deadline(deadline)?;
     Ok(parser.sockets)
+}
+
+/// Observe bound, inactive TCP sockets. Linux omits them from /proc/net/tcp{,6}.
+/// Older kernels can return a successful, empty dump for an unknown state
+/// bit. Require the dump to include an unlistening control socket, created
+/// on a kernel-assigned port and excluded from the returned observations.
+pub fn bound_inactive_tcp_ports() -> Result<BTreeMap<u64, u16>, String> {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::Duration;
+
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut ports = BTreeMap::new();
+    for family in [libc::AF_INET, libc::AF_INET6] {
+        let Some(control) = bind_tcp_control(family).map_err(|error| error.to_string())? else {
+            continue;
+        };
+        let inode = control.metadata().map_err(|error| error.to_string())?.ino();
+        let family = family as u8;
+        let rows = collect_diag(
+            deadline,
+            MAX_DUMP_ENTRIES,
+            |sequence, port_id| bound_tcp_request(sequence, port_id, family),
+            BoundTcpRows {
+                family,
+                ports: BTreeMap::new(),
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        ports.extend(rows.without_control(inode)?);
+    }
+    Ok(ports)
+}
+
+fn bind_tcp_control(family: i32) -> io::Result<Option<std::fs::File>> {
+    // SAFETY: all arguments are values. The socket never listens or connects.
+    let fd = unsafe { libc::socket(family, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        if family == libc::AF_INET6
+            && matches!(
+                error.raw_os_error(),
+                Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
+            )
+        {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    // SAFETY: fd was just created and has no other owner.
+    let control = unsafe { std::fs::File::from_raw_fd(fd) };
+    // SAFETY: zero initializes the wildcard address and ephemeral port.
+    let mut address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    address.ss_family = family as libc::sa_family_t;
+    let size = if family == libc::AF_INET {
+        size_of::<libc::sockaddr_in>()
+    } else {
+        size_of::<libc::sockaddr_in6>()
+    };
+    // SAFETY: sockaddr_storage has sufficient size and alignment for
+    // both family-specific structures and stays live throughout the call.
+    if unsafe {
+        libc::bind(
+            control.as_raw_fd(),
+            (&address as *const libc::sockaddr_storage).cast(),
+            size as libc::socklen_t,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some(control))
+}
+
+fn bound_tcp_request(sequence: u32, port_id: u32, family: u8) -> [u8; HEADER_LEN + 56] {
+    // inet_diag_req_v2 contains an inet_diag_sockid. Port and address zero
+    // select all endpoints. The cookie uses INET_DIAG_NOCOOKIE.
+    let mut bytes = [0; HEADER_LEN + 56];
+    bytes[..HEADER_LEN].copy_from_slice(&request(sequence, port_id)[..HEADER_LEN]);
+    bytes[..4].copy_from_slice(&((HEADER_LEN + 56) as u32).to_ne_bytes());
+    bytes[16] = family;
+    bytes[17] = libc::IPPROTO_TCP as u8;
+    bytes[20..24].copy_from_slice(&(1u32 << 13).to_ne_bytes()); // TCPF_BOUND_INACTIVE
+    bytes[64..72].fill(0xff);
+    bytes
+}
+
+struct BoundTcpRows {
+    family: u8,
+    ports: BTreeMap<u64, u16>,
+}
+
+impl BoundTcpRows {
+    fn without_control(mut self, inode: u64) -> Result<BTreeMap<u64, u16>, String> {
+        self.ports
+            .remove(&inode)
+            .ok_or("kernel did not report the bound TCP control socket")?;
+        Ok(self.ports)
+    }
+}
+
+impl DiagnosticRows for BoundTcpRows {
+    fn insert_row(&mut self, payload: &[u8]) -> Result<(), UnixDiagError> {
+        // inet_diag_msg: idiag_sport is network-order and idiag_inode is a
+        // native-order u32. Extra inet_diag attributes are irrelevant here.
+        if payload.len() < 72 || payload[0] != self.family {
+            return Err(UnixDiagError::Malformed("invalid TCP diagnostic header"));
+        }
+        let port = u16::from_be_bytes([payload[4], payload[5]]);
+        let inode = u64::from(u32_at(payload, 68));
+        if inode == 0 || port == 0 || self.ports.insert(inode, port).is_some() {
+            return Err(UnixDiagError::Malformed(
+                "invalid or duplicate bound TCP socket",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn validate_datagram_metadata(
@@ -365,21 +491,44 @@ fn aligned(len: usize) -> Result<usize, UnixDiagError> {
         .ok_or(UnixDiagError::Malformed("alignment overflow"))
 }
 
-struct DumpParser {
+trait DiagnosticRows {
+    fn insert_row(&mut self, payload: &[u8]) -> Result<(), UnixDiagError>;
+}
+
+impl DiagnosticRows for UnixSocketTable {
+    fn insert_row(&mut self, payload: &[u8]) -> Result<(), UnixDiagError> {
+        let socket = parse_socket(payload)?;
+        if self.insert(socket.inode, socket).is_some() {
+            return Err(UnixDiagError::Malformed("duplicate socket inode"));
+        }
+        Ok(())
+    }
+}
+
+struct DumpParser<T = UnixSocketTable> {
     sequence: u32,
     port_id: u32,
     max_entries: usize,
-    sockets: UnixSocketTable,
+    sockets: T,
+    entries: usize,
     done: bool,
 }
 
+#[cfg(test)]
 impl DumpParser {
     fn new(sequence: u32, port_id: u32, max_entries: usize) -> Self {
+        Self::with_rows(sequence, port_id, max_entries, UnixSocketTable::new())
+    }
+}
+
+impl<T: DiagnosticRows> DumpParser<T> {
+    fn with_rows(sequence: u32, port_id: u32, max_entries: usize, sockets: T) -> Self {
         Self {
             sequence,
             port_id,
             max_entries,
-            sockets: BTreeMap::new(),
+            sockets,
+            entries: 0,
             done: false,
         }
     }
@@ -418,14 +567,11 @@ impl DumpParser {
                     if flags & NLM_F_MULTI == 0 {
                         return Err(UnixDiagError::Malformed("non-multipart diagnostic row"));
                     }
-                    let socket = parse_socket(payload)?;
-                    if self.sockets.contains_key(&socket.inode) {
-                        return Err(UnixDiagError::Malformed("duplicate socket inode"));
-                    }
-                    if self.sockets.len() >= self.max_entries {
+                    if self.entries >= self.max_entries {
                         return Err(UnixDiagError::EntryLimit);
                     }
-                    self.sockets.insert(socket.inode, socket);
+                    self.sockets.insert_row(payload)?;
+                    self.entries += 1;
                 }
                 NLMSG_DONE => {
                     if payload.len() < 4 {
@@ -582,6 +728,68 @@ mod tests {
 
     fn parser() -> DumpParser {
         DumpParser::new(SEQUENCE, PORT, 32)
+    }
+
+    #[test]
+    fn bound_tcp_dump_proves_kernel_support_and_excludes_its_probe() {
+        for family in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
+            let request = bound_tcp_request(SEQUENCE, PORT, family);
+            assert_eq!(u32_at(&request, 0), 72);
+            assert_eq!(u32_at(&request, 8), SEQUENCE);
+            assert_eq!(&request[16..18], &[family, libc::IPPROTO_TCP as u8]);
+            assert_eq!(u32_at(&request, 20), 1 << 13);
+            assert_eq!(&request[64..72], &[0xff; 8]);
+            let new_rows = || BoundTcpRows {
+                family,
+                ports: BTreeMap::new(),
+            };
+            assert!(new_rows().without_control(100).is_err());
+            let mut parser = DumpParser::with_rows(SEQUENCE, PORT, 32, new_rows());
+            for (inode, port) in [(100_u32, 37123_u16), (200, 24003), (201, 24003)] {
+                let mut row = [0; 72];
+                row[0] = family;
+                row[4..6].copy_from_slice(&port.to_be_bytes());
+                row[68..72].copy_from_slice(&inode.to_ne_bytes());
+                parser
+                    .datagram(&message(SOCK_DIAG_BY_FAMILY, NLM_F_MULTI, &row), deadline())
+                    .unwrap();
+            }
+            parser
+                .datagram(
+                    &message(NLMSG_DONE, NLM_F_MULTI, &0_i32.to_ne_bytes()),
+                    deadline(),
+                )
+                .unwrap();
+            assert!(parser.done);
+            assert_eq!(
+                parser.sockets.without_control(100).unwrap(),
+                BTreeMap::from([(200, 24003), (201, 24003)])
+            );
+        }
+    }
+
+    #[test]
+    fn bound_tcp_dump_finds_an_unlistening_loopback_port() {
+        use std::os::unix::fs::MetadataExt;
+        let socket = bind_tcp_control(libc::AF_INET)
+            .expect("bind TCP socket")
+            .expect("IPv4 required");
+        let inode = socket.metadata().unwrap().ino();
+        // Converting the descriptor does not call listen(2).
+        let socket = std::net::TcpListener::from(OwnedFd::from(socket));
+        let port = socket.local_addr().unwrap().port();
+        assert_ne!(port, 0);
+        match bound_inactive_tcp_ports() {
+            Ok(ports) => assert_eq!(ports.get(&inode), Some(&port)),
+            Err(error)
+                if error.contains("Operation not permitted")
+                    || error.contains("Permission denied")
+                    || error.contains("kernel did not report the bound TCP control socket") =>
+            {
+                eprintln!("SKIP bound-only TCP diagnostic unavailable: {error}");
+            }
+            Err(error) => panic!("bound-only TCP diagnostic failed: {error}"),
+        }
     }
 
     #[test]

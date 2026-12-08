@@ -46956,6 +46956,17 @@ fn collect_occupied_ports_for_goal_progress(
             bindings.complete = false;
         }
     }
+    let listener_census_complete = bindings.complete;
+    if !requested.is_empty() {
+        match pt_core::collect::bound_inactive_tcp_ports() {
+            Ok(ports) => bindings
+                .observed
+                .extend(ports.into_values().filter(|port| requested.contains(port))),
+            // Keep positive procfs observations if diagnostics are restricted.
+            // An incomplete census cannot establish that a binding was released.
+            Err(_) => bindings.complete = false,
+        }
+    }
     if namespace.is_some()
         && namespace
             == std::fs::metadata("/proc/self/ns/net")
@@ -46966,7 +46977,7 @@ fn collect_occupied_ports_for_goal_progress(
         bindings._namespace_handle = namespace_handle;
     }
     (
-        bindings.complete.then(|| listeners.into_iter().collect()),
+        listener_census_complete.then(|| listeners.into_iter().collect()),
         bindings,
     )
 }

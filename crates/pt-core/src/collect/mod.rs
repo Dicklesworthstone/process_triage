@@ -66,6 +66,8 @@ mod types;
 #[cfg(target_os = "linux")]
 pub(crate) mod unix_diag;
 #[cfg(target_os = "linux")]
+pub use unix_diag::bound_inactive_tcp_ports;
+#[cfg(target_os = "linux")]
 pub mod user_intent;
 pub mod workspace_resolver;
 

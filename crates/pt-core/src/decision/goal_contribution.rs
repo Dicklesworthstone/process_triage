@@ -604,6 +604,11 @@ fn collect_port_bindings(ports: &BTreeMap<u16, PortGoalResources>) -> Result<Por
             Err(error) => return Err(format!("cannot read {table} socket table: {error}")),
         }
     }
+    for (inode, port) in crate::collect::bound_inactive_tcp_ports()? {
+        if let Some(inodes) = bindings.get_mut(&port) {
+            inodes.insert(inode);
+        }
+    }
     Ok(bindings)
 }
 
