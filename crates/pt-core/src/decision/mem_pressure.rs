@@ -658,7 +658,8 @@ fn memory_scope_key(scope_id: &str, expected_control: &str) -> Result<MemoryScop
 
 /// One memory controller selected for a review plan. The identity and finite
 /// limit are immutable; charge and witness may change after fresh observation.
-/// Deserialization preserves a reference to the scope, never live evidence.
+/// Deserialization preserves a reference to the scope, never live evidence:
+/// a saved `evidence_current` is accepted for the record and read back false.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CgroupMemoryPlanningScope {
@@ -669,8 +670,17 @@ pub struct CgroupMemoryPlanningScope {
     pub current_bytes: u64,
     pub observed_at_ms: u64,
     pub witness: ProcessIdentity,
-    #[serde(default, skip_deserializing)]
+    #[serde(default, deserialize_with = "saved_scope_evidence_is_historical")]
     pub evidence_current: bool,
+}
+
+/// Plans serialize the scope with its planning-time flag. Skipping the field on
+/// deserialization made `deny_unknown_fields` reject every saved memory plan.
+fn saved_scope_evidence_is_historical<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <bool as Deserialize>::deserialize(deserializer).map(|_| false)
 }
 
 const MEMORY_PLANNING_MAX_AGE_MS: u64 = 120_000;
@@ -2184,9 +2194,18 @@ mod cgroup_memory_forecast_tests {
     fn scoped_memory_planning_serialized_scope_requires_a_fresh_observation() {
         let (risk, usage, target) = planning_fixture();
         let scope = CgroupMemoryPlanningScope::from_risk_at(&risk, &usage, 1).unwrap();
-        let saved: CgroupMemoryPlanningScope =
-            serde_json::from_value(serde_json::to_value(&scope).unwrap()).unwrap();
+        assert!(scope.evidence_current);
+        let serialized = serde_json::to_value(&scope).unwrap();
+        assert_eq!(serialized["evidence_current"], true);
+        let saved: CgroupMemoryPlanningScope = serde_json::from_value(serialized.clone()).unwrap();
         assert!(!saved.evidence_current);
+        // The saved flag is accepted only as a boolean; other fields stay strict.
+        let mut malformed = serialized.clone();
+        malformed["evidence_current"] = serde_json::json!("yes");
+        assert!(serde_json::from_value::<CgroupMemoryPlanningScope>(malformed).is_err());
+        let mut unknown = serialized;
+        unknown["unexpected"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<CgroupMemoryPlanningScope>(unknown).is_err());
         assert!(saved
             .pressure_context_for_at(&target, &usage, Some(MIB), None, 1)
             .is_err());
