@@ -1695,6 +1695,8 @@ fn inspect_current_peers(
     }) else {
         return Ok(unresolved);
     };
+    let mut peers = Vec::new();
+    let mut incomplete_owners = false;
     for &inode in target.sockets.keys() {
         if Instant::now() >= deadline {
             return Err(incomplete_peer_refusal(
@@ -1720,18 +1722,12 @@ fn inspect_current_peers(
                         "anonymous Unix socket peer topology changed",
                     ));
                 }
-                if let Some(reason) = check_indexed_peers(
-                    owners,
-                    || Instant::now() >= deadline,
-                    |tasks| confirm_peer_tasks(target, tasks, &mut server_protection, deadline),
-                ) {
-                    return Err(reason);
-                }
-                if table.incomplete_owners.contains(&inode) {
-                    return Err(incomplete_peer_refusal(
-                        "anonymous Unix socket peer ownership is unavailable",
-                    ));
-                }
+                // A process can own many of this target's anonymous endpoints.
+                // Keep every task/endpoint binding, then classify that process
+                // once across all endpoints: its FUSE check already inspects
+                // every thread's complete descriptor table.
+                peers.extend(owners);
+                incomplete_owners |= table.incomplete_owners.contains(&inode);
                 unresolved.remove(&inode);
             }
             Some(PeerLink::Conflicting) => {
@@ -1741,6 +1737,18 @@ fn inspect_current_peers(
             }
             None => {}
         }
+    }
+    if let Some(reason) = check_indexed_peers(
+        peers.into_iter(),
+        || Instant::now() >= deadline,
+        |tasks| confirm_peer_tasks(target, tasks, &mut server_protection, deadline),
+    ) {
+        return Err(reason);
+    }
+    if incomplete_owners {
+        return Err(incomplete_peer_refusal(
+            "anonymous Unix socket peer ownership is unavailable",
+        ));
     }
     Ok(unresolved)
 }
@@ -1862,117 +1870,169 @@ fn unix_socket_kinds(bytes: &[u8]) -> Option<HashMap<u64, bool>> {
 /// A budget may expire inside the last owner's descriptor or protection check.
 /// An unfinished check of an indexed anonymous peer is insufficient to release
 /// the helper. A socket without a matching external owner never enters this loop.
-fn check_indexed_peers(
-    owners: &[Peer],
+fn check_indexed_peers<'a>(
+    owners: impl Iterator<Item = &'a Peer>,
     expired: impl Fn() -> bool,
-    mut confirm: impl FnMut(&[Peer]) -> Result<Option<String>, &'static str>,
+    mut confirm: impl FnMut(&[&Peer]) -> Result<Option<String>, &'static str>,
 ) -> Option<String> {
-    // The native index emits a process's tasks together. Bound live task
-    // handles even when thousands of threads share a single endpoint.
-    const MAX_PINNED_OWNER_TASKS: usize = 32;
+    let timeout = || {
+        "anonymous Unix socket peer inspection exceeded its time budget; review the transport before taking action"
+            .to_owned()
+    };
+    let mut processes = BTreeMap::<u32, Vec<&Peer>>::new();
+    for owner in owners {
+        if expired() {
+            return Some(timeout());
+        }
+        processes.entry(owner.pid).or_default().push(owner);
+    }
     let mut incomplete = None;
-    for tasks in owners
-        .chunk_by(|left, right| left.pid == right.pid)
-        .flat_map(|process| process.chunks(MAX_PINNED_OWNER_TASKS))
-    {
+    for (pid, tasks) in processes {
         if !expired() {
-            match confirm(tasks) {
+            match confirm(&tasks) {
                 Ok(Some(reason)) => return Some(reason),
                 Ok(None) => {}
                 Err(reason) => {
                     incomplete.get_or_insert_with(|| {
-                        incomplete_peer_refusal(&format!("peer PID {}: {reason}", tasks[0].pid))
+                        incomplete_peer_refusal(&format!("peer PID {pid}: {reason}"))
                     });
                 }
             }
         }
         if expired() {
-            return Some(
-                "anonymous Unix socket peer inspection exceeded its time budget; review the transport before taking action"
-                    .to_owned(),
-            );
+            return Some(timeout());
         }
     }
     incomplete
 }
 
-/// Pin and verify each observed task and endpoint around one process-wide
-/// protection check. Checking the full process descriptor table for each thread
-/// separately would make ordinary shared-table holders quadratic in thread count.
+/// Bind every task and endpoint belonging to one process around a single
+/// protection observation. Sharing a PID never implies sharing a descriptor
+/// table: private worker tables and every observed endpoint remain mandatory
+/// for clearance. A protective refusal needs one copy bound in both phases.
+/// No classification result survives this invocation.
 fn confirm_peer_tasks(
     target: &TargetSockets,
-    peers: &[Peer],
+    peers: &[&Peer],
     server_protection: impl FnOnce(u32) -> Result<Option<PeerProtection>, &'static str>,
     deadline: Instant,
 ) -> Result<Option<String>, &'static str> {
-    let owner = &peers[0];
-    if target.pid == owner.pid {
-        return (target.contains(owner.server_inode, deadline) == Some(true))
-            .then_some(None)
-            .ok_or("local peer endpoint is unavailable or changed");
-    }
-    let path = PathBuf::from(format!("/proc/{}", owner.pid));
+    let owner = peers.first().ok_or("peer owner group is empty")?;
+    let pid = owner.pid;
+    let path = PathBuf::from(format!("/proc/{pid}"));
     let directory = open_directory(&path).map_err(|_| "peer process is unavailable")?;
-    let before = proc_identity(&directory, &path, owner.pid)
-        .ok_or("peer process identity is unavailable")?;
-    if target.contains(owner.target_inode, deadline) != Some(true) {
-        return Err("peer or transport endpoint changed after the ownership census");
+    let before =
+        proc_identity(&directory, &path, pid).ok_or("peer process identity is unavailable")?;
+    let mut tasks = BTreeMap::<u32, Vec<(usize, &Peer)>>::new();
+    let mut target_inodes = BTreeSet::new();
+    for (index, &peer) in peers.iter().enumerate() {
+        if Instant::now() >= deadline {
+            return Err("peer binding inspection exceeded its time budget");
+        }
+        if peer.pid != pid {
+            return Err("peer owner group contains different processes");
+        }
+        tasks.entry(peer.tid).or_default().push((index, peer));
+        target_inodes.insert(peer.target_inode);
     }
 
-    let mut pinned = Vec::with_capacity(peers.len());
-    let mut incomplete = None;
-    for peer in peers {
-        if Instant::now() >= deadline {
-            return Err("peer endpoint evidence is unavailable or over budget");
-        }
-        let task_path = directory_path(&directory, &format!("task/{}", peer.tid));
-        let Ok(task) = open_directory(&task_path) else {
-            incomplete = Some("peer task is unavailable");
-            continue;
+    let inspect = |after_protection| -> Result<_, &'static str> {
+        let changed = if after_protection {
+            "peer or transport endpoint changed during protection inspection"
+        } else {
+            "peer or transport endpoint changed after the ownership census"
         };
-        if before != peer.identity.0
-            || proc_identity(&task, &task_path, peer.tid) != Some(peer.identity.1)
-        {
-            incomplete = Some("peer process or task identity changed after the ownership census");
-        } else if peer.holds_endpoint(deadline) != Some(true) {
-            incomplete = Some("peer or transport endpoint changed after the ownership census");
+        let identity_changed = if after_protection {
+            changed
         } else {
-            pinned.push((peer, task, task_path));
+            "peer process or task identity changed after the ownership census"
+        };
+        if Instant::now() >= deadline {
+            return Err("peer endpoint inspection exceeded its time budget");
         }
-    }
-    if pinned.is_empty() {
-        return Err(incomplete.unwrap_or("peer ownership is unavailable"));
-    }
-    let protection = server_protection(owner.pid)?;
-    let mut live = false;
-    for (peer, task, task_path) in pinned {
-        if proc_identity(&task, &task_path, peer.tid) != Some(peer.identity.1)
-            || peer.holds_endpoint(deadline) != Some(true)
-        {
-            incomplete = Some("peer or transport endpoint changed during protection inspection");
-        } else {
-            live = true;
-            if protection.is_some() {
-                break;
+        if proc_identity(&directory, &path, pid) != Some(before) {
+            return Err("peer process identity changed or became unavailable");
+        }
+        let mut transports = BTreeMap::new();
+        for &inode in &target_inodes {
+            transports.insert(inode, target.contains(inode, deadline));
+        }
+        let mut live = BTreeSet::new();
+        let mut incomplete = None;
+        for (&tid, endpoints) in &tasks {
+            if Instant::now() >= deadline {
+                return Err("peer binding inspection exceeded its time budget");
+            }
+            let task_path = directory_path(&directory, &format!("task/{tid}"));
+            let Ok(task) = open_directory(&task_path) else {
+                incomplete.get_or_insert(changed);
+                continue;
+            };
+            let Some(identity) = proc_identity(&task, &task_path, tid) else {
+                incomplete.get_or_insert(identity_changed);
+                continue;
+            };
+            let mut bound = Vec::new();
+            for &(index, peer) in endpoints {
+                if peer.identity != (before, identity) {
+                    incomplete.get_or_insert(identity_changed);
+                } else if transports.get(&peer.target_inode) != Some(&Some(true))
+                    || peer.holds_endpoint(deadline) != Some(true)
+                {
+                    incomplete.get_or_insert(changed);
+                } else {
+                    bound.push(index);
+                }
+            }
+            if proc_identity(&task, &task_path, tid) != Some(identity) {
+                incomplete.get_or_insert(identity_changed);
+            } else {
+                live.extend(bound);
+            }
+            // Reopen and compare the recorded task identity in each phase,
+            // retaining only this task and the process. There is no need to
+            // repeat a process-wide classification to bound open handles.
+        }
+        let mut changed_transports = BTreeSet::new();
+        for &inode in &target_inodes {
+            if target.contains(inode, deadline) != Some(true) {
+                incomplete.get_or_insert(changed);
+                changed_transports.insert(inode);
             }
         }
+        live.retain(|&index| !changed_transports.contains(&peers[index].target_inode));
+        if proc_identity(&directory, &path, pid) != Some(before) {
+            return Err("peer process identity changed or became unavailable");
+        }
+        if Instant::now() >= deadline {
+            return Err("peer endpoint inspection exceeded its time budget");
+        }
+        Ok((live, incomplete))
+    };
+
+    let (before_live, before_incomplete) = inspect(false)?;
+    if before_live.is_empty() {
+        return Err(before_incomplete.unwrap_or("peer ownership is unavailable"));
     }
-    if proc_identity(&directory, &path, owner.pid) != Some(before) {
-        return Err("peer process identity changed or became unavailable");
-    }
-    if target.contains(owner.target_inode, deadline) != Some(true) {
-        return Err("peer or transport endpoint changed during protection inspection");
-    }
-    if live {
+    let protection = if pid == target.pid {
+        // Local socket pairs have no external owner to inherit. Their exact
+        // task/endpoint manifest must still survive both observations.
+        None
+    } else {
+        server_protection(pid)?
+    };
+    let (after_live, after_incomplete) = inspect(true)?;
+    if !before_live.is_disjoint(&after_live) {
         if let Some(protection) = protection {
             // A single still-bound copy establishes this protective dependency.
-            return Ok(Some(protection.refusal(owner.pid)));
+            return Ok(Some(protection.refusal(pid)));
         }
     }
     // Clearance requires every task to retain its identity and endpoint.
-    match incomplete {
+    match before_incomplete.or(after_incomplete) {
         Some(reason) => Err(reason),
-        None => Ok(None),
+        None if before_live.len() == peers.len() && after_live.len() == peers.len() => Ok(None),
+        None => Err("peer ownership is unavailable"),
     }
 }
 
@@ -1983,12 +2043,7 @@ fn confirm_peer(
     server_protection: impl FnOnce(u32) -> Result<Option<PeerProtection>, &'static str>,
     deadline: Instant,
 ) -> Result<Option<String>, &'static str> {
-    confirm_peer_tasks(
-        target,
-        std::slice::from_ref(peer),
-        server_protection,
-        deadline,
-    )
+    confirm_peer_tasks(target, &[peer], server_protection, deadline)
 }
 
 /// Absence of owner attribution cannot release a recognizable SFTP transport.
@@ -2644,6 +2699,271 @@ mod tests {
         output.read_line(&mut ready).unwrap();
         assert_eq!(ready.trim(), "ready");
         (child, input, output)
+    }
+
+    fn spawn_two_endpoint_holder(
+        first: std::os::unix::net::UnixStream,
+        second: std::os::unix::net::UnixStream,
+    ) -> TestChild {
+        use std::io::{BufRead, BufReader};
+        use std::os::fd::OwnedFd;
+        use std::process::{Command, Stdio};
+
+        let mut child = TestChild(
+            Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "exec 9<&2; exec 2>/dev/null; printf pt-helper >/proc/self/comm; \
+                     printf 'ready\\n'; read -r finish",
+                ])
+                .stdin(Stdio::from(OwnedFd::from(first)))
+                .stderr(Stdio::from(OwnedFd::from(second)))
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut ready = String::new();
+        BufReader::new(child.0.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready.trim(), "ready");
+        child
+    }
+
+    #[test]
+    fn peer_owner_classification_is_once_across_worker_threads_and_endpoints() {
+        use std::cell::Cell;
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc;
+
+        let (mut first_peer, first_transport) = UnixStream::pair().unwrap();
+        let (second_peer, second_transport) = UnixStream::pair().unwrap();
+        // Another copy keeps the socket alive when its recorded FD disappears.
+        let retained_second = second_peer.try_clone().unwrap();
+        let mut helper = spawn_two_endpoint_holder(first_transport, second_transport);
+        let pid = helper.0.id();
+        let owner = std::process::id();
+        let first_fd = first_peer.as_raw_fd() as u32;
+        let second_fd = second_peer.as_raw_fd() as u32;
+        let first_local = socket_inode(owner, first_fd).unwrap();
+        let second_local = socket_inode(owner, second_fd).unwrap();
+        let first_remote = socket_inode(pid, 0).unwrap();
+        let second_remote = socket_inode(pid, 9).unwrap();
+        let target = TargetSockets::collect(
+            Path::new(&format!("/proc/{pid}")),
+            pid,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        let namespace_path = directory_path(&target.directory, "ns/net");
+
+        std::thread::scope(|scope| {
+            let (ready, ready_rx) = mpsc::channel();
+            let mut release = Vec::new();
+            for _ in 0..6 {
+                let (done, done_rx) = mpsc::channel::<()>();
+                release.push(done);
+                let ready = ready.clone();
+                scope.spawn(move || {
+                    let task = std::fs::read_link("/proc/thread-self").unwrap();
+                    let tid: u32 = task.file_name().unwrap().to_str().unwrap().parse().unwrap();
+                    ready.send(tid).unwrap();
+                    let _ = done_rx.recv();
+                });
+            }
+            let tids: Vec<_> = std::iter::once(owner)
+                .chain((0..6).map(|_| ready_rx.recv().unwrap()))
+                .collect();
+            let mut table = PeerTable {
+                links: HashMap::from([
+                    (first_remote, PeerLink::Anonymous(first_local)),
+                    (second_remote, PeerLink::Anonymous(second_local)),
+                ]),
+                namespace: Some(File::open("/proc/thread-self/ns/net").unwrap()),
+                ..Default::default()
+            };
+            for (remote, local, fd) in [
+                (first_remote, first_local, first_fd),
+                (second_remote, second_local, second_fd),
+            ] {
+                table.owners.insert(
+                    remote,
+                    tids.iter()
+                        .map(|&tid| fixture_peer(remote, local, owner, tid, vec![fd]))
+                        .collect(),
+                );
+            }
+            let calls = Cell::new(0);
+            for expected in 1..=2 {
+                let unresolved = inspect_current_peers(
+                    &target,
+                    Some(&table),
+                    &namespace_path,
+                    |observed| {
+                        assert_eq!(observed, owner);
+                        calls.set(calls.get() + 1);
+                        Ok(None)
+                    },
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .unwrap();
+                assert!(unresolved.is_empty());
+                assert_eq!(
+                    calls.get(),
+                    expected,
+                    "14 thread/endpoint records need one classification per call, never a cross-call cache"
+                );
+            }
+
+            // A separately protected alias holder must still be classified.
+            let (mut protected, control, _) =
+                spawn_endpoint_holder(first_peer.try_clone().unwrap(), "ssh-agent");
+            table
+                .owners
+                .get_mut(&first_remote)
+                .unwrap()
+                .push(fixture_peer(
+                    first_remote,
+                    first_local,
+                    protected.0.id(),
+                    protected.0.id(),
+                    vec![9],
+                ));
+            let refusal = inspect_current_peers(
+                &target,
+                Some(&table),
+                &namespace_path,
+                |observed| {
+                    if observed == owner {
+                        Ok(None)
+                    } else {
+                        assert_eq!(observed, protected.0.id());
+                        protected_peer(observed)
+                    }
+                },
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap_err();
+            assert!(refusal.contains("builtin.peer_transport"), "{refusal}");
+            assert!(refusal.contains(&format!("PID {}", protected.0.id())));
+            table.owners.get_mut(&first_remote).unwrap().pop();
+            drop(control);
+            assert!(protected.0.wait().unwrap().success());
+
+            // One stale worker forbids clearance despite the ordinary copies.
+            let stale = table
+                .owners
+                .get_mut(&second_remote)
+                .unwrap()
+                .last_mut()
+                .unwrap();
+            stale.identity.1.birth_ticks += 1;
+            let refusal = inspect_current_peers(
+                &target,
+                Some(&table),
+                &namespace_path,
+                |_| Ok(None),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap_err();
+            assert!(refusal.contains("identity changed"), "{refusal}");
+            table
+                .owners
+                .get_mut(&second_remote)
+                .unwrap()
+                .last_mut()
+                .unwrap()
+                .identity
+                .1
+                .birth_ticks -= 1;
+
+            let mut second_peer = Some(second_peer);
+            let refusal = inspect_current_peers(
+                &target,
+                Some(&table),
+                &namespace_path,
+                |observed| {
+                    assert_eq!(observed, owner);
+                    drop(second_peer.take());
+                    Ok(None)
+                },
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap_err();
+            assert!(
+                refusal.contains("changed during protection inspection"),
+                "{refusal}"
+            );
+            assert_eq!(
+                socket_inode(owner, retained_second.as_raw_fd() as u32),
+                Some(second_local),
+                "a surviving unrecorded copy cannot hide the lost recorded descriptor"
+            );
+            drop(release);
+        });
+        writeln!(first_peer, "finish").unwrap();
+        assert!(helper.0.wait().unwrap().success());
+    }
+
+    #[test]
+    fn local_peer_copies_require_every_recorded_task_and_endpoint() {
+        use std::os::unix::net::UnixStream;
+
+        let (first, second) = UnixStream::pair().unwrap();
+        let helper = spawn_two_endpoint_holder(first, second);
+        let pid = helper.0.id();
+        let first_inode = socket_inode(pid, 0).unwrap();
+        let second_inode = socket_inode(pid, 9).unwrap();
+        let target = TargetSockets::collect(
+            Path::new(&format!("/proc/{pid}")),
+            pid,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        let namespace_path = directory_path(&target.directory, "ns/net");
+        let mut table = PeerTable {
+            links: HashMap::from([
+                (first_inode, PeerLink::Anonymous(second_inode)),
+                (second_inode, PeerLink::Anonymous(first_inode)),
+            ]),
+            owners: HashMap::from([
+                (
+                    first_inode,
+                    vec![fixture_peer(first_inode, second_inode, pid, pid, vec![9])],
+                ),
+                (
+                    second_inode,
+                    vec![fixture_peer(second_inode, first_inode, pid, pid, vec![0])],
+                ),
+            ]),
+            namespace: Some(File::open("/proc/thread-self/ns/net").unwrap()),
+            ..Default::default()
+        };
+        let inspect = |table: &PeerTable| {
+            inspect_current_peers(
+                &target,
+                Some(table),
+                &namespace_path,
+                |_| panic!("local copies have no external owner to classify"),
+                Instant::now() + Duration::from_secs(5),
+            )
+        };
+        assert!(inspect(&table).unwrap().is_empty());
+        table.owners.get_mut(&second_inode).unwrap()[0].fds = vec![1];
+        let refusal = inspect(&table).unwrap_err();
+        assert!(
+            refusal.contains("changed after the ownership census"),
+            "{refusal}"
+        );
+        table.owners.get_mut(&second_inode).unwrap()[0].fds = vec![0];
+        table.owners.get_mut(&second_inode).unwrap()[0]
+            .identity
+            .1
+            .birth_ticks += 1;
+        let refusal = inspect(&table).unwrap_err();
+        assert!(refusal.contains("identity changed"), "{refusal}");
     }
 
     fn explicit_peer_guardrails() -> crate::config::policy::Guardrails {
@@ -4772,6 +5092,7 @@ mod tests {
                 ..Default::default()
             };
             let peers = &table.owners[&remote];
+            let peer_refs: Vec<_> = peers.iter().collect();
             let mut calls = 0;
             let cleared = inspect_current_peers(
                 &target,
@@ -4789,7 +5110,7 @@ mod tests {
             let (release, worker) = workers.pop().unwrap();
             let changed = confirm_peer_tasks(
                 &target,
-                peers,
+                &peer_refs,
                 |_| {
                     drop(release);
                     worker.join().unwrap();
@@ -4804,7 +5125,7 @@ mod tests {
             // The two surviving copies still identify a genuinely protected owner.
             let positive = confirm_peer_tasks(
                 &target,
-                peers,
+                &peer_refs,
                 |_| Ok(Some(PeerProtection::Supervised("/test.service".into()))),
                 deadline,
             )
@@ -4834,7 +5155,7 @@ mod tests {
         let peers = &table.owners[&target];
         let expired = Cell::new(false);
         let refusal = check_indexed_peers(
-            peers,
+            peers.iter(),
             || expired.get(),
             |peers| {
                 let peer = &peers[0];
@@ -4844,19 +5165,15 @@ mod tests {
             },
         );
         assert!(refusal.unwrap().contains("time budget"));
-        assert!(check_indexed_peers(peers, || false, |_| Ok(None)).is_none());
-        assert!(check_indexed_peers(peers, || true, |_| panic!("past deadline")).is_some());
+        assert!(check_indexed_peers(peers.iter(), || false, |_| Ok(None)).is_none());
+        assert!(check_indexed_peers(peers.iter(), || true, |_| panic!("past deadline")).is_some());
         // A named service is absent from this index, even when ss reports an
         // established connection and the local owner. It cannot time out here.
         let named = index_peers(&format!(
             "u_str ESTAB 0 0 /run/service.sock {server} * {target} users:((\"worker\",pid={owner},fd={fd}))"
         ));
         assert!(check_indexed_peers(
-            named
-                .owners
-                .get(&target)
-                .map(Vec::as_slice)
-                .unwrap_or_default(),
+            named.owners.get(&target).into_iter().flatten(),
             || true,
             |_| panic!("named client is outside the anonymous-pair check")
         )
