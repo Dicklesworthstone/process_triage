@@ -1818,7 +1818,10 @@ mod tests {
         let mut expiry = 0;
         for pid in 42..51 {
             let mut request = request(pid);
-            request.session_id = format!("pt-20260115-120001-{pid:04x}");
+            // Session suffixes are base32 (a-z, 2-7); hex digits such as the
+            // 0 in "002a" made reservation validation reject every request.
+            let suffix = char::from(b'a' + u8::try_from(pid - 42).unwrap());
+            request.session_id = format!("pt-20260115-120001-abc{suffix}");
             let now = clock(1000 + u64::from(pid));
             let saved = store.reserve(&settings, request, &now).unwrap();
             expiry = saved.expires_boottime_ms;
