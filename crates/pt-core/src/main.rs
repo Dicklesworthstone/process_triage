@@ -7391,6 +7391,14 @@ fn execute_plan_actions(
                         time_ms: 0,
                         details: Some(error.to_string()),
                     });
+                    // A concurrent delivery can exhaust the kill budget after
+                    // preflight. Other confirmed actions may still be allowed.
+                    if matches!(
+                        error,
+                        pt_core::decision::rate_limit::RateLimitError::BudgetExceeded(_)
+                    ) {
+                        continue;
+                    }
                     break;
                 }
             }
@@ -50539,7 +50547,10 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                 }
                 if action_uses_kill_budget(action) {
                     if let Err(error) = enforcer.begin_robot_kill_accounting() {
-                        if let pt_core::decision::rate_limit::RateLimitError::BudgetExceeded(reason) = &error {
+                        if let pt_core::decision::rate_limit::RateLimitError::BudgetExceeded(
+                            reason,
+                        ) = &error
+                        {
                             blocked_by_prechecks += 1;
                             checkpoint_outcome!(serde_json::json!({
                                 "action_id": action.action_id,

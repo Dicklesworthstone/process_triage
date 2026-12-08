@@ -607,7 +607,10 @@ impl SlidingWindowRateLimiter {
         if state.persistent.pending_kill_intent || state.owns_kill_intent {
             return Err(self.pending_intent_refusal(&state));
         }
-        if let Some(block) = self.check_internal(&state, force, override_per_run)?.block_reason {
+        if let Some(block) = self
+            .check_internal(&state, force, override_per_run)?
+            .block_reason
+        {
             return Err(RateLimitError::BudgetExceeded(block.message));
         }
         state.persistent.pending_kill_intent = true;
@@ -1223,7 +1226,11 @@ mod tests {
 
     #[test]
     fn durable_reservation_rechecks_each_window_after_another_writer_spends_it() {
-        for (minute, hour, day) in [(Some(1), None, None), (None, Some(1), None), (None, None, Some(1))] {
+        for (minute, hour, day) in [
+            (Some(1), None, None),
+            (None, Some(1), None),
+            (None, None, Some(1)),
+        ] {
             let dir = tempdir().unwrap();
             let path = dir.path().join("rate_limit.json");
             let config = RateLimitConfig {
@@ -1246,8 +1253,12 @@ mod tests {
             ));
             assert_eq!(fs::read(&path).unwrap(), before);
             assert_eq!(second.current_run_count().unwrap(), 0);
-            second.begin_kill_accounting_with_override(true, None).unwrap();
-            assert!(first.begin_kill_accounting_with_override(true, None).is_err());
+            second
+                .begin_kill_accounting_with_override(true, None)
+                .unwrap();
+            assert!(first
+                .begin_kill_accounting_with_override(true, None)
+                .is_err());
             second.finish_kill_accounting(false).unwrap();
             assert_eq!(second.get_counts().unwrap().day, 1);
         }

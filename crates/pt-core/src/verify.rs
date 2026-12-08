@@ -3149,7 +3149,13 @@ mod tests {
             completed_execution_count(&plan, std::slice::from_ref(&refused)).unwrap(),
             0
         );
-        for case in ["preview", "missing_flag", "started", "timestamp", "identity"] {
+        for case in [
+            "preview",
+            "missing_flag",
+            "started",
+            "timestamp",
+            "identity",
+        ] {
             let mut other = refused.clone();
             match case {
                 "preview" => other.preview = Some("dry_run".into()),

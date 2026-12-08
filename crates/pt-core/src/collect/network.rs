@@ -2089,10 +2089,9 @@ mod tests {
         const HEADER: &str = "Num RefCount Protocol Flags Type St Inode Path\n";
         assert!(parse_proc_net_unix_content(HEADER).unwrap().is_empty());
         let backlog = "0: 2 0 0 1 2 0 /owned\n0: 2 0 0 1 2 0 /owned\n0: 2 0 0 1 4 0\n";
-        let sockets = parse_proc_net_unix_content(&format!(
-            "{HEADER}{backlog}0: 2 0 10000 1 1 42 /owned\n"
-        ))
-        .unwrap();
+        let sockets =
+            parse_proc_net_unix_content(&format!("{HEADER}{backlog}0: 2 0 10000 1 1 42 /owned\n"))
+                .unwrap();
         assert_eq!(sockets.len(), 1);
         assert_eq!(sockets[0].inode, 42);
         for content in [

@@ -1499,10 +1499,14 @@ impl PolicyEnforcer {
     pub fn begin_robot_kill_accounting(
         &self,
     ) -> Result<(), crate::decision::rate_limit::RateLimitError> {
-        let limit = self.recorded_policy.as_ref().map_or(self.robot_mode.max_kills, |recorded| {
-            self.robot_mode.max_kills.min(recorded.robot_mode.max_kills)
-        });
-        self.rate_limiter.begin_kill_accounting_with_override(false, Some(limit))
+        let limit = self
+            .recorded_policy
+            .as_ref()
+            .map_or(self.robot_mode.max_kills, |recorded| {
+                self.robot_mode.max_kills.min(recorded.robot_mode.max_kills)
+            });
+        self.rate_limiter
+            .begin_kill_accounting_with_override(false, Some(limit))
     }
 
     /// Resolve the prepared intent using actual delivery, including actions
@@ -1867,12 +1871,15 @@ mod tests {
         let mut permissive = restrictive.clone();
         permissive.robot_mode.max_kills = 4;
         for (current, recorded) in [(&restrictive, &permissive), (&permissive, &restrictive)] {
-            let enforcer = PolicyEnforcer::new_with_recorded_policy(current, Some(recorded), None).unwrap();
+            let enforcer =
+                PolicyEnforcer::new_with_recorded_policy(current, Some(recorded), None).unwrap();
             enforcer.begin_robot_kill_accounting().unwrap();
             enforcer.finish_kill_accounting(true).unwrap();
             assert!(matches!(
                 enforcer.begin_robot_kill_accounting(),
-                Err(crate::decision::rate_limit::RateLimitError::BudgetExceeded(_))
+                Err(crate::decision::rate_limit::RateLimitError::BudgetExceeded(
+                    _
+                ))
             ));
             assert_eq!(enforcer.current_run_kill_count(), 1);
         }
