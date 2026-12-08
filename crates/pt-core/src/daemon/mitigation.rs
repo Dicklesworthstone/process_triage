@@ -26,6 +26,10 @@ const HOUR_MS: u64 = 3_600_000;
 pub const MITIGATION_TTL_MS: u64 = crate::action::reversal::DEFAULT_FREEZE_TTL_SECS * 1000;
 pub const MAX_ADMISSION_AGE_MS: u64 = 120_000;
 const MAX_RESTORE_ATTEMPTS: u32 = 8;
+#[cfg(target_os = "linux")]
+const STORE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+#[cfg(target_os = "linux")]
+const STORE_LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// Boot-clock deadlines survive daemon restarts and system suspend. Wall time
 /// is used only to retain an hourly admission charge across a host reboot.
@@ -456,7 +460,7 @@ struct InitializationMarker {
     revision: u64,
 }
 
-/// Each operation takes a short, nonblocking file lock. No lifetime lock is
+/// Each operation takes a file lock with a bounded wait. No lifetime lock is
 /// held while the daemon launches the apply child that reopens this store.
 #[derive(Debug, Clone)]
 pub struct MitigationStore {
@@ -510,6 +514,12 @@ impl MitigationStore {
         #[cfg(target_os = "linux")]
         {
             let Some(directory) = open_directory(base_dir)? else {
+                return Ok(None);
+            };
+            // Both atomic files belong to one transaction. An ordinary writer
+            // must not make a reader mistake a new ledger and old marker for
+            // lost history or a replayed admission budget.
+            let Some(_lock) = read_lock_store(&directory)? else {
                 return Ok(None);
             };
             Self {
@@ -1069,18 +1079,55 @@ impl Drop for MitigationLock {
 }
 
 #[cfg(target_os = "linux")]
-fn lock_store(directory: &std::fs::File) -> Result<MitigationLock, String> {
+fn acquire_store_lock(file: std::fs::File, operation: i32) -> Result<MitigationLock, String> {
     use std::os::fd::AsRawFd;
+    let deadline = std::time::Instant::now() + STORE_LOCK_WAIT;
+    loop {
+        // SAFETY: flock operates on this owned descriptor; no pointers are passed.
+        if unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) } == 0 {
+            return Ok(MitigationLock(file));
+        }
+        let error = std::io::Error::last_os_error();
+        if !matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+        ) {
+            return Err(format!("cannot lock mitigation ledger: {error}"));
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("mitigation ledger is busy: {error}"));
+        }
+        std::thread::sleep(remaining.min(STORE_LOCK_RETRY));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn lock_store(directory: &std::fs::File) -> Result<MitigationLock, String> {
     let file = open_owned_file(directory, LOCK_FILE, libc::O_RDWR | libc::O_CREAT)?
         .ok_or("mitigation lock disappeared")?;
-    // SAFETY: flock operates on this owned descriptor; no pointers are passed.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(format!(
-            "mitigation ledger is busy: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    Ok(MitigationLock(file))
+    acquire_store_lock(file, libc::LOCK_EX)
+}
+
+#[cfg(target_os = "linux")]
+fn read_lock_store(directory: &std::fs::File) -> Result<Option<MitigationLock>, String> {
+    let file = match open_owned_file(directory, LOCK_FILE, libc::O_RDONLY)? {
+        Some(file) => file,
+        None => {
+            let has_history = open_owned_file(directory, MARKER_FILE, libc::O_RDONLY)?.is_some()
+                || open_owned_file(directory, MITIGATION_LEDGER_FILE, libc::O_RDONLY)?.is_some();
+            if !has_history {
+                // Read-only status must not initialize an unused store.
+                return Ok(None);
+            }
+            // An initializer may have published the lock and history since
+            // our first lookup. Join its lock if present; never read existing
+            // history unlocked or silently create missing coordination state.
+            open_owned_file(directory, LOCK_FILE, libc::O_RDONLY)?
+                .ok_or("mitigation history exists but its coordination lock is missing")?
+        }
+    };
+    acquire_store_lock(file, libc::LOCK_SH).map(Some)
 }
 
 #[cfg(target_os = "linux")]
@@ -1170,6 +1217,96 @@ mod tests {
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o770)).unwrap();
         assert!(MitigationStore::open(&base, HOST).is_err());
         assert!(MitigationStore::load(&base, HOST).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn snapshots_distinguish_in_progress_publication_from_interrupted_history() {
+        let dir = private_dir();
+        let store = MitigationStore::open(dir.path(), HOST).unwrap();
+        let admitted = store.reserve(&policy(), request(42), &clock(1000)).unwrap();
+        let directory = open_directory(dir.path()).unwrap().unwrap();
+        let held = lock_store(&directory).unwrap();
+        let mut ledger = store.read_at(&directory).unwrap().unwrap();
+        ledger.revision += 1;
+        store.write_at(&directory, &ledger).unwrap();
+        let error = store.snapshot().unwrap_err();
+        assert!(error.starts_with("mitigation ledger is busy:"), "{error}");
+
+        let mut marker = read_owned_json::<InitializationMarker>(&directory, MARKER_FILE, 2048)
+            .unwrap()
+            .unwrap();
+        marker.revision = ledger.revision;
+        crate::session::write_serialized_json_at(
+            &dir.path().join(MARKER_FILE),
+            &directory,
+            &serde_json::to_vec(&marker).unwrap(),
+        )
+        .unwrap();
+        drop(held);
+        let observed = store.snapshot().unwrap();
+        assert_eq!(observed.revision, ledger.revision);
+        assert_eq!(observed.reservations.len(), 1);
+        assert_eq!(observed.reservations[0].id, admitted.id);
+        assert_eq!(observed.reservations[0].state, MitigationState::Reserved);
+
+        // The same partial publication without a live writer is still an
+        // interrupted transaction. Synchronization must not reset its budget.
+        let held = lock_store(&directory).unwrap();
+        ledger.revision += 1;
+        store.write_at(&directory, &ledger).unwrap();
+        drop(held);
+        let error = store.snapshot().unwrap_err();
+        assert!(
+            error.contains("generation or host identity is invalid"),
+            "{error}"
+        );
+        assert!(store.reserve(&policy(), request(43), &clock(1001)).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_snapshots_keep_writers_out_without_mutating_admission_budgets() {
+        let dir = private_dir();
+        let store = MitigationStore::open(dir.path(), HOST).unwrap();
+        let mut settings = policy();
+        settings.max_active = 2;
+        let admitted = store.reserve(&settings, request(42), &clock(1000)).unwrap();
+        let directory = open_directory(dir.path()).unwrap().unwrap();
+        let reader = read_lock_store(&directory).unwrap().unwrap();
+        let before = store.snapshot().unwrap();
+        let error = store
+            .reserve(&settings, request(43), &clock(1001))
+            .unwrap_err();
+        assert!(error.starts_with("mitigation ledger is busy:"), "{error}");
+        let after = store.snapshot().unwrap();
+        assert_eq!(before.revision, after.revision);
+        assert_eq!(after.reservations.len(), 1);
+        assert_eq!(after.reservations[0].id, admitted.id);
+        drop(reader);
+        store.reserve(&settings, request(43), &clock(1001)).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn status_never_initializes_storage_and_refuses_history_without_its_lock() {
+        let dir = private_dir();
+        let missing = dir.path().join("unused-store");
+        assert!(MitigationStore::load(&missing, HOST).unwrap().is_none());
+        assert!(!missing.exists());
+        assert!(MitigationStore::load(dir.path(), HOST).unwrap().is_none());
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+
+        let store = MitigationStore::open(dir.path(), HOST).unwrap();
+        store.reserve(&policy(), request(42), &clock(1000)).unwrap();
+        std::fs::rename(
+            dir.path().join(LOCK_FILE),
+            dir.path().join("displaced-lock"),
+        )
+        .unwrap();
+        let error = store.snapshot().unwrap_err();
+        assert!(error.contains("coordination lock is missing"), "{error}");
+        assert!(!dir.path().join(LOCK_FILE).exists());
     }
 
     fn clock(ms: u64) -> MitigationClock {
