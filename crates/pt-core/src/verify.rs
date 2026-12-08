@@ -988,6 +988,23 @@ fn recorded_action_outcomes<'a>(
         .collect();
     let mut latest: HashMap<&str, &SavedActionOutcome> = HashMap::new();
     for outcome in saved {
+        if let Some(mode) = outcome.preview.as_deref() {
+            if !matches!(mode, "dry_run" | "shadow")
+                || matches!(outcome.status.as_str(), "success" | "execution_started")
+                || outcome.control_started == Some(true)
+            {
+                return Err(VerifyError::InvalidOutcomes(format!(
+                    "{} has inconsistent preview and execution evidence",
+                    outcome.action_id
+                )));
+            }
+            // Preview deadlines, for example, are journaled as "timeout".
+            // They describe a simulated attempt, even when a real execution
+            // of the same action previously succeeded or remains unresolved.
+            if is_failed_attempt(&outcome.status) {
+                continue;
+            }
+        }
         if matches!(
             outcome.status.as_str(),
             "dry_run"
@@ -3366,6 +3383,38 @@ mod tests {
                 assert!(outcome.expected_resources_freed.is_none(), "{case}");
                 assert!(outcome.respawn_detected.is_none(), "{case}");
                 assert!(verified.resource_summary.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn preview_timeout_cannot_replace_or_complete_an_actual_execution() {
+        let action = make_action(123, Action::Kill);
+        let success = execution(&action);
+        let mut started = success.clone();
+        started.status = "execution_started".into();
+        let plan = make_plan(vec![action]);
+        for mode in ["dry_run", "shadow"] {
+            let mut preview = failed_attempt(&plan.actions[0]);
+            preview.status = "timeout".into();
+            preview.preview = Some(mode.into());
+            assert_eq!(
+                completed_execution_count(&plan, std::slice::from_ref(&preview)).unwrap(),
+                0
+            );
+            let completed = [success.clone(), preview.clone()];
+            assert_eq!(executed_plan_actions(&plan, &completed).unwrap().len(), 1);
+            assert_eq!(
+                report(&plan, &completed, &[]).verification.overall_status,
+                "success"
+            );
+            let partial = [started.clone(), preview];
+            assert_eq!(completed_execution_count(&plan, &partial).unwrap(), 0);
+            assert!(validate_execution_replay(&plan, &partial).is_err());
+
+            for mut contradictory in [started.clone(), success.clone()] {
+                contradictory.preview = Some(mode.into());
+                assert!(validate_execution_replay(&plan, &[contradictory]).is_err());
             }
         }
     }
