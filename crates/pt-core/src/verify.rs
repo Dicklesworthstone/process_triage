@@ -1005,12 +1005,25 @@ fn recorded_action_outcomes<'a>(
                 continue;
             }
         }
+        if outcome.status == "precheck_blocked" {
+            // Apply can refuse a control after synchronizing its admission.
+            // Only the exact receipt for that still-pending attempt proves the
+            // writer stopped before delivery. Other prechecks remain neutral.
+            if outcome.preview.is_none()
+                && outcome.control_started == Some(false)
+                && latest.get(outcome.action_id.as_str()).is_some_and(|start| {
+                    start.status == "execution_started" && same_execution_attempt(start, outcome)
+                })
+            {
+                latest.insert(&outcome.action_id, outcome);
+            }
+            continue;
+        }
         if matches!(
             outcome.status.as_str(),
             "dry_run"
                 | "shadow"
                 | "skipped"
-                | "precheck_blocked"
                 | "blocked_by_plan"
                 | "blocked_by_constraints"
                 | "blocked_by_policy"
@@ -1665,7 +1678,7 @@ pub fn verify_plan_with_postconditions(
 
     let respawns = observe_respawn_batch(&recorded, current);
     for ((action, execution), observation) in recorded.into_iter().zip(respawns) {
-        if is_failed_attempt(&execution.status) || execution.status == "execution_started" {
+        if execution.status != "success" {
             any_failed = true;
             let uncertain = execution.status == "execution_started";
             recommendations.push(if uncertain {
@@ -3095,6 +3108,66 @@ mod tests {
             assert_eq!(
                 verified.action_outcomes[0].verified,
                 Some(status == "success")
+            );
+        }
+    }
+
+    #[test]
+    fn admitted_precheck_refusal_resolves_only_the_exact_unstarted_control() {
+        let plan = make_plan(vec![memory_cap_action()]);
+        let mut started = execution(&plan.actions[0]);
+        started.execution_clock.as_mut().unwrap().boot_id =
+            "11111111-2222-4333-8444-555555555555".into();
+        started.status = "execution_started".into();
+        let mut refused = started.clone();
+        refused.status = "precheck_blocked".into();
+        refused.control_started = Some(false);
+
+        let saved = [started.clone(), refused.clone()];
+        validate_execution_replay(&plan, &saved).unwrap();
+        let progress = execution_replay_progress(&plan, &saved).unwrap();
+        assert_eq!((progress.successful, progress.failed), (0, 1));
+        assert!(executed_plan_actions(&plan, &saved).unwrap().is_empty());
+        let verified = verify_plan_with_postconditions(
+            &plan,
+            &saved,
+            &[],
+            DateTime::from_timestamp(30, 0).unwrap(),
+            DateTime::from_timestamp(31, 0).unwrap(),
+            |_| panic!("a refused control cannot have a postcondition"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            verified.action_outcomes[0].actual.as_deref(),
+            Some("failed_attempt")
+        );
+        assert!(verified.resource_summary.is_none());
+
+        // A pre-admission refusal remains neutral, even with otherwise exact evidence.
+        assert_eq!(
+            completed_execution_count(&plan, std::slice::from_ref(&refused)).unwrap(),
+            0
+        );
+        for case in ["preview", "missing_flag", "started", "timestamp", "identity"] {
+            let mut other = refused.clone();
+            match case {
+                "preview" => other.preview = Some("dry_run".into()),
+                "missing_flag" => other.control_started = None,
+                "started" => other.control_started = Some(true),
+                "timestamp" => other.executed_at = Some(DateTime::from_timestamp(11, 0).unwrap()),
+                "identity" => other.target.as_mut().unwrap().uid += 1,
+                _ => unreachable!(),
+            }
+            let pending = [started.clone(), other];
+            assert!(
+                validate_execution_replay(&plan, &pending).is_err(),
+                "{case}"
+            );
+            assert_eq!(
+                completed_execution_count(&plan, &pending).unwrap(),
+                0,
+                "{case}"
             );
         }
     }
