@@ -1425,6 +1425,9 @@ fn unix_socket_kinds(bytes: &[u8]) -> Option<HashMap<u64, bool>> {
         if fields.len() < 7 {
             return None;
         }
+        u64::from_str_radix(fields[0].strip_suffix(':')?, 16).ok()?;
+        u32::from_str_radix(fields[1], 16).ok()?;
+        u32::from_str_radix(fields[2], 16).ok()?;
         let flags = u32::from_str_radix(fields[3], 16).ok()?;
         let kind = u32::from_str_radix(fields[4], 16).ok()?;
         let state = u32::from_str_radix(fields[5], 16).ok()?;
@@ -1432,10 +1435,17 @@ fn unix_socket_kinds(bytes: &[u8]) -> Option<HashMap<u64, bool>> {
             return None;
         }
         let inode = fields[6].parse::<u64>().ok()?;
+        if inode == 0 {
+            // A pending accept or detached endpoint has no descriptor owner.
+            if matches!(state, 2 | 4) {
+                continue;
+            }
+            return None;
+        }
         // An unbound stream can connect without changing its descriptor or
         // inode. Only a named endpoint or an actual listener is a safe negative.
         let anonymous = matches!(kind, 1 | 5) && flags & 0x10000 == 0 && fields.len() == 7;
-        if inode == 0 || sockets.insert(inode, anonymous).is_some() {
+        if sockets.insert(inode, anonymous).is_some() {
             return None;
         }
     }
@@ -3081,7 +3091,10 @@ mod tests {
              0003: 0003 0000 0000 0002 03 104\n\
              0004: 0003 0000 00010000 0001 01 105\n\
              0005: 0003 0000 0000 0001 02 106\n\
-             0006: 0003 0000 0000 0001 01 107\n"
+             0006: 0003 0000 0000 0001 01 107\n\
+             0007: 0002 0000 0000 0001 02 0 /run/pending.sock\n\
+             0008: 0002 0000 0000 0001 02 0 /run/pending.sock\n\
+             0009: 0002 0000 0000 0001 04 0\n"
             )
             .as_bytes(),
         )
@@ -3103,6 +3116,7 @@ mod tests {
             "0000: 3 0 0 1 9 101",
             "0000: 3 0 0 99 3 101",
             "0000: 3 0 0 1 3 0",
+            "0000: bad-refcount 0 0 1 2 0",
         ] {
             assert!(
                 unix_socket_kinds(format!("{header}{row}\n").as_bytes()).is_none(),

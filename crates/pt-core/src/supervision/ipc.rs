@@ -896,6 +896,26 @@ mod tests {
         }
 
         #[test]
+        fn queued_unix_connections_do_not_hide_an_unrelated_supervisor() {
+            let directory = tempfile::Builder::new()
+                .prefix("vscode-")
+                .tempdir_in("/tmp")
+                .unwrap();
+            let child = SocketChild::new(&directory.path().join("supervisor.sock"));
+            let pending = directory.path().join("busy.sock");
+            let _listener = UnixListener::bind(&pending).unwrap();
+            // Both server endpoints are queued without accept(), so Linux
+            // exposes them with inode zero in the same /proc/net/unix table.
+            let _first = std::os::unix::net::UnixStream::connect(&pending).unwrap();
+            let _second = std::os::unix::net::UnixStream::connect(&pending).unwrap();
+            for analyzer in [IpcAnalyzer::new(), IpcAnalyzer::for_scan()] {
+                let result = analyzer.analyze(child.pid()).unwrap();
+                assert!(result.human_supervised);
+                assert_eq!(result.supervisor_name.as_deref(), Some("vscode"));
+            }
+        }
+
+        #[test]
         fn ordinary_files_with_supervisor_names_are_not_socket_evidence() {
             let directory = tempfile::Builder::new()
                 .prefix("vscode-")

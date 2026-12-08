@@ -1025,6 +1025,17 @@ pub fn parse_proc_net_unix_reader<R: BufRead>(reader: R) -> std::io::Result<Vec<
         let inode = parts[6]
             .parse()
             .map_err(|_| invalid("invalid UNIX socket inode"))?;
+        // Pending accepts and detached endpoints can coexist in this table
+        // with no file inode. None can match a process descriptor.
+        if inode == 0 {
+            if matches!(
+                state,
+                UnixSocketState::Connecting | UnixSocketState::Disconnecting
+            ) {
+                continue;
+            }
+            return Err(invalid("zero inode on an attached UNIX socket"));
+        }
         if !inodes.insert(inode) {
             return Err(invalid("duplicate UNIX socket inode"));
         }
@@ -2077,11 +2088,20 @@ mod tests {
     fn unix_table_failure_is_not_an_empty_observation() {
         const HEADER: &str = "Num RefCount Protocol Flags Type St Inode Path\n";
         assert!(parse_proc_net_unix_content(HEADER).unwrap().is_empty());
+        let backlog = "0: 2 0 0 1 2 0 /owned\n0: 2 0 0 1 2 0 /owned\n0: 2 0 0 1 4 0\n";
+        let sockets = parse_proc_net_unix_content(&format!(
+            "{HEADER}{backlog}0: 2 0 10000 1 1 42 /owned\n"
+        ))
+        .unwrap();
+        assert_eq!(sockets.len(), 1);
+        assert_eq!(sockets[0].inode, 42);
         for content in [
             "".to_string(),
             format!("{HEADER}truncated\n"),
             format!("{HEADER}0: 2 0 0 1 1 invalid /owned\n"),
             format!("{HEADER}0: invalid 0 0 1 1 42 /owned\n"),
+            format!("{HEADER}0: 2 0 10000 1 1 0 /owned\n"),
+            format!("{HEADER}0: invalid 0 0 1 2 0 /owned\n"),
             format!("{HEADER}0: 2 0 0 1 1 42 /owned\n1: 2 0 0 1 1 42 /other\n"),
         ] {
             assert_eq!(
