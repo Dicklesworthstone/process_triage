@@ -388,6 +388,24 @@ impl MitigationLedger {
         Ok(due)
     }
 
+    /// At most four current-boot controls with an owned receipt can be
+    /// restored per tick. Unresolved records remain available to reconciliation.
+    pub fn restoration_batch(
+        &self,
+        clock: &MitigationClock,
+        recovered_regimes: &BTreeSet<RegimeKind>,
+        force: bool,
+    ) -> Result<Vec<MitigationReservation>, String> {
+        Ok(self
+            .records_due_for_restore(clock, recovered_regimes, force)?
+            .into_iter()
+            .filter(|record| {
+                record.clock.boot_id == clock.boot_id && record.receipt_attempt_id.is_some()
+            })
+            .take(4)
+            .collect())
+    }
+
     /// Apply rechecks aggregate budgets too, including tighter current limits.
     /// The already-reserved action is included once, never charged twice.
     pub fn validate_admission(
@@ -1738,6 +1756,57 @@ mod tests {
             store.reserve(&policy(), request(44), &clock(1008)).is_err(),
             "external restoration retains hourly charges"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn receiptless_reservations_cannot_starve_expired_controls() {
+        let dir = private_dir();
+        let store = MitigationStore::open(dir.path(), HOST).unwrap();
+        let settings = AutoMitigationPolicy {
+            max_units_per_hour: 9,
+            max_active: 9,
+            max_affected_memory_bytes: 2 * 1024 * MIB,
+            max_affected_memory_fraction: 0.5,
+            ..policy()
+        };
+        let mut expiry = 0;
+        for pid in 42..51 {
+            let mut request = request(pid);
+            request.session_id = format!("pt-20260115-120001-{pid:04x}");
+            let now = clock(1000 + u64::from(pid));
+            let saved = store.reserve(&settings, request, &now).unwrap();
+            expiry = saved.expires_boottime_ms;
+            let update = if pid < 47 {
+                MitigationUpdate::Applied {
+                    attempt_id: format!("receipt-{pid}"),
+                }
+            } else {
+                MitigationUpdate::Uncertain {
+                    reason: "receipt unavailable".into(),
+                    attempt_id: None,
+                }
+            };
+            store.update(&saved.id, update, &now).unwrap();
+        }
+        let ledger = store.snapshot().unwrap();
+        let recovered = BTreeSet::new();
+        let now = clock(expiry);
+        assert_eq!(
+            ledger
+                .records_due_for_restore(&now, &recovered, false)
+                .unwrap()
+                .len(),
+            9
+        );
+        for force in [false, true] {
+            let batch = ledger.restoration_batch(&now, &recovered, force).unwrap();
+            let pids: Vec<_> = batch
+                .iter()
+                .map(|record| record.action.target.pid.0)
+                .collect();
+            assert_eq!(pids, [46, 45, 44, 43]);
+        }
     }
 
     #[cfg(target_os = "linux")]

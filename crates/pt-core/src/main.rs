@@ -26240,15 +26240,10 @@ fn daemon_restore_mitigations(
     let clock = MitigationClock::read()?;
     for reservation in store
         .snapshot()?
-        .records_due_for_restore(&clock, recovered, force)?
-        .into_iter()
-        .take(4)
+        .restoration_batch(&clock, recovered, force)?
     {
         if started.elapsed() >= Duration::from_secs(2) {
             break;
-        }
-        if reservation.clock.boot_id != clock.boot_id || reservation.receipt_attempt_id.is_none() {
-            continue;
         }
         store.update(
             &reservation.id,
