@@ -205,7 +205,14 @@ pt-core replay audit-plan --snapshot /private/plan-capture.json \
 Review every process using evidence from the capture time. Mark independently
 protected processes with `must_not_act`. The audit requires at least one such
 review. Optional `should_kill` labels measure final executable kill precision and
-recall, including expected kills omitted from the final plan.
+recall, including expected kills omitted from the final plan. Set
+`--min-kill-precision 0.95` to require at least 95% of selected kill targets
+to be independently judged eligible. With outstanding reviews the audit checks
+the full range of possible precision. If the lower bound meets the minimum, the
+precision requirement passes. If even the upper bound misses, the audit returns
+`below_kill_precision` (exit 5). When the reviews could change the outcome or
+there are no selected kill targets, it returns `incomplete` (exit 3). A protected
+target still triggers a policy violation regardless of the requested floor.
 
 For a zombie that should receive a parent-directed restart, set its
 `should_route_parent` to a `ProcessIdentity` object using the parent's census

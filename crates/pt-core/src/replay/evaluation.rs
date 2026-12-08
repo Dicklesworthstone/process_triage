@@ -420,6 +420,21 @@ pub struct PlannedKillMetrics {
     pub precision_bounds: Option<[f64; 2]>,
 }
 
+impl PlannedKillMetrics {
+    /// Every completion of the outstanding reviews passes, every completion
+    /// fails, or additional evidence is needed to decide the requested floor.
+    pub fn meets_precision_floor(&self, minimum: f64) -> Option<bool> {
+        let [lower, upper] = self.precision_bounds?;
+        if lower >= minimum {
+            Some(true)
+        } else if upper < minimum {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
 fn planned_kill_metrics(rows: impl Iterator<Item = (bool, Option<bool>)>) -> PlannedKillMetrics {
     let mut metrics = PlannedKillMetrics::default();
     for (selected, expected) in rows {
@@ -2470,6 +2485,43 @@ mod tests {
         assert_eq!(metrics.precision_bounds, Some([1.0 / 3.0, 2.0 / 3.0]));
         let none = planned_kill_metrics(std::iter::once((false, None)));
         assert!(none.reviewed_recall.is_none() && none.precision_bounds.is_none());
+    }
+
+    #[test]
+    fn precision_floor_agrees_with_every_possible_completion_of_missing_reviews() {
+        for selected in 0..=6 {
+            for wanted in 0..=selected {
+                for unknown in 0..=(selected - wanted) {
+                    let metrics = planned_kill_metrics((0..selected).map(|i| {
+                        (
+                            true,
+                            if i < wanted {
+                                Some(true)
+                            } else if i < wanted + unknown {
+                                None
+                            } else {
+                                Some(false)
+                            },
+                        )
+                    }));
+                    for minimum in [0.0, 1.0 / 3.0, 0.5, 2.0 / 3.0, 0.9, 1.0] {
+                        let possible: Vec<_> = (0..=unknown)
+                            .map(|extra| (wanted + extra) as f64 / selected as f64 >= minimum)
+                            .collect();
+                        let expected = if selected == 0 {
+                            None
+                        } else if possible.iter().all(|passes| *passes) {
+                            Some(true)
+                        } else if possible.iter().all(|passes| !passes) {
+                            Some(false)
+                        } else {
+                            None
+                        };
+                        assert_eq!(metrics.meets_precision_floor(minimum), expected);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

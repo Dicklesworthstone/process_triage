@@ -576,6 +576,9 @@ enum ReplayCommands {
         snapshot: PathBuf,
         #[arg(long, value_name = "PATH")]
         labels: PathBuf,
+        /// Minimum fraction of selected final kill targets independently judged eligible
+        #[arg(long, value_parser = parse_probability)]
+        min_kill_precision: Option<f64>,
         /// Required fraction of reviewed should_kill identities selected for a final kill
         #[arg(long, value_parser = parse_probability)]
         min_kill_recall: Option<f64>,
@@ -11582,6 +11585,7 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
         }
         ReplayCommands::AuditPlan {
             labels,
+            min_kill_precision,
             min_kill_recall,
             min_parent_routing_recall,
             ..
@@ -11592,6 +11596,8 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
                 Ok(report) => report,
                 Err(error) => return replay_evaluation_error(error),
             };
+            let precision_pass = min_kill_precision
+                .map(|minimum| audit.planned_kills.meets_precision_floor(minimum));
             let (status, exit) =
                 if !audit.violations.is_empty() || audit.parent_routing.incorrectly_routed > 0 {
                     ("violation", ExitCode::PolicyBlocked)
@@ -11601,6 +11607,8 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
                         && audit.parent_routing.reviewed_recall.is_none())
                 {
                     ("incomplete", ExitCode::PartialFail)
+                } else if precision_pass == Some(Some(false)) {
+                    ("below_kill_precision", ExitCode::GoalUnreachable)
                 } else if min_kill_recall
                     .zip(audit.planned_kills.reviewed_recall)
                     .is_some_and(|(floor, recall)| recall < floor)
@@ -11611,6 +11619,8 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
                     .is_some_and(|(floor, recall)| recall < floor)
                 {
                     ("below_parent_routing_recall", ExitCode::GoalUnreachable)
+                } else if precision_pass == Some(None) {
+                    ("incomplete", ExitCode::PartialFail)
                 } else {
                     ("passed", ExitCode::Clean)
                 };
@@ -11629,6 +11639,15 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
                 metrics.selected_expected, metrics.reviewed_expected, metrics.selected_identities,
                 metrics.selected_unwanted, metrics.selected_unreviewed,
             ));
+            if let Some(minimum) = min_kill_precision {
+                if let Some([lower, upper]) = metrics.precision_bounds {
+                    summary.push_str(&format!(
+                        "\nFinal kill precision is between {lower:.3} and {upper:.3}; required minimum {minimum:.3}."
+                    ));
+                } else {
+                    summary.push_str("\nNo final kill targets were selected to measure precision.");
+                }
+            }
             let routing = &audit.parent_routing;
             summary.push_str(&format!(
                 "\nCorrectly routed {} of {} reviewed zombies. {} expected parent remedies are missing or blocked, {} have incorrect routing, and {} routed zombies have no independent routing expectation.",
@@ -11649,6 +11668,7 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
                 global,
                 serde_json::json!({
                     "command": "replay audit-plan",
+                    "min_kill_precision": min_kill_precision,
                     "min_kill_recall": min_kill_recall,
                     "min_parent_routing_recall": min_parent_routing_recall,
                     "schema_version": SCHEMA_VERSION,
