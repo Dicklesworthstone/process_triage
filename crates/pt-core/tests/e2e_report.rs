@@ -2352,4 +2352,54 @@ mod bundle_extraction {
             .any(|error| error.as_str().unwrap().contains("checksum mismatch")));
         assert!(!destination.join("payload.bin").exists());
     }
+
+    fn inspect(case: &Path, bundle: &Path, verify: bool) -> (Output, Value) {
+        let mut command = pt_core_fast();
+        command
+            .current_dir(case.join("working"))
+            .env("PROCESS_TRIAGE_DATA", case.join("state"))
+            .args(["--format", "json", "bundle", "inspect"])
+            .arg(bundle);
+        if verify {
+            command.arg("--verify");
+        }
+        let output = command.output().expect("execute actual bundle inspect CLI");
+        fs::write(case.join("inspect.stdout"), &output.stdout).unwrap();
+        fs::write(case.join("inspect.stderr"), &output.stderr).unwrap();
+        let value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "inspect JSON: {error}; stdout: {}",
+                String::from_utf8_lossy(&output.stdout)
+            )
+        });
+        (output, value)
+    }
+
+    #[test]
+    fn inspect_verify_fails_on_checksum_mismatch_and_passes_a_genuine_bundle() {
+        let case = retained_case();
+        let (genuine, _) = genuine_bundle(&case, &[("payload.bin", PAYLOAD)]);
+        let (output, value) = inspect(&case, &genuine, true);
+        assert!(output.status.success(), "{value}");
+        assert_eq!(value["status"], "ok");
+        assert_eq!(value["verification"]["verified"], true);
+        assert_eq!(value["verification"]["failures"], serde_json::json!([]));
+
+        let session = pt_common::SessionId::new().0;
+        let tampered = untrusted_negative_bundle(&case, &session, true);
+        let (output, value) = inspect(&case, &tampered, true);
+        assert_eq!(output.status.code(), Some(20), "{value}");
+        assert_eq!(value["status"], "verification_failed");
+        assert_eq!(value["verification"]["verified"], false);
+        assert_eq!(
+            value["verification"]["failures"],
+            serde_json::json!(["payload.bin"])
+        );
+
+        // Without --verify, inspection reads only the manifest and claims nothing.
+        let (output, value) = inspect(&case, &tampered, false);
+        assert!(output.status.success(), "{value}");
+        assert_eq!(value["status"], "ok");
+        assert!(value["verification"].is_null());
+    }
 }

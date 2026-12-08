@@ -765,6 +765,9 @@ enum BundleCommands {
         path: String,
 
         /// Verify file checksums
+        ///
+        /// A missing or mismatched file fails the command (exit 20, status
+        /// "verification_failed") and is listed in verification.failures.
         #[arg(long)]
         verify: bool,
 
@@ -17482,23 +17485,23 @@ fn run_bundle_inspect(
         })
         .collect();
 
-    // Optionally verify all files
-    let verification = if verify {
-        let failures = reader.verify_all();
-        Some(serde_json::json!({
+    // Optionally verify all files. A requested verification that finds a
+    // missing or mismatched file fails the command, as extraction does.
+    let failures = verify.then(|| reader.verify_all());
+    let verified = failures.as_ref().is_none_or(|failures| failures.is_empty());
+    let verification = failures.map(|failures| {
+        serde_json::json!({
             "verified": failures.is_empty(),
             "failures": failures,
-        }))
-    } else {
-        None
-    };
+        })
+    });
 
     let output = serde_json::json!({
         "schema_version": SCHEMA_VERSION,
         "session_id": session_id.0,
         "generated_at": chrono::Utc::now().to_rfc3339(),
         "command": "bundle inspect",
-        "status": "ok",
+        "status": if verified { "ok" } else { "verification_failed" },
         "bundle": {
             "path": path,
             "bundle_version": bundle_version,
@@ -17546,7 +17549,11 @@ fn run_bundle_inspect(
         _ => println!("{}", serde_json::to_string_pretty(&output).unwrap()),
     }
 
-    ExitCode::Clean
+    if verified {
+        ExitCode::Clean
+    } else {
+        ExitCode::InternalError
+    }
 }
 
 #[cfg(unix)]
