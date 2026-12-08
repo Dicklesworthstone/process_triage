@@ -60,9 +60,6 @@ pt-bundle = { path = "../pt-bundle" }
 pt-telemetry = { path = "../pt-telemetry" }
 pt-report = { path = "../pt-report", optional = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1", features = ["fs"] }
-
 [features]
 # Shipped features are on by default so every build path (release.yml, install.sh
 # source builds, `cargo install`, dsr) produces the product the README describes:
@@ -200,3 +197,4 @@ required-features = ["test-utils"]
 [target.'cfg(target_os = "linux")'.dependencies]
 flate2 = "1"
 io-uring = "0.7"
+rustix = { version = "1.1", features = ["fs"] }
