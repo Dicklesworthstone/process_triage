@@ -124,6 +124,11 @@ The `corpus/` directory contains seed inputs for each target:
 - `corpus/vmstat/` - Sample /proc/vmstat content
 - `corpus/config_priors/` - Sample priors.json files
 - `corpus/config_policy/` - Sample policy.json files
+- `corpus/bundle_reader/` - Synthetic .ptb bundles with valid manifests and
+  checksums (`provenance.ptb` also carries provenance metadata). They hold
+  no host data; never seed this corpus with a bundle exported from a real
+  machine, since bundles can contain process commands. Both pass
+  `pt-core bundle inspect --verify`.
 
 ## Handling Crashes
 
