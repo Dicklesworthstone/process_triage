@@ -124,6 +124,15 @@ pub struct HostApplyRequest {
     pub actions: Vec<PlanAction>,
 }
 
+impl HostApplyRequest {
+    fn approved_kills(&self) -> usize {
+        self.actions
+            .iter()
+            .filter(|step| matches!(step.action, Action::Kill | Action::Restart))
+            .count()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreparedHostApply {
     pub host: String,
@@ -677,6 +686,9 @@ pub struct FleetApplyConfig {
     pub timeout_secs: u64,
     pub continue_on_error: bool,
     pub max_kills_per_host: u32,
+    /// Optional ceiling across the complete retained selection, before dispatch.
+    #[serde(default)]
+    pub max_total_kills: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -750,6 +762,8 @@ impl HostApplyResult {
 pub struct FleetApplyReport {
     pub hosts: Vec<HostApplyResult>,
     pub persistence_error: Option<String>,
+    #[serde(default)]
+    pub approved_kills: usize,
 }
 
 impl FleetApplyReport {
@@ -786,11 +800,7 @@ pub fn remote_apply_args(
     if request.targets.is_empty() {
         return Err("empty target set must never invoke remote apply".into());
     }
-    let kill_count = request
-        .actions
-        .iter()
-        .filter(|action| matches!(action.action, Action::Kill | Action::Restart))
-        .count();
+    let kill_count = request.approved_kills();
     if kill_count > config.max_kills_per_host as usize {
         return Err(format!(
             "{} approved kills exceed per-host cap {}",
@@ -1178,9 +1188,21 @@ where
             )
         })
     });
+    let approved_kills: usize = prepared
+        .iter()
+        .filter_map(|host| host.request.as_ref())
+        .map(HostApplyRequest::approved_kills)
+        .sum();
+    let preflight_refusal = preflight_refusal.or_else(|| {
+        let limit = config.max_total_kills?;
+        (approved_kills > limit as usize).then(|| {
+            format!("{approved_kills} approved kills exceed fleet-wide limit {limit}; no hosts started")
+        })
+    });
     let mut report = FleetApplyReport {
         hosts: Vec::new(),
         persistence_error: None,
+        approved_kills,
     };
     let mut stopped = false;
     for batch in prepared.chunks(config.parallel.clamp(1, MAX_FLEET_PARALLEL)) {
@@ -1539,6 +1561,7 @@ mod tests {
             timeout_secs: 30,
             continue_on_error: false,
             max_kills_per_host: 3,
+            max_total_kills: None,
         }
     }
 
@@ -2002,6 +2025,7 @@ mod tests {
             }
             let options = FleetApplyConfig {
                 max_kills_per_host: 0,
+                max_total_kills: Some(0),
                 ..config()
             };
             let calls = AtomicUsize::new(0);
@@ -2776,6 +2800,62 @@ mod tests {
     }
 
     #[test]
+    fn fleet_kill_ceiling_is_checked_before_preview_or_any_batch_admission() {
+        let fleet = retained_fleet(vec![
+            ("alpha", remote_document("alpha", &[(101, 0.999)])),
+            ("beta", remote_document("beta", &[(201, 0.999)])),
+        ]);
+        let prepared = prepare_fleet_apply(&fleet).unwrap();
+        let transport = &fleet.execution.as_ref().unwrap().transport;
+        for confirmed in [false, true] {
+            for parallel in [1, 2] {
+                let options = FleetApplyConfig {
+                    confirmed,
+                    parallel,
+                    max_kills_per_host: 1,
+                    max_total_kills: Some(1),
+                    continue_on_error: true,
+                    ..config()
+                };
+                let report = execute_fleet_apply_journaled_with(
+                    &prepared,
+                    transport,
+                    &options,
+                    |_, _, _| panic!("over-budget selection reached SSH"),
+                    |event| {
+                        assert!(matches!(event, FleetApplyEvent::HostResult(_)));
+                        Ok(())
+                    },
+                );
+                assert_eq!(report.approved_kills, 2);
+                assert!(report.hosts.iter().all(|host| {
+                    host.status == HostApplyStatus::Blocked
+                        && !host.attempted
+                        && host.error.as_deref().unwrap().contains("fleet-wide limit 1")
+                }));
+            }
+        }
+        for limit in [Some(2), None] {
+            let options = FleetApplyConfig {
+                confirmed: false,
+                max_total_kills: limit,
+                ..config()
+            };
+            let report = execute_fleet_apply_with(
+                &prepared,
+                transport,
+                &options,
+                |_, _, _| panic!("preview reached SSH"),
+                |_| Ok(()),
+            );
+            assert!(report
+                .hosts
+                .iter()
+                .all(|host| host.status == HostApplyStatus::Preview));
+        }
+    }
+
+    #[test]
     fn known_host_refusals_are_checked_before_any_dispatch() {
         // Alpha's target is independently too risky. Beta's two safe targets
         // still exceed the explicit per-host cap, so no dispatch may begin.
@@ -3188,6 +3268,7 @@ mod tests {
             let report = FleetApplyReport {
                 hosts: vec![host],
                 persistence_error: None,
+                approved_kills: 0,
             };
             assert_eq!(report.execution_outcome(), expected);
         }

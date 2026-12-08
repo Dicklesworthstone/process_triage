@@ -691,8 +691,7 @@ pt-core agent fleet plan --hosts <file|list> [OPTIONS]
 
 ### `pt-core agent fleet apply`
 
-Fleet-wide action execution. Not implemented yet: reports the planned actions and
-exits with a capability error (11); apply on each host with `agent apply`.
+Preview the exact remote selections from a retained fleet plan. Use `--confirm` to execute them. The default `--max-kills-per-host 1` bounds each host. Optional `--max-total-kills N` also bounds the sum of approved kill and restart actions across the entire selection, including on retries. Exceeding either limit blocks every host before the first remote command.
 
 ```
 pt-core agent fleet apply --fleet-session <fleet-session-id> [OPTIONS]   # alias: --session

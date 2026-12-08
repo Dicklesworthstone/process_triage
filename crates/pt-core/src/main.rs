@@ -1148,6 +1148,10 @@ struct AgentFleetApplyArgs {
     #[arg(long, default_value = "1")]
     max_kills_per_host: u32,
 
+    /// Refuse the entire selection if more kills are approved across all hosts
+    #[arg(long)]
+    max_total_kills: Option<u32>,
+
     /// Continue if a host fails
     #[arg(long)]
     continue_on_error: bool,
@@ -19365,6 +19369,7 @@ fn run_agent_fleet_apply(global: &GlobalOpts, args: &AgentFleetApplyArgs) -> Exi
         timeout_secs: args.timeout,
         continue_on_error: args.continue_on_error,
         max_kills_per_host: args.max_kills_per_host,
+        max_total_kills: args.max_total_kills,
     };
     let executing = config.confirmed && !config.dry_run;
     let attempt_id = uuid::Uuid::new_v4().to_string();
@@ -19493,6 +19498,7 @@ fn run_agent_fleet_apply(global: &GlobalOpts, args: &AgentFleetApplyArgs) -> Exi
         "summary": {
             "hosts": report.hosts.len(),
             "attempted_hosts": attempted_hosts,
+            "approved_kills": report.approved_kills,
             "successful_actions": successful_actions,
             "already_completed_actions": already_completed_actions,
             "kill_signals_delivered": kill_signals_delivered,
@@ -19525,6 +19531,7 @@ fn run_agent_fleet_apply(global: &GlobalOpts, args: &AgentFleetApplyArgs) -> Exi
             println!();
             println!("Fleet session: {}", fleet.fleet_session_id);
             println!("Status: {status}; {attempted_hosts} host commands started");
+            println!("Approved kills across all hosts: {}", report.approved_kills);
             for host in &report.hosts {
                 println!(
                     "  {}: {:?}, {} selected, {} new successful actions, {} already completed actions{}",
