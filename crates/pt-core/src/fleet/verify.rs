@@ -153,6 +153,7 @@ pub fn remote_verify_args(
         config.timeout_secs.to_string(),
         "agent".into(),
         "verify".into(),
+        "--observe-only".into(),
         "--session".into(),
         request.binding.session_id.clone(),
         "--expected-host-id".into(),
@@ -283,6 +284,9 @@ fn parse_output(request: &HostApplyRequest, output: &ToolOutput) -> HostVerifica
         }
         let document: Value = serde_json::from_slice(&output.stdout)
             .map_err(|error| format!("remote verification is not valid JSON: {error}"))?;
+        if document["observe_only"].as_bool() != Some(true) {
+            return Err("remote verifier did not acknowledge observation-only mode".into());
+        }
         let binding: ApplyBindingReceipt =
             serde_json::from_value(document["verification_binding"].clone())
                 .map_err(|_| "remote verification has no checked host/plan binding")?;
@@ -581,6 +585,7 @@ mod tests {
         json!({
             "schema_version": pt_common::SCHEMA_VERSION,
             "command": "agent verify",
+            "observe_only": true,
             "pt_version": env!("CARGO_PKG_VERSION"),
             "host_id": request.binding.host_id,
             "session_id": request.binding.session_id,
@@ -671,6 +676,8 @@ mod tests {
             ("/session_id", json!(SessionId::new().0)),
             ("/schema_version", json!("unsupported")),
             ("/command", json!("agent apply")),
+            ("/observe_only", json!(false)),
+            ("/observe_only", Value::Null),
             ("/action_outcomes/0/target/pid", json!(1002)),
             ("/action_outcomes/0/target/start_id", json!("reused-pid")),
             ("/action_outcomes/0/target/uid", json!(0)),
@@ -800,6 +807,7 @@ mod tests {
                 && command.contains(&request.binding.plan_sha256)
         );
         assert!(command.contains("--check-respawn"));
+        assert!(command.contains("--observe-only"));
         for flag in ["--yes", "--resume", "--recommended", "--targets", " apply "] {
             assert!(!command.contains(flag), "{flag}");
         }

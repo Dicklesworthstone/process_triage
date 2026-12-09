@@ -1747,6 +1747,10 @@ struct AgentVerifyArgs {
     #[arg(long)]
     check_respawn: bool,
 
+    /// Observe current outcomes without saving a report or updating session and respawn history
+    #[arg(long)]
+    observe_only: bool,
+
     /// Verify only on the host retained by the fleet coordinator
     #[arg(long, requires = "expected_plan_sha256")]
     expected_host_id: Option<String>,
@@ -22302,19 +22306,15 @@ fn run_daemon(global: &GlobalOpts, args: &DaemonArgs) -> ExitCode {
         Some(DaemonCommands::Status) => run_daemon_status(global),
         Some(DaemonCommands::PauseMitigation) => run_daemon_mitigation_control(global, true),
         Some(DaemonCommands::ResumeMitigation) => run_daemon_mitigation_control(global, false),
-        Some(DaemonCommands::Install { activate }) => {
-            run_daemon_service(global, |service| {
-                service.install(*activate, global.dry_run || global.shadow)
-            })
-        }
+        Some(DaemonCommands::Install { activate }) => run_daemon_service(global, |service| {
+            service.install(*activate, global.dry_run || global.shadow)
+        }),
         Some(DaemonCommands::ServiceStatus) => {
             run_daemon_service(global, |service| service.status())
         }
-        Some(DaemonCommands::Uninstall) => {
-            run_daemon_service(global, |service| {
-                service.uninstall(global.dry_run || global.shadow)
-            })
-        }
+        Some(DaemonCommands::Uninstall) => run_daemon_service(global, |service| {
+            service.uninstall(global.dry_run || global.shadow)
+        }),
         None => run_daemon_start(global, true, false),
     }
 }
@@ -22404,7 +22404,11 @@ where
 }
 
 #[cfg(feature = "daemon")]
-fn run_daemon_start(global: &GlobalOpts, foreground: bool, wait_for_registration: bool) -> ExitCode {
+fn run_daemon_start(
+    global: &GlobalOpts,
+    foreground: bool,
+    wait_for_registration: bool,
+) -> ExitCode {
     let (config, enabled) = match load_daemon_config(global) {
         Ok(config) => config.unwrap_or_else(|| (pt_core::daemon::DaemonConfig::default(), true)),
         Err(error) => return output_config_error(global, &error),
@@ -23713,6 +23717,7 @@ fn run_daemon_stop(global: &GlobalOpts) -> ExitCode {
                 OutputFormat::Json | OutputFormat::Toon | OutputFormat::Jsonl => {
                     println!("{}", format_structured_output(global, response));
                 }
+                OutputFormat::Exitcode => {}
                 _ => {
                     println!("Daemon not running.");
                 }
@@ -28035,10 +28040,9 @@ mod daemon_pressure_tests {
             ])
             .unwrap();
             let worker = daemon_background_command(Path::new("pt-core"), &parent.global);
-            let child = Cli::try_parse_from(
-                std::iter::once(worker.get_program()).chain(worker.get_args()),
-            )
-            .unwrap();
+            let child =
+                Cli::try_parse_from(std::iter::once(worker.get_program()).chain(worker.get_args()))
+                    .unwrap();
             assert!(matches!(
                 child.command,
                 Some(Commands::Daemon(DaemonArgs {
@@ -53420,14 +53424,6 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
     report.verification.completed_at = completed_at.to_rfc3339();
 
     let verify_dir = handle.dir.join("action");
-    if let Err(e) = std::fs::create_dir_all(&verify_dir) {
-        eprintln!(
-            "agent verify: failed to create {}: {}",
-            verify_dir.display(),
-            e
-        );
-        return ExitCode::IoError;
-    }
     let verify_path = verify_dir.join("verifications.json");
     let current_resource_observation = capture_resource_observation();
     if deadline_expired() {
@@ -53477,15 +53473,20 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
     });
     verification_output["resource_prediction_error"] =
         serde_json::json!(&resource_prediction_error);
-    let respawn_history_update = record_respawn_history(
-        &sid,
-        &plan,
-        &saved_outcomes,
-        Some(&scan_result.processes),
-        completed_at,
-    );
-    for error in &respawn_history_update.errors {
-        eprintln!("agent verify: {error}");
+    verification_output["observe_only"] = serde_json::json!(args.observe_only);
+    let respawn_history_update = (!args.observe_only).then(|| {
+        record_respawn_history(
+            &sid,
+            &plan,
+            &saved_outcomes,
+            Some(&scan_result.processes),
+            completed_at,
+        )
+    });
+    if let Some(update) = &respawn_history_update {
+        for error in &update.errors {
+            eprintln!("agent verify: {error}");
+        }
     }
     verification_output["respawn_history"] = serde_json::json!(&respawn_history_update);
     // Several resume/apply invocations have separate windows. Never select an
@@ -53535,15 +53536,6 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
         eprintln!("agent verify: operation timed out before saving the verification report");
         return ExitCode::TimeoutError;
     }
-    if let Err(e) = pt_core::session::write_json_pretty(&verify_path, &verification_output) {
-        eprintln!(
-            "agent verify: failed to write {}: {}",
-            verify_path.display(),
-            e
-        );
-        return ExitCode::IoError;
-    }
-
     let total = report.action_outcomes.len();
     let verified_count = report
         .action_outcomes
@@ -53551,10 +53543,27 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
         .filter(|o| o.verified.unwrap_or(false))
         .count();
     let failed_count = total.saturating_sub(verified_count);
-    if failed_count > 0 {
-        if let Err(error) = handle.update_state(SessionState::Failed) {
-            eprintln!("agent verify: cannot save failed verification state: {error}");
+    if !args.observe_only {
+        if let Err(error) = std::fs::create_dir_all(&verify_dir) {
+            eprintln!(
+                "agent verify: cannot create {}: {error}",
+                verify_dir.display()
+            );
             return ExitCode::IoError;
+        }
+        if let Err(error) = pt_core::session::write_json_pretty(&verify_path, &verification_output)
+        {
+            eprintln!(
+                "agent verify: cannot save {}: {error}",
+                verify_path.display()
+            );
+            return ExitCode::IoError;
+        }
+        if failed_count > 0 {
+            if let Err(error) = handle.update_state(SessionState::Failed) {
+                eprintln!("agent verify: cannot save failed verification state: {error}");
+                return ExitCode::IoError;
+            }
         }
     }
 
@@ -53622,11 +53631,11 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
             );
             println!("Session: {}", sid);
             println!("Plan: {}", plan_path.display());
-            println!(
-                "Report: {}
-",
-                verify_path.display()
-            );
+            if args.observe_only {
+                println!("Observation only.");
+            } else {
+                println!("Report: {}\n", verify_path.display());
+            }
             println!(
                 "- Outcomes: {} verified ({} restored), {} failed",
                 verified_count, restored_count, failed_count
@@ -53689,17 +53698,18 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
         }
     }
 
-    if !matches!(
-        global.format,
-        OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon | OutputFormat::Exitcode
-    ) {
-        for event in &respawn_history_update.events {
-            println!("Respawn: {}", event.summary.review_message);
+    if let Some(update) = &respawn_history_update {
+        if !matches!(
+            global.format,
+            OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon | OutputFormat::Exitcode
+        ) {
+            for event in &update.events {
+                println!("Respawn: {}", event.summary.review_message);
+            }
         }
-    }
-
-    if !respawn_history_update.errors.is_empty() {
-        return ExitCode::IoError;
+        if !update.errors.is_empty() {
+            return ExitCode::IoError;
+        }
     }
 
     // If respawned processes were detected, indicate partial failure

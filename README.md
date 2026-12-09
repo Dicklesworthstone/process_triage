@@ -1609,8 +1609,13 @@ target. Changed plans, mismatched identities, truncated responses, SSH failures
 and incompatible remote versions remain unavailable; other hosts are still
 checked. The command returns exit 3 if any approved host is incomplete or
 unavailable, and exit 0 when all approved actions are verified (or no actions
-were approved). It requires a remote version supporting the verification binding
-flags and the previously observed SSH host key.
+were approved). The remote binary must support the verification binding flags
+and `--observe-only`. SSH uses the previously observed host key.
+
+The remote observer takes the usual execution lock and returns its findings to
+the coordinator. The host keeps its existing verification report, session state,
+respawn history and inbox. Use `pt agent verify --session <id> --observe-only`
+to inspect a local session the same way.
 
 Each run saves a separate `fleet-verify-<id>.json` observation. Historical apply
 receipts remain unchanged: a fresh verified postcondition does not determine

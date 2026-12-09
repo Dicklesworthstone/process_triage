@@ -899,6 +899,28 @@ fn daemon_background_start_reports_lock_error_when_pid_lock_is_held() {
 }
 
 #[test]
+fn daemon_stop_preview_exitcode_is_silent_with_no_pid_record() {
+    let data = TempDir::new().unwrap();
+    let config = TempDir::new().unwrap();
+    for mode in ["--shadow", "--dry-run"] {
+        let output = Command::new(assert_cmd::cargo::cargo_bin!("pt-core"))
+            .args(["--format", "exitcode", "--config"])
+            .arg(config.path())
+            .args([mode, "daemon", "stop"])
+            .env("PROCESS_TRIAGE_DATA", data.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty());
+        assert!(!daemon_pid_path(data.path()).exists());
+    }
+}
+
+#[test]
 fn daemon_stop_preview_preserves_stale_tracking_files() {
     let data_dir = TempDir::new().unwrap();
     let config_dir = TempDir::new().unwrap();

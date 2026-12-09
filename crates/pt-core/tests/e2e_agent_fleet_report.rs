@@ -771,6 +771,73 @@ fn remote_verify_refuses_changed_bindings_before_reading_execution_evidence() {
     });
 }
 
+#[test]
+fn observation_only_reports_failed_attempt_without_changing_session_evidence() {
+    with_temp_data_dir(|dir| {
+        let config = TempDir::new().unwrap();
+        let session = SessionId::new();
+        let store = SessionStore::from_env().unwrap();
+        let handle = store
+            .create(&SessionManifest::new(
+                &session,
+                None,
+                SessionMode::RobotPlan,
+                None,
+            ))
+            .unwrap();
+        let host = pt_core::logging::get_host_id();
+        let plan = executable_document(&host, &session.0, &[1001]);
+        let digest = plan_document_sha256(&plan).unwrap();
+        fs::create_dir_all(handle.dir.join("decision")).unwrap();
+        fs::write(handle.dir.join("decision/plan.json"), plan.to_string()).unwrap();
+        let actions = handle.dir.join("action");
+        fs::create_dir_all(&actions).unwrap();
+        let receipt = serde_json::json!({
+            "action_id": "kill-1001", "pid": 1001, "status": "failed",
+            "action": "kill", "target": plan["actions"][0]["target"],
+        })
+        .to_string();
+        fs::write(actions.join("outcomes.jsonl"), &receipt).unwrap();
+        let report_path = actions.join("verifications.json");
+        let previous = b"{\"previous_verification\":true}\n";
+        fs::write(&report_path, previous).unwrap();
+        let manifest = fs::read(handle.manifest_path()).unwrap();
+
+        let stdout = pt_core_fast()
+            .env("PROCESS_TRIAGE_DATA", dir.path())
+            .env("PT_CONFIG_DIR", config.path())
+            .args([
+                "--format",
+                "json",
+                "agent",
+                "verify",
+                "--observe-only",
+                "--session",
+                &session.0,
+                "--expected-host-id",
+                &host,
+                "--expected-plan-sha256",
+                &digest,
+            ])
+            .assert()
+            .code(3)
+            .get_output()
+            .stdout
+            .clone();
+        let result: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(result["observe_only"], true);
+        assert_eq!(result["verification"]["overall_status"], "failure");
+        assert_eq!(result["action_outcomes"][0]["verified"], false);
+        assert!(result["respawn_history"].is_null());
+        assert_eq!(fs::read(report_path).unwrap(), previous);
+        assert_eq!(fs::read(handle.manifest_path()).unwrap(), manifest);
+        assert_eq!(
+            fs::read_to_string(actions.join("outcomes.jsonl")).unwrap(),
+            receipt
+        );
+    });
+}
+
 #[cfg(unix)]
 #[test]
 fn fleet_verify_observes_only_approved_actions_and_preserves_apply_history() {
@@ -796,6 +863,7 @@ fn fleet_verify_observes_only_approved_actions_and_preserves_apply_history() {
         let mut remote = serde_json::json!({
             "schema_version": pt_common::SCHEMA_VERSION,
             "command": "agent verify",
+            "observe_only": true,
             "pt_version": env!("CARGO_PKG_VERSION"),
             "session_id": request.binding.session_id,
             "host_id": request.binding.host_id,
@@ -884,6 +952,7 @@ fn fleet_verify_observes_only_approved_actions_and_preserves_apply_history() {
         assert_eq!(saved, verified);
         let args = fs::read_to_string(dir.path().join("ssh.args")).unwrap();
         assert!(args.contains("verify") && args.contains("--expected-plan-sha256"));
+        assert!(args.contains("--observe-only"));
         assert!(args.contains("StrictHostKeyChecking=yes"));
         assert!(!args.contains("--yes") && !args.contains("--resume"));
         assert_eq!(fs::read(&receipt).unwrap(), receipt_bytes);

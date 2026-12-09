@@ -15,6 +15,10 @@
       "type": "string",
       "pattern": "^pt-[0-9]{8}-[0-9]{6}-[a-z0-9]{4}$"
     },
+    "observe_only": {
+      "type": "boolean",
+      "description": "True when the observer returns its findings without persisting session results or respawn history."
+    },
     "generated_at": {
       "type": "string",
       "format": "date-time"
