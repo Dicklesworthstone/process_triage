@@ -5,6 +5,7 @@
 //! decision model, then retains only the least disruptive available tier. The
 //! caller still rechecks tree safety for that selection and all execution gates.
 
+use crate::decision::goal_optimizer::{optimize_ilp_with_limit, OptCandidate, ResourceGoal};
 use crate::decision::Action;
 use crate::plan::{ActionConfidence, ActionRouting, Plan, PlanAction};
 use pt_common::{IdentityQuality, ProcessIdentity, StartId};
@@ -290,9 +291,11 @@ pub fn select_relief_plan_with_budget(
                     // choose the least-loss step and reassess.
                     (ReliefBudget::CgroupRecoveryBytes(0), _)
                     | (ReliefBudget::CgroupRecoveryBytes(_), None) => 1.0,
-                    (ReliefBudget::CgroupRecoveryBytes(deficit), Some(bytes)) => {
-                        bytes.min(deficit) as f64
-                    }
+                    (
+                        ReliefBudget::HostSwapBytes(deficit)
+                        | ReliefBudget::CgroupRecoveryBytes(deficit),
+                        Some(bytes),
+                    ) => bytes.min(deficit) as f64,
                     (_, Some(bytes)) => bytes as f64,
                     (_, None) => step.modeled_relief,
                 };
@@ -314,7 +317,12 @@ pub fn select_relief_plan_with_budget(
     let mut remediation_ladder = Vec::new();
     let mut total_modeled_relief = 0.0;
     let mut alternatives = Vec::new();
-    for (tier, steps) in tiers {
+    for (tier, mut steps) in tiers {
+        if Some(tier) == selected_tier {
+            if let Some(deficit) = remaining_bytes.filter(|bytes| *bytes > 0) {
+                prioritize_byte_cover(&mut steps, deficit, action_limit, planning_bytes);
+            }
+        }
         let mut remaining = Vec::new();
         for step in steps {
             if Some(tier) == selected_tier
@@ -397,9 +405,11 @@ pub fn select_relief_plan_with_budget(
             "Pressure never grants destructive eligibility: a selected kill must already be the evidence-only decision and an executable direct plan action.",
             "Observed attribution covers the exact process, not its parent, agent, cgroup peers, or uniquely reclaimable memory.",
             if scoped && goal == ReliefGoal::Memory {
-                "Cgroup cap requests are ranked by their requested charge reduction up to the observed deficit, divided by one plus expected loss. Stop at the observed recovery-band deficit. A forecast below the band or a remedy without byte evidence is limited to one step before reassessment."
+                "Cgroup cap requests use requested charge reduction toward the recovery band and cost one plus expected loss per remedy. A forecast below the band or a remedy without byte evidence is limited to one step before reassessment."
             } else if scoped && goal == ReliefGoal::Swap {
-                "Cgroup swap remedies use identity-bound VmSwap up to the observed recovery-band deficit divided by one plus expected loss. When only the forecast indicates risk, select one step before reassessment."
+                "Cgroup swap remedies use identity-bound VmSwap toward the recovery-band deficit and cost one plus expected loss per remedy. When only the forecast indicates risk, select one step before reassessment."
+            } else if matches!(budget, ReliefBudget::HostSwapBytes(_)) {
+                "Select eligible swap remedies against the observed byte deficit and available action slots, with a cost of one plus expected loss per remedy. Footprint beyond the requested reduction provides no additional benefit."
             } else if goal == ReliefGoal::Swap {
                 "Swap remedies are ranked by observed process swap bytes divided by one plus expected loss."
             } else {
@@ -409,6 +419,51 @@ pub fn select_relief_plan_with_budget(
             "Recheck the selected process tree, identity, policy, and live safety evidence before execution, then measure the result before replanning.",
         ],
     }
+}
+
+/// Move the bounded optimizer's chosen set ahead of the remaining remedies.
+/// The exact integer deficit still controls when selection stops.
+fn prioritize_byte_cover(
+    steps: &mut [ReliefStep],
+    deficit: u64,
+    action_limit: usize,
+    planning_bytes: impl Fn(&ReliefStep) -> Option<u64>,
+) {
+    // The generic optimizer operates on floats. Byte counts up to this deficit
+    // stay exact while the goal is unmet. Larger counters retain integer
+    // stopping and the loss-efficiency ranking. Unsized remedies need reassessment.
+    if steps.len() < 2 || action_limit == 0 || deficit > (1_u64 << 53) {
+        return;
+    }
+    let candidates: Option<Vec<_>> = steps
+        .iter()
+        .map(|step| {
+            let bytes = planning_bytes(step)?;
+            Some(OptCandidate {
+                id: step.action_id.clone(),
+                expected_loss: 1.0 + step.expected_loss,
+                contributions: vec![bytes.min(deficit) as f64],
+                blocked: false,
+                block_reason: None,
+            })
+        })
+        .collect();
+    let Some(candidates) = candidates else {
+        return;
+    };
+    let goal = ResourceGoal {
+        resource: "pressure_relief_bytes".to_string(),
+        target: deficit as f64,
+        weight: 1.0,
+    };
+    let result = optimize_ilp_with_limit(&candidates, &[goal], action_limit);
+    let selected: std::collections::HashSet<_> = result
+        .selected
+        .into_iter()
+        .map(|action| action.id)
+        .collect();
+    // Stable sort keeps the existing deterministic tier order within each set.
+    steps.sort_by_key(|step| !selected.contains(&step.action_id));
 }
 
 fn candidate_pid(candidate: &Value) -> Option<u32> {
@@ -1268,6 +1323,55 @@ mod tests {
         swapped[1]["swap_footprint"] = Value::Null;
         swapped[2]["swap_footprint"]["bytes"] = json!(0);
         assert!(select(&swapped, 1).selected_pids.is_empty());
+    }
+
+    #[test]
+    fn bounded_swap_uses_the_least_cost_cover_that_fits_the_action_limit() {
+        let amounts = [(100, 64, 0.1), (200, 64, 0.1), (300, 8192, 3.0)];
+        let mut rows = amounts.map(|(pid, bytes, loss)| {
+            let mut row = candidate(pid, Action::Kill, [0.0, 2.0, 0.0], loss);
+            row["swap_footprint"] =
+                json!({"source":"proc_status_vmswap","identity":identity(pid),"bytes":bytes});
+            row
+        });
+        let actions = plan(
+            amounts
+                .map(|(pid, _, _)| plan_action(pid, Action::Kill, 0))
+                .to_vec(),
+        );
+        for budget in [
+            ReliefBudget::HostSwapBytes(128),
+            ReliefBudget::CgroupRecoveryBytes(128),
+        ] {
+            for _ in 0..2 {
+                let limited = select_relief_plan_with_budget(
+                    ReliefGoal::Swap,
+                    &rows,
+                    &actions,
+                    Some(1),
+                    budget,
+                );
+                assert_eq!(limited.selected_pids, [300]);
+                let cheaper = select_relief_plan_with_budget(
+                    ReliefGoal::Swap,
+                    &rows,
+                    &actions,
+                    Some(2),
+                    budget,
+                );
+                assert_eq!(cheaper.selected_pids, [100, 200]);
+                assert_eq!(cheaper.goal_achievable, None);
+                rows.reverse();
+            }
+        }
+        let small = select_relief_plan_with_swap_target(
+            ReliefGoal::Swap,
+            &rows,
+            &actions,
+            Some(1),
+            Some(64),
+        );
+        assert_eq!(small.selected_pids, [100]);
     }
 
     #[test]

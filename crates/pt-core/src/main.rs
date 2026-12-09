@@ -9553,6 +9553,21 @@ fn sync_tui_recommendations(
     }
 }
 
+/// Use the same byte target while choosing which rows fit the display and while
+/// narrowing the final executable plan.
+fn pressure_relief_budget(goal: &Goal, resources: &GoalResourceSnapshot) -> ReliefBudget {
+    if let Goal::PressureBelow(target) = goal {
+        return resources
+            .pressure_baseline
+            .filter(|(scope, value)| *scope == target.scope() && scope.valid_observation(*value))
+            .and_then(|(_, before)| target.required_swap_reduction(before))
+            .map_or(ReliefBudget::NextTier, ReliefBudget::HostSwapBytes);
+    }
+    resources
+        .cgroup_recovery_deficit_bytes
+        .map_or(ReliefBudget::NextTier, ReliefBudget::CgroupRecoveryBytes)
+}
+
 /// Rank eligible pressure remedies before display or kill limits can exclude them.
 /// The preview only orders rows. The retained rows still go through the normal
 /// tree, FDR, kill-budget, routing and exact-selection checks before execution.
@@ -9587,8 +9602,20 @@ fn pressure_goal_ranks(
     );
     pt_core::decision::apply_plan_fdr_gate(&mut preview_plan, policy);
     reconcile_agent_action_candidates(&mut preview, action_inputs, &preview_plan);
-    let relief =
-        select_relief_plan_with_budget(scope, &preview, &preview_plan, None, relief_budget);
+    // Swap credit requires an executable kill. Reversible remedies for other
+    // pressure goals can use display slots even when the kill budget is zero.
+    let remedy_limit = if scope == ReliefGoal::Swap {
+        display_limit.min(kill_limit)
+    } else {
+        display_limit
+    };
+    let relief = select_relief_plan_with_budget(
+        scope,
+        &preview,
+        &preview_plan,
+        Some(remedy_limit),
+        relief_budget,
+    );
     let alternatives = relief
         .alternatives
         .iter()
@@ -9634,7 +9661,7 @@ fn finalize_tui_goal_selection(
             session_id,
             policy,
             scope,
-            ReliefBudget::NextTier,
+            pressure_relief_budget(goal, resources),
             &candidates,
             &inputs,
             population,
@@ -13387,9 +13414,7 @@ fn finalize_goal_action_plan(
     };
     if let Some(scope) = goal.relief_scope() {
         let mut observation = serde_json::Value::Null;
-        let mut budget = resources
-            .cgroup_recovery_deficit_bytes
-            .map_or(ReliefBudget::NextTier, ReliefBudget::CgroupRecoveryBytes);
+        let budget = pressure_relief_budget(goal, resources);
         if let Goal::PressureBelow(target) = goal {
             let Some((_, before)) =
                 resources
@@ -13406,9 +13431,6 @@ fn finalize_goal_action_plan(
                 ));
             };
             observation = target.plan_observation(before);
-            budget = target
-                .required_swap_reduction(before)
-                .map_or(ReliefBudget::NextTier, ReliefBudget::HostSwapBytes);
             if target.meets(before) {
                 constrain_plan_to_goal_selection(plan, candidates, &[]);
             }
@@ -32098,6 +32120,51 @@ mod process_tree_safety_tests {
         }
 
         #[test]
+        fn bounded_swap_preview_preserves_the_cheapest_cover_under_the_kill_budget() {
+            let amounts = [(100, 64, 0.1), (200, 64, 0.1), (300, 8192, 3.0)];
+            let remedies = amounts.map(|(pid, _, _)| (pid, Action::Kill, [0.0, 4.0, 0.0]));
+            let (evidence, _) = crate::executable_goal_tests::relief_fixture(&remedies);
+            let processes = amounts.map(|(pid, _, _)| (pid, 1, 1024, ProcessState::Sleeping));
+            for (kill_limit, visible, expected) in [
+                (1, 3, vec![300]),
+                (3, 1, vec![300]),
+                (2, 3, vec![100, 200]),
+                (3, 2, vec![100, 200]),
+            ] {
+                let mut fixture = Fixture::new(&processes);
+                for ((pid, bytes, loss), observed) in amounts.iter().zip(&evidence) {
+                    let candidate = fixture.candidates.get_mut(pid).unwrap();
+                    candidate["state"] = serde_json::json!("S");
+                    candidate["pressure_decision"] = observed["pressure_decision"].clone();
+                    candidate["pressure_decision"]["actions"][1]["adjusted_loss"] =
+                        serde_json::json!(loss);
+                    candidate["swap_footprint"] = serde_json::json!({
+                        "source": "proc_status_vmswap", "identity": fixture.inputs[pid].identity,
+                        "bytes": bytes,
+                    });
+                }
+                let resources = GoalResourceSnapshot {
+                    pressure_baseline: Some((ReliefGoal::Swap, 8320.0)),
+                    ..Default::default()
+                };
+                fixture.policy.guardrails.max_kills_per_run = kill_limit;
+                let output = fixture
+                    .optimize_with_limit("swap <= 8192B", 0.0, &resources, visible)
+                    .unwrap();
+                assert_eq!(fixture.rows.len(), visible);
+                assert_eq!(output.selected_pids, expected);
+                let plan = fixture.executable(&output.selected_pids);
+                let mut pids: Vec<_> = plan
+                    .actions
+                    .iter()
+                    .map(|entry| entry.target.pid.0)
+                    .collect();
+                pids.sort_unstable();
+                assert_eq!(pids, expected);
+            }
+        }
+
+        #[test]
         fn goal_ranking_precedes_tui_candidate_limit() {
             let mut fixture = Fixture::new(&[
                 (100, 1, 4096, ProcessState::Sleeping),
@@ -45811,9 +45878,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
                         &session_id,
                         &decision_policy,
                         scope,
-                        goal_resources
-                            .cgroup_recovery_deficit_bytes
-                            .map_or(ReliefBudget::NextTier, ReliefBudget::CgroupRecoveryBytes),
+                        pressure_relief_budget(&goal, &goal_resources),
                         &candidates,
                         &action_inputs,
                         &scan_result.processes,
