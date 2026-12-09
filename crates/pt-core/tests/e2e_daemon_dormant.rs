@@ -740,6 +740,55 @@ fn daemon_start_fails_when_pid_lock_is_held() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn shadow_daemon_service_operations_preview_manager_and_file_changes() {
+    let home = TempDir::new().unwrap();
+    let config = home.path().join("config");
+    let preview = |args: &[&str]| {
+        let output = Command::new(assert_cmd::cargo::cargo_bin!("pt-core"))
+            .args(["--format", "json", "--shadow", "--config"])
+            .arg(&config)
+            .arg("daemon")
+            .args(args)
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_RUNTIME_DIR", home.path())
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}/absent-bus", home.path().display()),
+            )
+            .env("PROCESS_TRIAGE_DATA", home.path().join("data"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let report = &response["service"];
+        assert_eq!(report["dry_run"], true);
+        assert_eq!(report["changed"], false);
+        assert!(report["results"].as_array().unwrap().is_empty());
+        report.clone()
+    };
+    let install = preview(&["install", "--activate"]);
+    assert!(!install["commands"].as_array().unwrap().is_empty());
+    let path = PathBuf::from(install["path"].as_str().unwrap());
+    assert!(path.starts_with(&config));
+    assert!(!path.exists());
+
+    let definition = install["definition"].as_str().unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(&path, definition).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let uninstall = preview(&["uninstall"]);
+    assert_eq!(uninstall["installed"], true);
+    assert_eq!(fs::read_to_string(path).unwrap(), definition);
+}
+
 #[test]
 fn daemon_background_start_reports_lock_error_when_pid_lock_is_held() {
     let data_dir = TempDir::new().expect("temp data dir").keep();

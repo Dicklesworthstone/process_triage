@@ -22283,13 +22283,17 @@ fn run_daemon(global: &GlobalOpts, args: &DaemonArgs) -> ExitCode {
         Some(DaemonCommands::PauseMitigation) => run_daemon_mitigation_control(global, true),
         Some(DaemonCommands::ResumeMitigation) => run_daemon_mitigation_control(global, false),
         Some(DaemonCommands::Install { activate }) => {
-            run_daemon_service(global, |service| service.install(*activate, global.dry_run))
+            run_daemon_service(global, |service| {
+                service.install(*activate, global.dry_run || global.shadow)
+            })
         }
         Some(DaemonCommands::ServiceStatus) => {
             run_daemon_service(global, |service| service.status())
         }
         Some(DaemonCommands::Uninstall) => {
-            run_daemon_service(global, |service| service.uninstall(global.dry_run))
+            run_daemon_service(global, |service| {
+                service.uninstall(global.dry_run || global.shadow)
+            })
         }
         None => run_daemon_start(global, true),
     }
@@ -22418,9 +22422,7 @@ fn run_daemon_background(global: &GlobalOpts) -> ExitCode {
         }
     };
 
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("daemon").arg("start").arg("--foreground");
-    apply_daemon_global_args(&mut cmd, global);
+    let mut cmd = daemon_background_command(&exe, global);
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -22476,6 +22478,17 @@ fn run_daemon_background(global: &GlobalOpts) -> ExitCode {
     }
 
     ExitCode::Clean
+}
+
+#[cfg(feature = "daemon")]
+fn daemon_background_command(executable: &Path, global: &GlobalOpts) -> std::process::Command {
+    let mut cmd = std::process::Command::new(executable);
+    cmd.args(["daemon", "start", "--foreground"]);
+    apply_daemon_global_args(&mut cmd, global);
+    if let Some(timeout) = global.timeout {
+        cmd.arg("--timeout").arg(timeout.to_string());
+    }
+    cmd
 }
 
 #[cfg(feature = "daemon")]
@@ -26070,9 +26083,6 @@ fn daemon_memory_apply_spec(
         .arg("--timeout")
         .arg(timeout.to_string());
     apply_daemon_global_args(&mut cmd, global);
-    if let Some(capabilities) = &global.capabilities {
-        cmd.arg("--capabilities").arg(capabilities);
-    }
     spec.args = cmd
         .get_args()
         .map(|argument| {
@@ -27122,9 +27132,6 @@ fn daemon_planner_spec(
         cmd.arg("--session").arg(session);
     }
     apply_daemon_global_args(&mut cmd, global);
-    if let Some(capabilities) = &global.capabilities {
-        cmd.arg("--capabilities").arg(capabilities);
-    }
     let timeout_secs = global.timeout.unwrap_or(PLAN_TIMEOUT_SECS);
     cmd.arg("--timeout").arg(timeout_secs.to_string());
     let executable = executable
@@ -27835,50 +27842,49 @@ mod daemon_pressure_tests {
     }
 
     #[test]
-    fn daemon_dry_run_survives_config_reload_and_child_invocations() {
-        let directory = tempfile::tempdir().unwrap().keep();
-        let config_path = directory.join("daemon.json");
-        let cli = Cli::try_parse_from([
-            "pt-core",
-            "--config",
-            directory.to_str().unwrap(),
-            "--dry-run",
-            "daemon",
-            "start",
-            "--foreground",
-        ])
-        .unwrap();
-        let mut config = DaemonConfig::default();
-        config.escalation.allow_auto_mitigation = true;
-        std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
-        assert!(
-            !load_daemon_config(&cli.global)
-                .expect("valid native daemon config")
-                .expect("native daemon config is present")
-                .0
-                .escalation
-                .allow_auto_mitigation
-        );
-        // The reload path calls the same loader, including the legacy schema.
-        std::fs::write(&config_path, r#"{"auto_mitigate":{"enabled":true}}"#).unwrap();
-        assert!(
-            !load_daemon_config(&cli.global)
-                .expect("valid legacy daemon config")
-                .expect("legacy daemon config is present")
-                .0
-                .escalation
-                .allow_auto_mitigation
-        );
-        let mut child = std::process::Command::new("pt-core");
-        apply_daemon_global_args(&mut child, &cli.global);
-        assert_eq!(
-            child.get_args().collect::<Vec<_>>(),
-            [
-                std::ffi::OsStr::new("--config"),
-                directory.as_os_str(),
-                std::ffi::OsStr::new("--dry-run")
-            ]
-        );
+    fn daemon_previews_survive_background_start_and_config_reload() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("daemon.json");
+        let mut native = DaemonConfig::default();
+        native.escalation.allow_auto_mitigation = true;
+        let native = serde_json::to_string(&native).unwrap();
+
+        for mode in ["--shadow", "--dry-run"] {
+            let parent = Cli::try_parse_from([
+                "pt-core",
+                mode,
+                "--config",
+                directory.path().to_str().unwrap(),
+                "--capabilities",
+                "/tmp/daemon capabilities.json",
+                "--timeout",
+                "7",
+                "daemon",
+                "start",
+            ])
+            .unwrap();
+            let worker = daemon_background_command(Path::new("pt-core"), &parent.global);
+            let child = Cli::try_parse_from(
+                std::iter::once(worker.get_program()).chain(worker.get_args()),
+            )
+            .unwrap();
+            assert!(matches!(
+                child.command,
+                Some(Commands::Daemon(DaemonArgs {
+                    command: Some(DaemonCommands::Start { foreground: true })
+                }))
+            ));
+            assert_eq!(child.global.shadow, parent.global.shadow);
+            assert_eq!(child.global.dry_run, parent.global.dry_run);
+            assert_eq!(child.global.capabilities, parent.global.capabilities);
+            assert_eq!(child.global.timeout, Some(7));
+            for content in [native.as_str(), r#"{"auto_mitigate":{"enabled":true}}"#] {
+                std::fs::write(&config_path, content).unwrap();
+                let (config, enabled) = load_daemon_config(&child.global).unwrap().unwrap();
+                assert!(enabled);
+                assert!(!config.escalation.allow_auto_mitigation);
+            }
+        }
     }
 
     #[test]
@@ -27890,6 +27896,7 @@ mod daemon_pressure_tests {
             "--capabilities",
             "/tmp/daemon capabilities.json",
             "--dry-run",
+            "--shadow",
             "--timeout",
             "7",
             "daemon",
@@ -27927,6 +27934,7 @@ mod daemon_pressure_tests {
         assert_eq!(child.global.config, cli.global.config);
         assert_eq!(child.global.capabilities, cli.global.capabilities);
         assert!(child.global.dry_run);
+        assert!(child.global.shadow);
         assert_eq!(child.global.timeout, Some(7));
         assert!(matches!(child.global.format, OutputFormat::Json));
         let Some(Commands::Agent(AgentArgs {
@@ -29864,6 +29872,12 @@ fn apply_daemon_global_args(cmd: &mut std::process::Command, global: &GlobalOpts
     if let Some(dir) = &global.config {
         cmd.arg("--config").arg(dir);
     }
+    if let Some(capabilities) = &global.capabilities {
+        cmd.arg("--capabilities").arg(capabilities);
+    }
+    if global.shadow {
+        cmd.arg("--shadow");
+    }
     if global.dry_run {
         cmd.arg("--dry-run");
     }
@@ -29992,14 +30006,11 @@ fn load_daemon_config(
         });
     }
     if native {
-        let mut config: pt_core::daemon::DaemonConfig =
+        let config: pt_core::daemon::DaemonConfig =
             serde_json::from_str(&content).map_err(|error| ConfigError::SchemaError {
                 path: path.clone(),
                 message: error.to_string(),
             })?;
-        if global.dry_run {
-            config.escalation.allow_auto_mitigation = false;
-        }
         return validate_daemon_auto_mitigation(global, path, config, enabled);
     }
 
@@ -30134,9 +30145,6 @@ fn load_daemon_config(
         }
     }
 
-    if global.dry_run {
-        config.escalation.allow_auto_mitigation = false;
-    }
     validate_daemon_auto_mitigation(global, path, config, enabled)
 }
 
@@ -30146,9 +30154,12 @@ fn load_daemon_config(
 fn validate_daemon_auto_mitigation(
     global: &GlobalOpts,
     path: PathBuf,
-    config: pt_core::daemon::DaemonConfig,
+    mut config: pt_core::daemon::DaemonConfig,
     enabled: bool,
 ) -> Result<Option<(pt_core::daemon::DaemonConfig, bool)>, ConfigError> {
+    if global.dry_run || global.shadow {
+        config.escalation.allow_auto_mitigation = false;
+    }
     if config.escalation.allow_auto_mitigation {
         let validate = || -> Result<(), String> {
             if !cfg!(target_os = "linux") {
