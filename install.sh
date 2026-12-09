@@ -499,8 +499,16 @@ create_temp_dir() {
 
 maybe_self_refresh() {
     if [[ "$VERIFY" -eq 0 && -p /dev/stdin && -z "${PT_REFRESHED:-}" && -z "$OFFLINE_BUNDLE" ]]; then
-        export PT_REFRESHED=1
-        exec bash <(fetch_stdout "$(append_cache_buster "${RAW_URL}/install.sh")") "$@"
+        # A failed process substitution can look like a successful, empty script to bash.
+        create_temp_dir
+        local refreshed="${TEMP_DIR}/install.sh"
+        if ! download "$(append_cache_buster "${RAW_URL}/install.sh")" "$refreshed" || [[ ! -s "$refreshed" ]]; then
+            err "Could not download the complete installer for self-refresh"
+            return 1
+        fi
+        local status=0
+        PT_REFRESHED=1 bash "$refreshed" "$@" || status=$?
+        exit "$status"
     fi
 }
 

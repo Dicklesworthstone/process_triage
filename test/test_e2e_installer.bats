@@ -693,6 +693,21 @@ MOCK_CURL
     test_end "checksum valid" "pass"
 }
 
+@test "installer: piped self-refresh fails on download errors and empty responses" {
+    setup_test_dirs
+    use_mock_bin
+    unset PT_REFRESHED VERIFY
+    export DEST="$TEST_DIR/install_target"
+    local code
+    for code in 22 0; do
+        create_failing_mock_curl "$code" "empty response"
+        run bash -o pipefail -c 'cat "$1" | bash -s -- --no-configure' _ "$INSTALLER_PATH"
+        [ "$status" -ne 0 ]
+        [[ "$output" == *"Could not download the complete installer"* ]]
+        [ ! -e "$DEST/pt" ]
+    done
+}
+
 @test "installer: interactive gum mode installs the verified release" {
     setup_installer_test_env "1.0.0" "Linux" "x86_64"
     export DEST="$INSTALL_DEST" PT_NO_PATH=1 PT_REFRESHED=1
