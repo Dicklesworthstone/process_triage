@@ -482,11 +482,7 @@ impl ShadowRecorder {
                 belief,
                 state,
                 comm: proc.comm.clone(),
-                identity: Some(ProcessIdentity::new(
-                    proc.pid.0,
-                    proc.start_id.clone(),
-                    proc.uid,
-                )),
+                identity: Some(proc.identity()),
                 exit_recorded: false,
             },
         );
@@ -505,7 +501,7 @@ impl ShadowRecorder {
         proc: &ProcessRecord,
         observe: impl FnOnce(&ProcessRecord) -> Option<ObservedExit>,
     ) -> Result<(), ShadowRecordError> {
-        let identity = ProcessIdentity::new(proc.pid.0, proc.start_id.clone(), proc.uid);
+        let identity = proc.identity();
         let previous = self
             .latest_pending_by_pid
             .get(&proc.pid.0)
@@ -829,7 +825,7 @@ fn parse_zombie_exit_stat(content: &str, pid: u32, ticks: u64) -> Option<Observe
 
 #[cfg(target_os = "linux")]
 fn observed_exit_target_gone(entry: &PendingObservation) -> bool {
-    let Some(identity) = &entry.identity else {
+    let Some(identity) = entry.identity.as_ref().filter(|id| id.pid.0 == entry.pid) else {
         return false;
     };
     if crate::action::signal::ensure_action_pid_namespace().is_err() {
@@ -843,20 +839,10 @@ fn observed_exit_target_gone(entry: &PendingObservation) -> bool {
         boot_id.trim(),
         |pid| crate::collect::proc_parsers::read_required_proc_stat(pid).map(|stat| stat.starttime),
         |pid| {
-            let Ok(pid) = libc::pid_t::try_from(pid) else {
-                return false;
-            };
-            if pid <= 0 {
-                return false;
-            }
             // A procfs mount from another PID namespace can make ESRCH refer
             // to a different process table, not the recorded incarnation.
-            if crate::action::signal::ensure_action_pid_namespace().is_err() {
-                return false;
-            }
-            // SAFETY: signal zero probes only this validated positive PID.
-            let result = unsafe { libc::kill(pid, 0) };
-            result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            crate::action::signal::ensure_action_pid_namespace().is_ok()
+                && kernel_confirms_pid_absent(pid)
         },
     )
 }
@@ -892,7 +878,55 @@ fn observed_exit_target_gone_with(
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+/// A hidden or unreadable process can still exist. Signal zero checks existence
+/// without delivering a signal, and only ESRCH establishes absence.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn kernel_confirms_pid_absent(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal zero probes only this validated positive PID.
+    let result = unsafe { libc::kill(pid, 0) };
+    result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(target_os = "macos")]
+fn observed_exit_target_gone(entry: &PendingObservation) -> bool {
+    observed_macos_target_gone_with(
+        entry,
+        crate::collect::macos::boot_session_id().as_deref(),
+        |pid| crate::collect::macos::read_bsd_info(pid).map(|info| info.start_us),
+        kernel_confirms_pid_absent,
+    )
+}
+
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+fn observed_macos_target_gone_with(
+    entry: &PendingObservation,
+    current_boot: Option<&str>,
+    native_birth: impl FnOnce(u32) -> Option<u64>,
+    pid_absent: impl FnOnce(u32) -> bool,
+) -> bool {
+    let Some(identity) = entry.identity.as_ref().filter(|id| id.pid.0 == entry.pid) else {
+        return false;
+    };
+    let Some(expected) = crate::collect::macos::target_birth(identity, current_boot) else {
+        return false;
+    };
+    match native_birth(entry.pid) {
+        // A new kernel birth on this boot proves reuse even if ownership or
+        // argv changed. A pre-UUID identity cannot prove a different birth.
+        Some(actual) => {
+            identity.quality == pt_common::IdentityQuality::Full && actual > 0 && actual != expected
+        }
+        None => pid_absent(entry.pid),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn observed_exit_target_gone(_entry: &PendingObservation) -> bool {
     false
 }
@@ -1487,6 +1521,106 @@ mod tests {
             identity: None,
             exit_recorded: false,
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn macos_shadow_retirement_needs_the_recorded_birth_or_kernel_absence() {
+        let boot = "9d2d4e20-8c2b-4a3a-a8a2-90bcb7a1d86f";
+        let pid = 42;
+        let birth = 1_800_000_000_123_456;
+        let mut entry = make_pending("tracked", pid, "worker");
+        let mut identity =
+            ProcessIdentity::new(pid, pt_common::StartId::from_macos(boot, birth, pid), 1000);
+        entry.identity = Some(identity.clone());
+        let gone = |entry: &PendingObservation, boot, observed, absent| {
+            observed_macos_target_gone_with(entry, boot, |_| observed, |_| absent)
+        };
+        assert!(!gone(&entry, Some(boot), Some(birth), true));
+        assert!(gone(&entry, Some(boot), Some(birth + 1), false));
+        assert!(!gone(&entry, Some(boot), Some(0), true));
+        assert!(!gone(&entry, Some(boot), None, false));
+        assert!(gone(&entry, Some(boot), None, true));
+        assert!(!gone(&entry, Some("another-boot"), None, true));
+        assert!(!gone(&entry, None, Some(birth + 1), true));
+        entry.pid += 1;
+        assert!(!gone(&entry, Some(boot), None, true));
+        entry.pid = pid;
+        identity.start_id = pt_common::StartId::from_macos("unknown", birth, pid);
+        identity.quality = pt_common::IdentityQuality::NoBootId;
+        entry.identity = Some(identity.clone());
+        assert!(!gone(&entry, Some(boot), Some(birth + 1), false));
+        assert!(gone(&entry, Some(boot), None, true));
+        identity.quality = pt_common::IdentityQuality::PidOnly;
+        entry.identity = Some(identity);
+        assert!(!gone(&entry, Some(boot), None, true));
+        entry.identity = None;
+        assert!(!gone(&entry, Some(boot), None, true));
+        assert!(!kernel_confirms_pid_absent(0));
+        assert!(!kernel_confirms_pid_absent(u32::MAX));
+        assert!(!kernel_confirms_pid_absent(std::process::id()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_shadow_keeps_a_filtered_live_child_and_resolves_it_after_exit() {
+        use crate::calibrate::validation::{GroundTruth, ValidationEngine};
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let directory = TempDir::new().unwrap();
+        let config = ShadowStorageConfig {
+            base_dir: directory.path().to_owned(),
+            auto_compact: false,
+            delete_expired: false,
+            ..Default::default()
+        };
+        let mut proc = make_proc(child.id(), "cat", "/bin/cat");
+        let native = crate::collect::macos::read_bsd_info(child.id()).unwrap();
+        let boot = crate::collect::macos::boot_session_id().unwrap();
+        proc.start_id = pt_common::StartId::from_macos(&boot, native.start_us, child.id());
+        proc.uid = native.uid;
+        let ledger = make_ledger(Confidence::Medium, vec![], vec![], "before exit");
+        let mut recorder = ShadowRecorder::with_config(config).unwrap();
+        recorder
+            .record_candidate(
+                &proc,
+                &ledger.posterior.posterior,
+                &ledger,
+                &make_decision(Action::Keep),
+                None,
+                None,
+            )
+            .unwrap();
+        recorder.flush().unwrap();
+        for _ in 0..2 {
+            recorder.observe_processes(&[]).unwrap();
+            recorder.flush().unwrap();
+        }
+        assert_eq!(recorder.pending.len(), 1);
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        for expected in [1, 0] {
+            recorder.observe_processes(&[]).unwrap();
+            recorder.flush().unwrap();
+            assert_eq!(recorder.pending.len(), expected);
+        }
+        let mut observations = Vec::<Observation>::new();
+        for file in fs::read_dir(directory.path().join(format!("hot/pid_{}", proc.pid.0))).unwrap()
+        {
+            let bytes = fs::read(file.unwrap().path()).unwrap();
+            observations.extend(serde_json::from_slice::<Vec<Observation>>(&bytes).unwrap());
+        }
+        let engine = ValidationEngine::from_shadow_observations(&observations, 0.5);
+        assert_eq!(engine.records().len(), 1);
+        assert_eq!(
+            engine.records()[0].ground_truth,
+            Some(GroundTruth::Vanished)
+        );
+        assert!(engine.resolved_records().is_empty());
     }
 
     #[test]
