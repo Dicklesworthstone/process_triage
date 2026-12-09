@@ -580,7 +580,7 @@ impl CpuThrottleActionRunner {
         // The durable before/applied values come from this exact observation,
         // followed by the existing final revalidation and concurrent-change check.
         let reversal = prepare(current, desired)?;
-        let mut written = false;
+        let mut write_attempted = false;
         let execution = (|| {
             revalidate()?;
             if read_cpu_limit(directory, is_v2)? != current {
@@ -602,6 +602,7 @@ impl CpuThrottleActionRunner {
                 };
                 // Controller reads and receipt persistence can consume the budget.
                 revalidate()?;
+                write_attempted = true;
                 fs::write(&path, value).map_err(|error| {
                     if error.kind() == std::io::ErrorKind::PermissionDenied {
                         ActionError::PermissionDenied
@@ -609,7 +610,6 @@ impl CpuThrottleActionRunner {
                         ActionError::Failed(format!("cannot write {}: {error}", path.display()))
                     }
                 })?;
-                written = true;
             }
             revalidate()?;
             let observed = read_cpu_limit(directory, is_v2)?;
@@ -630,7 +630,7 @@ impl CpuThrottleActionRunner {
             Ok(observed)
         })()
         .map_err(|error| {
-            if written && matches!(&error, ActionError::Timeout) {
+            if write_attempted && matches!(&error, ActionError::Timeout) {
                 ActionError::Failed(
                     "CPU throttle timed out after the controller write; its effect may remain and was not rolled back".to_string(),
                 )
@@ -639,7 +639,7 @@ impl CpuThrottleActionRunner {
             }
         });
         let observed = match &reversal {
-            Some(receipt) => receipt.finish(execution, ReversalStatus::Applied)?,
+            Some(receipt) => receipt.finish_cgroup_execution(execution, write_attempted)?,
             None => execution?,
         };
         Ok((observed, reversal))

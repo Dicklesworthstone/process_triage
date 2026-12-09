@@ -388,7 +388,7 @@ impl FreezeActionRunner {
             ),
             _ => None,
         };
-        let mut written = false;
+        let mut write_attempted = false;
         let execution = (|| {
             deadline.check()?;
             let checked_path = if frozen {
@@ -406,14 +406,14 @@ impl FreezeActionRunner {
             }
             // Write through the pinned directory, never a replacement at its old path.
             deadline.check()?;
+            write_attempted = true;
             self.write_freeze_state(&scope.pinned_directory().join("cgroup.freeze"), frozen)?;
-            written = true;
             deadline.check()?;
             scope.check_current_path(&super::dispatch::ensure_cgroup_target(&action.target)?)?;
             deadline.check()
         })()
         .map_err(|error| {
-            if written && matches!(&error, ActionError::Timeout) {
+            if write_attempted && matches!(&error, ActionError::Timeout) {
                 ActionError::Failed(
                     "freezer execution timed out after the controller write; its effect may remain and was not rolled back".to_string(),
                 )
@@ -422,7 +422,7 @@ impl FreezeActionRunner {
             }
         });
         match &reversal {
-            Some(receipt) => receipt.finish(execution, ReversalStatus::Applied)?,
+            Some(receipt) => receipt.finish_cgroup_execution(execution, write_attempted)?,
             None => execution?,
         }
         *applied = Some(AppliedFreeze {

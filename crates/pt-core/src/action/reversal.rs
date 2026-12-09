@@ -390,8 +390,8 @@ pub enum ReversalStatus {
     Applied,
     Verified,
     Failed,
-    /// A prepared pause was aborted before any signal delivery was attempted.
-    /// This retains execution evidence without claiming a stop or restoration.
+    /// Execution stopped before the first signal or cgroup write attempt.
+    /// The receipt retains the refusal but owns no control or recovery lease.
     NotApplied,
     Unsupported,
 }
@@ -976,6 +976,14 @@ impl ReversalJournal {
         let Some(record) = latest_action_record(&records, action)? else {
             return Ok(None);
         };
+        if record.status == ReversalStatus::NotApplied {
+            return Ok(include_applied.then(|| ActionPostcondition::NotSatisfied {
+                detail: format!(
+                    "Receipt {} confirms the action was refused before actuation",
+                    record.attempt_id
+                ),
+            }));
+        }
         let Some(restored) = recorded_restoration(record)? else {
             if include_applied {
                 if let ReversalOperation::CgroupV2 { scope, applied, .. } = &record.operation {
@@ -1113,7 +1121,7 @@ impl ReversalJournal {
         }
         if record.status == ReversalStatus::NotApplied {
             return Err(failed(
-                "this pause was aborted before any signal attempt; its receipt cannot authorize undo",
+                "this action was aborted before any control attempt; its receipt cannot authorize undo",
             ));
         }
         if matches!(record.operation, ReversalOperation::Unsupported { .. }) {
@@ -1911,6 +1919,15 @@ pub(crate) struct PreparedReversal {
     attempt_id: String,
 }
 
+/// The writer can relinquish a prepared receipt only for its own operation
+/// and only before attempting the first syscall that could change the target.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum UnattemptedControl {
+    SignalStop,
+    CgroupWrite,
+}
+
 #[cfg(target_os = "linux")]
 impl PreparedReversal {
     /// Any failure after preparation names the retained receipt. Persistence
@@ -1922,10 +1939,22 @@ impl PreparedReversal {
     ) -> Result<T, ActionError> {
         if success == ReversalStatus::NotApplied {
             return Err(failed(
-                "known-unsent pause failures require the explicit abort operation",
+                "a known-unapplied receipt requires an explicit pre-actuation refusal",
             ));
         }
-        self.finish_with_failure_status(result, success, ReversalStatus::Failed)
+        self.finish_with_failure_status(result, success, None)
+    }
+
+    /// Once a write has been attempted, even a failing syscall or readback
+    /// can leave a changed controller. Only a pre-write refusal releases it.
+    pub(crate) fn finish_cgroup_execution<T>(
+        &self,
+        result: Result<T, ActionError>,
+        write_attempted: bool,
+    ) -> Result<T, ActionError> {
+        let unattempted =
+            (!write_attempted && result.is_err()).then_some(UnattemptedControl::CgroupWrite);
+        self.finish_with_failure_status(result, ReversalStatus::Applied, unattempted)
     }
 
     /// Record a failure known to precede every SIGSTOP delivery attempt. Never
@@ -1935,7 +1964,7 @@ impl PreparedReversal {
         self.finish_with_failure_status(
             Err(error),
             ReversalStatus::Applied,
-            ReversalStatus::NotApplied,
+            Some(UnattemptedControl::SignalStop),
         )
     }
 
@@ -1943,7 +1972,7 @@ impl PreparedReversal {
         &self,
         result: Result<T, ActionError>,
         success: ReversalStatus,
-        failure: ReversalStatus,
+        unattempted: Option<UnattemptedControl>,
     ) -> Result<T, ActionError> {
         let update = || -> Result<(), ActionError> {
             let _lock = self
@@ -1963,22 +1992,36 @@ impl PreparedReversal {
                 return Err(failed("cannot update an already restored execution"));
             }
             if record.status == ReversalStatus::NotApplied {
-                return Err(failed("cannot reactivate a known-unsent pause receipt"));
+                return Err(failed("cannot reactivate a known-unapplied receipt"));
             }
-            if failure == ReversalStatus::NotApplied
-                && (record.status != ReversalStatus::Prepared
-                    || !matches!(record.operation, ReversalOperation::SignalStop { .. })
-                    || !record.restorations.is_empty())
-            {
-                return Err(failed(
-                    "only an untouched prepared pause can be aborted as known-unsent",
-                ));
-            }
-            record.status = if result.is_ok() { success } else { failure };
-            if record.status == ReversalStatus::NotApplied {
-                // No signal was attempted, so this receipt must not acquire
-                // automatic resume authority over a later independent stop.
+            if let Some(control) = unattempted {
+                if record.status != ReversalStatus::Prepared
+                    || !record.restorations.is_empty()
+                    || !matches!(
+                        (control, &record.operation),
+                        (
+                            UnattemptedControl::SignalStop,
+                            ReversalOperation::SignalStop { .. }
+                        ) | (
+                            UnattemptedControl::CgroupWrite,
+                            ReversalOperation::CgroupV2 { .. }
+                        )
+                    )
+                {
+                    return Err(failed(
+                        "only the matching untouched prepared operation can be marked unattempted",
+                    ));
+                }
+                // An independent writer can later set exactly the requested
+                // value. That value must never give this attempt undo authority.
                 record.freeze_lease = None;
+                record.status = ReversalStatus::NotApplied;
+            } else {
+                record.status = if result.is_ok() {
+                    success
+                } else {
+                    ReversalStatus::Failed
+                };
             }
             record.detail = result.as_ref().err().map(ToString::to_string);
             record.updated_at = now();
@@ -2069,12 +2112,15 @@ fn validate_record(record: &ReversalRecord) -> Result<(), ActionError> {
         return Err(failed("invalid or unsupported undo receipt"));
     }
     if record.status == ReversalStatus::NotApplied
-        && (!matches!(record.operation, ReversalOperation::SignalStop { .. })
-            || !record.restorations.is_empty()
+        && (!matches!(
+            record.operation,
+            ReversalOperation::SignalStop { .. } | ReversalOperation::CgroupV2 { .. }
+        ) || !record.restorations.is_empty()
+            || record.freeze_lease.is_some()
             || record.detail.as_deref().is_none_or(str::is_empty))
     {
         return Err(failed(
-            "known-unsent status requires an aborted pause and no restoration claim",
+            "known-unapplied status requires an aborted signal or cgroup write and no restoration claim",
         ));
     }
     match &record.operation {
@@ -2985,7 +3031,7 @@ fn restore_live_before(
 ) -> Result<bool, ActionError> {
     check_recovery_deadline(deadline)?;
     if record.status == ReversalStatus::NotApplied {
-        return Err(failed("a known-unsent pause has no control to restore"));
+        return Err(failed("a known-unapplied action has no control to restore"));
     }
     if record.memory_cap.is_some() {
         super::memory_cap::ensure_nonblocking_kernel()?;
@@ -3777,9 +3823,8 @@ mod tests {
             assert_eq!(after[0].attempt_id, record.attempt_id);
         }
 
-        // A known-unsent receipt is by definition an aborted pause with a
-        // recorded cause (validate_record), so a freeze inserted as NotApplied
-        // is rejected. Record a genuine aborted pause of an owned child.
+        // Record an actual pre-delivery refusal rather than inserting an
+        // unexplained terminal status into the journal.
         let (_child, mut untouched) = owned_renice_target();
         untouched.action = Action::Pause;
         untouched.action_id = "not-applied".into();
@@ -4530,8 +4575,10 @@ mod tests {
         missing_reason.detail = None;
         assert!(validate_record(&missing_reason).is_err());
         let mut wrong_control = saved;
-        wrong_control.action = Action::Freeze;
-        wrong_control.operation = freeze_operation();
+        wrong_control.action = Action::Renice;
+        wrong_control.operation = ReversalOperation::Unsupported {
+            reason: "not a signal or cgroup control".into(),
+        };
         assert!(validate_record(&wrong_control).is_err());
 
         // A known-unsent attempt remains in history but does not block retry.
@@ -4873,6 +4920,84 @@ mod tests {
             .insert_with_lease(&action, operation, status, Some(lease))
             .unwrap();
         (action, record)
+    }
+
+    #[test]
+    fn prewrite_refusal_never_owns_an_external_cap_but_readback_failure_remains_pending() {
+        use super::super::memory_cap::{apply_at, read_high};
+
+        for external_write in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let journal = journal(temp.path());
+            let (action, record) = leased_memory_cap(&journal, None, ReversalStatus::Prepared);
+            let plan = action.memory_cap.as_ref().unwrap();
+            let controller = temp.path().join("fixture");
+            fs::create_dir(&controller).unwrap();
+            for (file, value) in [
+                ("memory.high", "max".to_string()),
+                ("memory.current", plan.observed_current_bytes.to_string()),
+                ("memory.low", "0".to_string()),
+                ("memory.min", "0".to_string()),
+            ] {
+                fs::write(controller.join(file), value).unwrap();
+            }
+            let receipt = PreparedReversal {
+                journal: Arc::clone(&journal),
+                attempt_id: record.attempt_id.clone(),
+            };
+            let expired = freeze_clock(record.freeze_lease.as_ref().unwrap().expires_boottime_ms);
+            let result = apply_at(
+                &controller,
+                plan,
+                || {
+                    // In the second case the writer runs, then readback is interrupted.
+                    if !external_write && read_high(&controller)? == Some(plan.limit_bytes) {
+                        return Err(ActionError::Timeout);
+                    }
+                    Ok(())
+                },
+                || Ok(()),
+                || {
+                    if external_write {
+                        // A different owner chose the exact requested cap after
+                        // receipt preparation but before our final comparison.
+                        fs::write(controller.join("memory.high"), plan.limit_bytes.to_string())
+                            .unwrap();
+                    }
+                    Ok(Some(receipt))
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(read_high(&controller).unwrap(), Some(plan.limit_bytes));
+            let saved = journal.inspect(&action).unwrap().remove(0);
+            if external_write {
+                assert_eq!(saved.status, ReversalStatus::NotApplied);
+                assert!(saved.freeze_lease.is_none());
+                assert!(!freeze_lease_due(&saved, &expired).unwrap());
+                assert!(!saved.has_unresolved_control());
+                journal.check_retry(&action).unwrap();
+                assert!(matches!(
+                    journal.observe_recorded_postcondition(&action).unwrap(),
+                    Some(crate::verify::ActionPostcondition::NotSatisfied { .. })
+                ));
+                assert!(journal
+                    .restore_before_with(&action, Some(&saved.attempt_id), None, |_, _| {
+                        panic!("a pre-write refusal cannot restore the independent cap")
+                    })
+                    .is_err());
+                assert!(journal
+                    .restore_plan(std::slice::from_ref(&action))
+                    .unwrap()
+                    .restorations
+                    .is_empty());
+                assert_eq!(read_high(&controller).unwrap(), Some(plan.limit_bytes));
+            } else {
+                assert_eq!(saved.status, ReversalStatus::Failed);
+                assert!(saved.has_unresolved_control());
+                assert!(freeze_lease_due(&saved, &expired).unwrap());
+                assert!(journal.check_retry(&action).is_err());
+            }
+        }
     }
 
     #[test]

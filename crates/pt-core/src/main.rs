@@ -26625,6 +26625,33 @@ fn daemon_restore_mitigations(
             }
             continue;
         }
+        // inspect() already bound these receipts to the exact plan and cap.
+        // A known pre-write refusal releases only an unowned reservation. A
+        // previously bound attempt or ambiguous history still needs reconciliation.
+        if let [record] = records.as_slice() {
+            if record.status == ReversalStatus::NotApplied
+                && reservation.receipt_attempt_id.is_none()
+                && matches!(
+                    reservation.state,
+                    MitigationState::Reserved | MitigationState::Uncertain
+                )
+            {
+                store.update(
+                    &reservation.id,
+                    MitigationUpdate::NotApplied {
+                        reason: format!(
+                            "controller write was not attempted (receipt {})",
+                            record.attempt_id
+                        ),
+                    },
+                    &clock,
+                )?;
+                observations.push(serde_json::json!({
+                    "id": reservation.id, "state": "not_applied", "attempt_id": record.attempt_id,
+                }));
+                continue;
+            }
+        }
         let record = match reservation.inspected_restore_receipt(&records) {
             Ok(record) => record,
             Err(reason) => {

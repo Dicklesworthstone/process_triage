@@ -524,7 +524,7 @@ impl CpusetQuarantineActionRunner {
         )?;
         let requested = cpus.as_list();
         let reversal = prepare(&previous, &requested)?;
-        let mut written = false;
+        let mut write_attempted = false;
         let execution = (|| {
             revalidate()?;
             if read_cpuset_assignment(&cpus_path)? != previous
@@ -537,6 +537,7 @@ impl CpusetQuarantineActionRunner {
             if previous != requested {
                 // Recheck after reading controller state, immediately before mutation.
                 revalidate()?;
+                write_attempted = true;
                 fs::write(&cpus_path, format!("{requested}\n")).map_err(|error| {
                     if error.kind() == std::io::ErrorKind::PermissionDenied {
                         ActionError::PermissionDenied
@@ -544,7 +545,6 @@ impl CpusetQuarantineActionRunner {
                         ActionError::Failed(format!("failed to write cpuset.cpus: {error}"))
                     }
                 })?;
-                written = true;
             }
             revalidate()?;
             verify_cpuset_files(directory, effective_name, &cpus)?;
@@ -557,7 +557,7 @@ impl CpusetQuarantineActionRunner {
             Ok(())
         })()
         .map_err(|error| {
-            if written && matches!(&error, ActionError::Timeout) {
+            if write_attempted && matches!(&error, ActionError::Timeout) {
                 ActionError::Failed(
                     "cpuset quarantine timed out after the controller write; its effect may remain and was not rolled back".to_string(),
                 )
@@ -566,7 +566,7 @@ impl CpusetQuarantineActionRunner {
             }
         });
         match &reversal {
-            Some(receipt) => receipt.finish(execution, ReversalStatus::Applied)?,
+            Some(receipt) => receipt.finish_cgroup_execution(execution, write_attempted)?,
             None => execution?,
         }
         Ok((cpus, reversal))

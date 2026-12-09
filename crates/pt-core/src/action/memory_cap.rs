@@ -627,7 +627,7 @@ impl MemoryCapActionRunner {
 /// The actual controller path, shared with fixture tests. A receipt must be
 /// prepared successfully before any write. Scope guards surround all observations.
 #[cfg(target_os = "linux")]
-fn apply_at(
+pub(super) fn apply_at(
     directory: &Path,
     plan: &MemoryCapPlan,
     revalidate: impl Fn() -> Result<(), ActionError>,
@@ -640,13 +640,13 @@ fn apply_at(
     open_high(directory, false)?;
     before_write()?;
     let receipt = prepare()?;
-    let mut written = false;
+    let mut write_attempted = false;
     let execution = (|| {
         revalidate()?;
         validate_prewrite_controls(directory, plan)?;
         before_write()?;
+        write_attempted = true;
         write_memory_high(directory, Some(plan.limit_bytes))?;
-        written = true;
         revalidate()?;
         for _ in 0..2 {
             if read_high(directory)? != Some(plan.limit_bytes) {
@@ -659,7 +659,7 @@ fn apply_at(
         Ok(())
     })()
     .map_err(|error| {
-        if written && matches!(&error, ActionError::Timeout) {
+        if write_attempted && matches!(&error, ActionError::Timeout) {
             failed(
                 "memory cap timed out after the controller write; its effect may remain and was not rolled back",
             )
@@ -668,7 +668,7 @@ fn apply_at(
         }
     });
     match &receipt {
-        Some(receipt) => receipt.finish(execution, ReversalStatus::Applied)?,
+        Some(receipt) => receipt.finish_cgroup_execution(execution, write_attempted)?,
         None => execution?,
     }
     Ok(receipt)
