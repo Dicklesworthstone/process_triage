@@ -642,6 +642,13 @@ impl PendingSignalKill {
     /// Start one worker and return only once its first delivery is observed,
     /// or the worker has completed without delivering a signal.
     pub fn start(action: &PlanAction) -> Result<Self, ActionError> {
+        Self::start_with_file_policy(action, super::prechecks::KillFilePolicy::default())
+    }
+
+    pub fn start_with_file_policy(
+        action: &PlanAction,
+        file_policy: super::prechecks::KillFilePolicy,
+    ) -> Result<Self, ActionError> {
         if !Self::supports(action) {
             return Err(ActionError::Failed(
                 "parallel signal execution requires an unblocked direct kill with full identity"
@@ -660,7 +667,8 @@ impl PendingSignalKill {
                 // No receipt, delivery flag or pidfd is shared with another
                 // action. The ordinary runner retains all deadline, identity,
                 // ignored-TERM and stopped-process behavior.
-                let runner = SignalActionRunner::with_defaults();
+                let mut runner = SignalActionRunner::with_defaults();
+                runner.kill_file_policy = file_policy;
                 *runner
                     .first_delivery
                     .lock()
@@ -721,6 +729,7 @@ impl Drop for PendingSignalKill {
 #[derive(Debug)]
 pub struct SignalActionRunner {
     config: SignalConfig,
+    pub(super) kill_file_policy: super::prechecks::KillFilePolicy,
     pub(super) swap_relief: Option<std::sync::Arc<super::swap_relief::SavedSwapRelief>>,
     /// How the last signal was delivered: "pidfd", "kill" or "kill_group".
     last_path: std::sync::Mutex<Option<&'static str>>,
@@ -750,6 +759,7 @@ impl SignalActionRunner {
     pub fn new(config: SignalConfig) -> Self {
         Self {
             config,
+            kill_file_policy: super::prechecks::KillFilePolicy::default(),
             swap_relief: None,
             last_path: std::sync::Mutex::new(None),
             kill_signal_delivered: std::sync::atomic::AtomicBool::new(false),
@@ -1342,23 +1352,16 @@ impl SignalActionRunner {
             }
             return Err(error);
         }
-        // A TERM handler can start a database or Git transaction without
-        // changing argv or birth identity. Require fresh evidence for the
-        // mandatory critical-file gate before interrupting that cleanup.
+        // A TERM handler may open a checkpoint or acquire a lock during
+        // cleanup. Re-observe the applicable file gates before interrupting it.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            let refusal = match super::prechecks::descriptor_safety_evidence(&action.target) {
-                Ok(evidence) => evidence.critical_write_reason(),
-                Err(error) => Some(error),
-            };
-            if let Some(reason) = refusal {
-                if SignalExpectation::Exited.satisfied(observe_signal_target(&action.target)?)? {
-                    return Ok(false);
-                }
-                return Err(ActionError::Failed(format!(
-                    "refusing SIGKILL after SIGTERM: {reason}"
-                )));
+        if let Some(reason) = self.kill_file_policy.escalation_refusal(&action.target) {
+            if SignalExpectation::Exited.satisfied(observe_signal_target(&action.target)?)? {
+                return Ok(false);
             }
+            return Err(ActionError::Failed(format!(
+                "refusing SIGKILL after SIGTERM: {reason}"
+            )));
         }
         if let Some(expected) = &outcome.term_command_sha256 {
             let current = capture_term_command_sha256(&action.target);
@@ -3709,6 +3712,67 @@ mod tests {
             assert!(outcome.sigterm_delivered && outcome.sigcont_delivered);
             assert!(!outcome.sigkill_delivered);
             assert!(child.0.try_wait().unwrap().is_none());
+        }
+
+        #[test]
+        fn escalation_respects_current_and_saved_write_limits_after_term() {
+            use crate::action::prechecks::KillFilePolicy;
+            use crate::config::policy::DataLossGates;
+
+            let dir = tempfile::tempdir().unwrap();
+            let strict = DataLossGates {
+                block_if_open_write_fds: true,
+                max_open_write_fds: Some(0),
+                ..DataLossGates::default()
+            };
+            let permissive = DataLossGates {
+                max_open_write_fds: Some(1),
+                ..strict.clone()
+            };
+            for (index, (current, saved, parallel, should_survive)) in [
+                (&strict, &permissive, false, true),
+                (&permissive, &strict, true, true),
+                (&permissive, &permissive, true, false),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let output = dir.path().join(format!("checkpoint-{index}"));
+                let (mut child, mut action) = stopped_signal_child(
+                    r#"trap 'exec 9>"$1"; printf checkpoint >&9' TERM
+kill -STOP "$$"
+while :; do read -r line || :; done"#,
+                    &output,
+                    false,
+                );
+                action.timeouts.term_grace_ms = Some(1_000);
+                action.timeouts.execute_ms = 10_000;
+                let policy = KillFilePolicy::from_policies(current, Some(saved));
+                let (result, outcome) = if parallel {
+                    let worker =
+                        PendingSignalKill::start_with_file_policy(&action, policy).unwrap();
+                    assert_eq!(worker.first_delivery(), Some(true));
+                    let done = worker.finish();
+                    (done.result, done.signal_outcome.unwrap())
+                } else {
+                    let mut runner = SignalActionRunner::with_defaults();
+                    runner.kill_file_policy = policy;
+                    (
+                        runner.execute(&action),
+                        runner.take_signal_outcome().unwrap(),
+                    )
+                };
+                assert_eq!(std::fs::read(output).unwrap(), b"checkpoint");
+                assert!(outcome.sigterm_delivered && outcome.sigcont_delivered);
+                assert_eq!(outcome.sigkill_delivered, !should_survive);
+                if should_survive {
+                    let reason = result.unwrap_err().to_string();
+                    assert!(reason.contains("open write fds"), "{reason}");
+                    assert!(child.0.try_wait().unwrap().is_none());
+                } else {
+                    result.unwrap();
+                }
+            }
         }
 
         #[test]

@@ -7205,6 +7205,10 @@ fn execute_plan_actions(
             let mut journals = outcome_journals.borrow_mut();
             append_tui_execution_admission(&mut journals, action, evidence)
         };
+        let kill_file_policy = pt_core::action::prechecks::KillFilePolicy::from_policies(
+            &policy.data_loss_gates,
+            None,
+        );
         let runner = RecordedActionRunner {
             runner: match journal {
                 Some(journal) => {
@@ -7212,7 +7216,8 @@ fn execute_plan_actions(
                 }
                 None => CompositeActionRunner::with_defaults()
                     .with_reversal_ownership_guard(sessions_root),
-            },
+            }
+            .with_kill_file_policy(kill_file_policy),
             evidence: std::cell::RefCell::new(None),
             admit: &admit,
             admission_failure: std::cell::RefCell::new(None),
@@ -7457,26 +7462,30 @@ fn execute_plan_actions(
                     abort_admission!(error, accounting_started);
                 }
                 let preflight_ms = preflight_started.elapsed().as_millis();
-                let worker = match pt_core::action::signal::PendingSignalKill::start(action) {
-                    Ok(worker) => worker,
-                    Err(error) => {
-                        let accounting_error = enforcer.finish_kill_accounting(false).err();
-                        finish_pending!(usize::MAX);
-                        execution_evidence.insert(action.action_id.clone(), evidence);
-                        outcomes.push(pt_core::action::ActionResult {
-                            action_id: action.action_id.clone(),
-                            status: pt_core::action::ActionStatus::Failed,
-                            time_ms: preflight_started.elapsed().as_millis(),
-                            details: Some(format!(
-                                "{error}; accounting completion error: {accounting_error:?}"
-                            )),
-                        });
-                        if accounting_error.is_some() {
-                            break;
+                let worker =
+                    match pt_core::action::signal::PendingSignalKill::start_with_file_policy(
+                        action,
+                        kill_file_policy,
+                    ) {
+                        Ok(worker) => worker,
+                        Err(error) => {
+                            let accounting_error = enforcer.finish_kill_accounting(false).err();
+                            finish_pending!(usize::MAX);
+                            execution_evidence.insert(action.action_id.clone(), evidence);
+                            outcomes.push(pt_core::action::ActionResult {
+                                action_id: action.action_id.clone(),
+                                status: pt_core::action::ActionStatus::Failed,
+                                time_ms: preflight_started.elapsed().as_millis(),
+                                details: Some(format!(
+                                    "{error}; accounting completion error: {accounting_error:?}"
+                                )),
+                            });
+                            if accounting_error.is_some() {
+                                break;
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                };
+                    };
                 let delivered = worker.first_delivery();
                 let accounting_error = enforcer
                     .finish_kill_accounting(delivered.unwrap_or(true))
@@ -51063,7 +51072,14 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
             let plan_sha256 = hex::encode(Sha256::digest(plan_content.as_bytes()));
             // The specialized writers persist the original controller state
             // immediately before mutation and retain partial/crash receipts.
+            let kill_file_policy = pt_core::action::prechecks::KillFilePolicy::from_policies(
+                &config.policy.data_loss_gates,
+                recorded_policy
+                    .as_ref()
+                    .map(|policy| &policy.data_loss_gates),
+            );
             let action_runner = pt_core::action::CompositeActionRunner::with_defaults()
+                .with_kill_file_policy(kill_file_policy)
                 .with_reversal_journal(Arc::clone(&reversal_journal))
                 .with_swap_relief(swap_relief.clone());
             #[cfg(target_os = "linux")]
@@ -51937,35 +51953,39 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                 }
                 if parallel {
                     let preflight_ms = start.elapsed().as_millis();
-                    let worker = match pt_core::action::signal::PendingSignalKill::start(action) {
-                        Ok(worker) => worker,
-                        Err(error) => {
-                            if let Err(error) = enforcer.finish_kill_accounting(false) {
-                                accounting_error = Some(error.to_string());
+                    let worker =
+                        match pt_core::action::signal::PendingSignalKill::start_with_file_policy(
+                            action,
+                            kill_file_policy,
+                        ) {
+                            Ok(worker) => worker,
+                            Err(error) => {
+                                if let Err(error) = enforcer.finish_kill_accounting(false) {
+                                    accounting_error = Some(error.to_string());
+                                }
+                                failed += 1;
+                                let mut outcome = serde_json::json!({
+                                    "action_id": action.action_id,
+                                    "pid": action.target.pid.0,
+                                    "status": "failed",
+                                    "failure_type": pt_core::action::FailureCategory::from_action_error(&error),
+                                    "error": error.to_string(),
+                                    "kill_signal_delivered": false,
+                                    "time_ms": start.elapsed().as_millis(),
+                                    "accounting_error": accounting_error,
+                                });
+                                if let (Some(fields), Some(evidence)) =
+                                    (outcome.as_object_mut(), execution_evidence.as_object())
+                                {
+                                    fields.extend(evidence.clone());
+                                }
+                                checkpoint_outcome!(outcome);
+                                if accounting_error.is_some() {
+                                    break;
+                                }
+                                continue;
                             }
-                            failed += 1;
-                            let mut outcome = serde_json::json!({
-                                "action_id": action.action_id,
-                                "pid": action.target.pid.0,
-                                "status": "failed",
-                                "failure_type": pt_core::action::FailureCategory::from_action_error(&error),
-                                "error": error.to_string(),
-                                "kill_signal_delivered": false,
-                                "time_ms": start.elapsed().as_millis(),
-                                "accounting_error": accounting_error,
-                            });
-                            if let (Some(fields), Some(evidence)) =
-                                (outcome.as_object_mut(), execution_evidence.as_object())
-                            {
-                                fields.extend(evidence.clone());
-                            }
-                            checkpoint_outcome!(outcome);
-                            if accounting_error.is_some() {
-                                break;
-                            }
-                            continue;
-                        }
-                    };
+                        };
                     let delivered = worker.first_delivery();
                     // Only one durable intent is pending at a time. Settle it
                     // and reserve both blast-radius budgets before inspecting

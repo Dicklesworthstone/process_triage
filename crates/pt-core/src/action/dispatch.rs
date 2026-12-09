@@ -65,6 +65,12 @@ impl CompositeActionRunner {
         self
     }
 
+    /// Reapply both file policies if a graceful termination needs escalation.
+    pub fn with_kill_file_policy(mut self, policy: super::prechecks::KillFilePolicy) -> Self {
+        self.signal.kill_file_policy = policy;
+        self
+    }
+
     /// Capture durable restoration receipts at the actual control writes.
     /// The journal binds pause, renice and cgroup controls to the saved plan.
     pub fn with_reversal_journal(self, journal: Arc<ReversalJournal>) -> Self {
