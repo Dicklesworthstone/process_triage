@@ -301,7 +301,8 @@ setup_installer_test_env() {
     local os="${2:-Linux}"
     local arch="${3:-x86_64}"
 
-    setup_test_env
+    # This suite installs its own signed fixture binaries into INSTALL_DEST.
+    setup_test_dirs
 
     # Per-test installer lock (the default /tmp lock is shared with real installs).
     export PT_INSTALL_LOCK_DIR="${TEST_DIR}/pt-install.lock.d"
@@ -690,6 +691,34 @@ MOCK_CURL
     [ -f "$INSTALL_DEST/pt" ]
 
     test_end "checksum valid" "pass"
+}
+
+@test "installer: interactive gum mode installs the verified release" {
+    setup_installer_test_env "1.0.0" "Linux" "x86_64"
+    export DEST="$INSTALL_DEST" PT_NO_PATH=1 PT_REFRESHED=1
+    export GUM_LOG="$TEST_DIR/gum.log"
+    cat > "$MOCK_BIN/gum" <<'GUM'
+#!/usr/bin/env bash
+printf '%s\n' "$1" >> "$GUM_LOG"
+case "$1" in
+    style) printf '%s\n' "${!#}" ;;
+    spin)
+        while [[ "$#" -gt 0 && "$1" != -- ]]; do shift; done
+        shift
+        exec "$@"
+        ;;
+    *) exit 2 ;;
+esac
+GUM
+    chmod +x "$MOCK_BIN/gum"
+
+    # gum is selected only when stdout is a terminal.
+    run python3 -c 'import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))' \
+        bash "$INSTALLER_PATH" --version 1.0.0 --verify --no-configure
+    [ "$status" -eq 0 ]
+    grep -qx style "$GUM_LOG"
+    cmp "$DEST/pt" "$ASSETS_DIR/pt"
+    cmp "$DEST/pt-core" "$ASSETS_DIR/tarball_staging/pt-core"
 }
 
 @test "installer: verify authenticates a same-version replacement before executing installed tools" {

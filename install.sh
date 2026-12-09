@@ -134,7 +134,8 @@ err() {
 run_with_spinner() {
     local title="$1"
     shift
-    if [[ "$HAS_GUM" -eq 1 && "$QUIET" -eq 0 ]]; then
+    # Download helpers must run in this shell so verification sees the selected artifact.
+    if [[ "$HAS_GUM" -eq 1 && "$QUIET" -eq 0 ]] && ! declare -F "$1" >/dev/null; then
         gum spin --spinner dot --title "$title" -- "$@"
     else
         info "$title"
