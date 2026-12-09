@@ -1612,6 +1612,11 @@ unavailable, and exit 0 when all approved actions are verified (or no actions
 were approved). The remote binary must support the verification binding flags
 and `--observe-only`. SSH uses the previously observed host key.
 
+Local and fleet verification require a successful kill receipt's target birth
+to match the boot of the final process census. A reboot or unavailable boot
+identity returns exit 3 with `kill_observation_scope_unavailable`. The session
+keeps its earlier report and respawn history.
+
 The remote observer takes the usual execution lock and returns its findings to
 the coordinator. The host keeps its existing verification report, session state,
 respawn history and inbox. Use `pt agent verify --session <id> --observe-only`

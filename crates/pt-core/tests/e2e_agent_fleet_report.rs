@@ -772,6 +772,54 @@ fn remote_verify_refuses_changed_bindings_before_reading_execution_evidence() {
 }
 
 #[test]
+fn verify_refuses_to_credit_a_kill_from_a_different_boot() {
+    with_temp_data_dir(|dir| {
+        let session = SessionId::new();
+        let handle = SessionStore::from_env()
+            .unwrap()
+            .create(&SessionManifest::new(
+                &session,
+                None,
+                SessionMode::RobotPlan,
+                None,
+            ))
+            .unwrap();
+        let host = pt_core::logging::get_host_id();
+        let plan = executable_document(&host, &session.0, &[1001]);
+        let actions = handle.dir.join("action");
+        fs::create_dir_all(handle.dir.join("decision")).unwrap();
+        fs::create_dir_all(&actions).unwrap();
+        fs::write(handle.dir.join("decision/plan.json"), plan.to_string()).unwrap();
+        let receipt = serde_json::json!({
+            "action_id": "kill-1001", "pid": 1001, "status": "success",
+            "action": "kill", "target": plan["actions"][0]["target"],
+            "command": "fixture-worker", "parent_pid": 10,
+            "executed_at": "2026-01-01T00:00:00Z",
+            "execution_clock": {"boot_id": "fixture-boot", "ticks": 1000}
+        });
+        fs::write(actions.join("outcomes.jsonl"), receipt.to_string()).unwrap();
+        let old = b"{\"earlier_observation\":true}";
+        let report = actions.join("verifications.json");
+        fs::write(&report, old).unwrap();
+        let manifest = fs::read(handle.manifest_path()).unwrap();
+
+        let stdout = pt_core_fast()
+            .env("PROCESS_TRIAGE_DATA", dir.path())
+            .args(["--format", "json", "agent", "verify", "--session", &session.0])
+            .assert()
+            .code(3)
+            .get_output()
+            .stdout
+            .clone();
+        let result: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(result["error"], "kill_observation_scope_unavailable");
+        assert!(result["action_outcomes"].as_array().unwrap().is_empty());
+        assert_eq!(fs::read(report).unwrap(), old);
+        assert_eq!(fs::read(handle.manifest_path()).unwrap(), manifest);
+    });
+}
+
+#[test]
 fn observation_only_reports_failed_attempt_without_changing_session_evidence() {
     with_temp_data_dir(|dir| {
         let config = TempDir::new().unwrap();

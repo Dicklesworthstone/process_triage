@@ -115,6 +115,36 @@ impl SavedActionOutcome {
     }
 }
 
+/// An absent PID in a later boot cannot establish how an earlier process ended.
+/// Check the census even when it contains no rows to match against receipts.
+pub fn validate_kill_observation_boot<'a>(
+    killed: impl Iterator<Item = &'a ProcessIdentity>,
+    census_boot: Option<&str>,
+) -> Result<(), String> {
+    for target in killed {
+        let Some(boot) = census_boot.filter(|value| {
+            !matches!(*value, "" | "unknown" | "synthetic" | "unverified")
+        }) else {
+            return Err("the final census has no reliable boot identity".into());
+        };
+        let mut parts = target.start_id.0.rsplitn(3, ':');
+        if target.quality != pt_common::IdentityQuality::Full
+            || parts.next().and_then(|pid| pid.parse::<u32>().ok()) != Some(target.pid.0)
+            || !parts
+                .next()
+                .and_then(|birth| birth.parse::<u64>().ok())
+                .is_some_and(|birth| birth > 0)
+            || parts.next() != Some(boot)
+        {
+            return Err(format!(
+                "kill target PID {} does not bind to the boot of the final census",
+                target.pid.0
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Linux boot-relative execution cutoff, in the same units as /proc starttime.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ExecutionClock {
@@ -3118,6 +3148,20 @@ mod tests {
         changed.action = Action::Kill;
         let error = executed_plan_actions(&make_plan(vec![changed]), &[saved_pause]).unwrap_err();
         assert!(error.to_string().contains("action kind"));
+    }
+
+    #[test]
+    fn kill_observations_require_the_same_known_boot_even_for_an_empty_census() {
+        let action = make_action(123, Action::Kill);
+        let good = &action.target;
+        assert!(validate_kill_observation_boot([good].into_iter(), Some("boot")).is_ok());
+        for boot in [None, Some("other"), Some("unknown"), Some("synthetic"), Some("")] {
+            assert!(validate_kill_observation_boot([good].into_iter(), boot).is_err());
+        }
+        let mut other = good.clone();
+        other.start_id = pt_common::StartId("other:500:123".into());
+        assert!(validate_kill_observation_boot([good, &other].into_iter(), Some("boot")).is_err());
+        assert!(validate_kill_observation_boot(std::iter::empty(), None).is_ok());
     }
 
     #[test]

@@ -53457,6 +53457,34 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
         return ExitCode::InternalError;
     }
 
+    let killed = executed_actions
+        .iter()
+        .filter(|(action, _)| action.action == Action::Kill)
+        .map(|(action, _)| &action.target);
+    if let Err(reason) = pt_core::verify::validate_kill_observation_boot(
+        killed,
+        scan_result.metadata.boot_id.as_deref(),
+    ) {
+        eprintln!("agent verify: {reason}");
+        if matches!(
+            global.format,
+            OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon
+        ) {
+            let result = serde_json::json!({
+                "schema_version": SCHEMA_VERSION,
+                "command": "agent verify",
+                "session_id": sid.0,
+                "host_id": current_host_id,
+                "verification_binding": verification_binding,
+                "error": "kill_observation_scope_unavailable",
+                "reason": reason,
+                "action_outcomes": [],
+            });
+            println!("{}", format_structured_output(global, result));
+        }
+        return ExitCode::PartialFail;
+    }
+
     let plan_sha256 = hex::encode(Sha256::digest(plan_content.as_bytes()));
     let reversal_journal = pt_core::action::ReversalJournal::new(
         handle.dir.join("action"),
