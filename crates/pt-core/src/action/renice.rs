@@ -168,6 +168,7 @@ impl ReniceActionRunner {
         pid: u32,
         nice_value: i32,
         deadline: Option<&ActionDeadline>,
+        write_attempted: Option<&std::cell::Cell<bool>>,
     ) -> Result<(), ActionError> {
         // A zero ID means the caller, not an absent/invalid target.
         if pid == 0 || pid > i32::MAX as u32 {
@@ -184,7 +185,11 @@ impl ReniceActionRunner {
         if let Some(deadline) = deadline {
             deadline.check()?;
         }
-        // PRIO_PROCESS = 0
+        // Only this syscall can change a priority. Validation and deadline
+        // failures above leave a prepared journal entry safe to release.
+        if let Some(attempted) = write_attempted {
+            attempted.set(true);
+        }
         let result =
             unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, nice_value) };
 
@@ -278,7 +283,7 @@ impl ReniceActionRunner {
         &self,
         metadata: &ReniceReversalMetadata,
     ) -> Result<(), ActionError> {
-        linux_threads::restore(&linux_threads::LiveTasks(self, None), metadata)
+        linux_threads::restore(&linux_threads::LiveTasks::new(self, None), metadata)
     }
 
     /// Durable receipts use stricter conditional restoration: a completed undo
@@ -290,7 +295,7 @@ impl ReniceActionRunner {
         allow_write: bool,
     ) -> Result<bool, ActionError> {
         linux_threads::restore_conditional(
-            &linux_threads::LiveTasks(self, None),
+            &linux_threads::LiveTasks::new(self, None),
             metadata,
             allow_write,
         )
@@ -301,7 +306,7 @@ impl ReniceActionRunner {
         &self,
         metadata: &ReniceReversalMetadata,
     ) -> Result<(), ActionError> {
-        linux_threads::observe_captured(&linux_threads::LiveTasks(self, None), metadata, false)
+        linux_threads::observe_captured(&linux_threads::LiveTasks::new(self, None), metadata, false)
     }
 
     /// Restore the process-level priority on other Unix platforms.
@@ -333,16 +338,14 @@ impl ReniceActionRunner {
             .map_err(|_| ActionError::Failed("renice execution record is unavailable".into()))?;
         *applied = None;
         deadline.check()?;
-        let live = linux_threads::LiveTasks(self, Some(&deadline));
+        let live = linux_threads::LiveTasks::new(self, Some(&deadline));
         let ops = linux_threads::with_budget(&live, || deadline.check());
         let nice = self.effective_nice_value();
         if let Some(journal) = &self.reversal_journal {
             let metadata = linux_threads::capture_for_target(&ops, &action.target, nice)?;
             let reversal = journal.prepare_renice(action, metadata.clone())?;
-            reversal.finish(
-                linux_threads::apply_captured(&ops, &metadata),
-                ReversalStatus::Applied,
-            )?;
+            let execution = linux_threads::apply_captured(&ops, &metadata);
+            reversal.finish_renice_execution(execution, live.write_attempted.get())?;
             *applied = Some(AppliedRenice {
                 action_id: action.action_id.clone(),
                 metadata,
@@ -372,7 +375,7 @@ impl ReniceActionRunner {
     fn verify_renice(&self, action: &PlanAction) -> Result<(), ActionError> {
         let deadline = ActionDeadline::new(action.timeouts.verify_ms);
         deadline.check()?;
-        let live = linux_threads::LiveTasks(self, Some(&deadline));
+        let live = linux_threads::LiveTasks::new(self, Some(&deadline));
         let ops = linux_threads::with_budget(&live, || deadline.check());
         if self.reversal_journal.is_some() {
             let applied = self.applied.lock().map_err(|_| {
@@ -512,7 +515,7 @@ mod process_priority {
         }
 
         fn set(&self, pid: u32, nice: i32) -> Result<(), ActionError> {
-            self.0.set_priority(pid, nice, self.1)
+            self.0.set_priority(pid, nice, self.1, None)
         }
     }
 
@@ -1118,7 +1121,24 @@ mod linux_threads {
         }
     }
 
-    pub(super) struct LiveTasks<'a>(pub &'a ReniceActionRunner, pub Option<&'a ActionDeadline>);
+    pub(super) struct LiveTasks<'a> {
+        runner: &'a ReniceActionRunner,
+        deadline: Option<&'a ActionDeadline>,
+        pub(super) write_attempted: std::cell::Cell<bool>,
+    }
+
+    impl<'a> LiveTasks<'a> {
+        pub(super) fn new(
+            runner: &'a ReniceActionRunner,
+            deadline: Option<&'a ActionDeadline>,
+        ) -> Self {
+            Self {
+                runner,
+                deadline,
+                write_attempted: std::cell::Cell::new(false),
+            }
+        }
+    }
 
     impl TaskOps for LiveTasks<'_> {
         fn revalidate(&self, target: &ProcessIdentity) -> Result<(), ActionError> {
@@ -1138,7 +1158,7 @@ mod linux_threads {
             })?;
             let mut tids = Vec::new();
             for entry in entries {
-                if let Some(deadline) = self.1 {
+                if let Some(deadline) = self.deadline {
                     deadline.check()?;
                 }
                 let entry = entry.map_err(|error| {
@@ -1165,7 +1185,7 @@ mod linux_threads {
 
         fn read(&self, pid: u32, tid: u32) -> Result<Option<TaskPriority>, ActionError> {
             let read = |name: &str| -> Result<Option<Vec<u8>>, ActionError> {
-                if let Some(deadline) = self.1 {
+                if let Some(deadline) = self.deadline {
                     deadline.check()?;
                 }
                 let path = format!("/proc/{pid}/task/{tid}/{name}");
@@ -1195,7 +1215,8 @@ mod linux_threads {
         }
 
         fn set(&self, tid: u32, nice: i32) -> Result<(), ActionError> {
-            self.0.set_priority(tid, nice, self.1)
+            self.runner
+                .set_priority(tid, nice, self.deadline, Some(&self.write_attempted))
         }
     }
 
@@ -1398,7 +1419,7 @@ mod linux_threads {
         pid: u32,
     ) -> Result<ReniceReversalMetadata, ActionError> {
         super::super::signal::ensure_action_pid_namespace()?;
-        let ops = LiveTasks(runner, None);
+        let ops = LiveTasks::new(runner, None);
         let leader = ops.read(pid, pid)?.ok_or(ActionError::ProcessNotFound)?;
         let boot_id =
             std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|error| {
@@ -2175,64 +2196,27 @@ mod linux_threads {
             assert!(parse_task(100, 200, stat, "Tgid: 100\nPid: 200\n").is_err());
         }
 
-        #[test]
-        fn renice_owned_multithread_process() {
-            use std::io::{BufRead, Read, Write};
-            use std::process::{Command, Stdio};
-            const MODE: &str = "PT_RENICE_MULTITHREAD_FIXTURE";
-            const READY: &str = "PT_RENICE_THREADS_READY:";
-            if std::env::var_os(MODE).is_some() {
-                let runner = ReniceActionRunner::with_defaults();
-                let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
-                let initial = runner.get_nice_value(tid).expect("fixture thread nice");
-                assert!(
-                    initial < 18,
-                    "fixture requires room to lower priority without privileges"
-                );
-                let target = initial + 2;
-                let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-                for nice in [initial, initial + 1, 19] {
-                    let ready_tx = ready_tx.clone();
-                    std::thread::spawn(move || {
-                        let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
-                        ReniceActionRunner::with_defaults()
-                            .set_priority(tid, nice, None)
-                            .expect("owned worker priority");
-                        ready_tx.send(()).unwrap();
-                        loop {
-                            std::thread::park();
-                        }
-                    });
-                }
-                for _ in 0..3 {
-                    ready_rx
-                        .recv_timeout(std::time::Duration::from_secs(5))
-                        .expect("owned worker readiness");
-                }
-                // Reproduce the former early-success bug: the leader is already
-                // niced, while workers still retain higher scheduling priority.
-                runner
-                    .set_priority(std::process::id(), target, None)
-                    .expect("owned leader priority");
-                println!("{READY}{target}");
-                std::io::stdout().flush().unwrap();
-                let _ = std::io::stdin().read(&mut [0u8; 1]);
-                return;
-            }
+        const MODE: &str = "PT_RENICE_MULTITHREAD_FIXTURE";
+        const READY: &str = "PT_RENICE_THREADS_READY:";
 
-            struct OwnedChild {
-                child: std::process::Child,
-                reader: Option<std::thread::JoinHandle<()>>,
-            }
-            impl Drop for OwnedChild {
-                fn drop(&mut self) {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
-                    if let Some(reader) = self.reader.take() {
-                        let _ = reader.join();
-                    }
+        struct OwnedChild {
+            child: std::process::Child,
+            reader: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for OwnedChild {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                if let Some(reader) = self.reader.take() {
+                    let _ = reader.join();
                 }
             }
+        }
+
+        fn spawn_owned_multithread_process() -> (OwnedChild, i32) {
+            use std::io::BufRead;
+            use std::process::{Command, Stdio};
+
             let mut owned = OwnedChild {
                 child: Command::new(std::env::current_exe().unwrap())
                     .args([
@@ -2274,6 +2258,150 @@ mod linux_threads {
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .expect("fixture readiness deadline")
                 .expect("fixture readiness");
+            (owned, target_nice)
+        }
+
+        #[test]
+        fn journaled_renice_refuses_external_priorities_and_retains_partial_thread_writes() {
+            use std::os::unix::fs::DirBuilderExt;
+
+            for external_change in [true, false] {
+                let (owned, target_nice) = spawn_owned_multithread_process();
+                let runner = ReniceActionRunner::new(ReniceConfig {
+                    nice_value: target_nice,
+                    ..Default::default()
+                });
+                let before = runner.capture_reversal_metadata(owned.child.id()).unwrap();
+                let action: PlanAction = serde_json::from_value(serde_json::json!({
+                    "action_id": "journaled-renice", "target": before.identity.as_ref().unwrap(),
+                    "action": "renice", "order": 0, "stage": 1, "timeouts": crate::plan::ActionTimeouts::default(),
+                    "pre_checks": [], "rationale": {}, "on_success": [], "on_failure": [], "blocked": false,
+                })).unwrap();
+                let sessions = tempfile::tempdir().unwrap();
+                let session = "pt-20261209-120000-abcd";
+                let directory = sessions.path().join(session).join("action");
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&directory)
+                    .unwrap();
+                let journal = Arc::new(
+                    ReversalJournal::new(directory, session, "a".repeat(64), sessions.path())
+                        .unwrap(),
+                );
+                let receipt = journal.prepare_renice(&action, before.clone()).unwrap();
+                let live = LiveTasks::new(&runner, None);
+                let eligible: Vec<_> = before
+                    .threads
+                    .iter()
+                    .filter(|task| task.previous_nice != task.applied_nice)
+                    .collect();
+                assert!(eligible.len() >= 2);
+                if external_change {
+                    // The independently requested priority matches the saved
+                    // action. Undo must not restore this thread from that alone.
+                    let task = eligible[0];
+                    runner
+                        .set_priority(task.tid, task.applied_nice, None, None)
+                        .unwrap();
+                }
+                let bounded = with_budget(&live, || {
+                    if live.write_attempted.get() {
+                        return Err(ActionError::Timeout);
+                    }
+                    Ok(())
+                });
+                let result = apply_captured(&bounded, &before);
+                assert!(result.is_err());
+                assert_eq!(live.write_attempted.get(), !external_change);
+                assert!(receipt
+                    .finish_renice_execution(result, live.write_attempted.get())
+                    .is_err());
+
+                let after = runner.capture_reversal_metadata(owned.child.id()).unwrap();
+                let changed: Vec<_> = before
+                    .threads
+                    .iter()
+                    .zip(&after.threads)
+                    .filter(|(old, new)| {
+                        assert_eq!((old.tid, old.start_ticks), (new.tid, new.start_ticks));
+                        old.previous_nice != new.previous_nice
+                    })
+                    .collect();
+                assert_eq!(before.threads.len(), after.threads.len());
+                assert_eq!(changed.len(), 1);
+                assert_eq!(changed[0].0.tid, eligible[0].tid);
+                assert_eq!(changed[0].1.previous_nice, eligible[0].applied_nice);
+                let records = journal.inspect(&action).unwrap();
+                assert_eq!(records.len(), 1);
+                if external_change {
+                    assert_eq!(records[0].status, ReversalStatus::NotApplied);
+                    journal.check_retry(&action).unwrap();
+                    assert!(journal.restore(&action, None).is_err());
+                    assert_eq!(
+                        runner
+                            .capture_reversal_metadata(owned.child.id())
+                            .unwrap()
+                            .threads,
+                        after.threads
+                    );
+                } else {
+                    assert_eq!(records[0].status, ReversalStatus::Failed);
+                    assert!(journal.check_retry(&action).is_err());
+                    assert_eq!(
+                        journal
+                            .inspect_plan(std::slice::from_ref(&action))
+                            .unwrap()
+                            .pending_attempt_ids,
+                        [records[0].attempt_id.clone()]
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn renice_owned_multithread_process() {
+            use std::io::{Read, Write};
+            if std::env::var_os(MODE).is_some() {
+                let runner = ReniceActionRunner::with_defaults();
+                let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+                let initial = runner.get_nice_value(tid).expect("fixture thread nice");
+                assert!(
+                    initial < 18,
+                    "fixture requires room to lower priority without privileges"
+                );
+                let target = initial + 2;
+                let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+                for nice in [initial, initial + 1, 19] {
+                    let ready_tx = ready_tx.clone();
+                    std::thread::spawn(move || {
+                        let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+                        ReniceActionRunner::with_defaults()
+                            .set_priority(tid, nice, None, None)
+                            .expect("owned worker priority");
+                        ready_tx.send(()).unwrap();
+                        loop {
+                            std::thread::park();
+                        }
+                    });
+                }
+                for _ in 0..3 {
+                    ready_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("owned worker readiness");
+                }
+                // Reproduce the former early-success bug: the leader is already
+                // niced, while workers still retain higher scheduling priority.
+                runner
+                    .set_priority(std::process::id(), target, None, None)
+                    .expect("owned leader priority");
+                println!("{READY}{target}");
+                std::io::stdout().flush().unwrap();
+                let _ = std::io::stdin().read(&mut [0u8; 1]);
+                return;
+            }
+
+            let (owned, target_nice) = spawn_owned_multithread_process();
             let runner = ReniceActionRunner::new(ReniceConfig {
                 nice_value: target_nice,
                 ..ReniceConfig::default()
@@ -2605,7 +2733,7 @@ mod tests {
 
             // Renice it - this may fail with PermissionDenied in some environments
             // (e.g., containers, certain security profiles, or systems with strict resource limits)
-            let renice_result = runner.set_priority(pid, 15, None);
+            let renice_result = runner.set_priority(pid, 15, None, None);
             match &renice_result {
                 Ok(_) => {
                     // Verify the new nice value
@@ -2631,7 +2759,7 @@ mod tests {
         #[test]
         fn renice_nonexistent_process_fails() {
             let runner = ReniceActionRunner::with_defaults();
-            let result = runner.set_priority(999_999_999, 10, None);
+            let result = runner.set_priority(999_999_999, 10, None, None);
             assert!(result.is_err());
         }
 

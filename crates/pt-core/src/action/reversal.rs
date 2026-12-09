@@ -390,7 +390,7 @@ pub enum ReversalStatus {
     Applied,
     Verified,
     Failed,
-    /// Execution stopped before the first signal or cgroup write attempt.
+    /// Execution stopped before the first signal, cgroup or priority write attempt.
     /// The receipt retains the refusal but owns no control or recovery lease.
     NotApplied,
     Unsupported,
@@ -1926,6 +1926,7 @@ pub(crate) struct PreparedReversal {
 enum UnattemptedControl {
     SignalStop,
     CgroupWrite,
+    Renice,
 }
 
 #[cfg(target_os = "linux")]
@@ -1954,6 +1955,18 @@ impl PreparedReversal {
     ) -> Result<T, ActionError> {
         let unattempted =
             (!write_attempted && result.is_err()).then_some(UnattemptedControl::CgroupWrite);
+        self.finish_with_failure_status(result, ReversalStatus::Applied, unattempted)
+    }
+
+    /// Each thread has its own priority. Only a failure before every
+    /// setpriority attempt can release the complete recorded thread set.
+    pub(crate) fn finish_renice_execution(
+        &self,
+        result: Result<(), ActionError>,
+        write_attempted: bool,
+    ) -> Result<(), ActionError> {
+        let unattempted =
+            (!write_attempted && result.is_err()).then_some(UnattemptedControl::Renice);
         self.finish_with_failure_status(result, ReversalStatus::Applied, unattempted)
     }
 
@@ -2005,7 +2018,7 @@ impl PreparedReversal {
                         ) | (
                             UnattemptedControl::CgroupWrite,
                             ReversalOperation::CgroupV2 { .. }
-                        )
+                        ) | (UnattemptedControl::Renice, ReversalOperation::Renice { .. })
                     )
                 {
                     return Err(failed(
@@ -2114,13 +2127,15 @@ fn validate_record(record: &ReversalRecord) -> Result<(), ActionError> {
     if record.status == ReversalStatus::NotApplied
         && (!matches!(
             record.operation,
-            ReversalOperation::SignalStop { .. } | ReversalOperation::CgroupV2 { .. }
+            ReversalOperation::SignalStop { .. }
+                | ReversalOperation::CgroupV2 { .. }
+                | ReversalOperation::Renice { .. }
         ) || !record.restorations.is_empty()
             || record.freeze_lease.is_some()
             || record.detail.as_deref().is_none_or(str::is_empty))
     {
         return Err(failed(
-            "known-unapplied status requires an aborted signal or cgroup write and no restoration claim",
+            "known-unapplied status requires an aborted control and no restoration claim",
         ));
     }
     match &record.operation {
