@@ -7,7 +7,7 @@
 //! - AUC-ROC
 //! - Precision/Recall/F1
 
-use super::{CalibrationData, CalibrationError};
+use super::{CalibrationCurve, CalibrationData, CalibrationError};
 use serde::{Deserialize, Serialize};
 
 /// Computed calibration metrics.
@@ -104,7 +104,7 @@ pub fn compute_metrics(
     let log_loss = log_loss(data);
 
     // ECE and MCE
-    let (ece, mce) = calibration_error(data, 10);
+    let curve = CalibrationCurve::from_data(data, 10);
 
     // AUC-ROC
     let auc_roc = auc_roc(data);
@@ -115,8 +115,8 @@ pub fn compute_metrics(
     Ok(CalibrationMetrics {
         brier_score,
         log_loss,
-        ece,
-        mce,
+        ece: curve.ece,
+        mce: curve.mce,
         auc_roc,
         precision,
         recall,
@@ -160,39 +160,6 @@ fn log_loss(data: &[CalibrationData]) -> f64 {
         })
         .sum();
     sum / data.len() as f64
-}
-
-/// Compute Expected and Maximum Calibration Error.
-fn calibration_error(data: &[CalibrationData], num_bins: usize) -> (f64, f64) {
-    if data.is_empty() || num_bins == 0 {
-        return (0.0, 0.0);
-    }
-
-    let mut bins: Vec<Vec<&CalibrationData>> = vec![Vec::new(); num_bins];
-
-    // Assign to bins based on predicted probability
-    for d in data {
-        let bin_idx = ((d.predicted * num_bins as f64) as usize).min(num_bins - 1);
-        bins[bin_idx].push(d);
-    }
-
-    let n = data.len() as f64;
-    let mut ece: f64 = 0.0;
-    let mut mce: f64 = 0.0;
-
-    for bin in &bins {
-        if bin.is_empty() {
-            continue;
-        }
-        let bin_size = bin.len() as f64;
-        let avg_pred: f64 = bin.iter().map(|d| d.predicted).sum::<f64>() / bin_size;
-        let actual_rate: f64 = bin.iter().filter(|d| d.actual).count() as f64 / bin_size;
-        let error = (avg_pred - actual_rate).abs();
-        ece += (bin_size / n) * error;
-        mce = mce.max(error);
-    }
-
-    (ece, mce)
 }
 
 /// Compute AUC-ROC using trapezoidal rule.

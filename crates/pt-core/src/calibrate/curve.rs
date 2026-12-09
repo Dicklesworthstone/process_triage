@@ -39,13 +39,17 @@ impl CalibrationCurve {
     /// Generate a calibration curve from data.
     pub fn from_data(data: &[CalibrationData], num_bins: usize) -> Self {
         let num_bins = num_bins.max(1);
-        let bin_width = 1.0 / num_bins as f64;
+        // Use the same rounded boundaries for membership and displayed ranges.
+        // For example, 0.3 / 0.1 rounds down to 2.9999999999999996.
+        let boundaries: Vec<f64> = (1..num_bins)
+            .map(|i| i as f64 / num_bins as f64)
+            .collect();
 
         let mut bins: Vec<Vec<&CalibrationData>> = vec![Vec::new(); num_bins];
 
         // Assign to bins
         for d in data {
-            let bin_idx = ((d.predicted / bin_width) as usize).min(num_bins - 1);
+            let bin_idx = boundaries.partition_point(|lower| *lower <= d.predicted);
             bins[bin_idx].push(d);
         }
 
@@ -57,8 +61,8 @@ impl CalibrationCurve {
             .into_iter()
             .enumerate()
             .map(|(i, bin)| {
-                let lower = i as f64 * bin_width;
-                let upper = (i + 1) as f64 * bin_width;
+                let lower = i as f64 / num_bins as f64;
+                let upper = (i + 1) as f64 / num_bins as f64;
                 let count = bin.len();
 
                 if count == 0 {
@@ -180,6 +184,28 @@ mod tests {
         let curve = CalibrationCurve::from_data(&data, 10);
         assert_eq!(curve.num_bins, 10);
         assert_eq!(curve.bins.len(), 10);
+    }
+
+    #[test]
+    fn decile_boundaries_match_the_reported_calibration_error() {
+        // Half the observations are 0.2 predictions with a positive outcome;
+        // the rest are 0.3 with a negative outcome. Mixing the deciles would
+        // report ECE 0.25 instead of (0.8 + 0.3) / 2 = 0.55.
+        let data: Vec<_> = (0..10)
+            .map(|i| CalibrationData {
+                predicted: if i < 5 { 0.2 } else { 0.3 },
+                actual: i < 5,
+                ..Default::default()
+            })
+            .collect();
+        let curve = CalibrationCurve::from_data(&data, 10);
+        let metrics = crate::calibrate::compute_metrics(&data, 0.5).unwrap();
+        assert_eq!(curve.bins[2].count, 5);
+        assert_eq!(curve.bins[3].count, 5);
+        assert_eq!(curve.bins[3].lower, 0.3);
+        assert!((metrics.ece - 0.55).abs() < 1e-12);
+        assert!((metrics.mce - 0.8).abs() < 1e-12);
+        assert_eq!((curve.ece, curve.mce), (metrics.ece, metrics.mce));
     }
 
     #[test]
