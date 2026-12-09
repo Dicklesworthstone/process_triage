@@ -56,6 +56,15 @@ impl CompositeActionRunner {
         }
     }
 
+    /// Recheck the saved host swap bound at the signal delivery boundary.
+    pub fn with_swap_relief(
+        mut self,
+        guard: Option<Arc<super::swap_relief::SavedSwapRelief>>,
+    ) -> Self {
+        self.signal.swap_relief = guard;
+        self
+    }
+
     /// Capture durable restoration receipts at the actual control writes.
     /// The journal binds pause, renice and cgroup controls to the saved plan.
     pub fn with_reversal_journal(self, journal: Arc<ReversalJournal>) -> Self {

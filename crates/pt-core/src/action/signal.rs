@@ -721,6 +721,7 @@ impl Drop for PendingSignalKill {
 #[derive(Debug)]
 pub struct SignalActionRunner {
     config: SignalConfig,
+    pub(super) swap_relief: Option<std::sync::Arc<super::swap_relief::SavedSwapRelief>>,
     /// How the last signal was delivered: "pidfd", "kill" or "kill_group".
     last_path: std::sync::Mutex<Option<&'static str>>,
     /// A successful SIGTERM/SIGKILL delivery, even if later verification fails.
@@ -749,6 +750,7 @@ impl SignalActionRunner {
     pub fn new(config: SignalConfig) -> Self {
         Self {
             config,
+            swap_relief: None,
             last_path: std::sync::Mutex::new(None),
             kill_signal_delivered: std::sync::atomic::AtomicBool::new(false),
             first_delivery: std::sync::Mutex::new(None),
@@ -760,6 +762,15 @@ impl SignalActionRunner {
             #[cfg(target_os = "linux")]
             applied_pause: std::sync::Mutex::new(None),
         }
+    }
+
+    fn check_swap_relief(&self, action: &PlanAction) -> Result<(), ActionError> {
+        if let Some(guard) = &self.swap_relief {
+            guard
+                .check(&action.action_id)
+                .map_err(ActionError::Failed)?;
+        }
+        Ok(())
     }
 
     /// Record the original job-control state durably before sending SIGSTOP.
@@ -1110,11 +1121,13 @@ impl SignalActionRunner {
             Self::check_signal_infrastructure(action)?;
             if !use_group {
                 if let Some(pidfd) = self.pinned_pidfd(action)? {
+                    self.check_swap_relief(action)?;
                     deadline.remaining()?;
                     return pidfd.send(libc::SIGSTOP);
                 }
             }
         }
+        self.check_swap_relief(action)?;
         // Bind a fallback signal to every recorded identity field, including
         // the leader's current group/session when group signaling is requested.
         self.check_identity_now(action)?;
@@ -1183,6 +1196,7 @@ impl SignalActionRunner {
             deadline.remaining()?;
             if !was_stopped {
                 Self::check_signal_infrastructure(action)?;
+                self.check_swap_relief(action)?;
             }
             let state = signal_state(&action.target)?;
             if !matches!(state, 'R' | 'S' | 'D' | 'I' | 'T') || (state == 'T') != was_stopped {
@@ -1301,6 +1315,7 @@ impl SignalActionRunner {
                 outcome.term_command_sha256 = command.ok();
             }
         }
+        self.check_swap_relief(action)?;
         self.check_identity_now(action)
     }
 
@@ -1362,6 +1377,7 @@ impl SignalActionRunner {
                 }));
             }
         }
+        self.check_swap_relief(action)?;
         // Command collection and its final identity check are observations, not
         // an atomic exec lock. Preserve the final birth/owner/group/session check.
         SignalExpectation::Exited
@@ -3649,6 +3665,50 @@ mod tests {
             assert!(outcome.sigterm_delivered && outcome.sigcont_delivered);
             assert!(!outcome.sigkill_delivered);
             assert!(outcome.term_exit_observed_ms.is_none());
+        }
+
+        #[test]
+        fn recovered_swap_refuses_term_or_escalation_with_exact_delivery_evidence() {
+            use crate::action::swap_relief::SavedSwapRelief;
+            use std::cell::Cell;
+
+            thread_local! { static READS: Cell<u8> = const { Cell::new(0) }; }
+            let dir = tempfile::tempdir().unwrap();
+            let (mut child, mut action) =
+                stopped_term_child(&dir.path().join("unused"), true, false);
+            action.timeouts.term_grace_ms = Some(1_000);
+            action.timeouts.execute_ms = 10_000;
+            let mut runner = SignalActionRunner::with_defaults();
+            runner.swap_relief = Some(std::sync::Arc::new(SavedSwapRelief::for_signal_test(
+                &action.action_id,
+                || Some(0),
+            )));
+            let error = runner.execute(&action).unwrap_err();
+            assert!(error.to_string().contains("already satisfied"), "{error}");
+            assert!(!runner.take_kill_signal_delivered());
+            let outcome = runner.take_signal_outcome().unwrap();
+            assert!(!outcome.sigterm_delivered && !outcome.sigkill_delivered);
+            assert_eq!(runner.get_process_state(child.0.id()), Some('T'));
+
+            // After TERM, CONT lets the already stopped recipient handle it. The
+            // recovered bound refuses KILL while preserving TERM's actual charge.
+            READS.with(|reads| reads.set(0));
+            runner.swap_relief = Some(std::sync::Arc::new(SavedSwapRelief::for_signal_test(
+                &action.action_id,
+                || {
+                    READS.with(|reads| {
+                        let previous = reads.replace(reads.get() + 1);
+                        Some(if previous == 0 { 4096 } else { 0 })
+                    })
+                },
+            )));
+            let error = runner.execute(&action).unwrap_err();
+            assert!(error.to_string().contains("already satisfied"), "{error}");
+            assert!(runner.take_kill_signal_delivered());
+            let outcome = runner.take_signal_outcome().unwrap();
+            assert!(outcome.sigterm_delivered && outcome.sigcont_delivered);
+            assert!(!outcome.sigkill_delivered);
+            assert!(child.0.try_wait().unwrap().is_none());
         }
 
         #[test]

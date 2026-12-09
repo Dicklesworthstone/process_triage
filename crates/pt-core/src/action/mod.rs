@@ -21,6 +21,7 @@ pub mod reversal;
 #[cfg(unix)]
 pub mod signal;
 pub mod supervisor;
+pub mod swap_relief;
 
 #[cfg(target_os = "linux")]
 pub use cgroup_throttle::{

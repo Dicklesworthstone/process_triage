@@ -13789,6 +13789,114 @@ mod executable_goal_tests {
         }
     }
 
+    #[test]
+    fn saved_swap_gate_binds_both_stages_without_selecting_unrelated_actions() {
+        use pt_core::action::swap_relief::SavedSwapRelief;
+        let (_, mut plan) = relief_fixture(&[
+            (100, Action::Kill, [0.0, 1.0, 0.0]),
+            (200, Action::Kill, [0.0, 1.0, 0.0]),
+        ]);
+        let kill_id = plan.actions[0].action_id.clone();
+        let other = plan.actions[1].action_id.clone();
+        let mut pause = plan.actions[0].clone();
+        pause.action = Action::Pause;
+        pause.action_id = "prepare-100".into();
+        plan.actions[0].stage = 1;
+        plan.actions.insert(0, pause);
+        let selected = serde_json::json!(["prepare-100", kill_id]);
+        let document = serde_json::json!({
+            "goal": "swap <= 4096B",
+            "args": {"goal": "swap <= 4KiB"},
+            "goal_summary": {
+                "goal": "swap <= 4096B", "parsed": "swap <= 4096B", "selected_action_ids": selected,
+                "remediation_ladder": [{"action_ids": selected}],
+            },
+        });
+        let guard = SavedSwapRelief::from_document(&document, &plan)
+            .unwrap()
+            .unwrap();
+        assert!(guard.includes("prepare-100") && guard.includes(&kill_id));
+        assert!(!guard.includes(&other));
+        for (path, bad) in [
+            ("/args/goal", serde_json::json!("swap < 4096B")),
+            (
+                "/goal_summary/selected_action_ids",
+                serde_json::json!([kill_id]),
+            ),
+            ("/goal_summary/remediation_ladder", serde_json::Value::Null),
+        ] {
+            let mut changed = document.clone();
+            *changed.pointer_mut(path).unwrap() = bad;
+            assert!(
+                SavedSwapRelief::from_document(&changed, &plan).is_err(),
+                "{path}"
+            );
+        }
+        let chosen = &plan.actions[1].target;
+        let independent = &plan.actions[2].target;
+        let mut complete = document.clone();
+        complete["goal_summary"]["selected_targets"] = serde_json::json!([chosen]);
+        complete["goal_summary"]["selected_pids"] = serde_json::json!([100]);
+        complete["candidates"] = serde_json::json!([
+            {"pid": 100, "action_target": chosen, "goal_selected": true, "plan_action_ids": selected},
+            {"pid": 200, "goal_selected": false, "plan_action_ids": [other]},
+        ]);
+        assert!(!SavedSwapRelief::from_document(&complete, &plan)
+            .unwrap()
+            .unwrap()
+            .includes(&other));
+        for (path, evidence) in [
+            (
+                "/goal_summary/selected_targets",
+                serde_json::json!([chosen, independent]),
+            ),
+            ("/goal_summary/selected_pids", serde_json::json!([100, 200])),
+            (
+                "/candidates/1",
+                serde_json::json!({"pid":200, "action_target":independent,
+                "goal_selected":true, "plan_action_ids":[other]}),
+            ),
+            (
+                "/candidates/0/plan_action_ids",
+                serde_json::json!([kill_id]),
+            ),
+        ] {
+            let mut omitted = complete.clone();
+            *omitted.pointer_mut(path).unwrap() = evidence;
+            assert!(
+                SavedSwapRelief::from_document(&omitted, &plan).is_err(),
+                "{path}"
+            );
+        }
+        let mut missing_pause = document.clone();
+        missing_pause["goal_summary"]["selected_action_ids"] = serde_json::json!([kill_id]);
+        missing_pause["goal_summary"]["remediation_ladder"][0]["action_ids"] =
+            serde_json::json!([kill_id]);
+        assert!(SavedSwapRelief::from_document(&missing_pause, &plan).is_err());
+
+        let mut empty = document.clone();
+        empty["goal_summary"]["selected_action_ids"] = serde_json::json!([]);
+        empty["goal_summary"]["remediation_ladder"] = serde_json::json!([]);
+        empty["goal_summary"]["selected_targets"] = serde_json::json!([]);
+        for status in [
+            "already_satisfied",
+            "no_eligible_remedies",
+            "budget_exhausted",
+        ] {
+            empty["goal_summary"]["status"] = serde_json::json!(status);
+            assert!(SavedSwapRelief::from_document(&empty, &plan)
+                .unwrap()
+                .is_none());
+        }
+        empty["candidates"] = serde_json::json!([{"goal_selected":true}]);
+        assert!(SavedSwapRelief::from_document(&empty, &plan).is_err());
+        assert!(
+            SavedSwapRelief::from_document(&serde_json::json!({"goal": "swap"}), &plan)
+                .unwrap()
+                .is_none()
+        );
+    }
+
     pub(super) fn relief_fixture(
         rows: &[(u32, Action, [f64; 3])],
     ) -> (Vec<serde_json::Value>, Plan) {
@@ -49882,6 +49990,25 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
         return ExitCode::Clean;
     }
 
+    let swap_relief = match pt_core::action::swap_relief::SavedSwapRelief::from_document(
+        &saved_document,
+        &plan,
+    ) {
+        Ok(guard) => guard.map(Arc::new),
+        Err(reason) => return refuse_scope(reason),
+    };
+    let recheck_relief = |action: &PlanAction| -> Result<(), (&'static str, String)> {
+        if let Some(guard) = &swap_relief {
+            guard
+                .check(&action.action_id)
+                .map_err(|error| ("host_swap_target", error))?;
+        }
+        if let Some((scope, risk)) = &memory_scope {
+            refresh_memory_action_scope(scope, risk, std::slice::from_ref(&action.target))
+                .map_err(|error| ("memory_scope_membership", error))?;
+        }
+        Ok(())
+    };
     let (fdr_refusals, fdr_control) = execution_fdr_gate(
         &plan,
         &actions_to_apply,
@@ -50425,23 +50552,19 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                 continue;
             }
 
-            if let Some((scope, risk)) = &memory_scope {
-                if let Err(reason) =
-                    refresh_memory_action_scope(scope, risk, std::slice::from_ref(&action.target))
-                {
-                    blocked_by_prechecks += 1;
-                    checkpoint_outcome!(serde_json::json!({
-                        "action_id": action.action_id,
-                        "pid": action.target.pid.0,
-                        "status": "precheck_blocked",
-                        "check": "memory_scope_membership",
-                        "reason": reason,
-                    }));
-                    if args.abort_on_unknown {
-                        break;
-                    }
-                    continue;
+            if let Err((check, reason)) = recheck_relief(action) {
+                blocked_by_prechecks += 1;
+                checkpoint_outcome!(serde_json::json!({
+                    "action_id": action.action_id,
+                    "pid": action.target.pid.0,
+                    "status": "precheck_blocked",
+                    "check": check,
+                    "reason": reason,
+                }));
+                if args.abort_on_unknown {
+                    break;
                 }
+                continue;
             }
 
             if action.blocked {
@@ -50941,7 +51064,8 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
             // The specialized writers persist the original controller state
             // immediately before mutation and retain partial/crash receipts.
             let action_runner = pt_core::action::CompositeActionRunner::with_defaults()
-                .with_reversal_journal(Arc::clone(&reversal_journal));
+                .with_reversal_journal(Arc::clone(&reversal_journal))
+                .with_swap_relief(swap_relief.clone());
             #[cfg(target_os = "linux")]
             let action_runner = if args.daemon_mitigation.is_some() || memory_scope.is_some() {
                 let callback_global = (*global).clone();
@@ -51329,7 +51453,12 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                     continue;
                 }
 
+                // Finish the preceding remedy before observing whether the host
+                // still needs another. Every bounded swap signal uses the guarded runner.
                 let parallel = max_parallel_kills > 1
+                    && !swap_relief
+                        .as_ref()
+                        .is_some_and(|guard| guard.includes(&action.action_id))
                     && pt_core::action::signal::PendingSignalKill::supports(action)
                     && ancestors.is_some();
                 if !parallel && finish_pending!(usize::MAX) {
@@ -51594,25 +51723,19 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                     ));
                     break;
                 }
-                if let Some((scope, risk)) = &memory_scope {
-                    if let Err(reason) = refresh_memory_action_scope(
-                        scope,
-                        risk,
-                        std::slice::from_ref(&action.target),
-                    ) {
-                        blocked_by_prechecks += 1;
-                        checkpoint_outcome!(serde_json::json!({
-                            "action_id": action.action_id,
-                            "pid": action.target.pid.0,
-                            "status": "precheck_blocked",
-                            "check": "memory_scope_membership",
-                            "reason": reason,
-                        }));
-                        if args.abort_on_unknown {
-                            break;
-                        }
-                        continue;
+                if let Err((check, reason)) = recheck_relief(action) {
+                    blocked_by_prechecks += 1;
+                    checkpoint_outcome!(serde_json::json!({
+                        "action_id": action.action_id,
+                        "pid": action.target.pid.0,
+                        "status": "precheck_blocked",
+                        "check": check,
+                        "reason": reason,
+                    }));
+                    if args.abort_on_unknown {
+                        break;
                     }
+                    continue;
                 }
                 if action_uses_kill_budget(action) {
                     if let Err(error) = enforcer.begin_robot_kill_accounting() {
