@@ -807,6 +807,19 @@ mod replay_recording {
         assert_eq!(comparison["coverage"]["unlabeled_count"], rows.len());
         assert!(comparison["paired_metrics"].is_null());
         assert!(comparison["metrics_unavailable_reason"].is_string());
+        let categories = comparison["by_baseline_signature_category"]
+            .as_object()
+            .expect("category coverage in the CLI report");
+        let population: u64 = categories
+            .values()
+            .map(|group| group["coverage"]["population_size"].as_u64().unwrap())
+            .sum();
+        assert_eq!(population, rows.len() as u64);
+        assert!(categories.values().all(|group| {
+            group["paired_metrics"].is_null()
+                && group["coverage"]["unlabeled_count"] == group["coverage"]["population_size"]
+                && group["metrics_unavailable_reason"].is_string()
+        }));
         assert_ne!(
             comparison["baseline"]["configuration_sha256"],
             comparison["candidate"]["configuration_sha256"]

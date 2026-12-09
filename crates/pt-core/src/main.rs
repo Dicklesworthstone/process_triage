@@ -11899,6 +11899,20 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
             if let Some(reason) = &report.metrics_unavailable_reason {
                 summary.push_str(&format!("\nMetrics unavailable: {reason}"));
             }
+            for (category, cohort) in &report.by_baseline_signature_category {
+                let counts = &cohort.coverage;
+                let ece = match &cohort.paired_metrics {
+                    Some(metrics) => format!(
+                        "ECE {:.4} -> {:.4}",
+                        metrics.baseline.ece, metrics.candidate.ece
+                    ),
+                    None => "insufficient class support for ECE".to_string(),
+                };
+                summary.push_str(&format!(
+                    "\nBaseline category {category}: {} census rows, {} paired useful, {} paired abandoned, {} unlabeled. {ece}.",
+                    counts.population_size, counts.paired_useful_count, counts.paired_abandoned_count, counts.unlabeled_count
+                ));
+            }
             for note in report.warnings.iter().chain(report.limitations.iter()) {
                 summary.push_str(&format!("\n- {note}"));
             }

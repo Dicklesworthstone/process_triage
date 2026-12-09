@@ -177,6 +177,19 @@ The existing calibration sample-support requirements remain in force, and
 insufficient support is reported without fabricated metrics. Lower Brier score
 and log loss indicate better probability predictions on the evaluated labels.
 
+Use `comparison.by_baseline_signature_category` to see where a configuration
+change helps or hurts. Each category reports its full census and review coverage,
+plus both configurations’ ten-bin reliability curves, expected calibration error
+(ECE), Brier score, and log loss when the category has sufficient paired labels
+of both classes. The baseline assigns each process to the category of the
+signature its scorer matched. `unmatched` contains scored processes without a
+matching signature. `unscored` contains processes the baseline could not score,
+including protected and too-young processes. Every census row belongs to exactly
+one group. A process stays in its baseline group even if the candidate matches
+a different category or drops its score. The two category fields on each process
+row and its score statuses show those changes. The text report lists category
+coverage and ECE. These are descriptive comparisons on the supplied reviews.
+
 The host identifier and training/holdout split are declarations supplied by the
 reviewer. A single-capture comparison does not establish that a model's training
 data excluded that host. Record the split honestly and retain the model and

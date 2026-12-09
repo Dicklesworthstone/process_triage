@@ -1089,9 +1089,11 @@ pub struct PairedProcessScore {
     pub baseline_status: ReplayScoreStatus,
     pub baseline_reason: Option<String>,
     pub baseline_probability: Option<f64>,
+    pub baseline_signature_category: Option<crate::supervision::SupervisorCategory>,
     pub candidate_status: ReplayScoreStatus,
     pub candidate_reason: Option<String>,
     pub candidate_probability: Option<f64>,
+    pub candidate_signature_category: Option<crate::supervision::SupervisorCategory>,
     /// Eligible for the common metric sample; metrics still require class support.
     pub paired_sample: bool,
 }
@@ -1113,9 +1115,21 @@ pub struct PairedEvaluationReport {
     pub coverage: EvaluationCoverage,
     pub paired_metrics: Option<PairedProbabilityMetrics>,
     pub metrics_unavailable_reason: Option<String>,
+    /// The incumbent defines each cohort for both models, even if a candidate
+    /// changes the matching signature or stops scoring particular identities.
+    pub by_baseline_signature_category: BTreeMap<String, ReviewedCohort>,
     pub processes: Vec<PairedProcessScore>,
     pub warnings: Vec<String>,
     pub limitations: Vec<String>,
+}
+
+/// Full census and label coverage, followed by probability metrics when this
+/// cohort independently meets the same support requirement as the whole capture.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReviewedCohort {
+    pub coverage: EvaluationCoverage,
+    pub paired_metrics: Option<PairedProbabilityMetrics>,
+    pub metrics_unavailable_reason: Option<String>,
 }
 
 /// The highest abandonment probabilities from one configuration, before any
@@ -1469,6 +1483,69 @@ fn paired_probability_metrics(
     })
 }
 
+fn summarize_reviewed_cohort<'a>(
+    rows: impl Iterator<Item = &'a PairedProcessScore>,
+) -> Result<ReviewedCohort, ReplayEvaluationError> {
+    let mut coverage = EvaluationCoverage::default();
+    let mut baseline_data = Vec::new();
+    let mut candidate_data = Vec::new();
+    for row in rows {
+        coverage.population_size += 1;
+        let Some(verdict) = row.verdict else {
+            coverage.unlabeled_count += 1;
+            continue;
+        };
+        coverage.reviewed_count += 1;
+        let actual = verdict == ReviewVerdict::Abandoned;
+        if actual {
+            coverage.abandoned_count += 1;
+        } else {
+            coverage.useful_count += 1;
+        }
+        match (row.baseline_probability, row.candidate_probability) {
+            (Some(baseline), Some(candidate)) => {
+                coverage.paired_count += 1;
+                if actual {
+                    coverage.paired_abandoned_count += 1;
+                } else {
+                    coverage.paired_useful_count += 1;
+                }
+                let datum = |predicted| CalibrationData {
+                    predicted,
+                    actual,
+                    ..Default::default()
+                };
+                baseline_data.push(datum(baseline));
+                candidate_data.push(datum(candidate));
+            }
+            (Some(_), None) => coverage.baseline_only_count += 1,
+            (None, Some(_)) => coverage.candidate_only_count += 1,
+            (None, None) => coverage.neither_scored_count += 1,
+        }
+    }
+    let supported = coverage.paired_useful_count >= MIN_LABELS_PER_CLASS
+        && coverage.paired_abandoned_count >= MIN_LABELS_PER_CLASS;
+    let (paired_metrics, metrics_unavailable_reason) = if supported {
+        (
+            Some(paired_probability_metrics(&baseline_data, &candidate_data)?),
+            None,
+        )
+    } else {
+        (
+            None,
+            Some(format!(
+                "paired metrics require at least {MIN_LABELS_PER_CLASS} reviewed useful and {MIN_LABELS_PER_CLASS} reviewed abandoned identities scored by both configurations; found {} useful and {} abandoned",
+                coverage.paired_useful_count, coverage.paired_abandoned_count
+            )),
+        )
+    };
+    Ok(ReviewedCohort {
+        coverage,
+        paired_metrics,
+        metrics_unavailable_reason,
+    })
+}
+
 /// Score one immutable capture under both loaded configurations in this call.
 /// Only independently reviewed identities scored by both enter either metric
 /// sample. Changed coverage remains visible even when paired losses improve.
@@ -1514,12 +1591,6 @@ fn evaluate_pair_at(
             "shared scoring did not retain the complete recorded census".to_string(),
         ));
     }
-    let mut coverage = EvaluationCoverage {
-        population_size: snapshot.processes.len(),
-        ..Default::default()
-    };
-    let mut baseline_data = Vec::new();
-    let mut candidate_data = Vec::new();
     let mut processes = Vec::with_capacity(snapshot.processes.len());
     for ((process, baseline_row), candidate_row) in snapshot
         .processes
@@ -1544,39 +1615,6 @@ fn evaluate_pair_at(
         let paired_sample = review.verdict.is_some()
             && baseline_probability.is_some()
             && candidate_probability.is_some();
-        if let Some(verdict) = review.verdict {
-            coverage.reviewed_count += 1;
-            match verdict {
-                ReviewVerdict::Useful => coverage.useful_count += 1,
-                ReviewVerdict::Abandoned => coverage.abandoned_count += 1,
-            }
-            match (baseline_probability, candidate_probability) {
-                (Some(baseline), Some(candidate)) => {
-                    coverage.paired_count += 1;
-                    let actual = verdict == ReviewVerdict::Abandoned;
-                    if actual {
-                        coverage.paired_abandoned_count += 1;
-                    } else {
-                        coverage.paired_useful_count += 1;
-                    }
-                    let datum = |predicted| CalibrationData {
-                        predicted,
-                        actual,
-                        proc_type: None,
-                        score: Some(predicted * 100.0),
-                        timestamp: None,
-                        host_id: Some(labels.host_id.clone()),
-                    };
-                    baseline_data.push(datum(baseline));
-                    candidate_data.push(datum(candidate));
-                }
-                (Some(_), None) => coverage.baseline_only_count += 1,
-                (None, Some(_)) => coverage.candidate_only_count += 1,
-                (None, None) => coverage.neither_scored_count += 1,
-            }
-        } else {
-            coverage.unlabeled_count += 1;
-        }
         processes.push(PairedProcessScore {
             pid: process.pid.0,
             start_id: process.start_id.to_string(),
@@ -1586,29 +1624,33 @@ fn evaluate_pair_at(
             baseline_status: baseline_row.status,
             baseline_reason: baseline_row.reason.clone(),
             baseline_probability,
+            baseline_signature_category: baseline_row.signature_category,
             candidate_status: candidate_row.status,
             candidate_reason: candidate_row.reason.clone(),
             candidate_probability,
+            candidate_signature_category: candidate_row.signature_category,
             paired_sample,
         });
     }
 
-    let supported = coverage.paired_useful_count >= MIN_LABELS_PER_CLASS
-        && coverage.paired_abandoned_count >= MIN_LABELS_PER_CLASS;
-    let (paired_metrics, metrics_unavailable_reason) = if supported {
-        (
-            Some(paired_probability_metrics(&baseline_data, &candidate_data)?),
-            None,
-        )
-    } else {
-        (
-            None,
-            Some(format!(
-                "paired metrics require at least {MIN_LABELS_PER_CLASS} reviewed useful and {MIN_LABELS_PER_CLASS} reviewed abandoned identities scored by both configurations; found {} useful and {} abandoned",
-                coverage.paired_useful_count, coverage.paired_abandoned_count
-            )),
-        )
-    };
+    let ReviewedCohort {
+        coverage,
+        paired_metrics,
+        metrics_unavailable_reason,
+    } = summarize_reviewed_cohort(processes.iter())?;
+    let mut cohorts: BTreeMap<String, Vec<&PairedProcessScore>> = BTreeMap::new();
+    for row in &processes {
+        let category = match row.baseline_signature_category {
+            Some(category) => category.to_string(),
+            None if row.baseline_status == ReplayScoreStatus::Scored => "unmatched".into(),
+            None => "unscored".into(),
+        };
+        cohorts.entry(category).or_default().push(row);
+    }
+    let by_baseline_signature_category = cohorts
+        .into_iter()
+        .map(|(category, rows)| Ok((category, summarize_reviewed_cohort(rows.into_iter())?)))
+        .collect::<Result<BTreeMap<_, _>, ReplayEvaluationError>>()?;
     let mut warnings = Vec::new();
     if coverage.baseline_only_count > 0 {
         warnings.push(format!(
@@ -1657,6 +1699,7 @@ fn evaluate_pair_at(
         coverage,
         paired_metrics,
         metrics_unavailable_reason,
+        by_baseline_signature_category,
         processes,
         warnings,
         limitations: vec![
@@ -3494,6 +3537,94 @@ mod tests {
         assert_eq!(dropped.coverage.baseline_only_count, 10);
         assert_eq!(dropped.processes.len(), 12);
         assert!(dropped.paired_metrics.is_none());
+    }
+
+    #[test]
+    fn category_calibration_tracks_the_same_census_when_signatures_or_coverage_change() {
+        let mut snapshot = snapshot(14);
+        for process in &mut snapshot.processes[10..] {
+            process.comm = "utility".into();
+            process.cmd = "utility --job".into();
+        }
+        let mut labels = balanced_labels(&snapshot);
+        labels.processes[13] = ProcessReview::unreviewed(&snapshot.processes[13]);
+
+        let mut baseline = scorer();
+        baseline
+            .signatures
+            .add(
+                SupervisorSignature::new("worker-tool", SupervisorCategory::Ide)
+                    .with_process_patterns(vec!["^worker$"]),
+            )
+            .unwrap();
+        let mut candidate = scorer();
+        candidate
+            .signatures
+            .add(
+                SupervisorSignature::new("worker-tool", SupervisorCategory::Ci)
+                    .with_process_patterns(vec!["^worker$"]),
+            )
+            .unwrap();
+        let mut baseline_policy = policy();
+        baseline_policy.guardrails.never_kill_pid.push(112);
+        let mut candidate_policy = policy();
+        candidate_policy.guardrails.never_kill_pid.push(110);
+        let report = evaluate_pair(
+            &snapshot,
+            &labels,
+            &baseline,
+            &baseline_policy,
+            &candidate,
+            &candidate_policy,
+        )
+        .unwrap();
+
+        let categories = &report.by_baseline_signature_category;
+        assert_eq!(categories.len(), 3);
+        let ide = &categories["ide"];
+        assert_eq!(ide.coverage.population_size, 10);
+        let metrics = ide.paired_metrics.as_ref().unwrap();
+        assert_eq!((metrics.useful_count, metrics.abandoned_count), (5, 5));
+        let curve_samples: usize = metrics
+            .candidate
+            .curve
+            .bins
+            .iter()
+            .map(|bin| bin.count)
+            .sum();
+        assert_eq!(curve_samples, 10);
+        assert!(report.processes[..10].iter().all(|row| {
+            row.baseline_signature_category == Some(SupervisorCategory::Ide)
+                && row.candidate_signature_category == Some(SupervisorCategory::Ci)
+        }));
+        // Compute the category's Brier loss independently from its ten true
+        // observations, so pooling in the additional utility would be visible.
+        let loss = report.processes[..10]
+            .iter()
+            .map(|row| {
+                let actual = if row.verdict == Some(ReviewVerdict::Abandoned) {
+                    1.0
+                } else {
+                    0.0
+                };
+                (row.candidate_probability.unwrap() - actual).powi(2)
+            })
+            .sum::<f64>()
+            / 10.0;
+        assert!((metrics.candidate.brier_score - loss).abs() < 1e-12);
+
+        let unmatched = &categories["unmatched"];
+        assert_eq!(unmatched.coverage.population_size, 3);
+        assert_eq!(unmatched.coverage.paired_count, 1);
+        assert_eq!(unmatched.coverage.baseline_only_count, 1);
+        assert_eq!(unmatched.coverage.unlabeled_count, 1);
+        assert!(unmatched.paired_metrics.is_none());
+        assert!(unmatched.metrics_unavailable_reason.is_some());
+        let unscored = &categories["unscored"];
+        assert_eq!(unscored.coverage.population_size, 1);
+        assert_eq!(unscored.coverage.candidate_only_count, 1);
+        assert!(unscored.paired_metrics.is_none());
+        assert_eq!(report.paired_metrics.unwrap().sample_count, 11);
     }
 
     #[test]

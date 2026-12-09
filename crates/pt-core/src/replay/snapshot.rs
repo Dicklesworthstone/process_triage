@@ -135,6 +135,8 @@ pub struct ReplayScoreResult {
     pub ledger: Option<EvidenceLedger>,
     pub prior_source: Option<String>,
     pub signature: Option<String>,
+    /// Category of the signature actually matched by the production scorer.
+    pub signature_category: Option<crate::supervision::SupervisorCategory>,
     /// Captured workload diagnosis; replay never refreshes it from live PIDs.
     pub work: Option<crate::collect::duplicates::ProcessWorkDiagnosis>,
 }
@@ -576,6 +578,7 @@ pub fn replay_scores(
             ledger: None,
             prior_source: None,
             signature: None,
+            signature_category: None,
             work: input
                 .observations
                 .as_ref()
@@ -611,9 +614,10 @@ pub fn replay_scores(
                     row.reason = None;
                     row.posterior = Some(score.posterior.posterior);
                     row.prior_source = Some(score.prior_source);
-                    row.signature = score
-                        .signature
-                        .map(|matched| matched.signature.name.clone());
+                    if let Some(matched) = score.signature {
+                        row.signature = Some(matched.signature.name.clone());
+                        row.signature_category = Some(matched.signature.category);
+                    }
                     row.ledger = Some(score.ledger);
                 }
                 None => {
