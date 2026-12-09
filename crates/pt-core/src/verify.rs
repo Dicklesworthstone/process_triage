@@ -122,18 +122,18 @@ pub fn validate_kill_observation_boot<'a>(
     census_boot: Option<&str>,
 ) -> Result<(), String> {
     for target in killed {
-        let Some(boot) = census_boot.filter(|value| {
-            !matches!(*value, "" | "unknown" | "synthetic" | "unverified")
-        }) else {
+        let Some(boot) = census_boot
+            .filter(|value| !matches!(*value, "" | "unknown" | "synthetic" | "unverified"))
+        else {
             return Err("the final census has no reliable boot identity".into());
         };
         let mut parts = target.start_id.0.rsplitn(3, ':');
         if target.quality != pt_common::IdentityQuality::Full
             || parts.next().and_then(|pid| pid.parse::<u32>().ok()) != Some(target.pid.0)
-            || !parts
+            || parts
                 .next()
                 .and_then(|birth| birth.parse::<u64>().ok())
-                .is_some_and(|birth| birth > 0)
+                .is_none_or(|birth| birth == 0)
             || parts.next() != Some(boot)
         {
             return Err(format!(
@@ -150,6 +150,83 @@ pub fn validate_kill_observation_boot<'a>(
 pub struct ExecutionClock {
     pub boot_id: String,
     pub ticks: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_namespace: Option<PidNamespace>,
+}
+
+/// Kernel namespace object that supplied the numeric PIDs in an execution receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PidNamespace {
+    pub device: u64,
+    pub inode: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl PidNamespace {
+    fn current() -> Result<Self, String> {
+        use std::os::unix::fs::MetadataExt;
+        crate::action::signal::ensure_action_pid_namespace().map_err(|err| err.to_string())?;
+        let ns = std::fs::metadata("/proc/self/ns/pid")
+            .map_err(|err| format!("cannot identify the observer PID namespace: {err}"))?;
+        Ok(Self {
+            device: ns.dev(),
+            inode: ns.ino(),
+        })
+    }
+}
+
+/// Check the observer before attributing a Linux process disappearance. A process
+/// may be omitted from ps because procfs visibility differs between callers.
+#[cfg(target_os = "linux")]
+pub fn validate_kill_visibility(
+    executions: &[(&PlanAction, &SavedActionOutcome)],
+    current: &[ProcessRecord],
+) -> Result<(), String> {
+    let mut kills = executions
+        .iter()
+        .filter(|(action, _)| action.action == Action::Kill)
+        .peekable();
+    if kills.peek().is_none() {
+        return Ok(());
+    }
+    let observer = PidNamespace::current()?;
+    let visible: HashSet<_> = current.iter().map(|row| row.pid.0).collect();
+    for (action, receipt) in kills {
+        let pid = action.target.pid.0;
+        let recorded = receipt
+            .execution_clock
+            .as_ref()
+            .and_then(|clock| clock.pid_namespace);
+        if recorded != Some(observer) {
+            return Err(format!(
+                "kill target PID {pid} lacks a matching recorded PID namespace"
+            ));
+        }
+        if !visible.contains(&pid) {
+            confirm_pid_absence(pid)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn confirm_pid_absence(pid: u32) -> Result<(), String> {
+    let numeric = i32::try_from(pid)
+        .ok()
+        .filter(|&pid| pid > 0)
+        .ok_or_else(|| format!("invalid kill observation PID {pid}"))?;
+    // SAFETY: signal 0 checks existence and permissions without delivering a signal.
+    if unsafe { libc::kill(numeric, 0) } == 0 {
+        return Err(format!(
+            "PID {pid} exists but is missing from the final census"
+        ));
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        Ok(())
+    } else {
+        Err(format!("cannot establish absence of PID {pid}: {error}"))
+    }
 }
 
 /// Capture immediately before execution, never when verifying a saved action.
@@ -178,7 +255,11 @@ pub fn capture_execution_clock() -> Option<ExecutionClock> {
         let ticks = seconds
             .checked_mul(hz)?
             .checked_add(nanos.checked_mul(hz)? / 1_000_000_000)?;
-        Some(ExecutionClock { boot_id, ticks })
+        Some(ExecutionClock {
+            boot_id,
+            ticks,
+            pid_namespace: PidNamespace::current().ok(),
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -2638,6 +2719,7 @@ mod tests {
             execution_clock: Some(ExecutionClock {
                 boot_id: "boot".to_string(),
                 ticks: 1000,
+                pid_namespace: None,
             }),
             time_ms: Some(50),
             preview: None,
@@ -3150,12 +3232,52 @@ mod tests {
         assert!(error.to_string().contains("action kind"));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_census_row_requires_kernel_absence_and_execution_namespace() {
+        let me = std::process::id();
+        let action = make_action(me, Action::Kill);
+        let mut saved = execution(&action);
+        let old: ExecutionClock =
+            serde_json::from_str(r#"{"boot_id":"boot","ticks":1000}"#).unwrap();
+        assert!(old.pid_namespace.is_none());
+        saved.execution_clock = Some(old);
+        assert!(validate_kill_visibility(&[(&action, &saved)], &[]).is_err());
+
+        let observer = PidNamespace::current().unwrap();
+        saved.execution_clock.as_mut().unwrap().pid_namespace = Some(observer);
+        let error = validate_kill_visibility(&[(&action, &saved)], &[]).unwrap_err();
+        assert!(error.contains("exists but is missing"), "{error}");
+        let live = make_proc(me, 1000, "fixture", 10, ProcessState::Running);
+        assert!(
+            validate_kill_visibility(&[(&action, &saved)], std::slice::from_ref(&live)).is_ok()
+        );
+
+        saved.execution_clock.as_mut().unwrap().pid_namespace = Some(PidNamespace {
+            inode: observer.inode ^ 1,
+            ..observer
+        });
+        assert!(validate_kill_visibility(&[(&action, &saved)], &[live]).is_err());
+        assert!(confirm_pid_absence(0).is_err());
+        assert!(confirm_pid_absence(u32::MAX).is_err());
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let reaped = child.id();
+        assert!(child.wait().unwrap().success());
+        assert!(confirm_pid_absence(reaped).is_ok());
+    }
+
     #[test]
     fn kill_observations_require_the_same_known_boot_even_for_an_empty_census() {
         let action = make_action(123, Action::Kill);
         let good = &action.target;
         assert!(validate_kill_observation_boot([good].into_iter(), Some("boot")).is_ok());
-        for boot in [None, Some("other"), Some("unknown"), Some("synthetic"), Some("")] {
+        for boot in [
+            None,
+            Some("other"),
+            Some("unknown"),
+            Some("synthetic"),
+            Some(""),
+        ] {
             assert!(validate_kill_observation_boot([good].into_iter(), boot).is_err());
         }
         let mut other = good.clone();

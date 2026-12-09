@@ -1702,6 +1702,7 @@ mod tests {
                 execution_clock: Some(ExecutionClock {
                     boot_id: "boot".to_string(),
                     ticks: killed_at as u64 * clock_hz(),
+                    pid_namespace: None,
                 }),
                 time_ms: Some(50),
                 supervisor_restart: None,

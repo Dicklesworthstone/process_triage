@@ -756,6 +756,7 @@ mod tests {
                 execution_clock: ExecutionClock {
                     boot_id: BOOT.into(),
                     ticks: 300,
+                    pid_namespace: None,
                 },
             })
             .collect();

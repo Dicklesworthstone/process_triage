@@ -5608,9 +5608,12 @@ fn capture_action_execution_evidence(
     let execution_clock = pt_core::verify::capture_execution_clock();
     if cfg!(target_os = "linux")
         && action.action == pt_core::decision::Action::Kill
-        && execution_clock.is_none()
+        && execution_clock
+            .as_ref()
+            .and_then(|clock| clock.pid_namespace)
+            .is_none()
     {
-        return Err("kill execution clock is unavailable".to_string());
+        return Err("kill execution clock or PID namespace is unavailable".to_string());
     }
     Ok(serde_json::json!({
         "action": action.action,
@@ -32476,6 +32479,7 @@ mod process_tree_safety_tests {
             execution_clock: Some(ExecutionClock {
                 boot_id: "b".to_string(),
                 ticks: 1000,
+                pid_namespace: None,
             }),
             time_ms: Some(1),
             preview: None,
@@ -32581,6 +32585,7 @@ mod process_tree_safety_tests {
             execution_clock: Some(ExecutionClock {
                 boot_id: "b".to_string(),
                 ticks: 1000,
+                pid_namespace: None,
             }),
             time_ms: Some(1),
             supervisor_restart: None,
@@ -53461,10 +53466,15 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
         .iter()
         .filter(|(action, _)| action.action == Action::Kill)
         .map(|(action, _)| &action.target);
-    if let Err(reason) = pt_core::verify::validate_kill_observation_boot(
+    let scope = pt_core::verify::validate_kill_observation_boot(
         killed,
         scan_result.metadata.boot_id.as_deref(),
-    ) {
+    );
+    #[cfg(target_os = "linux")]
+    let scope = scope.and_then(|()| {
+        pt_core::verify::validate_kill_visibility(&executed_actions, &scan_result.processes)
+    });
+    if let Err(reason) = scope {
         eprintln!("agent verify: {reason}");
         if matches!(
             global.format,

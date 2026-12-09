@@ -1615,7 +1615,11 @@ and `--observe-only`. SSH uses the previously observed host key.
 Local and fleet verification require a successful kill receipt's target birth
 to match the boot of the final process census. A reboot or unavailable boot
 identity returns exit 3 with `kill_observation_scope_unavailable`. The session
-keeps its earlier report and respawn history.
+keeps its earlier report and respawn history. On Linux, kill receipts also
+record the PID namespace used for execution. Verification checks that namespace
+and asks the kernel whether each PID missing from the census still exists.
+Linux receipts predating the namespace field remain readable as execution
+history and return incomplete for fresh kill verification.
 
 The remote observer takes the usual execution lock and returns its findings to
 the coordinator. The host keeps its existing verification report, session state,
