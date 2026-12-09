@@ -260,6 +260,16 @@ impl Drop for OwnedDaemon {
 }
 
 fn start_daemon_foreground(config_dir: &Path, data_dir: &Path) -> OwnedDaemon {
+    start_daemon_with_registration(config_dir, data_dir, None)
+}
+
+fn start_daemon_with_registration(
+    config_dir: &Path,
+    data_dir: &Path,
+    registration: Option<std::os::unix::net::UnixStream>,
+) -> OwnedDaemon {
+    use std::os::fd::OwnedFd;
+
     let exe = assert_cmd::cargo::cargo_bin!("pt-core");
     let mut cmd = Command::new(exe);
     cmd.args([
@@ -271,6 +281,12 @@ fn start_daemon_foreground(config_dir: &Path, data_dir: &Path) -> OwnedDaemon {
         "start",
         "--foreground",
     ]);
+    if let Some(socket) = registration {
+        cmd.arg("--wait-for-registration")
+            .stdin(OwnedFd::from(socket));
+    } else {
+        cmd.stdin(Stdio::null());
+    }
 
     cmd.env("PROCESS_TRIAGE_DATA", data_dir);
     cmd.env("PROCESS_TRIAGE_CONFIG", config_dir);
@@ -288,7 +304,7 @@ fn start_daemon_foreground(config_dir: &Path, data_dir: &Path) -> OwnedDaemon {
         .write(true)
         .open(artifact_dir.join("stderr.jsonl"))
         .expect("create retained daemon stderr");
-    cmd.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
+    cmd.stdout(stdout).stderr(stderr);
     let invocation = json!({
         "executable": cmd.get_program().to_string_lossy(),
         "argv": cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>(),
@@ -787,6 +803,49 @@ fn shadow_daemon_service_operations_preview_manager_and_file_changes() {
     let uninstall = preview(&["uninstall"]);
     assert_eq!(uninstall["installed"], true);
     assert_eq!(fs::read_to_string(path).unwrap(), definition);
+}
+
+#[test]
+fn background_worker_waits_for_acknowledgement_before_the_first_tick() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    for acknowledge in [false, true] {
+        let data = TempDir::new().unwrap();
+        let config = TempDir::new().unwrap();
+        let (mut launcher, worker) = UnixStream::pair().unwrap();
+        launcher
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut child = start_daemon_with_registration(config.path(), data.path(), Some(worker));
+        let mut ready = [0u8];
+        launcher.read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, b"R");
+        let pid_path = daemon_pid_path(data.path());
+        let state_path = daemon_state_path(data.path());
+        assert_eq!(
+            fs::read_to_string(&pid_path).unwrap(),
+            child.id().to_string()
+        );
+        assert!(!state_path.exists());
+        if acknowledge {
+            launcher.write_all(b"R").unwrap();
+            wait_for(&mut child, Duration::from_secs(10), "registered_tick", |_| {
+                state_path.exists()
+            });
+            send_sigterm(&mut child);
+        }
+        drop(launcher);
+        wait_for(
+            &mut child,
+            Duration::from_secs(10),
+            "registered_exit",
+            |child| child.try_wait().unwrap().is_some(),
+        );
+        assert_eq!(child.wait().unwrap().success(), acknowledge);
+        assert!(!pid_path.exists());
+        assert_eq!(state_path.exists(), acknowledge);
+    }
 }
 
 #[test]

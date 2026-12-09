@@ -2084,6 +2084,9 @@ enum DaemonCommands {
         /// Run in foreground
         #[arg(long)]
         foreground: bool,
+        /// Wait for acknowledgement from the process launching this worker.
+        #[arg(long, hide = true, requires = "foreground")]
+        wait_for_registration: bool,
     },
     /// Stop the daemon
     Stop,
@@ -22291,7 +22294,10 @@ fn run_config_export_preset(
 #[cfg(feature = "daemon")]
 fn run_daemon(global: &GlobalOpts, args: &DaemonArgs) -> ExitCode {
     match &args.command {
-        Some(DaemonCommands::Start { foreground }) => run_daemon_start(global, *foreground),
+        Some(DaemonCommands::Start {
+            foreground,
+            wait_for_registration,
+        }) => run_daemon_start(global, *foreground, *wait_for_registration),
         Some(DaemonCommands::Stop) => run_daemon_stop(global),
         Some(DaemonCommands::Status) => run_daemon_status(global),
         Some(DaemonCommands::PauseMitigation) => run_daemon_mitigation_control(global, true),
@@ -22309,7 +22315,7 @@ fn run_daemon(global: &GlobalOpts, args: &DaemonArgs) -> ExitCode {
                 service.uninstall(global.dry_run || global.shadow)
             })
         }
-        None => run_daemon_start(global, true),
+        None => run_daemon_start(global, true, false),
     }
 }
 
@@ -22398,7 +22404,7 @@ where
 }
 
 #[cfg(feature = "daemon")]
-fn run_daemon_start(global: &GlobalOpts, foreground: bool) -> ExitCode {
+fn run_daemon_start(global: &GlobalOpts, foreground: bool, wait_for_registration: bool) -> ExitCode {
     let (config, enabled) = match load_daemon_config(global) {
         Ok(config) => config.unwrap_or_else(|| (pt_core::daemon::DaemonConfig::default(), true)),
         Err(error) => return output_config_error(global, &error),
@@ -22421,12 +22427,21 @@ fn run_daemon_start(global: &GlobalOpts, foreground: bool) -> ExitCode {
     }
 
     if foreground {
-        return run_daemon_foreground(global, &config);
+        return run_daemon_foreground(global, &config, wait_for_registration);
     }
     run_daemon_background(global)
 }
 
-#[cfg(feature = "daemon")]
+#[cfg(all(feature = "daemon", unix))]
+const DAEMON_STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[cfg(all(feature = "daemon", not(unix)))]
+fn run_daemon_background(_global: &GlobalOpts) -> ExitCode {
+    eprintln!("daemon start: background registration requires a Unix platform");
+    ExitCode::IoError
+}
+
+#[cfg(all(feature = "daemon", unix))]
 fn run_daemon_background(global: &GlobalOpts) -> ExitCode {
     let exe = match std::env::current_exe() {
         Ok(path) => path,
@@ -22436,68 +22451,126 @@ fn run_daemon_background(global: &GlobalOpts) -> ExitCode {
         }
     };
 
-    let mut cmd = daemon_background_command(&exe, global);
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(err) => {
-            eprintln!("daemon start: failed to spawn background worker: {}", err);
-            return ExitCode::IoError;
-        }
+    let command = daemon_background_command(&exe, global);
+    let pid = match launch_registered_daemon(command, DAEMON_STARTUP_TIMEOUT) {
+        Ok(pid) => pid,
+        Err(code) => return code,
     };
-
-    let startup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    loop {
-        if let Some(status) = child.try_wait().ok().flatten() {
-            if status.code() == Some(ExitCode::LockError.as_i32()) {
-                eprintln!("daemon start: existing daemon running");
-                return ExitCode::LockError;
-            }
-            eprintln!(
-                "daemon start: background worker exited early with status {}",
-                status
-            );
-            return ExitCode::IoError;
-        }
-
-        if let Ok(Some(pid)) = read_daemon_pid() {
-            if pid == child.id() {
-                break;
-            }
-        }
-
-        if std::time::Instant::now() >= startup_deadline {
-            break;
-        }
-
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-
     let response = serde_json::json!({
         "command": "daemon start",
         "mode": "background",
-        "pid": child.id(),
+        "pid": pid,
         "base_dir": daemon_base_dir().display().to_string(),
     });
     match global.format {
         OutputFormat::Json | OutputFormat::Toon | OutputFormat::Jsonl => {
             println!("{}", format_structured_output(global, response));
         }
-        _ => {
-            println!("Daemon started (pid {}).", child.id());
-        }
+        _ => println!("Daemon started (pid {pid})."),
     }
-
     ExitCode::Clean
+}
+
+#[cfg(all(feature = "daemon", unix))]
+fn launch_registered_daemon(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+) -> Result<u32, ExitCode> {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let (mut launcher, worker) = match UnixStream::pair() {
+        Ok(pair) => pair,
+        Err(error) => {
+            eprintln!("daemon start: cannot create registration socket: {error}");
+            return Err(ExitCode::IoError);
+        }
+    };
+    if let Err(error) = launcher.set_nonblocking(true) {
+        eprintln!("daemon start: cannot bound registration wait: {error}");
+        return Err(ExitCode::IoError);
+    }
+    cmd.stdin(OwnedFd::from(worker))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("daemon start: failed to spawn background worker: {error}");
+            return Err(ExitCode::IoError);
+        }
+    };
+    // Command retains its copy of the worker endpoint after spawn. Drop it so
+    // worker exit or launcher death is observable on the other end.
+    drop(cmd);
+    if let Err(code) = admit_daemon_worker(&mut launcher, &mut child, timeout) {
+        drop(launcher);
+        pt_core::collect::tool_runner::terminate_owned_child(child);
+        return Err(code);
+    }
+    Ok(child.id())
+}
+
+/// The worker sends readiness only while holding its lifetime lock with its
+/// identity published. A private acknowledgement admits that specific worker.
+#[cfg(all(feature = "daemon", unix))]
+fn admit_daemon_worker(
+    launcher: &mut std::os::unix::net::UnixStream,
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<(), ExitCode> {
+    use std::io::{ErrorKind, Read};
+
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.code() == Some(ExitCode::LockError.as_i32()) => {
+                eprintln!("daemon start: existing daemon running");
+                return Err(ExitCode::LockError);
+            }
+            Ok(Some(status)) => {
+                eprintln!("daemon start: background worker exited before registration ({status})");
+                return Err(ExitCode::IoError);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("daemon start: cannot observe background worker: {error}");
+                return Err(ExitCode::IoError);
+            }
+        }
+        if started.elapsed() >= timeout {
+            eprintln!("daemon start: timed out waiting for worker registration");
+            return Err(ExitCode::IoError);
+        }
+        let mut token = [0u8];
+        match launcher.read(&mut token) {
+            Ok(1) if &token == BACKGROUND_REGISTERED => {
+                return launcher.write_all(BACKGROUND_REGISTERED).map_err(|error| {
+                    eprintln!("daemon start: cannot acknowledge worker registration: {error}");
+                    ExitCode::IoError
+                });
+            }
+            // The socket can close just before try_wait observes the exit status.
+            Ok(0) => {}
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+            Ok(_) => {
+                eprintln!("daemon start: invalid worker registration");
+                return Err(ExitCode::IoError);
+            }
+            Err(error) => {
+                eprintln!("daemon start: cannot read worker registration: {error}");
+                return Err(ExitCode::IoError);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[cfg(feature = "daemon")]
 fn daemon_background_command(executable: &Path, global: &GlobalOpts) -> std::process::Command {
     let mut cmd = std::process::Command::new(executable);
-    cmd.args(["daemon", "start", "--foreground"]);
+    cmd.args(["daemon", "start", "--foreground", "--wait-for-registration"]);
     apply_daemon_global_args(&mut cmd, global);
     if let Some(timeout) = global.timeout {
         cmd.arg("--timeout").arg(timeout.to_string());
@@ -22506,7 +22579,32 @@ fn daemon_background_command(executable: &Path, global: &GlobalOpts) -> std::pro
 }
 
 #[cfg(feature = "daemon")]
-fn run_daemon_foreground(global: &GlobalOpts, config: &pt_core::daemon::DaemonConfig) -> ExitCode {
+fn confirm_daemon_registration() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+        let stdin = std::io::stdin();
+        let mut socket = UnixStream::from(stdin.as_fd().try_clone_to_owned()?);
+        // A dead launcher closes the socket immediately. Also bound the wait
+        // if a live launcher stalls after receiving the readiness byte.
+        socket.set_read_timeout(Some(Duration::from_secs(10)))?;
+        socket.write_all(BACKGROUND_REGISTERED)?;
+        await_background_registration(socket)
+    }
+    #[cfg(not(unix))]
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "background registration requires a Unix platform",
+    ))
+}
+
+#[cfg(feature = "daemon")]
+fn run_daemon_foreground(
+    global: &GlobalOpts,
+    config: &pt_core::daemon::DaemonConfig,
+    wait_for_registration: bool,
+) -> ExitCode {
     use pt_core::inbox::{InboxItem, InboxStore};
 
     install_daemon_signal_handlers();
@@ -22543,6 +22641,14 @@ fn run_daemon_foreground(global: &GlobalOpts, config: &pt_core::daemon::DaemonCo
     if let Err(err) = write_daemon_pid(own_pid) {
         eprintln!("daemon start: failed to write pid file: {}", err);
         return ExitCode::IoError;
+    }
+
+    if wait_for_registration {
+        if let Err(error) = confirm_daemon_registration() {
+            cleanup_daemon_pid_if_owned(own_pid);
+            eprintln!("daemon start: launcher did not acknowledge registration: {error}");
+            return ExitCode::IoError;
+        }
     }
 
     let state_path = daemon_state_path();
@@ -24464,7 +24570,7 @@ fn run_shadow(global: &GlobalOpts, args: &ShadowArgs) -> ExitCode {
             wait_for_registration,
         } => {
             if *wait_for_registration {
-                if let Err(error) = await_shadow_registration(std::io::stdin().lock()) {
+                if let Err(error) = await_background_registration(std::io::stdin().lock()) {
                     eprintln!("shadow run: background registration failed: {error}");
                     return ExitCode::IoError;
                 }
@@ -24554,7 +24660,7 @@ fn run_shadow_background(global: &GlobalOpts, args: &ShadowStartArgs) -> ExitCod
         .stdin
         .take()
         .expect("background registration pipe")
-        .write_all(SHADOW_REGISTERED);
+        .write_all(BACKGROUND_REGISTERED);
     if let Err(error) = released {
         eprintln!("shadow start: registered observer did not accept startup: {error}");
         pt_core::collect::tool_runner::terminate_owned_child(child);
@@ -24583,12 +24689,12 @@ fn run_shadow_background(global: &GlobalOpts, args: &ShadowStartArgs) -> ExitCod
     ExitCode::Clean
 }
 
-const SHADOW_REGISTERED: &[u8; 1] = b"R";
+const BACKGROUND_REGISTERED: &[u8; 1] = b"R";
 
-fn await_shadow_registration(mut pipe: impl std::io::Read) -> std::io::Result<()> {
+fn await_background_registration(mut pipe: impl std::io::Read) -> std::io::Result<()> {
     let mut token = [0];
     pipe.read_exact(&mut token)?;
-    if &token != SHADOW_REGISTERED {
+    if &token != BACKGROUND_REGISTERED {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "unexpected background registration token",
@@ -27882,6 +27988,30 @@ mod daemon_pressure_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn background_start_timeout_terminates_the_unregistered_worker() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("worker.pid");
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", r#"echo "$$" > "$1"; exec sleep 30"#, "test-worker"])
+            .arg(&marker);
+        assert!(matches!(
+            launch_registered_daemon(cmd, Duration::from_secs(1)),
+            Err(ExitCode::IoError)
+        ));
+        let pid = std::fs::read_to_string(marker)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let started = std::time::Instant::now();
+        while is_process_running(pid) && started.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!is_process_running(pid), "timed-out worker {pid} survived");
+    }
+
     #[test]
     fn daemon_previews_survive_background_start_and_config_reload() {
         let directory = tempfile::tempdir().unwrap();
@@ -27912,7 +28042,10 @@ mod daemon_pressure_tests {
             assert!(matches!(
                 child.command,
                 Some(Commands::Daemon(DaemonArgs {
-                    command: Some(DaemonCommands::Start { foreground: true })
+                    command: Some(DaemonCommands::Start {
+                        foreground: true,
+                        wait_for_registration: true
+                    })
                 }))
             ));
             assert_eq!(child.global.shadow, parent.global.shadow);
@@ -29931,11 +30064,21 @@ fn apply_daemon_nice() {
         libc::setpriority(libc::PRIO_PROCESS, 0, 19);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("ionice")
-            .args(["-c3", "-p", &std::process::id().to_string()])
-            .status();
+        // Set the same idle IO class as ionice -c3, without starting a helper
+        // that could hang during registration or inherit its private socket.
+        const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+        const IOPRIO_CLASS_IDLE: libc::c_int = 3;
+        const IOPRIO_CLASS_SHIFT: u32 = 13;
+        unsafe {
+            libc::syscall(
+                libc::SYS_ioprio_set,
+                IOPRIO_WHO_PROCESS,
+                0,
+                IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT,
+            );
+        }
     }
 }
 
