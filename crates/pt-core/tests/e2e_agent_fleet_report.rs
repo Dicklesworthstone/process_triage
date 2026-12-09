@@ -805,7 +805,14 @@ fn verify_refuses_to_credit_a_kill_from_a_different_boot() {
 
         let stdout = pt_core_fast()
             .env("PROCESS_TRIAGE_DATA", dir.path())
-            .args(["--format", "json", "agent", "verify", "--session", &session.0])
+            .args([
+                "--format",
+                "json",
+                "agent",
+                "verify",
+                "--session",
+                &session.0,
+            ])
             .assert()
             .code(3)
             .get_output()

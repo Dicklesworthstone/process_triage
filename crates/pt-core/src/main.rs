@@ -53741,6 +53741,7 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
                 Some(
                     "ambiguous_respawn"
                         | "respawn_lineage_unverified"
+                        | "respawn_claimed_by_multiple_kills"
                         | "respawn_target_state_unverified"
                         | "respawn_execution_unverified"
                 )

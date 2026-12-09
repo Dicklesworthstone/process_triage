@@ -1545,12 +1545,74 @@ pub fn detect_respawn(
     }
 }
 
+/// Index only target PIDs, parent PIDs and sibling commands relevant to the
+/// recorded kills. Keep all matching rows so duplicate parents and contested
+/// replacement births remain ambiguous.
+#[derive(Default)]
+struct RespawnCensus<'a> {
+    by_pid: HashMap<u32, Vec<&'a ProcessRecord>>,
+    siblings: HashMap<(u32, u32), HashMap<String, Vec<&'a ProcessRecord>>>,
+}
+
+impl<'a> RespawnCensus<'a> {
+    fn new(
+        executions: &[(&PlanAction, &SavedActionOutcome)],
+        current: &'a [ProcessRecord],
+    ) -> Self {
+        let mut census = Self::default();
+        for &(action, execution) in executions {
+            if action.action != Action::Kill || action.blocked || execution.status != "success" {
+                continue;
+            }
+            census.by_pid.entry(action.target.pid.0).or_default();
+            if let (Some(ppid), Some(cmd)) = (execution.parent_pid, execution.command.as_deref()) {
+                census.by_pid.entry(ppid).or_default();
+                census
+                    .siblings
+                    .entry((action.target.uid, ppid))
+                    .or_default()
+                    .entry(normalize_cmd(cmd))
+                    .or_default();
+            }
+        }
+        if census.by_pid.is_empty() {
+            return census;
+        }
+        for row in current {
+            if let Some(rows) = census.by_pid.get_mut(&row.pid.0) {
+                rows.push(row);
+            }
+            if !matches!(row.state, ProcessState::Zombie | ProcessState::Dead) {
+                if let Some(commands) = census.siblings.get_mut(&(row.uid, row.ppid.0)) {
+                    if let Some(rows) = commands.get_mut(&normalize_cmd(&row.cmd)) {
+                        rows.push(row);
+                    }
+                }
+            }
+        }
+        census
+    }
+
+    fn pid(&self, pid: u32) -> &[&'a ProcessRecord] {
+        self.by_pid.get(&pid).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    fn matching_children(&self, uid: u32, ppid: u32, command: &str) -> &[&'a ProcessRecord] {
+        self.siblings
+            .get(&(uid, ppid))
+            .and_then(|commands| commands.get(command))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+}
+
 pub fn observe_respawn<'a>(
     action: &PlanAction,
     executed: &SavedActionOutcome,
     current: &'a [ProcessRecord],
 ) -> RespawnObservation<'a> {
-    observe_respawn_candidates(action, executed, current, |_| {})
+    let census = RespawnCensus::new(&[(action, executed)], current);
+    observe_respawn_candidates(action, executed, &census, |_| {})
 }
 
 /// Attribute births across a single post-action census. Two children killed
@@ -1561,12 +1623,13 @@ pub fn observe_respawn_batch<'a>(
     executions: &[(&PlanAction, &SavedActionOutcome)],
     current: &'a [ProcessRecord],
 ) -> Vec<RespawnObservation<'a>> {
+    let census = RespawnCensus::new(executions, current);
     let mut observations = Vec::with_capacity(executions.len());
     let mut claims = HashMap::<u32, usize>::new();
     let mut possible_pids = Vec::new();
     for &(action, execution) in executions {
         possible_pids.clear();
-        let observation = observe_respawn_candidates(action, execution, current, |pid| {
+        let observation = observe_respawn_candidates(action, execution, &census, |pid| {
             possible_pids.push(pid);
         });
         // An independently live original excludes the entire attempt, even
@@ -1596,7 +1659,7 @@ pub fn observe_respawn_batch<'a>(
 fn observe_respawn_candidates<'a>(
     action: &PlanAction,
     executed: &SavedActionOutcome,
-    current: &'a [ProcessRecord],
+    census: &RespawnCensus<'a>,
     mut possible: impl FnMut(u32),
 ) -> RespawnObservation<'a> {
     use std::cmp::Ordering;
@@ -1645,8 +1708,8 @@ fn observe_respawn_candidates<'a>(
     let mut several = false;
     let mut unordered = None;
     let mut target_state_unknown = false;
-    for process in current {
-        if process.pid == action.target.pid && process.matches_saved_identity(&action.target) {
+    for &process in census.pid(action.target.pid.0) {
+        if process.matches_saved_identity(&action.target) {
             // Signal delivery can succeed while the original worker stays alive.
             // A newly started sibling is not its replacement.
             match process.state {
@@ -1661,11 +1724,9 @@ fn observe_respawn_candidates<'a>(
                 _ => return RespawnObservation::NotObserved,
             }
         }
-        if process.uid != action.target.uid
-            || process.ppid.0 != parent_pid
-            || matches!(process.state, ProcessState::Zombie | ProcessState::Dead)
-            || normalize_cmd(&process.cmd) != command
-        {
+    }
+    for &process in census.matching_children(action.target.uid, parent_pid, &command) {
+        if process.pid == action.target.pid && process.matches_saved_identity(&action.target) {
             continue;
         }
         let order = match execution_birth_order(process, executed, executed_at) {
@@ -1709,7 +1770,7 @@ fn observe_respawn_candidates<'a>(
             "the possible replacement has no established live state",
         );
     }
-    match observed_respawn_parent(executed, current) {
+    match observed_respawn_parent(executed, census) {
         Err(reason) => RespawnObservation::UnverifiedLineage(child, reason),
         Ok(_) if order == Ordering::Equal => RespawnObservation::SameTick(child),
         Ok(parent) => RespawnObservation::Confirmed(attributed_respawn(child, parent)),
@@ -1718,7 +1779,7 @@ fn observe_respawn_candidates<'a>(
 
 fn observed_respawn_parent<'a>(
     executed: &SavedActionOutcome,
-    current: &'a [ProcessRecord],
+    census: &RespawnCensus<'a>,
 ) -> Result<&'a ProcessRecord, &'static str> {
     let identity = executed
         .parent_identity
@@ -1740,7 +1801,7 @@ fn observed_respawn_parent<'a>(
     {
         return Err("the recorded parent birth identity is inconsistent with execution");
     }
-    let mut parents = current.iter().filter(|process| process.pid == identity.pid);
+    let mut parents = census.pid(identity.pid.0).iter().copied();
     let parent = parents
         .next()
         .ok_or("the recorded parent is absent from the current snapshot")?;
@@ -3976,6 +4037,47 @@ mod tests {
                 "birth {birth}"
             );
         }
+    }
+
+    #[test]
+    fn batch_index_preserves_duplicate_parents_and_only_matching_possible_births() {
+        let action = make_action(123, Action::Kill);
+        let (saved, parent) = execution_with_parent(&action);
+        let mut current: Vec<_> = (2000..4000)
+            .map(|pid| make_proc(pid, 1000, "unrelated", 22, ProcessState::Running))
+            .collect();
+        current.push(parent.clone());
+        current.push(parent);
+        current.push(make_proc(
+            600,
+            1000,
+            "  node  app --port 3000",
+            21,
+            ProcessState::Unknown,
+        ));
+        current.push(make_proc(
+            601,
+            1000,
+            "node app --port 3000",
+            21,
+            ProcessState::Zombie,
+        ));
+        current.push(make_proc(
+            602,
+            1001,
+            "node app --port 3000",
+            21,
+            ProcessState::Running,
+        ));
+        let mut unrelated = make_proc(603, 1000, "node app --port 3000", 21, ProcessState::Running);
+        unrelated.ppid = ProcessId(11);
+        current.push(unrelated);
+        let index = RespawnCensus::new(&[(&action, &saved)], &current);
+        assert_eq!(index.pid(10).len(), 2);
+        assert!(index.pid(3500).is_empty());
+        let matches = index.matching_children(1000, 10, "node app --port 3000");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].pid.0, 600);
     }
 
     #[test]
