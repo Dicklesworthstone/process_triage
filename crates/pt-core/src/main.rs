@@ -23585,6 +23585,8 @@ fn run_daemon_stop(global: &GlobalOpts) -> ExitCode {
             let response = serde_json::json!({
                 "command": "daemon stop",
                 "running": false,
+                "preview": global.dry_run || global.shadow,
+                "signaled": false,
                 "message": "no daemon pid file found",
             });
             match global.format {
@@ -23602,6 +23604,31 @@ fn run_daemon_stop(global: &GlobalOpts) -> ExitCode {
             return ExitCode::IoError;
         }
     };
+
+    // Taking a free daemon lock rewrites its holder and permits stale-record
+    // cleanup. A preview only observes the identity in the existing record.
+    if global.dry_run || global.shadow {
+        let identity = match pid_file_target(pid, birth) {
+            PidFileTarget::Verified => "verified",
+            PidFileTarget::Stale => "stale",
+            PidFileTarget::Unverified => "unverified",
+        };
+        let response = serde_json::json!({
+            "command": "daemon stop",
+            "preview": true,
+            "pid": pid,
+            "record_identity": identity,
+            "signaled": false,
+        });
+        match global.format {
+            OutputFormat::Json | OutputFormat::Toon | OutputFormat::Jsonl => {
+                println!("{}", format_structured_output(global, response));
+            }
+            OutputFormat::Exitcode => {}
+            _ => println!("Daemon stop preview (pid {pid}, {identity} identity)."),
+        }
+        return ExitCode::Clean;
+    }
 
     // A running daemon holds its pid lock. If the lock is free, the pid file is
     // stale and its pid may now belong to an unrelated process: do not signal it.

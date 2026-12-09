@@ -840,6 +840,32 @@ fn daemon_background_start_reports_lock_error_when_pid_lock_is_held() {
 }
 
 #[test]
+fn daemon_stop_preview_preserves_stale_tracking_files() {
+    let data_dir = TempDir::new().unwrap();
+    let config_dir = TempDir::new().unwrap();
+    let pid = daemon_pid_path(data_dir.path());
+    let birth = pid.with_extension("pid.birth");
+    let lock = pid.with_extension("pid.lock");
+    fs::create_dir_all(pid.parent().unwrap()).unwrap();
+    fs::write(&pid, "1").unwrap();
+    fs::write(&birth, "1 0").unwrap();
+    for mode in ["--dry-run", "--shadow"] {
+        let output = run_daemon_cli(
+            config_dir.path(),
+            data_dir.path(),
+            &[mode, "daemon", "stop"],
+        );
+        assert!(output.status.success());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["preview"], true);
+        assert_eq!(report["signaled"], false);
+        assert_eq!(fs::read_to_string(&pid).unwrap(), "1");
+        assert_eq!(fs::read_to_string(&birth).unwrap(), "1 0");
+        assert!(!lock.exists());
+    }
+}
+
+#[test]
 fn daemon_starts_with_defaults_when_daemon_json_is_missing() {
     let data_dir = TempDir::new().expect("temp data dir").keep();
     let config_dir = TempDir::new().expect("temp config dir").keep();
@@ -865,6 +891,17 @@ fn daemon_starts_with_defaults_when_daemon_json_is_missing() {
     assert_eq!(status["running"], true);
     assert!(status["config_error"].is_null());
     assert!(status["state"].is_object());
+    for mode in ["--dry-run", "--shadow"] {
+        let preview = run_daemon_cli(&config_dir, &data_dir, &[mode, "daemon", "stop"]);
+        assert!(preview.status.success());
+        let report: Value = serde_json::from_slice(&preview.stdout).unwrap();
+        assert_eq!(report["preview"], true);
+        assert_eq!(report["pid"], child.id());
+        assert_eq!(report["record_identity"], "verified");
+        assert_eq!(report["signaled"], false);
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(pid_path.exists());
+    }
     #[cfg(target_os = "linux")]
     {
         assert_eq!(status["auto_mitigation"]["daemon_enabled"], false);
