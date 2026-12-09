@@ -1921,6 +1921,43 @@ pub fn verify_plan(
     )
 }
 
+/// An empty request checks the full session. Scoped observers must name unique
+/// actions in the complete, already validated plan, even when a receipt is missing.
+#[derive(Default)]
+pub struct VerificationScope<'a> {
+    action_ids: HashSet<&'a str>,
+}
+
+impl<'a> VerificationScope<'a> {
+    pub fn from_plan(plan: &Plan, requested: &'a [String]) -> Result<Self, VerifyError> {
+        if requested.is_empty() {
+            return Ok(Self::default());
+        }
+        let action_ids: HashSet<_> = requested.iter().map(String::as_str).collect();
+        let mut matched = HashSet::new();
+        let unique = plan
+            .actions
+            .iter()
+            .map(|action| action.action_id.as_str())
+            .filter(|id| action_ids.contains(id))
+            .all(|id| matched.insert(id));
+        if action_ids.len() != requested.len()
+            || action_ids.contains("")
+            || !unique
+            || matched != action_ids
+        {
+            return Err(VerifyError::InvalidPlan(
+                "verification requires unique action IDs present in the saved plan".into(),
+            ));
+        }
+        Ok(Self { action_ids })
+    }
+
+    pub fn includes(&self, action: &PlanAction) -> bool {
+        self.action_ids.is_empty() || self.action_ids.contains(action.action_id.as_str())
+    }
+}
+
 /// Verify saved successful executions against current, identity-bound evidence.
 ///
 /// Process snapshots prove Kill/Pause/Resume states. A paused process may also
@@ -1933,6 +1970,28 @@ pub fn verify_plan_with_postconditions(
     current: &[ProcessRecord],
     requested_at: DateTime<Utc>,
     completed_at: DateTime<Utc>,
+    observe: impl FnMut(&PlanAction) -> ActionPostcondition,
+    resource_predictions: Option<&ValidatedResourcePredictions>,
+) -> Result<VerificationReport, VerifyError> {
+    verify_scoped_plan_with_postconditions(
+        plan,
+        saved,
+        current,
+        (requested_at, completed_at),
+        &VerificationScope::default(),
+        observe,
+        resource_predictions,
+    )
+}
+
+/// Observe selected actions while preserving all recorded kills as competing
+/// respawn claims. Omitting a sibling from approval cannot disambiguate a birth.
+pub fn verify_scoped_plan_with_postconditions(
+    plan: &Plan,
+    saved: &[SavedActionOutcome],
+    current: &[ProcessRecord],
+    (requested_at, completed_at): (DateTime<Utc>, DateTime<Utc>),
+    scope: &VerificationScope<'_>,
     mut observe: impl FnMut(&PlanAction) -> ActionPostcondition,
     resource_predictions: Option<&ValidatedResourcePredictions>,
 ) -> Result<VerificationReport, VerifyError> {
@@ -1962,6 +2021,9 @@ pub fn verify_plan_with_postconditions(
 
     let respawns = observe_respawn_batch(&recorded, current);
     for ((action, execution), observation) in recorded.into_iter().zip(respawns) {
+        if !scope.includes(action) {
+            continue;
+        }
         if execution.status != "success" {
             any_failed = true;
             let missing_terminal = execution.status == "execution_started";
@@ -4136,6 +4198,44 @@ mod tests {
                 assert!(outcome.verified != Some(true));
             }
         }
+
+        let plan = make_plan(vec![a.clone(), b.clone()]);
+        let requested = vec![a.action_id.clone()];
+        let scope = VerificationScope::from_plan(&plan, &requested).unwrap();
+        assert!(scope.includes(&a) && !scope.includes(&b));
+        for invalid in [
+            vec![a.action_id.clone(), a.action_id.clone()],
+            vec!["absent".to_owned()],
+        ] {
+            assert!(VerificationScope::from_plan(&plan, &invalid).is_err());
+        }
+        let duplicate = make_plan(vec![a.clone(), a.clone()]);
+        assert!(VerificationScope::from_plan(
+            &duplicate,
+            &[a.action_id.clone(), b.action_id.clone()]
+        )
+        .is_err());
+        assert!(VerificationScope::from_plan(&duplicate, &requested).is_err());
+        let scoped = verify_scoped_plan_with_postconditions(
+            &plan,
+            &[first.clone(), second.clone()],
+            &current,
+            (
+                DateTime::from_timestamp(30, 0).unwrap(),
+                DateTime::from_timestamp(31, 0).unwrap(),
+            ),
+            &scope,
+            |_| panic!("kill requires no controller observation"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(scoped.action_outcomes.len(), 1);
+        assert_eq!(scoped.action_outcomes[0].action_id, a.action_id);
+        assert_eq!(
+            scoped.action_outcomes[0].actual.as_deref(),
+            Some("respawn_claimed_by_multiple_kills")
+        );
+        assert_eq!(scoped.verification.overall_status, "failure");
 
         // A sibling still present and running was demonstrably not replaced.
         // Its otherwise plausible claim must not hide the genuine replacement.

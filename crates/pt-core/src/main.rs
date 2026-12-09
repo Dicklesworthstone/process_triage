@@ -115,7 +115,8 @@ use pt_core::verify::resource_prediction::{
 };
 use pt_core::verify::{
     executed_plan_actions, observe_live_postcondition, parse_action_outcomes, parse_agent_plan,
-    validate_execution_replay, verify_plan_with_postconditions, VerifyOutcome,
+    validate_execution_replay, verify_scoped_plan_with_postconditions, VerificationScope,
+    VerifyOutcome,
 };
 use pt_telemetry::retention::{RetentionConfig, RetentionEnforcer, RetentionError};
 use pt_telemetry::shadow::{Observation, ShadowStorage, ShadowStorageConfig};
@@ -1753,6 +1754,10 @@ struct AgentVerifyArgs {
     /// Observe current outcomes without saving a report or updating session and respawn history
     #[arg(long)]
     observe_only: bool,
+
+    /// Observe only these exact actions from the bound plan (repeat for each action)
+    #[arg(long = "action-id", requires_all = ["observe_only", "expected_host_id", "expected_plan_sha256"])]
+    action_ids: Vec<String>,
 
     /// Verify only on the host retained by the fleet coordinator
     #[arg(long, requires = "expected_plan_sha256")]
@@ -53540,6 +53545,13 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
             return ExitCode::PolicyBlocked;
         }
     };
+    let action_scope = match VerificationScope::from_plan(&plan, &args.action_ids) {
+        Ok(scope) => scope,
+        Err(error) => {
+            eprintln!("agent verify: {error}");
+            return ExitCode::ArgsError;
+        }
+    };
     let (resource_predictions, resource_prediction_error) =
         match saved_resource_predictions(&saved_document, &plan) {
             Ok(predictions) => (predictions, None),
@@ -53567,7 +53579,10 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
         }
     };
     let executed_actions = match executed_plan_actions(&plan, &saved_outcomes) {
-        Ok(actions) => actions,
+        Ok(mut actions) => {
+            actions.retain(|(action, _)| action_scope.includes(action));
+            actions
+        }
         Err(error) => {
             eprintln!("agent verify: cannot bind execution outcomes to plan: {error}");
             return ExitCode::InternalError;
@@ -53738,12 +53753,12 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
         store.sessions_root(),
     );
     let completed_at = chrono::Utc::now();
-    let mut report = match verify_plan_with_postconditions(
+    let mut report = match verify_scoped_plan_with_postconditions(
         &plan,
         &saved_outcomes,
         &scan_result.processes,
-        requested_at,
-        completed_at,
+        (requested_at, completed_at),
+        &action_scope,
         |action| {
             use pt_core::verify::ActionPostcondition;
 
@@ -53794,19 +53809,27 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
 
     let verify_dir = handle.dir.join("action");
     let verify_path = verify_dir.join("verifications.json");
-    let current_resource_observation = capture_resource_observation();
+    // Apply windows measure whole invocations. They cannot be attributed to a
+    // caller's subset, and reading them may consume the remote observation budget.
+    let full_session = args.action_ids.is_empty();
+    let current_resource_observation = full_session.then(capture_resource_observation);
     if deadline_expired() {
         eprintln!("agent verify: operation timed out observing current resources");
         return ExitCode::TimeoutError;
     }
-    let mut resource_runs = load_resource_runs(
-        &verify_dir,
-        &plan,
-        &plan_sha256,
-        &saved_outcomes,
-        &current_resource_observation,
-        resource_predictions.as_ref(),
-    );
+    let mut resource_runs = current_resource_observation
+        .as_ref()
+        .map(|current| {
+            load_resource_runs(
+                &verify_dir,
+                &plan,
+                &plan_sha256,
+                &saved_outcomes,
+                current,
+                resource_predictions.as_ref(),
+            )
+        })
+        .unwrap_or_default();
     if deadline_expired() {
         eprintln!("agent verify: operation timed out reading saved resource observations");
         return ExitCode::TimeoutError;
@@ -53865,14 +53888,23 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
     } else {
         serde_json::Value::Null
     };
-    let goal_history = historical_goal_attainment(&saved_document, &resource_runs.reports);
+    let goal_history = full_session
+        .then(|| historical_goal_attainment(&saved_document, &resource_runs.reports))
+        .flatten();
     if let Some(history) = &goal_history {
         verification_output["goal_attainment"] = history.clone();
     }
     verification_output["resource_runs"] = serde_json::json!(&resource_runs);
-    verification_output["resource_observation_source"] = serde_json::json!("saved_apply_windows");
-    verification_output["resource_observation_checked_at_ms"] =
-        serde_json::json!(current_resource_observation.pressure.sampled_at_ms);
+    if let Some(current) = &current_resource_observation {
+        verification_output["resource_observation_source"] =
+            serde_json::json!("saved_apply_windows");
+        verification_output["resource_observation_checked_at_ms"] =
+            serde_json::json!(current.pressure.sampled_at_ms);
+    } else {
+        verification_output["verification_action_ids"] = serde_json::json!(&args.action_ids);
+        verification_output["resource_observation_source"] =
+            serde_json::json!("not_requested_for_action_subset");
+    }
     let mut respawned_count = 0usize;
     let mut unknown_respawn_count = 0usize;
     if args.check_respawn {

@@ -163,6 +163,9 @@ pub fn remote_verify_args(
         "--wait".into(),
         config.wait_secs.to_string(),
     ];
+    for action in &request.actions {
+        command.push(format!("--action-id={}", action.action_id));
+    }
     if config.check_respawn {
         command.push("--check-respawn".into());
     }
@@ -302,6 +305,17 @@ fn parse_output(request: &HostApplyRequest, output: &ToolOutput) -> HostVerifica
                 "remote verification does not match the retained host, session and plan".into(),
             );
         }
+        let selected: Vec<_> = request
+            .actions
+            .iter()
+            .map(|action| action.action_id.as_str())
+            .collect();
+        if document["verification_action_ids"] != serde_json::json!(selected) {
+            return Err(
+                "remote verifier did not acknowledge the exact requested action IDs".into(),
+            );
+        }
+        let approved: HashSet<_> = selected.into_iter().collect();
         let window = &document["verification"];
         let timestamp = |key: &str| {
             window[key]
@@ -324,6 +338,11 @@ fn parse_output(request: &HostApplyRequest, output: &ToolOutput) -> HostVerifica
                 .as_str()
                 .filter(|id| !id.is_empty())
                 .ok_or("remote observation lacks an action ID")?;
+            if !approved.contains(id) {
+                return Err(
+                    "remote verification returned an action outside the requested scope".into(),
+                );
+            }
             if by_id.insert(id, record).is_some() {
                 return Err("remote verification repeats an action ID".into());
             }
@@ -590,6 +609,7 @@ mod tests {
             "host_id": request.binding.host_id,
             "session_id": request.binding.session_id,
             "verification_binding": request.binding,
+            "verification_action_ids": request.actions.iter().map(|action| &action.action_id).collect::<Vec<_>>(),
             "verification": {
                 "requested_at": "2026-11-05T12:00:00Z",
                 "completed_at": "2026-11-05T12:00:02Z",
@@ -678,6 +698,8 @@ mod tests {
             ("/command", json!("agent apply")),
             ("/observe_only", json!(false)),
             ("/observe_only", Value::Null),
+            ("/verification_action_ids", Value::Null),
+            ("/verification_action_ids", json!(["different-action"])),
             ("/action_outcomes/0/target/pid", json!(1002)),
             ("/action_outcomes/0/target/start_id", json!("reused-pid")),
             ("/action_outcomes/0/target/uid", json!(0)),
@@ -780,12 +802,8 @@ mod tests {
         document = response(&request);
         document["action_outcomes"][0]["action_id"] = json!("unselected-action");
         let result = parse_output(&request, &output(&document, 0));
-        assert_eq!(result.status, HostVerificationStatus::Incomplete);
-        assert_eq!(result.unselected_actions, 1);
-        assert_eq!(
-            result.actions[0].status,
-            ActionVerificationStatus::MissingExecutionEvidence
-        );
+        assert_eq!(result.status, HostVerificationStatus::Unavailable);
+        assert!(result.actions.is_empty());
     }
 
     #[test]
@@ -806,6 +824,7 @@ mod tests {
             command.contains("--expected-plan-sha256")
                 && command.contains(&request.binding.plan_sha256)
         );
+        assert!(command.contains("--action-id=kill-1001"));
         assert!(command.contains("--check-respawn"));
         assert!(command.contains("--observe-only"));
         for flag in ["--yes", "--resume", "--recommended", "--targets", " apply "] {

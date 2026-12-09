@@ -785,7 +785,7 @@ fn verify_refuses_to_credit_a_kill_from_a_different_boot() {
             ))
             .unwrap();
         let host = pt_core::logging::get_host_id();
-        let plan = executable_document(&host, &session.0, &[1001]);
+        let plan = executable_document(&host, &session.0, &[1001, 1002]);
         let actions = handle.dir.join("action");
         fs::create_dir_all(handle.dir.join("decision")).unwrap();
         fs::create_dir_all(&actions).unwrap();
@@ -797,7 +797,12 @@ fn verify_refuses_to_credit_a_kill_from_a_different_boot() {
             "executed_at": "2026-01-01T00:00:00Z",
             "execution_clock": {"boot_id": "fixture-boot", "ticks": 1000}
         });
-        fs::write(actions.join("outcomes.jsonl"), receipt.to_string()).unwrap();
+        let selected_receipt = serde_json::json!({
+            "action_id":"kill-1002", "pid":1002, "status":"failed",
+            "action":"kill", "target":plan["actions"][1]["target"]
+        });
+        let journal = format!("{receipt}\n{selected_receipt}\n");
+        fs::write(actions.join("outcomes.jsonl"), &journal).unwrap();
         let old = b"{\"earlier_observation\":true}";
         let report = actions.join("verifications.json");
         fs::write(&report, old).unwrap();
@@ -821,6 +826,43 @@ fn verify_refuses_to_credit_a_kill_from_a_different_boot() {
         let result: Value = serde_json::from_slice(&stdout).unwrap();
         assert_eq!(result["error"], "kill_observation_scope_unavailable");
         assert!(result["action_outcomes"].as_array().unwrap().is_empty());
+        // The same complete plan and journal can verify another selected action
+        // without using the stale boot as evidence for or against that action.
+        let digest = plan_document_sha256(&plan).unwrap();
+        let output = pt_core_fast()
+            .env("PROCESS_TRIAGE_DATA", dir.path())
+            .args([
+                "--format",
+                "json",
+                "agent",
+                "verify",
+                "--session",
+                &session.0,
+                "--observe-only",
+                "--expected-host-id",
+                &host,
+                "--expected-plan-sha256",
+                &digest,
+                "--action-id=kill-1002",
+            ])
+            .assert()
+            .code(3)
+            .get_output()
+            .stdout
+            .clone();
+        let scoped: Value = serde_json::from_slice(&output).unwrap();
+        assert!(scoped["error"].is_null(), "{scoped}");
+        assert_eq!(
+            scoped["verification_action_ids"],
+            serde_json::json!(["kill-1002"])
+        );
+        assert_eq!(scoped["action_outcomes"].as_array().unwrap().len(), 1);
+        assert_eq!(scoped["action_outcomes"][0]["action_id"], "kill-1002");
+        assert_eq!(scoped["action_outcomes"][0]["actual"], "failed_attempt");
+        assert_eq!(
+            fs::read_to_string(actions.join("outcomes.jsonl")).unwrap(),
+            journal
+        );
         assert_eq!(fs::read(report).unwrap(), old);
         assert_eq!(fs::read(handle.manifest_path()).unwrap(), manifest);
     });
@@ -923,6 +965,7 @@ fn fleet_verify_observes_only_approved_actions_and_preserves_apply_history() {
             "session_id": request.binding.session_id,
             "host_id": request.binding.host_id,
             "verification_binding": request.binding,
+            "verification_action_ids": [action.action_id],
             "verification": {
                 "requested_at": "2026-11-05T12:00:00Z",
                 "completed_at": "2026-11-05T12:00:02Z",
@@ -1008,6 +1051,7 @@ fn fleet_verify_observes_only_approved_actions_and_preserves_apply_history() {
         let args = fs::read_to_string(dir.path().join("ssh.args")).unwrap();
         assert!(args.contains("verify") && args.contains("--expected-plan-sha256"));
         assert!(args.contains("--observe-only"));
+        assert!(args.contains("--action-id=kill-1001"));
         assert!(args.contains("StrictHostKeyChecking=yes"));
         assert!(!args.contains("--yes") && !args.contains("--resume"));
         assert_eq!(fs::read(&receipt).unwrap(), receipt_bytes);
