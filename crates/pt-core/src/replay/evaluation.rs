@@ -415,7 +415,11 @@ pub struct PlannedKillMetrics {
     pub selected_expected: usize,
     pub selected_unwanted: usize,
     pub selected_unreviewed: usize,
+    pub unselected_unreviewed: usize,
     pub reviewed_recall: Option<f64>,
+    /// Possible final kill recall across all completions of the census labels.
+    /// Without a confirmed eligible process, the denominator could be zero.
+    pub census_recall_bounds: Option<[f64; 2]>,
     pub precision: Option<f64>,
     pub precision_bounds: Option<[f64; 2]>,
 }
@@ -424,6 +428,15 @@ impl PlannedKillMetrics {
     fn update_rates(&mut self) {
         self.reviewed_recall = (self.reviewed_expected > 0)
             .then(|| self.selected_expected as f64 / self.reviewed_expected as f64);
+        self.census_recall_bounds = (self.reviewed_expected > 0).then(|| {
+            let selected = self.selected_expected;
+            let expected = self.reviewed_expected;
+            [
+                selected as f64 / (expected + self.unselected_unreviewed) as f64,
+                (selected + self.selected_unreviewed) as f64
+                    / (expected + self.selected_unreviewed) as f64,
+            ]
+        });
         self.precision_bounds = (self.selected_identities > 0).then(|| {
             let n = self.selected_identities as f64;
             [
@@ -443,19 +456,28 @@ impl PlannedKillMetrics {
         self.selected_expected += other.selected_expected;
         self.selected_unwanted += other.selected_unwanted;
         self.selected_unreviewed += other.selected_unreviewed;
+        self.unselected_unreviewed += other.unselected_unreviewed;
     }
 
     /// Every completion of the outstanding reviews passes, every completion
     /// fails, or additional evidence is needed to decide the requested floor.
     pub fn meets_precision_floor(&self, minimum: f64) -> Option<bool> {
-        let [lower, upper] = self.precision_bounds?;
-        if lower >= minimum {
-            Some(true)
-        } else if upper < minimum {
-            Some(false)
-        } else {
-            None
-        }
+        meets_floor(self.precision_bounds, minimum)
+    }
+
+    pub fn meets_census_recall_floor(&self, minimum: f64) -> Option<bool> {
+        meets_floor(self.census_recall_bounds, minimum)
+    }
+}
+
+fn meets_floor(bounds: Option<[f64; 2]>, minimum: f64) -> Option<bool> {
+    let [lower, upper] = bounds?;
+    if lower >= minimum {
+        Some(true)
+    } else if upper < minimum {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -470,6 +492,8 @@ fn planned_kill_metrics(rows: impl Iterator<Item = (bool, Option<bool>)>) -> Pla
                 Some(false) => metrics.selected_unwanted += 1,
                 None => metrics.selected_unreviewed += 1,
             }
+        } else if expected.is_none() {
+            metrics.unselected_unreviewed += 1;
         }
     }
     metrics.update_rates();
@@ -820,7 +844,9 @@ fn audit_recorded_plan_with_trials(
     }
     let mut trials = KillRiskTrials::default();
     let planned_kills = planned_kill_metrics(rows.values().map(|row| {
-        let expected = if row.must_not_act {
+        // The review schema prohibits a direct kill for either of these
+        // explicit constraints, including when should_kill itself is omitted.
+        let expected = if row.must_not_act || row.should_route_parent.is_some() {
             Some(false)
         } else {
             row.should_kill
@@ -2833,6 +2859,44 @@ mod tests {
     }
 
     #[test]
+    fn census_recall_bounds_cover_every_eligible_assignment_for_missing_reviews() {
+        // One wanted kill selected, one missed, one selected unknown, and two
+        // omitted unknowns. The worst/best completions are different assignments.
+        let mut rows = [
+            (true, Some(true)),
+            (false, Some(true)),
+            (true, None),
+            (false, None),
+            (false, None),
+            (false, Some(false)),
+        ];
+        let metrics = planned_kill_metrics(rows.into_iter());
+        assert_eq!(metrics.reviewed_recall, Some(0.5));
+        assert_eq!(metrics.census_recall_bounds, Some([0.25, 2.0 / 3.0]));
+        assert_eq!(metrics.meets_census_recall_floor(0.25), Some(true));
+        assert_eq!(metrics.meets_census_recall_floor(0.5), None);
+        assert_eq!(metrics.meets_census_recall_floor(0.7), Some(false));
+        let mut min: f64 = 1.0;
+        let mut max: f64 = 0.0;
+        for assignment in 0..8 {
+            for (bit, row) in rows[2..5].iter_mut().enumerate() {
+                row.1 = Some(assignment & (1 << bit) != 0);
+            }
+            let completed = planned_kill_metrics(rows.into_iter());
+            let recall = completed.reviewed_recall.unwrap();
+            assert_eq!(completed.census_recall_bounds, Some([recall, recall]));
+            min = min.min(recall);
+            max = max.max(recall);
+        }
+        assert_eq!(metrics.census_recall_bounds, Some([min, max]));
+        for selected in [true, false] {
+            let unknown =
+                planned_kill_metrics([(selected, None), (false, Some(false))].into_iter());
+            assert_eq!(unknown.meets_census_recall_floor(0.0), None);
+        }
+    }
+
+    #[test]
     fn precision_floor_agrees_with_every_possible_completion_of_missing_reviews() {
         for selected in 0..=6 {
             for wanted in 0..=selected {
@@ -2921,6 +2985,8 @@ mod tests {
             (4, 2)
         );
         assert!(corpus.planned_kills.precision_bounds.is_none());
+        assert_eq!(corpus.planned_kills.unselected_unreviewed, 2);
+        assert!(corpus.planned_kills.census_recall_bounds.is_none());
         write_manifest("training", std::slice::from_ref(&a));
         assert!(audit_recorded_corpus(&manifest)
             .unwrap_err()
@@ -2989,7 +3055,7 @@ mod tests {
 
     #[test]
     fn pooling_plan_kills_uses_target_counts_and_preserves_unknowns() {
-        let small = planned_kill_metrics([(true, Some(true))].into_iter());
+        let small = planned_kill_metrics([(true, Some(true)), (false, None)].into_iter());
         let large = planned_kill_metrics(
             [
                 (true, Some(false)),
@@ -3005,6 +3071,8 @@ mod tests {
         pooled.update_rates();
         assert_eq!(pooled.selected_identities, 4);
         assert_eq!(pooled.reviewed_recall, Some(0.5));
+        assert_eq!(pooled.unselected_unreviewed, 1);
+        assert_eq!(pooled.census_recall_bounds, Some([1.0 / 3.0, 2.0 / 3.0]));
         assert_eq!(pooled.precision_bounds, Some([0.25, 0.5]));
         assert!(pooled.precision.is_none());
     }
@@ -3109,6 +3177,12 @@ mod tests {
                 Some(snapshot.processes[parent].identity());
         }
         let audit = audit_recorded_plan(&snapshot, &labels).unwrap();
+        // The reviewed zombie with a direct kill is explicitly ineligible:
+        // its required remedy was a parent restart. Other such zombies and
+        // the protected process are also outside the unknown denominator.
+        assert_eq!(audit.planned_kills.selected_unwanted, 1);
+        assert_eq!(audit.planned_kills.selected_unreviewed, 0);
+        assert_eq!(audit.planned_kills.unselected_unreviewed, 6);
         let metrics = &audit.parent_routing;
         assert_eq!(
             (metrics.recorded_zombies, metrics.reviewed_expected),

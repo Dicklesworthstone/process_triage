@@ -41,9 +41,7 @@ impl CalibrationCurve {
         let num_bins = num_bins.max(1);
         // Use the same rounded boundaries for membership and displayed ranges.
         // For example, 0.3 / 0.1 rounds down to 2.9999999999999996.
-        let boundaries: Vec<f64> = (1..num_bins)
-            .map(|i| i as f64 / num_bins as f64)
-            .collect();
+        let boundaries: Vec<f64> = (1..num_bins).map(|i| i as f64 / num_bins as f64).collect();
 
         let mut bins: Vec<Vec<&CalibrationData>> = vec![Vec::new(); num_bins];
 

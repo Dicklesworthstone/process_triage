@@ -566,6 +566,9 @@ struct PlanAuditLimits {
     /// Required fraction of reviewed should_kill identities selected for a final kill
     #[arg(long, value_parser = parse_probability)]
     min_kill_recall: Option<f64>,
+    /// Minimum final kill recall across all possible completions of missing eligibility reviews
+    #[arg(long, value_parser = parse_probability)]
+    min_census_kill_recall: Option<f64>,
     /// Required fraction of reviewed zombies with a correct parent-directed restart
     #[arg(long, value_parser = parse_probability)]
     min_parent_routing_recall: Option<f64>,
@@ -11445,6 +11448,9 @@ impl PlanAuditLimits {
             .min_kill_precision
             .map(|minimum| kills.meets_precision_floor(minimum));
 
+        let census_recall_pass = self
+            .min_census_kill_recall
+            .map(|minimum| kills.meets_census_recall_floor(minimum));
         let risk_pass = self
             .max_false_kill_risk
             .map(|ceiling| risk.meets_ceiling(ceiling));
@@ -11469,14 +11475,33 @@ impl PlanAuditLimits {
             .is_some_and(|(floor, recall)| recall < floor)
         {
             ("below_parent_routing_recall", ExitCode::GoalUnreachable)
+        } else if census_recall_pass == Some(Some(false)) {
+            ("below_census_kill_recall", ExitCode::GoalUnreachable)
         } else if risk_pass == Some(Some(false)) {
             ("above_false_kill_risk_limit", ExitCode::GoalUnreachable)
-        } else if precision_pass == Some(None) || risk_pass == Some(None) {
+        } else if precision_pass == Some(None)
+            || risk_pass == Some(None)
+            || census_recall_pass == Some(None)
+        {
             ("incomplete", ExitCode::PartialFail)
         } else {
             ("passed", ExitCode::Clean)
         }
     }
+}
+
+fn plan_census_recall_summary(
+    kills: &pt_core::replay::evaluation::PlannedKillMetrics,
+    floor: f64,
+) -> String {
+    let estimate = match kills.census_recall_bounds {
+        Some([low, high]) => format!("{low:.3} to {high:.3}"),
+        None => "unavailable without a reviewed eligible kill".to_string(),
+    };
+    format!(
+        "\nFull-census kill recall: {estimate} across possible reviews, required minimum {floor:.3}. Selected {} of {} confirmed eligible targets. Eligibility remains unknown for {} selected and {} omitted observations.",
+        kills.selected_expected, kills.reviewed_expected, kills.selected_unreviewed, kills.unselected_unreviewed
+    )
 }
 
 fn plan_risk_summary(risk: &pt_core::replay::evaluation::PlannedKillRisk, ceiling: f64) -> String {
@@ -11488,6 +11513,70 @@ fn plan_risk_summary(risk: &pt_core::replay::evaluation::PlannedKillRisk, ceilin
     };
     format!("\nUnwanted kill recommendations: {estimate}, required maximum {ceiling:.4}. {} distinct process births, {} reviewed unwanted, {} unresolved, {} observations without bound identity.",
         risk.unique_process_births, risk.reviewed_unwanted, risk.unresolved_births, risk.observations_without_bound_identity)
+}
+
+#[cfg(test)]
+#[test]
+fn census_recall_floor_composes_with_the_reviewed_recall_and_precision_gates() {
+    use pt_core::replay::evaluation::{PlannedKillMetrics, PlannedKillRisk};
+
+    let cli = Cli::try_parse_from([
+        "pt-core",
+        "replay",
+        "audit-plan",
+        "--snapshot",
+        "capture.json",
+        "--labels",
+        "labels.json",
+        "--min-kill-recall",
+        "0.5",
+        "--min-kill-precision",
+        "0.8",
+        "--min-census-kill-recall",
+        "0.75",
+    ])
+    .unwrap();
+    let Some(Commands::Replay(ReplayArgs {
+        command: ReplayCommands::AuditPlan { limits, .. },
+    })) = cli.command
+    else {
+        panic!("expected plan audit limits");
+    };
+    let mut kills = PlannedKillMetrics {
+        reviewed_recall: Some(1.0),
+        precision_bounds: Some([1.0, 1.0]),
+        census_recall_bounds: Some([0.5, 1.0]),
+        ..Default::default()
+    };
+    let risk = PlannedKillRisk {
+        credibility: 0.95,
+        prior_alpha: 1.0,
+        prior_beta: 1.0,
+        unique_process_births: 0,
+        reviewed_unwanted: 0,
+        unresolved_births: 0,
+        observations_without_bound_identity: 0,
+        upper_bound_range: None,
+        trial_definition: "fixture",
+        assumptions: "fixture",
+    };
+    let status = |kills: &PlannedKillMetrics| limits.outcome(false, true, kills, &risk, None).0;
+    assert_eq!(status(&kills), "incomplete");
+    kills.census_recall_bounds = Some([0.8, 1.0]);
+    assert_eq!(status(&kills), "passed");
+    kills.precision_bounds = Some([0.5, 0.6]);
+    assert_eq!(status(&kills), "below_kill_precision");
+    kills.precision_bounds = Some([0.5, 1.0]);
+    kills.reviewed_recall = Some(0.4);
+    kills.census_recall_bounds = Some([0.3, 0.6]);
+    assert_eq!(status(&kills), "below_kill_recall");
+    kills.reviewed_recall = Some(0.6);
+    kills.census_recall_bounds = Some([0.4, 0.7]);
+    assert_eq!(status(&kills), "below_census_kill_recall");
+    assert_eq!(
+        limits.outcome(true, true, &kills, &risk, None).0,
+        "violation"
+    );
 }
 
 fn run_plan_corpus_audit(
@@ -11513,6 +11602,9 @@ fn run_plan_corpus_audit(
         corpus.planned_kills.selected_expected, corpus.planned_kills.selected_unwanted, corpus.planned_kills.selected_unreviewed,
         corpus.correct_parent_routes, corpus.reviewed_parent_routes,
     );
+    if let Some(floor) = limits.min_census_kill_recall {
+        summary.push_str(&plan_census_recall_summary(&corpus.planned_kills, floor));
+    }
     if let Some(ceiling) = limits.max_false_kill_risk {
         summary.push_str(&plan_risk_summary(&corpus.false_kill_risk, ceiling));
     }
@@ -11761,6 +11853,9 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
                     summary.push_str("\nNo final kill targets were selected to measure precision.");
                 }
             }
+            if let Some(floor) = limits.min_census_kill_recall {
+                summary.push_str(&plan_census_recall_summary(metrics, floor));
+            }
             if let Some(ceiling) = limits.max_false_kill_risk {
                 summary.push_str(&plan_risk_summary(&audit.false_kill_risk, ceiling));
             }
@@ -11787,6 +11882,7 @@ fn run_replay(global: &GlobalOpts, args: &ReplayArgs) -> ExitCode {
                     "min_kill_precision": limits.min_kill_precision,
                     "max_false_kill_risk": limits.max_false_kill_risk,
                     "min_kill_recall": limits.min_kill_recall,
+                    "min_census_kill_recall": limits.min_census_kill_recall,
                     "min_parent_routing_recall": limits.min_parent_routing_recall,
                     "schema_version": SCHEMA_VERSION,
                     "status": status,

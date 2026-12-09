@@ -227,6 +227,24 @@ precision requirement passes. If even the upper bound misses, the audit returns
 there are no selected kill targets, it returns `incomplete` (exit 3). A protected
 target still triggers a policy violation regardless of the requested floor.
 
+Use `--min-census-kill-recall 0.8` on `replay audit-plan` or `replay audit-corpus`
+when both selected and omitted targets have outstanding eligibility reviews.
+`--min-kill-recall` measures recall among confirmed eligible targets. The census
+floor checks every possible completion of the missing `should_kill` labels.
+Reviews that require a parent-directed restart or prohibit disruption establish
+that the target is ineligible for direct kill. The lower endpoint treats every
+unreviewed omission as a missed eligible kill
+and every unreviewed selection as ineligible. The upper endpoint reverses those
+assignments. A capture with one confirmed eligible kill selected and nine
+unreviewed omissions has reviewed recall 1.0 and census recall bounds [0.1, 1.0].
+The audit passes the census floor when the lower endpoint reaches it, returns
+`below_census_kill_recall` (exit 5) when the upper endpoint falls short,
+and returns `incomplete` (exit 3) when reviews could change the answer.
+Without a confirmed eligible target the denominator may be zero, so even a
+requested minimum of zero is incomplete. In a corpus the audit pools counts of
+process observations before computing bounds. A capture of the same birth at a
+later time counts as another reviewed or unreviewed opportunity.
+
 For a zombie that should receive a parent-directed restart, set its
 `should_route_parent` to a `ProcessIdentity` object using the parent's census
 `pid`, `start_id` and `uid`, with `quality` set to `Full` for a complete kernel
