@@ -1812,6 +1812,11 @@ pub struct ResourceObservationArtifact {
     pub actions: Vec<ResourceActionBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_predictions: Option<ResourcePredictionSnapshot>,
+    /// Run-level limitations known before artifact serialization, including a
+    /// timeout-shortened settle interval. Later persistence errors stay in the
+    /// live run result; these limitations do not invalidate independent readings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observation_limitations: Vec<Unavailable>,
     pub before: ResourceObservationWindow,
     pub after: ResourceObservationWindow,
 }
@@ -1985,6 +1990,10 @@ pub fn replay_resource_artifact(
         plan,
         &artifact.actions,
     );
+    report
+        .unavailable
+        .extend(artifact.observation_limitations.iter().cloned());
+    deduplicate_unavailable(&mut report.unavailable);
     report.limitations.push("Saved execution timestamps and target identities bind this apply run; boot-clock ordering is validated only to USER_HZ tick precision, not atomically within a tick. Wall-clock future checks use the host observation's millisecond resolution.".into());
     report.limitations.push("This is the historical observation window for the named apply run and bound action IDs, not a fresh verify-time measurement or an aggregate over every plan action.".into());
     report.limitations.push("Process rows cover only the exact executed PID incarnations, including their threads; they exclude child processes and whole service/cgroup workloads. RSS includes shared pages and is not reclaimable memory. CPU rates use each process's own read brackets; observed changes do not prove individual-action efficacy.".into());
@@ -2771,6 +2780,7 @@ mod tests {
             run_id: RUN.into(),
             actions: vec![ResourceActionBinding::from_saved(&saved).unwrap()],
             resource_predictions: None,
+            observation_limitations: Vec::new(),
             before,
             after,
         };

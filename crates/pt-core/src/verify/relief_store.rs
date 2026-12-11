@@ -497,6 +497,7 @@ fn finish_resource_run_with(
             .predictions
             .as_ref()
             .map(|predictions| predictions.snapshot().clone()),
+        observation_limitations: result.unavailable.clone(),
         before: before.clone(),
         after,
     };
@@ -803,8 +804,62 @@ mod tests {
             run_id: run_id.into(),
             actions: vec![ResourceActionBinding::from_saved(saved).unwrap()],
             resource_predictions: None,
+            observation_limitations: Vec::new(),
             before: window(start, Duration::ZERO),
             after: window(end, Duration::ZERO),
+        }
+    }
+
+    #[test]
+    fn historical_limitations_deduplicate_and_older_artifacts_keep_valid_measurements() {
+        let temp = tempfile::tempdir().unwrap();
+        let (plan, saved, digest) = fixture();
+        let legacy = artifact(&plan, &saved, &digest, RUN_A, 1000, 3000);
+        let path = persist_artifact(temp.path(), &legacy).unwrap();
+        let bytes = fs::read(path).unwrap();
+        let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(document.get("observation_limitations").is_none());
+        let decoded: ResourceObservationArtifact = serde_json::from_slice(&bytes).unwrap();
+        assert!(decoded.observation_limitations.is_empty());
+
+        let mut limited = artifact(&plan, &saved, &digest, RUN_B, 1000, 3000);
+        let reason = "optional probe did not complete";
+        limited.before.samples[0].unavailable.push(Unavailable {
+            source: "optional_probe".into(),
+            reason: reason.into(),
+        });
+        let limitation = Unavailable {
+            source: "before.optional_probe".into(),
+            reason: reason.into(),
+        };
+        // Collection reports can repeat a raw sample's limitation. Neither that
+        // overlap nor repeated stored entries should duplicate replay diagnostics.
+        limited.observation_limitations = vec![limitation.clone(), limitation];
+        persist_artifact(temp.path(), &limited).unwrap();
+        let restored = load_resource_runs(
+            temp.path(),
+            &plan,
+            &digest,
+            std::slice::from_ref(&saved),
+            &observation(4000),
+            None,
+        );
+        assert!(restored.rejected.is_empty());
+        assert_eq!(restored.reports.len(), 2);
+        for delta in &restored.reports {
+            assert!(delta.comparable);
+            assert_eq!(delta.available_memory_bytes.delta, Some(2_000_000.0));
+            let count = delta
+                .unavailable
+                .iter()
+                .filter(|item| item.source == "before.optional_probe" && item.reason == reason)
+                .count();
+            if delta.binding.as_ref().unwrap().run_id == RUN_A {
+                assert_eq!(count, 0, "an older artifact invents no run limitation");
+            } else {
+                assert_eq!(delta.binding.as_ref().unwrap().run_id, RUN_B);
+                assert_eq!(count, 1);
+            }
         }
     }
 
@@ -1270,9 +1325,26 @@ mod tests {
 
     #[test]
     fn timeout_budget_shortens_baseline_and_settle_without_changing_execution_evidence() {
-        let temp = tempfile::tempdir().unwrap();
         let (plan, saved, digest) = fixture();
+        let rate_window = |ms, duration| {
+            let mut measured = window(ms, duration);
+            for sample in &mut measured.samples {
+                let ticks = sample.pressure.sampled_at_ms / 10;
+                sample.cpu_times = Some(super::super::relief::HostCpuTimes {
+                    user: ticks,
+                    nice: 0,
+                    system: 0,
+                    idle: ticks,
+                    iowait: 0,
+                    irq: 0,
+                    softirq: 0,
+                    steal: 0,
+                });
+            }
+            measured
+        };
         for remaining_ms in [0, 50] {
+            let temp = tempfile::tempdir().unwrap();
             let mut run = begin_resource_run_with(
                 temp.path(),
                 &plan,
@@ -1288,7 +1360,7 @@ mod tests {
                             Duration::ZERO
                         }
                     );
-                    let measured = window(1000, duration);
+                    let measured = rate_window(1000, duration);
                     stream(&measured, callback);
                     Ok(measured)
                 },
@@ -1303,7 +1375,16 @@ mod tests {
                 .iter()
                 .any(|item| item.source == "settle_timeout_budget"));
             run.cap_settle_ms(remaining_ms);
+            run.cap_settle_ms(remaining_ms);
             assert_eq!(run.settle_ms, remaining_ms);
+            assert_eq!(
+                run.unavailable
+                    .iter()
+                    .filter(|item| item.source == "settle_timeout_budget")
+                    .count(),
+                1,
+                "repeating the same cap must not duplicate its limitation"
+            );
             let expected_ms = if cfg!(target_os = "linux") {
                 remaining_ms
             } else {
@@ -1315,7 +1396,7 @@ mod tests {
                 std::slice::from_ref(&saved),
                 |duration, callback| {
                     assert_eq!(duration, Duration::from_millis(expected_ms));
-                    let measured = window(3000, duration);
+                    let measured = rate_window(3000, duration);
                     stream(&measured, callback);
                     Ok(measured)
                 },
@@ -1336,11 +1417,39 @@ mod tests {
                 serde_json::from_slice(&fs::read(report.artifact_path.unwrap()).unwrap()).unwrap();
             assert_eq!(artifact.actions[0].status, "success");
             assert_eq!(artifact.actions[0].executed_at, saved.executed_at.unwrap());
-            let delta = report.resource_delta.unwrap();
-            assert!(delta.available_memory_bytes.delta.is_some());
-            if expected_ms == 0 {
-                assert!(delta.after_window.cpu_usage.is_none());
-                assert!(delta.after_window.pressure_rates.is_none());
+            assert!(artifact
+                .observation_limitations
+                .iter()
+                .any(|item| item.source == "settle_timeout_budget"));
+            let reloaded = load_resource_runs(
+                temp.path(),
+                &plan,
+                &digest,
+                std::slice::from_ref(&saved),
+                &observation(4000),
+                None,
+            );
+            assert!(reloaded.rejected.is_empty());
+            assert_eq!(reloaded.reports.len(), 1);
+            for delta in [report.resource_delta.as_ref().unwrap(), &reloaded.reports[0]] {
+                assert!(delta.comparable);
+                assert!(delta.available_memory_bytes.delta.is_some());
+                let limitations: Vec<_> = delta
+                    .unavailable
+                    .iter()
+                    .filter(|item| item.source == "settle_timeout_budget")
+                    .collect();
+                assert_eq!(limitations.len(), 1);
+                assert!(limitations[0]
+                    .reason
+                    .contains(&format!("120 ms to {remaining_ms} ms")));
+                if expected_ms == 0 {
+                    assert!(delta.after_window.cpu_usage.is_none());
+                    assert!(delta.after_window.pressure_rates.is_none());
+                } else {
+                    assert_eq!(delta.cpu.busy_percent.after, Some(50.0));
+                    assert_eq!(delta.cpu.busy_percent.delta, Some(0.0));
+                }
             }
         }
     }
@@ -1461,6 +1570,17 @@ mod tests {
             report.resource_delta.is_some(),
             "valid live observations survive a persistence failure"
         );
+        let delta = report.resource_delta.as_ref().unwrap();
+        assert!(delta
+            .unavailable
+            .iter()
+            .any(|item| item.source == "resource_samples"));
+        assert!(!delta
+            .unavailable
+            .iter()
+            .any(|item| item.source == "resource_artifact"));
+        // The artifact write failed after its limitations were captured. That
+        // later persistence failure belongs to the live result, not saved history.
         assert!(report
             .unavailable
             .iter()
