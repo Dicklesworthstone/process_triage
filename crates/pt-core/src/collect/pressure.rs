@@ -39,7 +39,8 @@ pub struct HostCpuCounters {
 
 /// CPU capacity observed over the same interval as process tick deltas.
 /// Percentages use the whole host as 100%, including unselected processes and
-/// kernel work. Idle and I/O-wait ticks are excluded from busy time.
+/// kernel work. Idle, I/O-wait and stolen ticks are excluded from busy time:
+/// hypervisor wait is not work that terminating a local process can reclaim.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HostCpuWindow {
     pub total_ticks: u64,
@@ -187,12 +188,13 @@ pub fn host_cpu_window(
         .try_fold(0_u64, |sum, tick| sum.checked_add(*tick))
         .filter(|total| *total > 0)
         .ok_or_else(|| "host CPU tick delta is zero or exceeds u64".to_string())?;
-    let idle_ticks = deltas[3]
+    let non_busy_ticks = deltas[3]
         .checked_add(deltas[4])
-        .ok_or_else(|| "host idle CPU tick delta exceeds u64".to_string())?;
+        .and_then(|ticks| ticks.checked_add(deltas[7]))
+        .ok_or_else(|| "host non-busy CPU tick delta exceeds u64".to_string())?;
     let busy_ticks = total_ticks
-        .checked_sub(idle_ticks)
-        .ok_or_else(|| "host idle CPU ticks exceed total ticks".to_string())?;
+        .checked_sub(non_busy_ticks)
+        .ok_or_else(|| "host non-busy CPU ticks exceed total ticks".to_string())?;
     Ok(HostCpuWindow {
         total_ticks,
         busy_ticks,
@@ -1612,17 +1614,65 @@ mod host_cpu_tests {
         let before = parse_host_cpu_counters(BEFORE).unwrap();
         let after = parse_host_cpu_counters(AFTER).unwrap();
         let window = host_cpu_window(&before, &after, Duration::from_secs(1)).unwrap();
-        // 200 total ticks, with 60 idle and 40 iowait. The 35 guest ticks are
-        // already in user/nice and do not increase either total or busy time.
+        // 200 total ticks, with 60 idle, 40 iowait and 10 stolen. The 35 guest
+        // ticks are already in user/nice and do not increase either total or
+        // busy time; stolen ticks remain in capacity, but are not local work.
         assert_eq!(window.total_ticks, 200);
-        assert_eq!(window.busy_ticks, 100);
+        assert_eq!(window.busy_ticks, 90);
         assert_eq!(window.logical_cpus, 2);
         assert_eq!(window.window_seconds, 1.0);
-        assert_eq!(window.busy_percent(), Some(50.0));
+        assert_eq!(window.busy_percent(), Some(45.0));
         assert_eq!(window.process_percent(40), Some(20.0));
-        assert_eq!(window.process_percent(100), Some(50.0));
-        assert_eq!(window.process_percent(101), None);
+        assert_eq!(window.process_percent(90), Some(45.0));
+        assert_eq!(window.process_percent(91), None);
         assert_eq!(window.process_percent(0), Some(0.0));
+    }
+
+    #[test]
+    fn host_window_only_credits_on_cpu_accounting_columns_as_busy() {
+        let before = HostCpuCounters {
+            ticks: [100; 8],
+            cpu_ids: BTreeSet::from([0]),
+        };
+        for (index, field) in HOST_CPU_FIELDS.iter().enumerate() {
+            let mut after = before.clone();
+            after.ticks[index] += 100;
+            let window = host_cpu_window(&before, &after, Duration::from_secs(1)).unwrap();
+            let on_cpu = matches!(index, 0 | 1 | 2 | 5 | 6);
+            assert_eq!(window.total_ticks, 100, "{field} remains in host capacity");
+            assert_eq!(window.busy_ticks, if on_cpu { 100 } else { 0 }, "{field}");
+            assert_eq!(
+                window.busy_percent(),
+                Some(if on_cpu { 100.0 } else { 0.0 }),
+                "{field}"
+            );
+            assert_eq!(
+                window.process_percent(1),
+                on_cpu.then_some(1.0),
+                "{field} cannot authorize process work beyond guest on-CPU time"
+            );
+        }
+    }
+
+    #[test]
+    fn stolen_capacity_does_not_increase_reclaimable_cpu_work() {
+        let before = HostCpuCounters {
+            ticks: [100; 8],
+            cpu_ids: BTreeSet::from([0]),
+        };
+        let mut after = before.clone();
+        after.ticks[0] += 25;
+        after.ticks[3] += 75;
+        let ordinary = host_cpu_window(&before, &after, Duration::from_secs(1)).unwrap();
+        // Replace idle capacity with hypervisor wait without changing any
+        // guest work or total observed capacity.
+        after.ticks[3] -= 50;
+        after.ticks[7] += 50;
+        let stolen = host_cpu_window(&before, &after, Duration::from_secs(1)).unwrap();
+        assert_eq!(ordinary, stolen);
+        assert_eq!(stolen.busy_percent(), Some(25.0));
+        assert_eq!(stolen.process_percent(25), Some(25.0));
+        assert_eq!(stolen.process_percent(26), None);
     }
 
     #[test]
@@ -1690,7 +1740,7 @@ mod host_cpu_tests {
         }
         let short = host_cpu_window(&before, &after, Duration::from_nanos(1)).unwrap();
         assert_eq!(short.window_seconds, 1e-9);
-        assert_eq!(short.busy_percent(), Some(50.0));
+        assert_eq!(short.busy_percent(), Some(45.0));
     }
 
     #[test]

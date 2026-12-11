@@ -16264,6 +16264,56 @@ mod executable_goal_tests {
     }
 
     #[test]
+    fn cpu_goal_does_not_select_cleanup_to_recover_hypervisor_wait() {
+        use pt_core::collect::pressure::{host_cpu_window, parse_host_cpu_counters};
+
+        let before = parse_host_cpu_counters(
+            "cpu 100 0 0 900 0 0 0 0\ncpu0 100 0 0 900 0 0 0 0\n",
+        )
+        .unwrap();
+        let goal_str = "reduce CPU below 50%";
+        let goal = parse_goal(goal_str).unwrap();
+        for (row, busy, contribution, selected) in [
+            // 25% local work, 25% idle, 50% stolen: the goal is already met.
+            ("125 0 0 925 0 0 0 50", 25.0, 25.0, false),
+            // An entirely waiting guest has no process CPU to reclaim.
+            ("100 0 0 950 0 0 0 50", 0.0, 0.0, false),
+            // Genuine local work still selects an otherwise eligible remedy.
+            ("180 0 0 920 0 0 0 0", 80.0, 40.0, true),
+        ] {
+            let after = parse_host_cpu_counters(&format!("cpu {row}\ncpu0 {row}\n")).unwrap();
+            let pressure = PlanningPressure {
+                cpu_usage: Some(host_cpu_window(&before, &after, Duration::from_secs(1)).unwrap()),
+                ..Default::default()
+            };
+            let baseline = pressure.cpu_goal_baseline().unwrap();
+            assert_eq!(baseline, busy);
+            let (mut candidates, plan) = fixture(&[(100, 0, contribution)]);
+            let output = build_goal_plan_from_executable_actions(
+                goal_str,
+                &goal,
+                baseline,
+                &mut candidates,
+                &plan,
+                &GoalResourceSnapshot::default(),
+            )
+            .unwrap();
+            assert!(output.result.feasible, "{row}");
+            assert_eq!(output.selected_pids.contains(&100), selected, "{row}");
+            assert_eq!(candidates[0]["goal_selected"], selected, "{row}");
+            assert_eq!(
+                output
+                    .warnings
+                    .iter()
+                    .any(|warning| warning == "cpu_target_already_met"),
+                !selected,
+                "{row}"
+            );
+            assert_eq!(output.resource_observations["cpu"]["busy_percent"], busy);
+        }
+    }
+
+    #[test]
     fn final_cpu_goal_preserves_original_usage_after_filtering() {
         let goal_str = "reduce CPU below 50%";
         let goal = parse_goal(goal_str).unwrap();
