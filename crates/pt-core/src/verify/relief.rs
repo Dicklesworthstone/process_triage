@@ -187,6 +187,7 @@ pub struct ResourceWindowSummary {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProcessResourceWindowSummary {
     pub sample_count: usize,
+    /// This process's own read brackets cover the requested observation interval.
     pub complete: bool,
     pub first_read_start_ns: Option<u64>,
     pub first_read_end_ns: Option<u64>,
@@ -1255,14 +1256,8 @@ fn summarize_process_window(
     let first_end = first.monotonic_end_ns.unwrap();
     let last_start = last.monotonic_start_ns.unwrap();
     let last_end = last.monotonic_end_ns.unwrap();
-    let Some(minimum_ns) = last_start.checked_sub(first_end).filter(|ns| *ns > 0) else {
-        unavailable(
-            &mut summary.unavailable,
-            "process_cpu",
-            "process read skew leaves no strictly positive observation interval",
-        );
-        return summary;
-    };
+    // The validated per-process read brackets are ordered and non-overlapping.
+    let minimum_ns = last_start - first_end;
     let maximum_ns = last_end - first_start;
     let midpoint_ns = ((u128::from(last_start) + u128::from(last_end))
         - (u128::from(first_start) + u128::from(first_end))) as f64
@@ -1270,6 +1265,18 @@ fn summarize_process_window(
     summary.observed_duration_ms = Some(midpoint_ns / 1_000_000.0);
     summary.minimum_duration_ms = Some(minimum_ns as f64 / 1_000_000.0);
     summary.maximum_duration_ms = Some(maximum_ns as f64 / 1_000_000.0);
+    // Later target or host reads can finish the host window after this process
+    // was last sampled. A shorter known interval must not certify completion
+    // of the requested baseline/settle window or receive relief credit.
+    if minimum_ns < window.requested_duration_ms * 1_000_000 {
+        summary.complete = false;
+        unavailable(
+            &mut summary.unavailable,
+            "process_window",
+            "process read brackets do not span the full requested observation interval",
+        );
+        return summary;
+    }
     summarize_process_storage_io(&observations, midpoint_ns / 1_000_000_000.0, &mut summary);
     let cpus = valid.first.pressure.cpus;
     let hz = valid
@@ -2208,8 +2215,11 @@ mod tests {
             write_bytes: 16384,
             cancelled_write_bytes: 32768,
         });
-        let measured = window(vec![first, last]);
+        let mut measured = window(vec![first, last]);
         assert_eq!(measured.requested_duration_ms, 1400);
+        // The process's guaranteed interval, rather than its midpoint or the
+        // host's longer interval, must cover the requested duration.
+        measured.requested_duration_ms = 990;
         let summary = summarize_process_window(&measured, &target);
         assert!(summary.complete);
         assert_eq!(summary.observed_duration_ms, Some(1000.0));
@@ -2222,6 +2232,50 @@ mod tests {
         assert_eq!(summary.storage_write_bytes_per_second, Some(16384.0));
         assert_eq!(summary.cancelled_write_bytes_per_second, Some(32768.0));
         assert!(summary.unavailable.is_empty());
+
+        for requested_ms in [991, 1000, 1400] {
+            measured.requested_duration_ms = requested_ms;
+            assert!(summarize_window(&measured).complete);
+            let short = summarize_process_window(&measured, &target);
+            assert!(!short.complete, "requested {requested_ms} ms");
+            assert_eq!(short.observed_duration_ms, Some(1000.0));
+            assert_eq!(short.minimum_duration_ms, Some(990.0));
+            assert_eq!(short.maximum_duration_ms, Some(1010.0));
+            assert_eq!(short.rss_bytes, Some(2_097_152));
+            assert_eq!(short.cpu_cores, None);
+            assert_eq!(short.cpu_host_percent, None);
+            assert_eq!(short.storage_read_bytes_per_second, None);
+            assert_eq!(short.storage_write_bytes_per_second, None);
+            assert_eq!(short.cancelled_write_bytes_per_second, None);
+            assert!(short
+                .unavailable
+                .iter()
+                .any(|error| error.source == "process_window"));
+        }
+    }
+
+    #[test]
+    fn touching_process_read_brackets_cannot_complete_a_nonzero_window() {
+        let target = ProcessIdentity::new(42, StartId::from_linux(BOOT, 10, 42), 1000);
+        let mut first = sample(1000, 100, 100, 0);
+        first.monotonic_end_ns = Some(1_100_000_000);
+        first.processes = vec![process_sample(&target, 1000, 100, 1_048_576)];
+        first.processes[0].monotonic_end_ns = Some(1_100_000_000);
+        let mut last = sample(1100, 120, 120, 0);
+        last.monotonic_end_ns = Some(1_200_000_000);
+        last.processes = vec![process_sample(&target, 1100, 110, 2_097_152)];
+        last.processes[0].monotonic_end_ns = Some(1_200_000_000);
+        let measured = window(vec![first, last]);
+        assert_eq!(measured.requested_duration_ms, 100);
+        assert!(summarize_window(&measured).complete);
+        let summary = summarize_process_window(&measured, &target);
+        assert!(!summary.complete);
+        assert_eq!(summary.observed_duration_ms, Some(100.0));
+        assert_eq!(summary.minimum_duration_ms, Some(0.0));
+        assert_eq!(summary.maximum_duration_ms, Some(200.0));
+        assert_eq!(summary.cpu_cores, None);
+        assert_eq!(summary.storage_read_bytes_per_second, None);
+        assert_eq!(summary.rss_bytes, Some(2_097_152));
     }
 
     #[test]
@@ -2746,6 +2800,105 @@ mod tests {
                 1_048_576,
             )];
         }
+    }
+
+    #[test]
+    fn delayed_reads_preserve_independent_relief_without_crediting_a_short_process_window() {
+        let (mut artifact, mut plan, mut saved, _) = artifact_fixture();
+        attach_process_evidence(&mut artifact);
+        let target = artifact.actions[0].target.clone();
+        let other = ProcessIdentity::new(43, StartId::from_linux(BOOT, 10, 43), 1000);
+        let mut action = plan.actions[0].clone();
+        action.action_id = "renice-43".into();
+        action.target = other.clone();
+        action.order = 1;
+        plan.actions.push(action);
+        let mut execution = saved[0].clone();
+        execution.action_id = "renice-43".into();
+        execution.pid = 43;
+        execution.target = Some(other.clone());
+        artifact
+            .actions
+            .push(ResourceActionBinding::from_saved(&execution).unwrap());
+        saved.push(execution);
+        artifact.plan_sha256 = plan_digest(&plan);
+        for sample in &mut artifact.before.samples {
+            let mut process = sample.processes[0].clone();
+            process.target = other.clone();
+            sample.processes.push(process);
+        }
+
+        let mut first = artifact.after.samples[0].clone();
+        first.monotonic_end_ns = Some(3_100_000_000);
+        first.pressure.sampled_at_ms = 3100;
+        first.processes = vec![
+            process_sample(&target, 3010, 250, 1_048_576),
+            process_sample(&other, 3050, 250, 1_048_576),
+        ];
+        first.processes[0].monotonic_end_ns = Some(3_020_000_000);
+        let mut last = artifact.after.samples[1].clone();
+        last.monotonic_start_ns = Some(4_100_000_000);
+        last.monotonic_end_ns = Some(18_100_000_000);
+        last.pressure.sampled_at_ms = 18_100;
+        last.cpu_times.as_mut().unwrap().user = 800;
+        last.cpu_times.as_mut().unwrap().idle = 2600;
+        last.processes = vec![
+            process_sample(&target, 4110, 275, 1_048_576),
+            process_sample(&other, 18_050, 625, 1_048_576),
+        ];
+        last.processes[0].monotonic_end_ns = Some(4_120_000_000);
+
+        // The second capture starts after one second's sleep. Reading the
+        // later target takes fourteen more seconds and finishes the host's
+        // requested window, but the early target was observed for only 1.1 s.
+        let clock = Cell::new(3000u64);
+        let mut captures = vec![first, last].into_iter();
+        artifact.after = collect_window_with(
+            Duration::from_secs(15),
+            || {
+                let sample = captures.next().unwrap();
+                assert_eq!(sample.monotonic_start_ns, Some(clock.get() * 1_000_000));
+                clock.set(sample.monotonic_end_ns.unwrap() / 1_000_000);
+                sample
+            },
+            |duration| clock.set(clock.get() + duration.as_millis() as u64),
+            || Duration::from_millis(clock.get()),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(artifact.after.samples.len(), 2);
+        let current = sample(20_000, 1000, 3000, 900_000);
+        let report = replay_resource_artifact(
+            &artifact,
+            &plan,
+            &artifact.plan_sha256,
+            &saved,
+            &current,
+            None,
+        )
+        .unwrap();
+        assert!(report.comparable);
+        assert_eq!(report.cpu.busy_percent.delta, Some(-60.0));
+        assert_eq!(report.available_memory_bytes.delta, Some(1_000_000.0));
+        assert_eq!(report.processes.len(), 2);
+        let short = &report.processes[0];
+        assert!(!short.comparable);
+        assert!(!short.after_window.complete);
+        assert_eq!(short.after_window.observed_duration_ms, Some(1100.0));
+        assert_eq!(short.after_window.minimum_duration_ms, Some(1090.0));
+        assert_eq!(short.cpu_cores.before, Some(1.0));
+        assert_eq!(short.cpu_cores.after, None);
+        assert_eq!(short.cpu_cores.delta, None);
+        assert_eq!(short.rss_bytes.after, Some(1_048_576.0));
+        assert_eq!(short.rss_bytes.delta, None);
+        assert_eq!(short.storage_read_bytes_per_second.after, None);
+        assert_eq!(short.storage_read_bytes_per_second.delta, None);
+        let independent = &report.processes[1];
+        assert!(independent.comparable);
+        assert_eq!(independent.after_window.minimum_duration_ms, Some(15_000.0));
+        assert_eq!(independent.cpu_cores.delta, Some(-0.75));
+        assert_eq!(independent.rss_bytes.delta, Some(-1_048_576.0));
+        assert_eq!(independent.storage_read_bytes_per_second.delta, Some(0.0));
     }
 
     #[test]
