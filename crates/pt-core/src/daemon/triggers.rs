@@ -1618,10 +1618,24 @@ mod tests {
 
         assert!(evaluate_triggers(&config, &mut state, &reading(0, Some(30.0), 0)).is_empty());
         assert!(evaluate_triggers(&config, &mut state, &reading(1, None, 0)).is_empty());
+        // The first restored PSI line establishes a counter baseline. Its
+        // rolling average cannot stand in for an observed pressure interval.
         assert!(
             evaluate_triggers(&config, &mut state, &reading(2, Some(30.0), 300_000)).is_empty()
         );
-        let fired = evaluate_triggers(&config, &mut state, &reading(3, Some(30.0), 600_000));
+        assert_eq!(
+            state.pressure.last_assessment.as_ref().unwrap().memory_some,
+            None
+        );
+        assert!(
+            evaluate_triggers(&config, &mut state, &reading(3, Some(30.0), 600_000)).is_empty(),
+            "one measured hot interval cannot confirm sustained pressure"
+        );
+        assert_eq!(
+            state.pressure.last_assessment.as_ref().unwrap().memory_some,
+            Some(30.0)
+        );
+        let fired = evaluate_triggers(&config, &mut state, &reading(4, Some(30.0), 900_000));
         assert_eq!(fired.len(), 1);
         let regime = fired[0].pressure_regime.as_ref().unwrap();
         assert_eq!(regime.kind, RegimeKind::MemoryExhaustion);
@@ -1633,29 +1647,29 @@ mod tests {
         // interrupts the recovery streak even though MemAvailable is absent
         // throughout the entire pressure episode.
         for (tick, average) in [
-            (4, Some(0.0)),
-            (5, None),
-            (6, Some(0.0)),
-            (7, Some(-1.0)),
-            (8, Some(0.0)),
+            (5, Some(0.0)),
+            (6, None),
+            (7, Some(0.0)),
+            (8, Some(-1.0)),
+            (9, Some(0.0)),
         ] {
             assert!(
-                evaluate_triggers(&config, &mut state, &reading(tick, average, 600_000)).is_empty()
+                evaluate_triggers(&config, &mut state, &reading(tick, average, 900_000)).is_empty()
             );
             assert!(state
                 .pressure
                 .active
                 .contains_key(&RegimeKind::MemoryExhaustion));
         }
-        assert!(evaluate_triggers(&config, &mut state, &reading(9, Some(0.0), 600_000)).is_empty());
+        assert!(evaluate_triggers(&config, &mut state, &reading(10, Some(0.0), 900_000)).is_empty());
         assert!(!state
             .pressure
             .active
             .contains_key(&RegimeKind::MemoryExhaustion));
         assert!(
-            evaluate_triggers(&config, &mut state, &reading(10, Some(30.0), 900_000)).is_empty()
+            evaluate_triggers(&config, &mut state, &reading(11, Some(30.0), 1_200_000)).is_empty()
         );
-        let repeated = evaluate_triggers(&config, &mut state, &reading(11, Some(30.0), 1_200_000));
+        let repeated = evaluate_triggers(&config, &mut state, &reading(12, Some(30.0), 1_500_000));
         assert_eq!(repeated.len(), 1);
         assert_eq!(
             repeated[0].pressure_regime.as_ref().unwrap().kind,

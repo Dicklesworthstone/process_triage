@@ -221,21 +221,21 @@ fn valid_window_interval(window: &PressureWindow) -> bool {
 }
 
 /// Read the same validated PSI value for classification and episode tracking.
-/// An invalid supplied fraction is unknown, not a quiet sample or permission to
-/// replace the selected interval with a different rolling average.
+/// A missing or invalid supplied fraction is unknown, not a quiet sample or
+/// permission to replace the selected interval with a different rolling average.
 fn psi_stall_percent(
     resource: Option<crate::collect::pressure::PsiResource>,
     window: Option<&PressureWindow>,
     window_some: Option<f64>,
 ) -> Option<f64> {
     let some = resource?.some?;
-    if !some.is_valid() || window.is_some_and(|window| !valid_window_interval(window)) {
+    if !some.is_valid() {
         return None;
     }
-    match window_some {
-        Some(fraction) if fraction.is_finite() && (0.0..=1.0).contains(&fraction) => {
-            Some(fraction * 100.0)
-        }
+    match window {
+        Some(window) if valid_window_interval(window) => window_some
+            .filter(|fraction| fraction.is_finite() && (0.0..=1.0).contains(fraction))
+            .map(|fraction| fraction * 100.0),
         Some(_) => None,
         None => Some(some.avg10),
     }
@@ -334,8 +334,10 @@ pub fn assess(
     } else if let Some(ratio) =
         load_ratio.filter(|_| snapshot.cpu.and_then(|resource| resource.some).is_none())
     {
-        // Missing PSI permits a load-only diagnosis; malformed PSI or a selected
-        // window cannot silently change the source of a pressure episode.
+        // Absent current PSI permits a separate, explicitly labeled load-only
+        // diagnosis, including on hosts that never provide PSI. When PSI is
+        // present, malformed lines or unavailable window fractions stay unknown.
+        // Callers bind active episodes to their original evidence sources.
         let level = t.load_ratio.severity(ratio);
         severity.cpu = t.load_ratio.scale(ratio);
         push(
@@ -1829,6 +1831,159 @@ mod tests {
     }
 
     #[test]
+    fn missing_some_stall_windows_cannot_confirm_or_clear_regimes() {
+        let thresholds = PressureThresholds::default();
+        for available in [GB, 24 * GB] {
+            let mut baseline = snapshot(8, 0.0);
+            baseline.meminfo.as_mut().unwrap().available = Some(available);
+            for resource in [&mut baseline.cpu, &mut baseline.memory, &mut baseline.io] {
+                *resource = psi(40.0, 40.0);
+                resource.as_mut().unwrap().some.as_mut().unwrap().total_us = 100_000;
+            }
+            let hot = assess(&baseline, None, None, &thresholds);
+            let expected = vec![
+                RegimeKind::CpuContention,
+                RegimeKind::IoBound,
+                if available == GB {
+                    RegimeKind::MemoryExhaustion
+                } else {
+                    RegimeKind::CacheBloat
+                },
+            ];
+            assert_eq!(kinds(&hot), expected);
+
+            // A missing interval is neither the current average's apparent
+            // recovery nor its apparent ongoing incident. Exercise both values
+            // through the real snapshot-to-window collector.
+            for average in [0.0, 40.0] {
+                for gap in [
+                    "counter_reset",
+                    "baseline_resource",
+                    "baseline_some",
+                    "current_some",
+                ] {
+                    let mut before = baseline.clone();
+                    let mut after = baseline.clone();
+                    after.sampled_at_ms = 1_000;
+                    for resource in [&mut after.cpu, &mut after.memory, &mut after.io] {
+                        let line = resource.as_mut().unwrap().some.as_mut().unwrap();
+                        line.avg10 = average;
+                        line.avg60 = average;
+                        line.avg300 = average;
+                        if gap == "counter_reset" {
+                            line.total_us -= 1;
+                        } else if gap == "current_some" {
+                            resource.as_mut().unwrap().some = None;
+                        }
+                    }
+                    for resource in [&mut before.cpu, &mut before.memory, &mut before.io] {
+                        match gap {
+                            "baseline_resource" => *resource = None,
+                            "baseline_some" => resource.as_mut().unwrap().some = None,
+                            _ => {}
+                        }
+                    }
+                    let window =
+                        crate::collect::pressure::pressure_window(&before, &after).unwrap();
+                    let unknown = assess(&after, Some(&window), None, &thresholds);
+                    assert!(unknown.regimes.is_empty(), "{gap}/{average}/{available}");
+                    assert_eq!(unknown.severity, ResourceSeverity::default());
+                    assert_eq!(unknown.cpu_some, None);
+                    assert_eq!(unknown.memory_some, None);
+                    assert_eq!(unknown.io_some, None);
+                    let observed = |kind| {
+                        // This episode was established by PSI. A currently
+                        // absent CPU source cannot switch it to load-only data.
+                        regime_evidence_available(kind, &after, Some(&window), None, true, false)
+                    };
+                    for kind in &expected {
+                        assert!(!observed(*kind), "{gap}/{average}/{kind:?}");
+                    }
+                    let mut tracker = RegimeTracker::new(1, 1);
+                    assert!(tracker.update_observed(Some(&unknown), observed).is_empty());
+                    let active = tracker.update(&hot);
+                    assert_eq!(active.len(), expected.len());
+                    assert_eq!(tracker.update_observed(Some(&unknown), observed), active);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn some_stall_windows_keep_exact_zero_and_interrupt_recovery_across_a_gap() {
+        let thresholds = PressureThresholds::default();
+        let mut before = snapshot(8, 0.0);
+        before.meminfo.as_mut().unwrap().available = Some(GB);
+        before.cpu = psi(40.0, 40.0);
+        before.memory = before.cpu;
+        before.io = before.cpu;
+        let hot = assess(&before, None, None, &thresholds);
+        let mut after = before.clone();
+        after.sampled_at_ms = 1_000;
+        let quiet_window = crate::collect::pressure::pressure_window(&before, &after).unwrap();
+        let quiet = assess(&after, Some(&quiet_window), None, &thresholds);
+        assert!(
+            quiet.regimes.is_empty(),
+            "unchanged totals are a measured zero"
+        );
+        assert_eq!(quiet.cpu_some, Some(0.0));
+        assert_eq!(quiet.memory_some, Some(0.0));
+        assert_eq!(quiet.io_some, Some(0.0));
+        let observed_quiet = |kind| {
+            regime_evidence_available(kind, &after, Some(&quiet_window), None, true, false)
+        };
+
+        let mut tracker = RegimeTracker::new(2, 2);
+        assert!(tracker.update(&hot).is_empty());
+        let active = tracker.update(&hot);
+        assert_eq!(active.len(), 3);
+        assert_eq!(tracker.update_observed(Some(&quiet), observed_quiet), active);
+
+        let mut missing = before.clone();
+        missing.cpu = None;
+        missing.memory = None;
+        missing.io = None;
+        let missing_window = crate::collect::pressure::pressure_window(&missing, &after).unwrap();
+        let unknown = assess(&after, Some(&missing_window), None, &thresholds);
+        assert_eq!(
+            tracker.update_observed(Some(&unknown), |kind| {
+                regime_evidence_available(kind, &after, Some(&missing_window), None, true, false)
+            }),
+            active
+        );
+        assert_eq!(tracker.update_observed(Some(&quiet), observed_quiet), active);
+        assert!(tracker
+            .update_observed(Some(&quiet), observed_quiet)
+            .is_empty());
+
+        // Fresh interval totals detect renewed stalls even before avg10 rises.
+        for resource in [&mut after.cpu, &mut after.memory, &mut after.io] {
+            let line = resource.as_mut().unwrap().some.as_mut().unwrap();
+            line.avg10 = 0.0;
+            line.avg60 = 0.0;
+            line.avg300 = 0.0;
+            line.total_us = 400_000;
+        }
+        let renewed_window = crate::collect::pressure::pressure_window(&before, &after).unwrap();
+        let renewed = assess(&after, Some(&renewed_window), None, &thresholds);
+        assert_eq!(kinds(&renewed), kinds(&hot));
+        assert_eq!(renewed.cpu_some, Some(40.0));
+        assert_eq!(renewed.memory_some, Some(40.0));
+        assert_eq!(renewed.io_some, Some(40.0));
+        assert!(renewed.regimes.iter().all(|regime| !regime.sustained));
+        let observed_renewed = |kind| {
+            regime_evidence_available(kind, &after, Some(&renewed_window), None, true, false)
+        };
+        assert!(tracker
+            .update_observed(Some(&renewed), observed_renewed)
+            .is_empty());
+        assert_eq!(
+            tracker.update_observed(Some(&renewed), observed_renewed),
+            active
+        );
+    }
+
+    #[test]
     fn invalid_window_intervals_cannot_confirm_or_clear_regimes() {
         let mut snap = snapshot(8, 0.0);
         snap.cpu = psi(40.0, 40.0);
@@ -2062,6 +2217,84 @@ mod tests {
         assert_eq!(kinds(&a), vec![RegimeKind::CpuContention]);
         assert!(a.regimes[0].explanation.contains("no CPU pressure data"));
         assert_eq!(a.cpu_some, None);
+    }
+
+    #[test]
+    fn load_only_windows_cannot_replace_psi_episode_evidence() {
+        let thresholds = PressureThresholds::default();
+        let mut before = snapshot(8, 20.0);
+        before.cpu = psi(40.0, 40.0);
+        let psi_assessment = assess(&before, None, None, &thresholds);
+        for missing_resource in [false, true] {
+            let mut after = before.clone();
+            after.sampled_at_ms = 1_000;
+            if missing_resource {
+                after.cpu = None;
+            } else {
+                after.cpu.as_mut().unwrap().some = None;
+            }
+            let window = crate::collect::pressure::pressure_window(&before, &after).unwrap();
+            let load_assessment = assess(&after, Some(&window), None, &thresholds);
+            assert_eq!(kinds(&load_assessment), vec![RegimeKind::CpuContention]);
+            assert_eq!(load_assessment.cpu_some, None);
+            assert!(load_assessment.regimes[0]
+                .explanation
+                .contains("no CPU pressure data"));
+            let observed = |kind, psi_required| {
+                regime_evidence_available(
+                    kind,
+                    &after,
+                    Some(&window),
+                    None,
+                    psi_required,
+                    !psi_required,
+                )
+            };
+            assert!(observed(RegimeKind::CpuContention, false));
+            assert!(!observed(RegimeKind::CpuContention, true));
+
+            let mut psi_tracker = RegimeTracker::new(1, 1);
+            assert!(psi_tracker
+                .update_observed(Some(&load_assessment), |kind| observed(kind, true))
+                .is_empty());
+            let psi_active = psi_tracker.update(&psi_assessment);
+            assert_eq!(
+                psi_tracker.update_observed(Some(&load_assessment), |kind| observed(kind, true)),
+                psi_active
+            );
+            let mut load_tracker = RegimeTracker::new(1, 1);
+            assert_eq!(
+                load_tracker.update_observed(Some(&load_assessment), |kind| observed(kind, false)),
+                vec![(RegimeKind::CpuContention, Severity::Crit)]
+            );
+
+            // Repeated windows also support recovery on hosts without PSI,
+            // while quiet load cannot clear an episode established by PSI.
+            let mut quiet = after.clone();
+            quiet.sampled_at_ms += 1_000;
+            quiet.load.as_mut().unwrap().one = 0.0;
+            let quiet_window = crate::collect::pressure::pressure_window(&after, &quiet).unwrap();
+            let quiet_assessment = assess(&quiet, Some(&quiet_window), None, &thresholds);
+            assert!(quiet_assessment.regimes.is_empty());
+            let observed_quiet = |kind, psi_required| {
+                regime_evidence_available(
+                    kind,
+                    &quiet,
+                    Some(&quiet_window),
+                    None,
+                    psi_required,
+                    !psi_required,
+                )
+            };
+            assert!(load_tracker
+                .update_observed(Some(&quiet_assessment), |kind| observed_quiet(kind, false))
+                .is_empty());
+            assert_eq!(
+                psi_tracker
+                    .update_observed(Some(&quiet_assessment), |kind| observed_quiet(kind, true)),
+                psi_active
+            );
+        }
     }
 
     #[test]
