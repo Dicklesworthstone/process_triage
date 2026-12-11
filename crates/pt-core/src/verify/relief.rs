@@ -241,6 +241,15 @@ pub struct ProcessResourceDelta {
     pub unavailable: Vec<Unavailable>,
 }
 
+/// Boot-clock bounds recovered from the validated raw resource windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceObservationBounds {
+    pub before_first_start_ns: u64,
+    pub before_last_end_ns: u64,
+    pub after_first_start_ns: u64,
+    pub after_last_end_ns: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResourceEvidenceBinding {
     pub run_id: String,
@@ -249,6 +258,10 @@ pub struct ResourceEvidenceBinding {
     /// Execution clocks have whole-tick precision, not nanosecond precision.
     pub execution_clock_resolution_ns: u64,
     pub timing_validation: String,
+    /// Supplemental goal observations must surround these execution windows.
+    /// Older serialized reports have no trustworthy monotonic bounds to reuse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_bounds: Option<ResourceObservationBounds>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,7 +345,7 @@ pub fn parse_host_cpu_times(content: &str) -> Result<HostCpuTimes, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn boot_clock_ns() -> Result<u64, String> {
+pub(super) fn boot_clock_ns() -> Result<u64, String> {
     let mut clock = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -1982,6 +1995,12 @@ pub fn replay_resource_artifact(
         boot_id: before.boot_id.to_string(),
         execution_clock_resolution_ns: 1_000_000_000u64.div_ceil(hz),
         timing_validation: "execution_tick_interval_overlaps_inter_window_gap".into(),
+        observation_bounds: Some(ResourceObservationBounds {
+            before_first_start_ns: before.first.monotonic_start_ns.unwrap(),
+            before_last_end_ns: before_end,
+            after_first_start_ns: after_start,
+            after_last_end_ns: after_end,
+        }),
     });
     attach_prediction_comparison(
         &mut report,

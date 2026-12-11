@@ -118,7 +118,7 @@ fn canonical_run_id(id: &str) -> bool {
     uuid::Uuid::parse_str(id).is_ok_and(|uuid| !uuid.is_nil() && uuid.to_string() == id)
 }
 
-fn no_follow(options: &mut OpenOptions) {
+pub(super) fn no_follow(options: &mut OpenOptions) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -130,7 +130,7 @@ fn no_follow(options: &mut OpenOptions) {
     let _ = options;
 }
 
-fn ensure_action_directory(path: &Path, create: bool) -> Result<(), String> {
+pub(super) fn ensure_action_directory(path: &Path, create: bool) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(()),
         Ok(_) => Err("the action evidence path is not a regular directory".into()),

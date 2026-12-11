@@ -104,6 +104,11 @@ use pt_core::tui::{
     run_ftui, App, ExecutionOutcome, PressureOverview, PressureUnit, RefreshOutcome, UndoBatch,
     UndoOverview, UndoRestoreOutcome,
 };
+use pt_core::verify::goal_observation::{
+    load_goal_observations, persist_goal_observations, FileIdentity, GoalObservationCapture,
+    GoalObservationReplayReport, GoalObservationScope, GoalObservationSnapshot,
+    RequestedPortObservation,
+};
 use pt_core::verify::relief::{capture_resource_observation, ResourceDelta, DEFAULT_SETTLE_MS};
 use pt_core::verify::relief_store::{
     begin_resource_run, finish_resource_run, load_resource_runs, ResourceRun,
@@ -42479,6 +42484,240 @@ mod planning_pressure_tests {
         }
     }
 
+    fn supplementary_goal_history_fixture(
+        run_id: &str,
+    ) -> (
+        ResourceDelta,
+        pt_core::verify::goal_observation::ReplayedGoalObservations,
+    ) {
+        use pt_core::collect::disk::{DiskMountIdentity, DiskMountObservation};
+        use pt_core::verify::goal_observation::{
+            GoalObservationClock, ProcessCensusScope, ReplayedGoalObservations,
+        };
+        use pt_core::verify::relief::{
+            compare_resource_windows, ResourceEvidenceBinding, ResourceObservationBounds,
+        };
+
+        let boot = "11111111-1111-4111-8111-111111111111";
+        let mut delta =
+            compare_resource_windows(&goal_test_window(1000, 100), &goal_test_window(2000, 100));
+        delta.binding = Some(ResourceEvidenceBinding {
+            run_id: run_id.into(),
+            action_ids: vec![format!("kill-{run_id}")],
+            boot_id: boot.into(),
+            execution_clock_resolution_ns: 10_000_000,
+            timing_validation: "execution_tick_interval_overlaps_inter_window_gap".into(),
+            observation_bounds: Some(ResourceObservationBounds {
+                before_first_start_ns: 1_000_000_000,
+                before_last_end_ns: 1_000_000_001,
+                after_first_start_ns: 2_000_000_000,
+                after_last_end_ns: 2_000_000_001,
+            }),
+        });
+        let disk = |available| DiskMountObservation {
+            identity: DiskMountIdentity {
+                boot_id: boot.into(),
+                mount_namespace_device: 1,
+                mount_namespace_inode: 3,
+                mount_id: 4,
+                filesystem_type: "ext4".into(),
+                mount_root_sha256: "a".repeat(64),
+                mount_source_sha256: "b".repeat(64),
+                mount_options_sha256: "c".repeat(64),
+                ..Default::default()
+            },
+            mount_point: "/goal-data".into(),
+            total_bytes: Some(1_000),
+            free_bytes: Some(available),
+            available_bytes: Some(available),
+            ..Default::default()
+        };
+        let before = GoalObservationSnapshot {
+            clock: GoalObservationClock {
+                boot_id: boot.into(),
+                monotonic_start_ns: 800_000_000,
+                monotonic_end_ns: 900_000_000,
+            },
+            process_scope: Some(ProcessCensusScope {
+                pid_namespace: FileIdentity { device: 1, inode: 2 },
+                mount_namespace: FileIdentity { device: 1, inode: 3 },
+                procfs: FileIdentity { device: 4, inode: 5 },
+                effective_uid: 1000,
+                include_kernel_threads: false,
+            }),
+            process_count: Some(10),
+            total_fds: Some(100),
+            network_namespace: Some(FileIdentity { device: 1, inode: 6 }),
+            ports_complete: true,
+            ports: vec![
+                RequestedPortObservation {
+                    port: 3000,
+                    occupied: Some(true),
+                },
+                RequestedPortObservation {
+                    port: 4000,
+                    occupied: Some(true),
+                },
+            ],
+            disk_space: Some(disk(100)),
+        };
+        let mut after = before.clone();
+        after.clock.monotonic_start_ns = 2_100_000_000;
+        after.clock.monotonic_end_ns = 2_200_000_000;
+        after.process_count = Some(8);
+        after.total_fds = Some(80);
+        after.ports[0].occupied = Some(false);
+        after.disk_space = Some(disk(300));
+        (
+            delta,
+            ReplayedGoalObservations {
+                run_id: run_id.into(),
+                before,
+                after,
+                unavailable: Vec::new(),
+            },
+        )
+    }
+
+    #[test]
+    fn historical_goal_observations_assess_counts_descriptors_ports_disk_and_original_branches() {
+        let (delta, observed) =
+            supplementary_goal_history_fixture("33333333-3333-4333-8333-333333333333");
+        let observations = GoalObservationReplayReport {
+            runs: vec![observed],
+            ..Default::default()
+        };
+        for (goal, expected) in [
+            ("free 2 processes", true),
+            ("free 3 processes", false),
+            ("processes < 10", true),
+            ("free 20 FDs", true),
+            ("free 21 FDs", false),
+            ("free-disk 200B on /goal-data", true),
+            ("free-disk 201B on /goal-data", false),
+            (
+                "(free 2 processes AND free 20 FDs) AND release port 3000",
+                true,
+            ),
+            ("free 20 FDs AND release port 4000", false),
+            ("free 1B RAM OR release port 3000", true),
+            ("free 1B RAM AND release port 3000", false),
+        ] {
+            let document = serde_json::json!({"goal": goal});
+            assert!(needs_supplementary_goal_observations(&document));
+            let report = historical_goal_attainment_with_observations(
+                &document,
+                std::slice::from_ref(&delta),
+                &observations,
+            )
+            .unwrap();
+            assert_eq!(report["runs"][0]["met"], expected, "{goal}");
+            assert_eq!(
+                report["runs"][0]["supplementary_after_clock"]["monotonic_end_ns"],
+                2_200_000_000u64
+            );
+        }
+        let document = serde_json::json!({
+            "args": {"goal": "release port 4000 OR release port 3000"},
+            "goal_summary": {"targets": [{"resource": "port_4000"}]}
+        });
+        assert_eq!(saved_goal_ports(&document), BTreeSet::from([3000, 4000]));
+        let report =
+            historical_goal_attainment_with_observations(&document, &[delta], &observations)
+                .unwrap();
+        assert_eq!(report["runs"][0]["met"], true);
+        assert_eq!(report["runs"][0]["targets"][0]["met"], false);
+        assert_eq!(report["runs"][0]["targets"][1]["met"], true);
+        for goal in ["relieve", "cpu-pressure", "free 1B RAM", "not a goal"] {
+            assert!(!needs_supplementary_goal_observations(
+                &serde_json::json!({"goal": goal})
+            ));
+        }
+    }
+
+    #[test]
+    fn historical_partial_goal_readings_keep_absolute_after_values_and_unknown_reductions() {
+        let (delta, mut observed) =
+            supplementary_goal_history_fixture("33333333-3333-4333-8333-333333333333");
+        observed.before.process_count = None;
+        observed.before.total_fds = None;
+        observed.after.ports_complete = false;
+        // The loader sanitizes an unproven absence to None, retaining positive
+        // occupancy even when another part of the binding census was missing.
+        observed.after.ports[0].occupied = None;
+        let observations = GoalObservationReplayReport {
+            runs: vec![observed],
+            ..Default::default()
+        };
+        for (goal, expected) in [
+            ("processes < 10", Some(true)),
+            ("free 1 process", None),
+            ("free 1 FD", None),
+            ("release port 3000", None),
+            ("release port 4000", Some(false)),
+            ("release port 4000 AND free 1 FD", Some(false)),
+            ("processes < 10 OR free 1 FD", Some(true)),
+        ] {
+            let report = historical_goal_attainment_with_observations(
+                &serde_json::json!({"goal": goal}),
+                std::slice::from_ref(&delta),
+                &observations,
+            )
+            .unwrap();
+            assert_eq!(report["runs"][0]["met"].as_bool(), expected, "{goal}");
+        }
+    }
+
+    #[test]
+    fn historical_goal_runs_remain_separate_with_clock_corrections_and_missing_sidecars() {
+        let (mut first, first_observation) =
+            supplementary_goal_history_fixture("33333333-3333-4333-8333-333333333333");
+        let (second, mut second_observation) =
+            supplementary_goal_history_fixture("44444444-4444-4444-8444-444444444444");
+        // Resource replay already validated these boot-clock windows. Display
+        // wall time may have moved backwards without changing their ordering.
+        first.after_at_ms = Some(500);
+        second_observation.after.process_count = Some(9);
+        let deltas = vec![first, second];
+        let mut observations = GoalObservationReplayReport {
+            runs: vec![first_observation.clone(), second_observation],
+            ..Default::default()
+        };
+        let document = serde_json::json!({"goal": "free 3 processes"});
+        let report =
+            historical_goal_attainment_with_observations(&document, &deltas, &observations)
+                .unwrap();
+        assert_eq!(report["runs"].as_array().unwrap().len(), 2);
+        assert_eq!(report["runs"][0]["targets"][0]["observed"], 2);
+        assert_eq!(report["runs"][1]["targets"][0]["observed"], 1);
+        assert_eq!(report["runs"][0]["met"], false);
+        assert_eq!(report["runs"][1]["met"], false);
+        assert_eq!(report["runs"][0]["after_at_ms"], 500);
+
+        observations.runs.push(first_observation);
+        let ambiguous =
+            historical_goal_attainment_with_observations(&document, &deltas, &observations)
+                .unwrap();
+        assert!(ambiguous["runs"][0]["met"].is_null());
+        assert_eq!(ambiguous["runs"][1]["met"], false);
+        let legacy = historical_goal_attainment(&document, &deltas).unwrap();
+        assert!(legacy["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|run| run["met"].is_null()));
+        let memory = historical_goal_attainment(
+            &serde_json::json!({"goal": "available-mem >= 100B OR free 1 FD"}),
+            &deltas,
+        )
+        .unwrap();
+        assert!(memory["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|run| run["met"] == true));
+    }
+
     #[test]
     fn verify_keeps_each_bound_goal_window_separate_and_never_uses_host_file_handles_as_fds() {
         use pt_core::verify::relief::{compare_resource_windows, ResourceEvidenceBinding};
@@ -42493,6 +42732,7 @@ mod planning_pressure_tests {
                 boot_id: "11111111-1111-4111-8111-111111111111".into(),
                 execution_clock_resolution_ns: 10_000_000,
                 timing_validation: "execution_tick_interval_overlaps_inter_window_gap".into(),
+                observation_bounds: None,
             });
             delta
         };
@@ -42529,6 +42769,7 @@ mod planning_pressure_tests {
             boot_id: "11111111-1111-4111-8111-111111111111".into(),
             execution_clock_resolution_ns: 10_000_000,
             timing_validation: "execution_tick_interval_overlaps_inter_window_gap".into(),
+            observation_bounds: None,
         });
         for (goal, met) in [
             ("available-mem >= 100B", true),
@@ -42622,6 +42863,7 @@ mod planning_pressure_tests {
             boot_id: "11111111-1111-4111-8111-111111111111".into(),
             execution_clock_resolution_ns: 10_000_000,
             timing_validation: "execution_tick_interval_overlaps_inter_window_gap".into(),
+            observation_bounds: None,
         });
         let run = |goal: &str, delta: &ResourceDelta| {
             historical_goal_attainment(
@@ -42688,6 +42930,7 @@ mod planning_pressure_tests {
                 boot_id: "11111111-1111-4111-8111-111111111111".into(),
                 execution_clock_resolution_ns: 10_000_000,
                 timing_validation: "execution_tick_interval_overlaps_inter_window_gap".into(),
+                observation_bounds: None,
             });
             let mut before = MetricSnapshot {
                 available_memory_bytes: None,
@@ -48180,9 +48423,22 @@ fn saved_goal_attainment(
 /// Replay measured outcomes separately for every run validated against this
 /// plan, execution journal and host. A later observation cannot fill holes in
 /// a saved window, nor can deltas across separate apply runs be added together.
+#[cfg(test)]
 fn historical_goal_attainment(
     document: &serde_json::Value,
     deltas: &[ResourceDelta],
+) -> Option<serde_json::Value> {
+    historical_goal_attainment_with_observations(
+        document,
+        deltas,
+        &GoalObservationReplayReport::default(),
+    )
+}
+
+fn historical_goal_attainment_with_observations(
+    document: &serde_json::Value,
+    deltas: &[ResourceDelta],
+    observations: &GoalObservationReplayReport,
 ) -> Option<serde_json::Value> {
     let text = saved_goal_text(document)?;
     let goal = match parse_goal(text) {
@@ -48218,20 +48474,60 @@ fn historical_goal_attainment(
         };
         let mut before = empty(delta.before_at_ms);
         let mut after = empty(delta.after_at_ms);
+        if let Some(bounds) = &binding.observation_bounds {
+            // These snapshots are internal assessment inputs. Normalize the
+            // validated boot-clock interval to zero; retain wall timestamps in
+            // the output, but do not let a wall-clock correction erase history.
+            let interval = bounds
+                .after_last_end_ns
+                .checked_sub(bounds.before_last_end_ns)
+                .filter(|nanos| *nanos > 0);
+            before.timestamp = interval.map_or(f64::NAN, |_| 0.0);
+            after.timestamp = interval.map_or(f64::NAN, |nanos| nanos as f64 / 1_000_000_000.0);
+        }
+        let mut matching = observations
+            .runs
+            .iter()
+            .filter(|observed| observed.run_id == binding.run_id);
+        let first = matching.next();
+        // A malformed duplicate must not make whichever file was read first
+        // authoritative. The loader normally rejects this ambiguity already.
+        let supplementary = if matching.next().is_none() {
+            first
+        } else {
+            None
+        };
+        if let Some(observed) = supplementary {
+            before.total_fds = observed.before.total_fds;
+            after.total_fds = observed.after.total_fds;
+            before.process_count = observed.before.process_count;
+            after.process_count = observed.after.process_count;
+            before.disk_space = observed.before.disk_space.clone();
+            after.disk_space = observed.after.disk_space.clone();
+        }
         let comparable = attach_measured_goal_resources(&mut before, &mut after, Some(delta));
         let snapshots = if comparable {
             Ok((&before, &after))
         } else {
             Err("Saved execution windows are incomparable")
         };
-        // Host-wide file handles cannot establish a process-FD census. These
-        // artifacts also contain no port binding, mount-space, or process census.
-        let report = goal_progress::assess_goal(&goal, snapshots, |_| None)?;
-        runs.push(serde_json::json!({
+        // Supplementary readings have their own saved collection brackets and
+        // namespace/filesystem checks. Host file handles are never process FDs.
+        let report = goal_progress::assess_goal(&goal, snapshots, |port| {
+            supplementary.and_then(|observed| observed.after_port_occupied(port))
+        })?;
+        let mut result = serde_json::json!({
             "run_id": binding.run_id, "action_ids": binding.action_ids,
             "before_at_ms": delta.before_at_ms, "after_at_ms": delta.after_at_ms,
             "met": report.met, "targets": report.targets,
-        }));
+        });
+        if let Some(observed) = supplementary {
+            result["supplementary_observation_source"] =
+                serde_json::json!("saved_apply_goal_observations");
+            result["supplementary_before_clock"] = serde_json::json!(&observed.before.clock);
+            result["supplementary_after_clock"] = serde_json::json!(&observed.after.clock);
+        }
+        runs.push(result);
     }
     Some(serde_json::json!({
         "goal": text, "scope": "individual_saved_apply_windows",
@@ -48293,6 +48589,44 @@ fn saved_goal_ports(document: &serde_json::Value) -> BTreeSet<u16> {
         }
     }
     ports
+}
+
+fn needs_supplementary_goal_observations(document: &serde_json::Value) -> bool {
+    fn needs_observation(goal: &Goal) -> bool {
+        match goal {
+            Goal::Target(target) => matches!(
+                target.metric,
+                Metric::Port | Metric::FileDescriptors | Metric::ProcessCount | Metric::Disk
+            ),
+            Goal::And(parts) | Goal::Or(parts) => parts.iter().any(needs_observation),
+            Goal::Relieve(_) | Goal::PressureBelow(_) => false,
+        }
+    }
+    saved_goal_text(document)
+        .and_then(|text| parse_goal(text).ok())
+        .is_some_and(|goal| needs_observation(&goal))
+}
+
+fn finish_goal_observation_capture(
+    capture: &GoalObservationCapture,
+    snapshot: &MetricSnapshot,
+    bindings: &RequestedPortBindings,
+    requested_ports: &BTreeSet<u16>,
+) -> Result<GoalObservationSnapshot, String> {
+    capture.finish(
+        snapshot,
+        bindings
+            .namespace
+            .map(|(device, inode)| FileIdentity { device, inode }),
+        bindings.complete,
+        requested_ports
+            .iter()
+            .map(|&port| RequestedPortObservation {
+                port,
+                occupied: bindings.occupied(port),
+            })
+            .collect(),
+    )
 }
 
 #[derive(Default)]
@@ -50092,6 +50426,13 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
         progress: None,
     };
 
+    let record_goal_observations =
+        !global.dry_run && !global.shadow && needs_supplementary_goal_observations(&saved_document);
+    // Bracket the whole census, descriptor enumeration, port tables and disk
+    // read. The guard pins its observer scope until the final census completes.
+    let mut goal_observation_capture = record_goal_observations.then(|| {
+        GoalObservationCapture::begin(goal_progress_scan_options.include_kernel_threads)
+    });
     let before_scan = match quick_scan_with_deadline(&goal_progress_scan_options, apply_deadline) {
         Ok(scan) => scan,
         Err(pt_core::collect::QuickScanError::Timeout(_)) if deadline_expired() => {
@@ -50147,6 +50488,19 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
         Err(error) => (None, Some(error)),
     };
     before_snapshot.disk_space = disk_goal_mount.as_ref().map(observe_disk_goal_mount);
+    let before_goal_observation = goal_observation_capture.as_ref().map(|capture| {
+        finish_goal_observation_capture(
+            capture,
+            &before_snapshot,
+            &before_bindings,
+            &requested_ports,
+        )
+    });
+    let goal_observation_scope = record_goal_observations.then(|| GoalObservationScope {
+        include_kernel_threads: goal_progress_scan_options.include_kernel_threads,
+        requested_ports: requested_ports.clone(),
+        disk_mount: disk_goal_mount.clone(),
+    });
     let before_by_pid: HashMap<u32, &ProcessRecord> = before_scan_processes
         .iter()
         .map(|proc| (proc.pid.0, proc))
@@ -52290,6 +52644,11 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                 });
         }
     }
+    if let Some(capture) = goal_observation_capture.as_mut() {
+        // Reuse the pinned handles, so this instrumentation does not add a new
+        // set of open descriptors to the observer's final FD census.
+        capture.restart();
+    }
     let after_scan = quick_scan_with_deadline(&goal_progress_scan_options, apply_deadline);
     operation_timed_out |= deadline_expired();
     let after_scan_error = match &after_scan {
@@ -52308,6 +52667,14 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
     let (mut after_snapshot, after_bindings) =
         capture_metric_snapshot_for_goal_progress(after_scan_processes, &requested_ports);
     after_snapshot.disk_space = disk_goal_mount.as_ref().map(observe_disk_goal_mount);
+    let after_goal_observation = goal_observation_capture.as_ref().map(|capture| {
+        finish_goal_observation_capture(
+            capture,
+            &after_snapshot,
+            &after_bindings,
+            &requested_ports,
+        )
+    });
     let goal_windows_comparable = attach_measured_goal_resources(
         &mut before_snapshot,
         &mut after_snapshot,
@@ -52551,6 +52918,48 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
             .as_ref()
             .and_then(|run| run.resource_delta.as_ref()),
     );
+    let mut goal_observation_artifact_path = None;
+    let mut goal_observation_persistence_error = None;
+    if let Some(scope) = goal_observation_scope.as_ref().filter(|_| !planning_only) {
+        let saved = (|| {
+            if goal_evidence_error.is_some() {
+                return Err("execution evidence is inconsistent".to_string());
+            }
+            if persistence_error.is_some() {
+                return Err("the execution journal was not fully persisted".to_string());
+            }
+            let run = resource_observation
+                .as_ref()
+                .filter(|run| run.artifact_path.is_some())
+                .ok_or_else(|| "the binding resource artifact was not persisted".to_string())?;
+            let resource = run
+                .resource_delta
+                .as_ref()
+                .ok_or_else(|| "no validated resource run for goal observations".to_string())?;
+            let before = before_goal_observation
+                .ok_or_else(|| "goal baseline capture was not started".to_string())??;
+            let after = after_goal_observation
+                .ok_or_else(|| "goal final capture was not started".to_string())??;
+            persist_goal_observations(
+                &action_dir,
+                &plan,
+                &hex::encode(Sha256::digest(plan_content.as_bytes())),
+                resource,
+                before,
+                after,
+                scope,
+            )
+        })();
+        match saved {
+            Ok(path) => goal_observation_artifact_path = Some(path),
+            Err(error) => {
+                eprintln!(
+                    "agent apply: cannot save bound goal observations: {error}; live measurements remain in this response"
+                );
+                goal_observation_persistence_error = Some(error);
+            }
+        }
+    }
     let goal_progress_payload = serde_json::json!({
         "goal_attainment": attainment,
         "requested_ports": requested_port_results,
@@ -52562,6 +52971,8 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
         "execution_evidence_error": goal_evidence_error,
         "resource_prediction_error": resource_prediction_error,
         "disk_goal_error": disk_goal_error,
+        "goal_observation_artifact_path": goal_observation_artifact_path,
+        "goal_observation_persistence_error": goal_observation_persistence_error,
         "resource_predictions": resource_predictions.as_ref().map(|predictions| predictions.snapshot()),
         "after_scan_error": after_scan_error,
         "scope": "host_observations_not_per_action_causal_relief",
@@ -52694,6 +53105,8 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
         "session_state_error": session_state_error,
         "goal_evidence_error": goal_evidence_error,
         "goal_progress_persistence_error": goal_progress_persistence_error,
+        "goal_observation_artifact_path": goal_observation_artifact_path,
+        "goal_observation_persistence_error": goal_observation_persistence_error,
         "goal_progress": goal_progress_payload,
         "respawn_history": respawn_history_update,
         "resource_delta": resource_observation.as_ref().and_then(|run| run.resource_delta.as_ref()),
@@ -53892,6 +54305,48 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
                 reason: error.clone(),
             });
     }
+    let mut goal_observation_runs = GoalObservationReplayReport::default();
+    if needs_supplementary_goal_observations(&saved_document) {
+        if let Some(current) = &current_resource_observation {
+            let all_actions: Vec<_> = plan.actions.iter().collect();
+            let (disk_mount, disk_error) = match saved_disk_goal_mount(
+                &saved_document,
+                resource_predictions.as_ref(),
+                &all_actions,
+            ) {
+                Ok(mount) => (mount, None),
+                Err(reason) => (None, Some(reason)),
+            };
+            let scope = GoalObservationScope {
+                include_kernel_threads: saved_document
+                    .pointer("/args/include_kernel_threads")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                requested_ports: saved_goal_ports(&saved_document),
+                disk_mount,
+            };
+            goal_observation_runs = load_goal_observations(
+                &verify_dir,
+                &plan,
+                &plan_sha256,
+                &resource_runs.reports,
+                current,
+                &scope,
+            );
+            if let Some(reason) = disk_error {
+                goal_observation_runs.unavailable.push(
+                    pt_core::collect::pressure::Unavailable {
+                        source: "goal_disk_mount".into(),
+                        reason,
+                    },
+                );
+            }
+        }
+    }
+    if deadline_expired() {
+        eprintln!("agent verify: operation timed out reading saved goal observations");
+        return ExitCode::TimeoutError;
+    }
     let restored_count = report
         .action_outcomes
         .iter()
@@ -53939,12 +54394,21 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
         serde_json::Value::Null
     };
     let goal_history = full_session
-        .then(|| historical_goal_attainment(&saved_document, &resource_runs.reports))
+        .then(|| {
+            historical_goal_attainment_with_observations(
+                &saved_document,
+                &resource_runs.reports,
+                &goal_observation_runs,
+            )
+        })
         .flatten();
     if let Some(history) = &goal_history {
         verification_output["goal_attainment"] = history.clone();
     }
     verification_output["resource_runs"] = serde_json::json!(&resource_runs);
+    if full_session && needs_supplementary_goal_observations(&saved_document) {
+        verification_output["goal_observation_runs"] = serde_json::json!(&goal_observation_runs);
+    }
     if let Some(current) = &current_resource_observation {
         verification_output["resource_observation_source"] =
             serde_json::json!("saved_apply_windows");
