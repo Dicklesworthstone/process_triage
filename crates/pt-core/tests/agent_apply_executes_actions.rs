@@ -915,6 +915,78 @@ fn recorded_action_command(
     (output.status.code(), document)
 }
 
+/// Include directory entries as well as file bytes so a historical report
+/// cannot create an empty learning store or action journal unnoticed.
+#[cfg(target_os = "linux")]
+fn efficacy_storage_snapshot(
+    root: &Path,
+) -> std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>> {
+    fn visit(
+        root: &Path,
+        directory: &Path,
+        snapshot: &mut std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>,
+    ) {
+        for entry in fs::read_dir(directory).expect("read fixture storage") {
+            let path = entry.expect("fixture directory entry").path();
+            let relative = path.strip_prefix(root).unwrap().to_path_buf();
+            // This existing synchronization protocol records its holder PID;
+            // it is the only state outside the report's read-only contract.
+            if relative.as_path() == Path::new(".execution-policy-lock") {
+                continue;
+            }
+            let metadata = fs::symlink_metadata(&path).expect("fixture entry metadata");
+            assert!(!metadata.file_type().is_symlink(), "{path:?}");
+            if metadata.is_dir() {
+                snapshot.insert(relative, None);
+                visit(root, &path, snapshot);
+            } else {
+                assert!(metadata.is_file(), "{path:?}");
+                snapshot.insert(relative, Some(fs::read(&path).expect("fixture file")));
+            }
+        }
+    }
+
+    let mut snapshot = std::collections::BTreeMap::new();
+    visit(root, root, &mut snapshot);
+    snapshot
+}
+
+#[cfg(target_os = "linux")]
+fn recorded_efficacy_command(
+    data_dir: &Path,
+    config_dir: &Path,
+    session: &str,
+    step: &str,
+) -> (Option<i32>, Value) {
+    let data_before = efficacy_storage_snapshot(data_dir);
+    let config_before = efficacy_storage_snapshot(config_dir);
+    let result = recorded_action_command(
+        data_dir,
+        config_dir,
+        session,
+        step,
+        &[
+            "--format",
+            "json",
+            "agent",
+            "efficacy",
+            "--session",
+            session,
+        ],
+    );
+    assert_eq!(
+        efficacy_storage_snapshot(data_dir),
+        data_before,
+        "efficacy must not change session, journal, observation or learning state"
+    );
+    assert_eq!(
+        efficacy_storage_snapshot(config_dir),
+        config_before,
+        "efficacy must not change configuration or learned priors"
+    );
+    result
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn agent_apply_rejects_unbound_memory_caps_before_prechecks_or_actions() {
@@ -4927,14 +4999,14 @@ fn agent_apply_records_and_replays_bound_resource_windows_without_inventing_rate
     assert_eq!(live_identity(victim.pid), identity);
 }
 
-/// Exercise the actual historical verify command with explicitly constructed
+/// Exercise historical verification and efficacy with explicitly constructed
 /// evidence. This does not execute a cap or claim delegated-cgroup acceptance:
 /// the recorded target and cgroup do not exist on the test host. Current action
 /// verification must therefore remain unsuccessful even when its historical
 /// memory-controller observations are internally valid and replayable.
 #[cfg(target_os = "linux")]
 #[test]
-fn agent_verify_replays_memory_cap_effects_without_confusing_history_with_current_state() {
+fn agent_verify_and_efficacy_replay_memory_caps_without_confusing_history_with_current_state() {
     use pt_common::StartId;
     use pt_core::action::memory_cap::MemoryCapPlan;
     use pt_core::action::reversal::ReversalScope;
@@ -5012,12 +5084,14 @@ fn agent_verify_replays_memory_cap_effects_without_confusing_history_with_curren
         let mut sample = serde_json::to_value(&current).unwrap();
         sample["monotonic_start_ns"] = serde_json::json!(start);
         sample["monotonic_end_ns"] = serde_json::json!(start + 1_000_000);
-        sample["pressure"]["sampled_at_ms"] = serde_json::json!(
-            current.pressure.sampled_at_ms - 10_000 + offset_ms
-        );
+        sample["pressure"]["sampled_at_ms"] =
+            serde_json::json!(current.pressure.sampled_at_ms - 10_000 + offset_ms);
         sample["pressure"]["meminfo"]["total"] = serde_json::json!(512 * 1024 * 1024u64);
-        sample["pressure"]["meminfo"]["available"] =
-            serde_json::json!(if after { 80 * 1024 * 1024u64 } else { 64 * 1024 * 1024u64 });
+        sample["pressure"]["meminfo"]["available"] = serde_json::json!(if after {
+            80 * 1024 * 1024u64
+        } else {
+            64 * 1024 * 1024u64
+        });
         sample["processes"] = serde_json::json!([]);
         sample["memory_caps"] = serde_json::json!([{
             "target": target, "scope": cap.scope,
@@ -5064,18 +5138,59 @@ fn agent_verify_replays_memory_cap_effects_without_confusing_history_with_curren
             &config_dir,
             &session,
             step,
-            &["--format", "json", "agent", "verify", "--session", &session, "--observe-only"],
+            &[
+                "--format",
+                "json",
+                "agent",
+                "verify",
+                "--session",
+                &session,
+                "--observe-only",
+            ],
         );
-        assert_eq!(code, Some(3), "a missing current cap is unverified: {document}");
+        assert_eq!(
+            code,
+            Some(3),
+            "a missing current cap is unverified: {document}"
+        );
         assert_ne!(document["action_outcomes"][0]["verified"], true);
         assert_eq!(fs::read(&journal_path).unwrap(), journal_bytes);
         document
     };
+    let efficacy = |step: &str, expected_code: i32| {
+        let (code, document) = recorded_efficacy_command(&data_dir, &config_dir, &session, step);
+        assert_eq!(code, Some(expected_code), "{document}");
+        assert_eq!(document["command"], "agent efficacy");
+        assert_eq!(document["read_only"], true);
+        document
+    };
+
+    let absent = efficacy("efficacy-without-resource-artifact", 3);
+    assert_eq!(absent["coverage"]["accepted_runs"], 0);
+    assert_eq!(absent["coverage"]["rejected_artifacts"], 0);
+    assert!(absent["runs"].as_array().unwrap().is_empty());
+    assert!(!absent["unavailable"].as_array().unwrap().is_empty());
+    for resource in absent["resources"].as_array().unwrap() {
+        assert_eq!(resource["comparable_runs"], 0, "{resource}");
+        assert!(resource["mean_signed_error"].is_null(), "{resource}");
+        assert!(resource["mean_absolute_error"].is_null(), "{resource}");
+        assert!(
+            resource["mean_observed_to_predicted_ratio"].is_null(),
+            "{resource}"
+        );
+    }
+
     persist(&artifact);
     let recorded_bytes = fs::read(&artifact_path).unwrap();
     let verified = verify("memory-cap-history");
-    assert_eq!(verified["resource_observation_source"], "saved_apply_windows");
-    assert!(verified["resource_runs"]["rejected"].as_array().unwrap().is_empty());
+    assert_eq!(
+        verified["resource_observation_source"],
+        "saved_apply_windows"
+    );
+    assert!(verified["resource_runs"]["rejected"]
+        .as_array()
+        .unwrap()
+        .is_empty());
     let delta = &verified["resource_delta"];
     assert_eq!(delta["comparable"], true);
     assert_eq!(
@@ -5096,13 +5211,94 @@ fn agent_verify_replays_memory_cap_effects_without_confusing_history_with_curren
         effect["memory_current_bytes"]["delta"].as_f64(),
         Some(-16.0 * 1024.0 * 1024.0)
     );
-    let before_rate = effect["memory_pressure"]["some_window_percent"]["before"].as_f64().unwrap();
-    let after_rate = effect["memory_pressure"]["some_window_percent"]["after"].as_f64().unwrap();
+    let before_rate = effect["memory_pressure"]["some_window_percent"]["before"]
+        .as_f64()
+        .unwrap();
+    let after_rate = effect["memory_pressure"]["some_window_percent"]["after"]
+        .as_f64()
+        .unwrap();
     assert!((before_rate - 100.0 * 100_000.0 / 1_001_000.0).abs() < 1e-9);
     assert!((after_rate - 100.0 * 200_000.0 / 1_001_000.0).abs() < 1e-9);
-    assert!(after_rate > before_rate, "an engaged cap does not imply pressure improved");
-    assert_eq!(verify("memory-cap-history-repeated")["resource_delta"], *delta);
+    assert!(
+        after_rate > before_rate,
+        "an engaged cap does not imply pressure improved"
+    );
+    assert_eq!(
+        verify("memory-cap-history-repeated")["resource_delta"],
+        *delta
+    );
     assert_eq!(fs::read(&artifact_path).unwrap(), recorded_bytes);
+
+    // Efficacy reads the same bound historical run without re-running current
+    // action verification. The missing process above must not erase evidence
+    // that existed during the recorded apply interval.
+    let reported = efficacy("efficacy-memory-cap-history", 0);
+    assert_eq!(reported["session_id"], session);
+    assert_eq!(reported["coverage"]["accepted_runs"], 1);
+    assert_eq!(reported["coverage"]["rejected_artifacts"], 0);
+    assert_eq!(reported["coverage"]["excluded_run_reports"], 0);
+    assert_eq!(reported["coverage"]["runs_with_predictions"], 0);
+    assert_eq!(reported["coverage"]["runs_without_predictions"], 1);
+    assert_eq!(reported["runs"].as_array().unwrap().len(), 1);
+    let efficacy_run = &reported["runs"][0];
+    assert_eq!(efficacy_run["binding"]["run_id"], run_id);
+    assert_eq!(
+        efficacy_run["binding"]["action_ids"],
+        serde_json::json!([action.action_id])
+    );
+    assert_eq!(efficacy_run["successful_attempts"], 1);
+    assert_eq!(efficacy_run["failed_attempts"], 0);
+    assert_eq!(efficacy_run["unknown_attempts"], 0);
+    let memory = efficacy_run["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|resource| resource["resource"] == "memory")
+        .expect("historical host-memory observation");
+    assert_eq!(memory["observed"].as_f64(), Some(16.0 * 1024.0 * 1024.0));
+    assert_eq!(efficacy_run["memory_caps"].as_array().unwrap().len(), 1);
+    let reported_cap = &efficacy_run["memory_caps"][0];
+    assert_eq!(reported_cap["action_id"], action.action_id);
+    assert_eq!(reported_cap["high_events_delta"], 7);
+    assert_eq!(reported_cap["planned_limit_observed"], true);
+    assert_eq!(reported_cap["high_throttling_observed"], true);
+    assert_eq!(
+        reported_cap["memory_current_bytes"]["delta"].as_f64(),
+        Some(-16.0 * 1024.0 * 1024.0)
+    );
+    assert_eq!(reported_cap["memory_pressure"], effect["memory_pressure"]);
+    for resource in efficacy_run["resources"].as_array().unwrap() {
+        assert!(resource["predicted"].is_null(), "{resource}");
+        assert!(resource["observed_minus_predicted"].is_null(), "{resource}");
+        assert!(
+            resource["observed_to_predicted_ratio"].is_null(),
+            "{resource}"
+        );
+        assert!(
+            resource["absolute_prediction_relative_error_percent"].is_null(),
+            "{resource}"
+        );
+    }
+    let repeated = efficacy("efficacy-memory-cap-history-repeated", 0);
+    assert_eq!(repeated["coverage"], reported["coverage"]);
+    assert_eq!(repeated["resources"], reported["resources"]);
+    assert_eq!(repeated["runs"], reported["runs"]);
+
+    // Actual resume bookkeeping has no new control or resource-run evidence.
+    // It must leave the original execution and its measured run intact.
+    let resumed = serde_json::json!({
+        "action_id": action.action_id,
+        "pid": pid,
+        "status": "already_completed",
+        "resume": true,
+    });
+    let mut resumed_journal = journal_bytes.clone();
+    resumed_journal.extend_from_slice(format!("{resumed}\n").as_bytes());
+    fs::write(&journal_path, resumed_journal).unwrap();
+    let resumed = efficacy("efficacy-after-resume-bookkeeping", 0);
+    assert_eq!(resumed["coverage"], reported["coverage"]);
+    assert_eq!(resumed["runs"], reported["runs"]);
+    fs::write(&journal_path, &journal_bytes).unwrap();
 
     // A reset anywhere in the interval invalidates the counter delta, while
     // independently valid charge and pressure observations remain available.
@@ -5113,8 +5309,15 @@ fn agent_verify_replays_memory_cap_effects_without_confusing_history_with_curren
     let reset_effect = &reset["resource_delta"]["memory_caps"][0];
     assert!(reset_effect["high_events_delta"].is_null());
     assert!(reset_effect["high_throttling_observed"].is_null());
-    assert_eq!(reset_effect["memory_current_bytes"]["delta"], effect["memory_current_bytes"]["delta"]);
+    assert_eq!(
+        reset_effect["memory_current_bytes"]["delta"],
+        effect["memory_current_bytes"]["delta"]
+    );
     assert_eq!(reset_effect["memory_pressure"], effect["memory_pressure"]);
+    let reset_efficacy = efficacy("efficacy-memory-cap-counter-reset", 0);
+    let reset_cap = &reset_efficacy["runs"][0]["memory_caps"][0];
+    assert!(reset_cap["high_events_delta"].is_null());
+    assert!(reset_cap["high_throttling_observed"].is_null());
 
     // Changed controller configuration cannot support a claim that the
     // reviewed cap was engaging, even if local high counters increased.
@@ -5125,7 +5328,12 @@ fn agent_verify_replays_memory_cap_effects_without_confusing_history_with_curren
     let changed_high = verify("memory-cap-changed-controller");
     assert!(changed_high["resource_delta"]["memory_caps"][0]["high_throttling_observed"].is_null());
 
-    for case in ["missing", "different_target", "different_cgroup", "different_clock_namespace"] {
+    for case in [
+        "missing",
+        "different_target",
+        "different_cgroup",
+        "different_clock_namespace",
+    ] {
         let mut changed = artifact.clone();
         match case {
             "missing" => {
@@ -5136,25 +5344,51 @@ fn agent_verify_replays_memory_cap_effects_without_confusing_history_with_curren
                 }
             }
             "different_target" => {
-                changed["after"]["samples"][1]["memory_caps"][0]["target"]["uid"] = serde_json::json!(1001);
+                changed["after"]["samples"][1]["memory_caps"][0]["target"]["uid"] =
+                    serde_json::json!(1001);
             }
             "different_cgroup" => {
-                changed["after"]["samples"][1]["memory_caps"][0]["scope"]["inode"] = serde_json::json!(99);
+                changed["after"]["samples"][1]["memory_caps"][0]["scope"]["inode"] =
+                    serde_json::json!(99);
             }
             "different_clock_namespace" => {
-                changed["after"]["samples"][1]["memory_caps"][0]["time_namespace_inode"] = serde_json::json!(99);
+                changed["after"]["samples"][1]["memory_caps"][0]["time_namespace_inode"] =
+                    serde_json::json!(99);
             }
             _ => unreachable!(),
         }
         persist(&changed);
         let changed = verify(&format!("memory-cap-{case}"));
         let report = &changed["resource_delta"];
-        assert_eq!(report["comparable"], true, "independent host evidence survives: {changed}");
-        assert_eq!(report["available_memory_bytes"], delta["available_memory_bytes"]);
+        assert_eq!(
+            report["comparable"], true,
+            "independent host evidence survives: {changed}"
+        );
+        assert_eq!(
+            report["available_memory_bytes"],
+            delta["available_memory_bytes"]
+        );
         let cap = &report["memory_caps"][0];
         assert!(cap["high_events_delta"].is_null(), "{case}: {cap}");
         assert!(cap["high_throttling_observed"].is_null(), "{case}: {cap}");
-        assert!(!cap["unavailable"].as_array().unwrap().is_empty(), "{case}: {cap}");
+        assert!(
+            !cap["unavailable"].as_array().unwrap().is_empty(),
+            "{case}: {cap}"
+        );
+        let efficacy_changed = efficacy(&format!("efficacy-memory-cap-{case}"), 0);
+        let efficacy_cap = &efficacy_changed["runs"][0]["memory_caps"][0];
+        assert!(
+            efficacy_cap["high_events_delta"].is_null(),
+            "{case}: {efficacy_cap}"
+        );
+        assert!(
+            efficacy_cap["high_throttling_observed"].is_null(),
+            "{case}: {efficacy_cap}"
+        );
+        assert!(
+            !efficacy_cap["unavailable"].as_array().unwrap().is_empty(),
+            "{case}: {efficacy_cap}"
+        );
     }
 
     persist(&artifact);
@@ -5163,11 +5397,109 @@ fn agent_verify_replays_memory_cap_effects_without_confusing_history_with_curren
     fs::write(&plan_path, changed_plan).unwrap();
     let stale = verify("memory-cap-stale-plan-binding");
     assert!(stale["resource_delta"].is_null());
-    assert!(stale["resource_runs"]["reports"].as_array().unwrap().is_empty());
-    assert!(stale["resource_runs"]["rejected"][0]["reason"].as_str().unwrap().contains("complete canonical plan"));
+    assert!(stale["resource_runs"]["reports"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(stale["resource_runs"]["rejected"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("complete canonical plan"));
     assert_eq!(fs::read(&artifact_path).unwrap(), recorded_bytes);
-    fs::write(&plan_path, plan_bytes).unwrap();
-    assert_eq!(verify("memory-cap-restored-plan-binding")["resource_delta"], *delta);
+    let stale_efficacy = efficacy("efficacy-stale-plan-binding", 3);
+    assert_eq!(stale_efficacy["coverage"]["accepted_runs"], 0);
+    assert_eq!(stale_efficacy["coverage"]["rejected_artifacts"], 1);
+    assert!(stale_efficacy["runs"].as_array().unwrap().is_empty());
+    assert!(stale_efficacy["rejected"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("complete canonical plan"));
+    fs::write(&plan_path, &plan_bytes).unwrap();
+    assert_eq!(
+        verify("memory-cap-restored-plan-binding")["resource_delta"],
+        *delta
+    );
+    assert_eq!(
+        efficacy("efficacy-restored-plan-binding", 0)["runs"],
+        reported["runs"]
+    );
+
+    fs::write(&artifact_path, b"{\"schema_version\":").unwrap();
+    let corrupt = efficacy("efficacy-corrupt-resource-artifact", 3);
+    assert_eq!(corrupt["coverage"]["accepted_runs"], 0);
+    assert_eq!(corrupt["coverage"]["rejected_artifacts"], 1);
+    assert!(corrupt["runs"].as_array().unwrap().is_empty());
+    persist(&artifact);
+
+    let mut foreign_plan: Value = serde_json::from_slice(&plan_bytes).unwrap();
+    foreign_plan["host_id"] = serde_json::json!(format!("foreign-host-{}", uuid::Uuid::new_v4()));
+    fs::write(
+        &plan_path,
+        serde_json::to_vec_pretty(&foreign_plan).unwrap(),
+    )
+    .unwrap();
+    let (foreign_code, foreign) = recorded_efficacy_command(
+        &data_dir,
+        &config_dir,
+        &session,
+        "efficacy-foreign-plan-host",
+    );
+    assert_ne!(foreign_code, Some(0), "{foreign}");
+    assert_eq!(foreign["status"], "unavailable");
+    assert!(
+        foreign["reason"].as_str().unwrap().contains("host"),
+        "{foreign}"
+    );
+    fs::write(&plan_path, &plan_bytes).unwrap();
+
+    fs::write(&journal_path, b"{\"action_id\":").unwrap();
+    let (corrupt_journal_code, corrupt_journal) = recorded_efficacy_command(
+        &data_dir,
+        &config_dir,
+        &session,
+        "efficacy-corrupt-execution-journal",
+    );
+    assert_ne!(corrupt_journal_code, Some(0), "{corrupt_journal}");
+    assert_eq!(corrupt_journal["status"], "unavailable");
+    fs::write(&journal_path, &journal_bytes).unwrap();
+    assert_eq!(
+        efficacy("efficacy-restored-execution-journal", 0)["runs"],
+        reported["runs"]
+    );
+
+    // An inspection must not race apply or undo while they own the common
+    // evidence lock, even when the caller bypasses the optional global lock.
+    {
+        use std::os::fd::AsRawFd;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(data_dir.join(".execution-policy-lock"))
+            .unwrap();
+        // SAFETY: lock owns this fixture-only descriptor through the assertion.
+        assert_eq!(
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        let (locked_code, locked) = recorded_efficacy_command(
+            &data_dir,
+            &config_dir,
+            &session,
+            "efficacy-while-execution-locked",
+        );
+        assert_ne!(locked_code, Some(0), "{locked}");
+        assert_eq!(locked["status"], "unavailable");
+        assert!(
+            locked["error"].as_str().unwrap().contains("lock"),
+            "{locked}"
+        );
+    }
+    assert_eq!(
+        efficacy("efficacy-after-execution-unlocked", 0)["runs"],
+        reported["runs"]
+    );
 }
 
 /// First letter of the process state from ps ('T' = stopped).

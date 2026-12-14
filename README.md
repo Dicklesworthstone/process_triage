@@ -524,6 +524,7 @@ holdout data before tuning again in response to a rejected candidate.
 | `pt agent apply` | Execute a plan (robot mode) | `pt agent apply --session <id> --yes` |
 | `pt agent undo` | Inspect or restore a recorded pause, priorities, or cgroup controls | `pt agent undo --session <id> --action-id <action-id>` |
 | `pt agent verify` | Confirm outcomes | `pt agent verify --session <id>` |
+| `pt agent efficacy` | Review observed relief and forecast accuracy | `pt agent efficacy --session <id>` |
 | `pt query actions` | Read saved execution history | `pt query actions --session <id> --limit 100` |
 | `pt agent watch` | Stream events | `pt agent watch --format jsonl` |
 | `pt agent report` | Generate HTML report | `pt agent report --session <id>` |
@@ -1463,6 +1464,42 @@ Unreadable process or socket censuses cannot appear as freed descriptors or
 ports. Descriptor counts cover observed processes, port observations cover the
 observer's network namespace, and host allocated file handles are a separate
 kernel metric. These observations do not yet train a relief-calibration model.
+
+#### Reviewing relief and forecast accuracy
+
+```bash
+pt agent efficacy --session <id>
+pt --format json agent efficacy --session <id>
+```
+
+`agent efficacy` summarizes the saved apply windows for one session. It reuses
+the exact plan, execution, identity and boot checks used by resource replay;
+mismatched, stale or malformed evidence cannot enter the statistics as valid
+relief.
+The report includes accepted runs, rejected artifacts and unavailable evidence
+so an empty or incomplete history remains visible. This command reviews
+historical measurements from the current boot. Use `agent verify` to inspect
+the actions' current postconditions.
+
+For memory, host CPU and file-descriptor forecasts, the report counts complete,
+comparable and unknown observations and summarizes prediction errors. Each
+accepted apply run contributes its host measurement once, even when it contains
+several actions or process rows. These are per-run comparisons, not a sum of
+memory freed or a claim about which action caused a host-wide change.
+Observed-to-predicted ratios and prediction-relative absolute error percentages
+require a positive prediction; missing or zero forecasts cannot produce a ratio.
+A negative observed recovery remains a deterioration rather than being clipped
+to zero. Missing measurements remain unknown. Process descriptor forecasts
+are never compared with host file-handle counts; their error statistics remain
+unavailable until a matching descriptor observation exists.
+
+Memory-cap rows retain the separately observed local high/OOM events, charged
+memory and PSI effects. An engaged `memory.high` cap can increase local stalls;
+that evidence does not establish improved host pressure. The command reads
+saved evidence without executing actions, changing controls, recording new
+verification outcomes or training the planner. Its summaries describe observed
+associations and forecast accuracy, with no causal efficacy or calibrated
+confidence guarantee.
 
 ---
 

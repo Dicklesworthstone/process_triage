@@ -946,6 +946,9 @@ enum AgentCommands {
     /// Verify action outcomes
     Verify(AgentVerifyArgs),
 
+    /// Compare saved resource forecasts with validated historical apply measurements
+    Efficacy(AgentEfficacyArgs),
+
     /// Show changes between sessions
     Diff(AgentDiffArgs),
 
@@ -1769,6 +1772,21 @@ struct AgentVerifyArgs {
     expected_host_id: Option<String>,
 
     /// Require the complete saved plan to match the fleet's canonical digest
+    #[arg(long, requires = "expected_host_id")]
+    expected_plan_sha256: Option<String>,
+}
+
+#[derive(Args, Debug)]
+struct AgentEfficacyArgs {
+    /// Session whose recorded apply windows should be inspected
+    #[arg(long)]
+    session: String,
+
+    /// Require the host retained by a fleet coordinator
+    #[arg(long, requires = "expected_plan_sha256")]
+    expected_host_id: Option<String>,
+
+    /// Require the complete canonical plan digest retained by a fleet coordinator
     #[arg(long, requires = "expected_host_id")]
     expected_plan_sha256: Option<String>,
 }
@@ -19094,6 +19112,7 @@ fn run_agent(global: &GlobalOpts, args: &AgentArgs) -> ExitCode {
         AgentCommands::Undo(args) => run_agent_undo(global, args),
         AgentCommands::Recover(args) => run_agent_recover(global, args),
         AgentCommands::Verify(args) => run_agent_verify(global, args),
+        AgentCommands::Efficacy(args) => run_agent_efficacy(global, args),
         AgentCommands::Diff(args) => run_agent_diff(global, args),
         AgentCommands::Sessions(args) => run_agent_sessions(global, args),
         AgentCommands::ListPriors(args) => run_agent_list_priors(global, args),
@@ -53927,6 +53946,354 @@ fn output_apply_nothing(
             );
             print_goal_attainment(attainment.as_ref());
         }
+    }
+}
+
+/// Inspect saved apply evidence without running action verification, changing
+/// session state, or feeding observational residuals into learning.
+fn run_agent_efficacy(global: &GlobalOpts, args: &AgentEfficacyArgs) -> ExitCode {
+    use pt_core::collect::pressure::Unavailable;
+    use pt_core::session::read_session_artifact_bounded;
+    use pt_core::verify::efficacy::summarize_resource_runs;
+
+    const MAX_PLAN_BYTES: u64 = 8 * 1024 * 1024;
+    const MAX_OUTCOME_BYTES: u64 = 16 * 1024 * 1024;
+
+    let unavailable = |kind: &str, reason: String, code: ExitCode| {
+        eprintln!("agent efficacy: {reason}");
+        match global.format {
+            OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon => {
+                println!(
+                    "{}",
+                    format_structured_output(
+                        global,
+                        serde_json::json!({
+                            "schema_version": SCHEMA_VERSION,
+                            "command": "agent efficacy",
+                            "session_id": args.session,
+                            "read_only": true,
+                            "report_mode": "observational_history",
+                            "status": "unavailable",
+                            "error": kind,
+                            "reason": reason,
+                        }),
+                    )
+                );
+            }
+            OutputFormat::Exitcode => {}
+            _ => println!("Efficacy unavailable: {reason}"),
+        }
+        code
+    };
+    let started = std::time::Instant::now();
+    let deadline = match global.timeout {
+        Some(seconds) => match started.checked_add(Duration::from_secs(seconds)) {
+            Some(deadline) => Some(deadline),
+            None => {
+                return unavailable(
+                    "invalid_timeout",
+                    "--timeout exceeds the supported clock range".into(),
+                    ExitCode::ArgsError,
+                );
+            }
+        },
+        None => None,
+    };
+    let expired = || deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline);
+    let store = match SessionStore::from_env() {
+        Ok(store) => store,
+        Err(error) => return unavailable("session_store", error.to_string(), ExitCode::IoError),
+    };
+    let sid = match SessionId::parse(&args.session).filter(|id| id.0 == args.session) {
+        Some(sid) => sid,
+        None => {
+            return unavailable(
+                "invalid_session",
+                "--session must name one canonical saved session".into(),
+                ExitCode::ArgsError,
+            );
+        }
+    };
+    let handle = match store.open(&sid) {
+        Ok(handle) => handle,
+        Err(error) => return unavailable("session", error.to_string(), ExitCode::SessionError),
+    };
+    match fs::symlink_metadata(&handle.dir) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return unavailable(
+                "session_directory",
+                "the selected session must be a real directory".into(),
+                ExitCode::IoError,
+            );
+        }
+        Err(error) => {
+            return unavailable("session_directory", error.to_string(), ExitCode::IoError)
+        }
+    }
+    let Some(data_dir) = store.sessions_root().parent() else {
+        return unavailable(
+            "session_root",
+            "session root has no data directory".into(),
+            ExitCode::IoError,
+        );
+    };
+    // Share the synchronization protocol used by apply, undo, plan replacement
+    // and retention. Only its PID lock file is written; this command creates no
+    // session, outcome, verification, resource, or learning artifact.
+    let _execution_lock = match GlobalLock::try_acquire(&data_dir.join(".execution-policy-lock")) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            return unavailable(
+                "execution_lock_busy",
+                "another command is executing, restoring, or replacing this evidence".into(),
+                ExitCode::LockError,
+            );
+        }
+        Err(error) => return unavailable("execution_lock", error.to_string(), ExitCode::IoError),
+    };
+    if expired() {
+        return unavailable(
+            "timeout",
+            "observation deadline expired".into(),
+            ExitCode::TimeoutError,
+        );
+    }
+
+    let plan_path = handle.dir.join("decision/plan.json");
+    let plan_bytes = match read_session_artifact_bounded(&plan_path, MAX_PLAN_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            return unavailable(
+                "plan_missing",
+                "saved plan is absent".into(),
+                ExitCode::SessionError,
+            )
+        }
+        Err(error) => return unavailable("plan_read", error.to_string(), ExitCode::IoError),
+    };
+    let plan_content = match std::str::from_utf8(&plan_bytes) {
+        Ok(content) => content,
+        Err(error) => {
+            return unavailable("plan_encoding", error.to_string(), ExitCode::SessionError)
+        }
+    };
+    let plan = match parse_agent_plan(plan_content) {
+        Ok(plan) if plan.session_id == sid.0 => plan,
+        Ok(_) => {
+            return unavailable(
+                "plan_session_mismatch",
+                "saved plan belongs to another session".into(),
+                ExitCode::SessionError,
+            );
+        }
+        Err(error) => {
+            return unavailable("plan_invalid", error.to_string(), ExitCode::SessionError)
+        }
+    };
+    let document: serde_json::Value = match serde_json::from_slice(&plan_bytes) {
+        Ok(document) => document,
+        Err(error) => {
+            return unavailable("plan_invalid", error.to_string(), ExitCode::SessionError)
+        }
+    };
+    let host_id = pt_core::logging::get_host_id();
+    if let Err(error) = validate_undo_host_binding(&document, &host_id) {
+        return unavailable("host_binding", error, ExitCode::PolicyBlocked);
+    }
+    let expected_binding = match validate_apply_binding(
+        &document,
+        args.expected_host_id.as_deref(),
+        args.expected_plan_sha256.as_deref(),
+        &host_id,
+    ) {
+        Ok(binding) => binding,
+        Err(error) => return unavailable("expected_binding", error, ExitCode::PolicyBlocked),
+    };
+    let plan_sha256 = hex::encode(Sha256::digest(&plan_bytes));
+    let outcome_path = handle.dir.join("action/outcomes.jsonl");
+    let outcome_bytes = match read_session_artifact_bounded(&outcome_path, MAX_OUTCOME_BYTES) {
+        Ok(bytes) => bytes,
+        Err(error) => return unavailable("outcomes_read", error.to_string(), ExitCode::IoError),
+    };
+    let outcomes_content = match std::str::from_utf8(outcome_bytes.as_deref().unwrap_or_default()) {
+        Ok(content) => content,
+        Err(error) => {
+            return unavailable(
+                "outcomes_encoding",
+                error.to_string(),
+                ExitCode::SessionError,
+            )
+        }
+    };
+    let saved_outcomes = match parse_action_outcomes(outcomes_content) {
+        Ok(outcomes) => outcomes,
+        Err(error) => {
+            return unavailable(
+                "outcomes_invalid",
+                error.to_string(),
+                ExitCode::SessionError,
+            )
+        }
+    };
+    if let Err(error) = validate_execution_replay(&plan, &saved_outcomes) {
+        return unavailable(
+            "execution_unresolved",
+            error.to_string(),
+            ExitCode::PartialFail,
+        );
+    }
+    let (predictions, prediction_error) = match saved_resource_predictions(&document, &plan) {
+        Ok(predictions) => (predictions, None),
+        Err(error) => (None, Some(error)),
+    };
+    if expired() {
+        return unavailable(
+            "timeout",
+            "deadline expired reading the saved execution".into(),
+            ExitCode::TimeoutError,
+        );
+    }
+    // Current host clocks establish freshness and boot identity only. They
+    // never replace historical before/after measurements in this report.
+    let current = capture_resource_observation();
+    let mut replay = load_resource_runs(
+        &handle.dir.join("action"),
+        &plan,
+        &plan_sha256,
+        &saved_outcomes,
+        &current,
+        predictions.as_ref(),
+    );
+    if let Some(reason) = prediction_error {
+        replay.unavailable.push(Unavailable {
+            source: "resource_predictions".into(),
+            reason,
+        });
+    }
+    let plan_unchanged = match read_session_artifact_bounded(&plan_path, MAX_PLAN_BYTES) {
+        Ok(bytes) => bytes.as_deref() == Some(plan_bytes.as_slice()),
+        Err(error) => return unavailable("plan_recheck", error.to_string(), ExitCode::IoError),
+    };
+    let outcomes_unchanged = match read_session_artifact_bounded(&outcome_path, MAX_OUTCOME_BYTES) {
+        Ok(bytes) => bytes == outcome_bytes,
+        Err(error) => return unavailable("outcomes_recheck", error.to_string(), ExitCode::IoError),
+    };
+    if !plan_unchanged || !outcomes_unchanged {
+        return unavailable(
+            "evidence_changed",
+            "saved plan or execution journal changed during observation".into(),
+            ExitCode::PartialFail,
+        );
+    }
+    if expired() {
+        return unavailable(
+            "timeout",
+            "deadline expired replaying saved observations".into(),
+            ExitCode::TimeoutError,
+        );
+    }
+    let report = summarize_resource_runs(&sid.0, &host_id, &replay, &saved_outcomes, &plan);
+    let partial = report.coverage.accepted_runs == 0
+        || report.coverage.excluded_run_reports > 0
+        || !replay.rejected.is_empty()
+        || !report.unavailable.is_empty();
+    let status = if report.coverage.accepted_runs == 0 {
+        "unavailable"
+    } else if partial {
+        "partial"
+    } else {
+        "reported"
+    };
+    let mut output = match serde_json::to_value(&report) {
+        Ok(output) => output,
+        Err(error) => {
+            return unavailable(
+                "report_encoding",
+                error.to_string(),
+                ExitCode::InternalError,
+            )
+        }
+    };
+    output["schema_version"] = serde_json::json!(SCHEMA_VERSION);
+    output["command"] = serde_json::json!("agent efficacy");
+    output["status"] = serde_json::json!(status);
+    output["read_only"] = serde_json::json!(true);
+    output["report_mode"] = serde_json::json!("observational_history");
+    output["resource_observation_source"] = serde_json::json!("saved_apply_windows");
+    output["resource_observation_checked_at_ms"] =
+        serde_json::json!(current.pressure.sampled_at_ms);
+    output["current_boot_id"] = serde_json::json!(current.boot_id);
+    output["plan_sha256"] = serde_json::json!(plan_sha256);
+    output["expected_binding"] = serde_json::json!(expected_binding);
+    output["input_limits"] = serde_json::json!({
+        "plan_bytes": MAX_PLAN_BYTES,
+        "outcome_journal_bytes": MAX_OUTCOME_BYTES,
+        "resource_artifact_bytes": pt_core::verify::relief_store::MAX_RESOURCE_ARTIFACT_BYTES,
+        "resource_replay_bytes": pt_core::verify::relief_store::MAX_RESOURCE_REPLAY_BYTES,
+        "resource_artifacts": pt_core::verify::relief_store::MAX_RESOURCE_ARTIFACTS,
+    });
+    match global.format {
+        OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon => {
+            println!("{}", format_structured_output(global, output));
+        }
+        OutputFormat::Exitcode => {}
+        _ => {
+            println!(
+                "Efficacy [{}]: {} accepted run(s), {} rejected artifact(s), {} excluded report(s); {}",
+                sid,
+                report.coverage.accepted_runs,
+                report.coverage.rejected_artifacts,
+                report.coverage.excluded_run_reports,
+                status,
+            );
+            let show = |value: Option<f64>| {
+                value
+                    .map(|value| format!("{value:.3}"))
+                    .unwrap_or_else(|| "unknown".into())
+            };
+            for resource in &report.resources {
+                println!(
+                    "  {} ({}): {} comparable, {} unavailable; mean observed-minus-predicted {}, mean absolute error {}; ratio mean {}, median {} ({} positive forecasts; {} zero forecasts)",
+                    resource.resource,
+                    resource.unit,
+                    resource.comparable_runs,
+                    resource.unavailable_runs,
+                    show(resource.mean_signed_error),
+                    show(resource.mean_absolute_error),
+                    show(resource.mean_observed_to_predicted_ratio),
+                    show(resource.median_observed_to_predicted_ratio),
+                    resource.ratio_runs,
+                    resource.zero_forecast_runs,
+                );
+            }
+            for delta in replay.reports.iter().take(8) {
+                if !delta.memory_caps.is_empty() {
+                    if let Some(binding) = &delta.binding {
+                        println!(
+                            "  Apply run {}: {}",
+                            binding.run_id,
+                            resource_delta_summary(delta)
+                        );
+                    }
+                }
+            }
+            for rejected in &replay.rejected {
+                println!("  Rejected {}: {}", rejected.artifact_file, rejected.reason);
+            }
+            for unavailable in &report.unavailable {
+                println!(
+                    "  Unavailable {}: {}",
+                    unavailable.source, unavailable.reason
+                );
+            }
+            println!("These are associations within saved apply windows. Each host measurement is counted once per run; the report does not establish per-action causation or update planning policy. Missing evidence is unknown, not zero relief.");
+        }
+    }
+    if partial {
+        ExitCode::PartialFail
+    } else {
+        ExitCode::Clean
     }
 }
 
