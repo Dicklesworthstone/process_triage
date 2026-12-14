@@ -2787,6 +2787,18 @@ fn validate_journal_file(
 /// Read existing journal bytes without following links or blocking on FIFOs.
 /// Missing journals remain absent; this read never creates or repairs a file.
 pub fn read_jsonl(path: &Path) -> Result<Option<Vec<u8>>, SessionError> {
+    read_session_artifact_bounded(path, u64::MAX)
+}
+
+/// Read an existing raw session artifact through a pinned directory, rejecting
+/// links, special files, changed identity and bytes beyond the caller's limit.
+/// The limit is checked before allocating a content buffer and also bounds the
+/// read itself. Missing artifacts remain absent; no bytes are created, repaired
+/// or parsed, so callers can bind the complete original bytes to a digest.
+pub fn read_session_artifact_bounded(
+    path: &Path,
+    maximum: u64,
+) -> Result<Option<Vec<u8>>, SessionError> {
     #[cfg(unix)]
     {
         use std::io::Read;
@@ -2817,9 +2829,21 @@ pub fn read_jsonl(path: &Path) -> Result<Option<Vec<u8>>, SessionError> {
             .map_err(|error| session_io(path, error))?
             .len();
         validate_journal_file(path, &directory, &file, len)?;
+        if len > maximum {
+            return Err(session_io(
+                path,
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("session artifact length {len} exceeds {maximum}-byte limit"),
+                ),
+            ));
+        }
+        // One extra byte detects growth without permitting an unbounded read.
+        // The original length is revalidated after reading the pinned file.
+        let read_limit = len.saturating_add(1).min(maximum.saturating_add(1));
         let mut content = Vec::new();
         (&file)
-            .take(len.saturating_add(1))
+            .take(read_limit)
             .read_to_end(&mut content)
             .map_err(|error| session_io(path, error))?;
         validate_journal_file(path, &directory, &file, len)?;
@@ -2833,6 +2857,7 @@ pub fn read_jsonl(path: &Path) -> Result<Option<Vec<u8>>, SessionError> {
     }
     #[cfg(not(unix))]
     {
+        let _ = maximum;
         Err(session_io(
             path,
             std::io::Error::new(
@@ -3360,6 +3385,71 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn bounded_session_artifacts_preserve_exact_bytes_and_missing_state() {
+        let root = tempfile::tempdir().unwrap().keep();
+        let missing = root.join("missing/plan.json");
+        assert!(read_session_artifact_bounded(&missing, 0)
+            .unwrap()
+            .is_none());
+        assert!(!root.join("missing").exists());
+
+        let path = root.join("plan.json");
+        // Raw evidence is returned unchanged, including invalid UTF-8 and JSON.
+        // Parsing and digest binding belong to the consumer of these bytes.
+        let original = b" \r\n{\"plan_id\":\"original\"}\n\0\xff";
+        std::fs::write(&path, original).unwrap();
+        let maximum = original.len() as u64;
+        assert_eq!(
+            read_session_artifact_bounded(&path, maximum)
+                .unwrap()
+                .unwrap(),
+            original
+        );
+        assert_eq!(read_jsonl(&path).unwrap().unwrap(), original);
+        assert!(read_session_artifact_bounded(&path, maximum - 1)
+            .unwrap_err()
+            .to_string()
+            .contains("byte limit"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        let empty = root.join("empty.jsonl");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(
+            read_session_artifact_bounded(&empty, 0).unwrap(),
+            Some(Vec::new())
+        );
+        assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_session_artifacts_refuse_sparse_oversize_and_linked_directories() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap().keep();
+        let oversized = root.join("oversized.jsonl");
+        std::fs::File::create(&oversized)
+            .unwrap()
+            .set_len(128 * 1024 * 1024)
+            .unwrap();
+        let error = read_session_artifact_bounded(&oversized, 1024).unwrap_err();
+        assert!(error.to_string().contains("exceeds 1024-byte limit"));
+        assert_eq!(
+            std::fs::metadata(&oversized).unwrap().len(),
+            128 * 1024 * 1024
+        );
+
+        let original = root.join("original");
+        std::fs::create_dir(&original).unwrap();
+        std::fs::write(original.join("plan.json"), b"{}\n").unwrap();
+        let linked = root.join("linked");
+        symlink(&original, &linked).unwrap();
+        assert!(read_session_artifact_bounded(&linked.join("plan.json"), 1024).is_err());
+        assert_eq!(std::fs::read(original.join("plan.json")).unwrap(), b"{}\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn durable_jsonl_preserves_records_and_preflights_private_storage() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap().keep();
@@ -3521,8 +3611,16 @@ mod tests {
             assert!(DurableJsonlJournal::open(&path).is_err(), "{case}");
             if case != "torn" {
                 assert!(read_jsonl(&path).is_err(), "{case}");
+                assert!(
+                    read_session_artifact_bounded(&path, 1024).is_err(),
+                    "{case}"
+                );
             } else {
                 assert_eq!(read_jsonl(&path).unwrap().unwrap(), b"{\"action_id\":");
+                assert_eq!(
+                    read_session_artifact_bounded(&path, 1024).unwrap().unwrap(),
+                    b"{\"action_id\":"
+                );
             }
             assert!(
                 started.elapsed() < std::time::Duration::from_secs(5),

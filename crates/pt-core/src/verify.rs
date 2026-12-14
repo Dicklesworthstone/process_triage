@@ -3,6 +3,7 @@
 //! Recommendations are not execution evidence. Respawn attribution requires the
 //! executed target's owner, full command, parent and execution clock.
 
+pub mod efficacy;
 pub mod goal_observation;
 pub mod relief;
 pub mod relief_store;
