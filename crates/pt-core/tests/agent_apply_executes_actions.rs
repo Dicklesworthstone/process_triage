@@ -4927,6 +4927,249 @@ fn agent_apply_records_and_replays_bound_resource_windows_without_inventing_rate
     assert_eq!(live_identity(victim.pid), identity);
 }
 
+/// Exercise the actual historical verify command with explicitly constructed
+/// evidence. This does not execute a cap or claim delegated-cgroup acceptance:
+/// the recorded target and cgroup do not exist on the test host. Current action
+/// verification must therefore remain unsuccessful even when its historical
+/// memory-controller observations are internally valid and replayable.
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_verify_replays_memory_cap_effects_without_confusing_history_with_current_state() {
+    use pt_common::StartId;
+    use pt_core::action::memory_cap::MemoryCapPlan;
+    use pt_core::action::reversal::ReversalScope;
+    use pt_core::verify::relief::{capture_resource_observation, ResourceObservationArtifact};
+    use sha2::Digest;
+
+    let data_dir = TempDir::new().unwrap().keep();
+    let config_dir = TempDir::new().unwrap().keep();
+    write_test_policy(&config_dir);
+    let current = capture_resource_observation();
+    let boot = current.boot_id.as_deref().expect("Linux boot identity");
+    let hz = current.clock_ticks_per_second.expect("kernel clock rate");
+    let base_ns = current
+        .monotonic_start_ns
+        .expect("Linux boot clock")
+        .checked_sub(10_000_000_000)
+        .expect("fixture host has been up for ten seconds");
+    let pid = i32::MAX as u32;
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    let scope_path = format!("/pt-memory-history-{}", uuid::Uuid::new_v4().simple());
+    assert!(!Path::new(&format!("/sys/fs/cgroup{scope_path}")).exists());
+    let target = ProcessIdentity::new(pid, StartId::from_linux(boot, 1, pid), 1000);
+    let cap = MemoryCapPlan {
+        target: target.clone(),
+        scope: ReversalScope {
+            cgroup_path: scope_path,
+            device: 1,
+            inode: 2,
+            mount_id: 3,
+            boot_id: boot.to_string(),
+            mount_namespace_device: 4,
+            mount_namespace_inode: 5,
+            cgroup_namespace_device: 6,
+            cgroup_namespace_inode: 7,
+        },
+        limit_bytes: 90 * 1024 * 1024,
+        observed_high_bytes: None,
+        observed_current_bytes: 100 * 1024 * 1024,
+        observed_low_bytes: 0,
+        observed_min_bytes: 0,
+        page_size_bytes: 4096,
+    };
+    cap.validate(&target).expect("valid recorded cap request");
+    let mut action = plan_action(Action::CapMemory, &target);
+    action.memory_cap = Some(cap.clone());
+    let session = session_with_plan(&data_dir, action.clone());
+    let handle = SessionStore::at_data_dir(&data_dir)
+        .open(&SessionId::parse(&session).unwrap())
+        .unwrap();
+    let plan_path = handle.dir.join("decision/plan.json");
+    let plan_bytes = fs::read(&plan_path).unwrap();
+    let plan: Plan = serde_json::from_slice(&plan_bytes).unwrap();
+    let plan_sha256 = hex::encode(sha2::Sha256::digest(&plan_bytes));
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let execution_clock = serde_json::json!({
+        "boot_id": boot,
+        "ticks": u64::try_from(u128::from(base_ns + 2_000_000_000) * u128::from(hz) / 1_000_000_000).unwrap(),
+    });
+    let executed_at = chrono::Utc::now() - chrono::Duration::seconds(8);
+    let outcome = serde_json::json!({
+        "action_id": action.action_id, "pid": pid, "action": "cap_memory", "target": target,
+        "status": "success", "executed_at": executed_at, "execution_clock": execution_clock,
+        "resource_run_id": run_id,
+    });
+    let mut admission = outcome.clone();
+    admission["status"] = serde_json::json!("execution_started");
+    let journal_bytes = format!("{admission}\n{outcome}\n").into_bytes();
+    let action_dir = handle.dir.join("action");
+    fs::create_dir_all(&action_dir).unwrap();
+    let journal_path = action_dir.join("outcomes.jsonl");
+    fs::write(&journal_path, &journal_bytes).unwrap();
+
+    let sample = |offset_ms: u64, memory_mib: u64, high: u64, stalled_us: u64, after: bool| {
+        let start = base_ns + offset_ms * 1_000_000;
+        let mut sample = serde_json::to_value(&current).unwrap();
+        sample["monotonic_start_ns"] = serde_json::json!(start);
+        sample["monotonic_end_ns"] = serde_json::json!(start + 1_000_000);
+        sample["pressure"]["sampled_at_ms"] = serde_json::json!(
+            current.pressure.sampled_at_ms - 10_000 + offset_ms
+        );
+        sample["pressure"]["meminfo"]["total"] = serde_json::json!(512 * 1024 * 1024u64);
+        sample["pressure"]["meminfo"]["available"] =
+            serde_json::json!(if after { 80 * 1024 * 1024u64 } else { 64 * 1024 * 1024u64 });
+        sample["processes"] = serde_json::json!([]);
+        sample["memory_caps"] = serde_json::json!([{
+            "target": target, "scope": cap.scope,
+            "monotonic_start_ns": start, "monotonic_end_ns": start + 1_000_000,
+            "time_namespace_device": 8, "time_namespace_inode": 9,
+            "memory_current_bytes": memory_mib * 1024 * 1024,
+            "memory_high": if after {
+                serde_json::json!({"kind": "bytes", "bytes": cap.limit_bytes})
+            } else {
+                serde_json::json!({"kind": "unlimited"})
+            },
+            "events": {"low": 0, "high": high, "max": 0, "oom": 0, "oom_kill": 0},
+            "pressure": {
+                "some": {"avg10": 8.0, "avg60": 4.0, "avg300": 2.0, "total_us": stalled_us},
+                "full": {"avg10": 4.0, "avg60": 2.0, "avg300": 1.0, "total_us": stalled_us / 2},
+            },
+            "unavailable": [],
+        }]);
+        sample
+    };
+    let artifact = serde_json::json!({
+        "schema_version": 1, "session_id": session, "plan_id": plan.plan_id,
+        "plan_sha256": plan_sha256, "run_id": run_id,
+        "actions": [{
+            "action_id": action.action_id, "action": "cap_memory", "target": target,
+            "status": "success", "executed_at": executed_at, "execution_clock": execution_clock,
+        }],
+        "before": {"requested_duration_ms": 1000, "sample_interval_ms": 1000, "samples": [
+            sample(0, 100, 10, 100_000, false), sample(1001, 96, 12, 200_000, false),
+        ]},
+        "after": {"requested_duration_ms": 1000, "sample_interval_ms": 1000, "samples": [
+            sample(3000, 84, 15, 300_000, true), sample(4001, 80, 19, 500_000, true),
+        ]},
+    });
+    let artifact_path = action_dir.join(format!("resource_delta-{run_id}.json"));
+    let persist = |value: &Value| {
+        serde_json::from_value::<ResourceObservationArtifact>(value.clone())
+            .expect("fixture follows the real persisted schema");
+        fs::write(&artifact_path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
+    };
+    let verify = |step: &str| {
+        let (code, document) = recorded_action_command(
+            &data_dir,
+            &config_dir,
+            &session,
+            step,
+            &["--format", "json", "agent", "verify", "--session", &session, "--observe-only"],
+        );
+        assert_eq!(code, Some(3), "a missing current cap is unverified: {document}");
+        assert_ne!(document["action_outcomes"][0]["verified"], true);
+        assert_eq!(fs::read(&journal_path).unwrap(), journal_bytes);
+        document
+    };
+    persist(&artifact);
+    let recorded_bytes = fs::read(&artifact_path).unwrap();
+    let verified = verify("memory-cap-history");
+    assert_eq!(verified["resource_observation_source"], "saved_apply_windows");
+    assert!(verified["resource_runs"]["rejected"].as_array().unwrap().is_empty());
+    let delta = &verified["resource_delta"];
+    assert_eq!(delta["comparable"], true);
+    assert_eq!(
+        delta["available_memory_bytes"]["delta"].as_f64(),
+        Some(16.0 * 1024.0 * 1024.0)
+    );
+    assert_eq!(delta["memory_caps"].as_array().unwrap().len(), 1);
+    let effect = &delta["memory_caps"][0];
+    assert_eq!(effect["action_id"], action.action_id);
+    assert_eq!(effect["target"], serde_json::to_value(&target).unwrap());
+    assert_eq!(effect["scope"], serde_json::to_value(&cap.scope).unwrap());
+    assert_eq!(effect["comparable"], true);
+    assert_eq!(effect["before_window"]["complete"], true);
+    assert_eq!(effect["after_window"]["complete"], true);
+    assert_eq!(effect["high_events_delta"], 7);
+    assert_eq!(effect["high_throttling_observed"], true);
+    assert_eq!(
+        effect["memory_current_bytes"]["delta"].as_f64(),
+        Some(-16.0 * 1024.0 * 1024.0)
+    );
+    let before_rate = effect["memory_pressure"]["some_window_percent"]["before"].as_f64().unwrap();
+    let after_rate = effect["memory_pressure"]["some_window_percent"]["after"].as_f64().unwrap();
+    assert!((before_rate - 100.0 * 100_000.0 / 1_001_000.0).abs() < 1e-9);
+    assert!((after_rate - 100.0 * 200_000.0 / 1_001_000.0).abs() < 1e-9);
+    assert!(after_rate > before_rate, "an engaged cap does not imply pressure improved");
+    assert_eq!(verify("memory-cap-history-repeated")["resource_delta"], *delta);
+    assert_eq!(fs::read(&artifact_path).unwrap(), recorded_bytes);
+
+    // A reset anywhere in the interval invalidates the counter delta, while
+    // independently valid charge and pressure observations remain available.
+    let mut reset = artifact.clone();
+    reset["after"]["samples"][0]["memory_caps"][0]["events"]["high"] = serde_json::json!(1);
+    persist(&reset);
+    let reset = verify("memory-cap-counter-reset");
+    let reset_effect = &reset["resource_delta"]["memory_caps"][0];
+    assert!(reset_effect["high_events_delta"].is_null());
+    assert!(reset_effect["high_throttling_observed"].is_null());
+    assert_eq!(reset_effect["memory_current_bytes"]["delta"], effect["memory_current_bytes"]["delta"]);
+    assert_eq!(reset_effect["memory_pressure"], effect["memory_pressure"]);
+
+    // Changed controller configuration cannot support a claim that the
+    // reviewed cap was engaging, even if local high counters increased.
+    let mut changed_high = artifact.clone();
+    changed_high["after"]["samples"][1]["memory_caps"][0]["memory_high"] =
+        serde_json::json!({"kind": "unlimited"});
+    persist(&changed_high);
+    let changed_high = verify("memory-cap-changed-controller");
+    assert!(changed_high["resource_delta"]["memory_caps"][0]["high_throttling_observed"].is_null());
+
+    for case in ["missing", "different_target", "different_cgroup", "different_clock_namespace"] {
+        let mut changed = artifact.clone();
+        match case {
+            "missing" => {
+                for phase in ["before", "after"] {
+                    for sample in changed[phase]["samples"].as_array_mut().unwrap() {
+                        sample.as_object_mut().unwrap().remove("memory_caps");
+                    }
+                }
+            }
+            "different_target" => {
+                changed["after"]["samples"][1]["memory_caps"][0]["target"]["uid"] = serde_json::json!(1001);
+            }
+            "different_cgroup" => {
+                changed["after"]["samples"][1]["memory_caps"][0]["scope"]["inode"] = serde_json::json!(99);
+            }
+            "different_clock_namespace" => {
+                changed["after"]["samples"][1]["memory_caps"][0]["time_namespace_inode"] = serde_json::json!(99);
+            }
+            _ => unreachable!(),
+        }
+        persist(&changed);
+        let changed = verify(&format!("memory-cap-{case}"));
+        let report = &changed["resource_delta"];
+        assert_eq!(report["comparable"], true, "independent host evidence survives: {changed}");
+        assert_eq!(report["available_memory_bytes"], delta["available_memory_bytes"]);
+        let cap = &report["memory_caps"][0];
+        assert!(cap["high_events_delta"].is_null(), "{case}: {cap}");
+        assert!(cap["high_throttling_observed"].is_null(), "{case}: {cap}");
+        assert!(!cap["unavailable"].as_array().unwrap().is_empty(), "{case}: {cap}");
+    }
+
+    persist(&artifact);
+    let mut changed_plan = plan_bytes.clone();
+    changed_plan.push(b'\n');
+    fs::write(&plan_path, changed_plan).unwrap();
+    let stale = verify("memory-cap-stale-plan-binding");
+    assert!(stale["resource_delta"].is_null());
+    assert!(stale["resource_runs"]["reports"].as_array().unwrap().is_empty());
+    assert!(stale["resource_runs"]["rejected"][0]["reason"].as_str().unwrap().contains("complete canonical plan"));
+    assert_eq!(fs::read(&artifact_path).unwrap(), recorded_bytes);
+    fs::write(&plan_path, plan_bytes).unwrap();
+    assert_eq!(verify("memory-cap-restored-plan-binding")["resource_delta"], *delta);
+}
+
 /// First letter of the process state from ps ('T' = stopped).
 fn state_of(pid: u32) -> Option<char> {
     let out = ProcessCommand::new("ps")

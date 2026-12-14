@@ -42479,6 +42479,7 @@ mod planning_pressure_tests {
                 pressure,
                 cpu_times: None,
                 processes: Vec::new(),
+                memory_caps: Vec::new(),
                 unavailable: Vec::new(),
             }],
         }
@@ -49088,6 +49089,53 @@ fn resource_delta_summary(delta: &ResourceDelta) -> String {
         summary.push_str(&format!(
             "\n  {} more process observations in the structured resource delta.",
             delta.processes.len() - 8,
+        ));
+    }
+    let show_count = |value: Option<u64>| {
+        value
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "unknown".to_string())
+    };
+    let show_observed = |value: Option<bool>| match value {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
+    for cap in delta.memory_caps.iter().take(8) {
+        summary.push_str(&format!(
+            "\n  Memory cap {} (PID {}, cgroup {}): planned limit observed {}, high throttling observed {}, local high events +{}, local OOM events +{}, local OOM kills +{}; charge {} -> {} MiB (delta {} MiB); memory PSI some {}% -> {}% (delta {} points), full {}% -> {}% (delta {} points)",
+            cap.action_id,
+            cap.target.pid.0,
+            cap.scope.cgroup_path,
+            show_observed(cap.planned_limit_observed),
+            show_observed(cap.high_throttling_observed),
+            show_count(cap.high_events_delta),
+            show_count(cap.event_deltas.get("oom").copied()),
+            show_count(cap.event_deltas.get("oom_kill").copied()),
+            show(cap.memory_current_bytes.before, 1_048_576.0),
+            show(cap.memory_current_bytes.after, 1_048_576.0),
+            show(cap.memory_current_bytes.delta, 1_048_576.0),
+            show(cap.memory_pressure.some_window_percent.before, 1.0),
+            show(cap.memory_pressure.some_window_percent.after, 1.0),
+            show(cap.memory_pressure.some_window_percent.delta, 1.0),
+            show(cap.memory_pressure.full_window_percent.before, 1.0),
+            show(cap.memory_pressure.full_window_percent.after, 1.0),
+            show(cap.memory_pressure.full_window_percent.delta, 1.0),
+        ));
+        for unavailable in cap.unavailable.iter().take(3) {
+            summary.push_str(&format!(
+                "\n    Unknown {}: {}",
+                unavailable.source, unavailable.reason,
+            ));
+        }
+    }
+    if !delta.memory_caps.is_empty() {
+        summary.push_str("\n  Local cap events cover the recorded action interval. Observed throttling does not prove reclaimed bytes or improved host pressure; local PSI can show reclaim cost.");
+    }
+    if delta.memory_caps.len() > 8 {
+        summary.push_str(&format!(
+            "\n  {} more memory-cap observations in the structured resource delta.",
+            delta.memory_caps.len() - 8,
         ));
     }
     summary

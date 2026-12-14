@@ -5,13 +5,14 @@
 //! for a fresh observation of an action's current postcondition.
 
 use super::relief::{
-    capture_resource_observation, collect_resource_window, replay_resource_artifact,
-    summarize_window, ResourceActionBinding, ResourceDelta, ResourceObservation,
-    ResourceObservationArtifact, ResourceObservationWindow, MAX_PROCESS_RESOURCE_TARGETS,
-    MAX_RESOURCE_WINDOW_MS, RESOURCE_OBSERVATION_SCHEMA_VERSION,
+    capture_resource_observation, collect_resource_window_with_memory_caps,
+    replay_resource_artifact, summarize_window, ResourceActionBinding, ResourceDelta,
+    ResourceObservation, ResourceObservationArtifact, ResourceObservationWindow,
+    MAX_PROCESS_RESOURCE_TARGETS, MAX_RESOURCE_WINDOW_MS, RESOURCE_OBSERVATION_SCHEMA_VERSION,
 };
 use super::resource_prediction::ValidatedResourcePredictions;
 use super::SavedActionOutcome;
+use crate::action::memory_cap::MemoryCapPlan;
 use crate::collect::pressure::Unavailable;
 use crate::decision::Action;
 use crate::plan::Plan;
@@ -42,6 +43,7 @@ pub struct ResourceRun {
     plan_sha256: String,
     settle_ms: u64,
     observed_targets: Vec<ProcessIdentity>,
+    observed_memory_caps: Vec<MemoryCapPlan>,
     enabled: bool,
     predictions: Option<ValidatedResourcePredictions>,
 }
@@ -259,14 +261,23 @@ pub fn begin_resource_run(
     predictions: Option<&ValidatedResourcePredictions>,
     observed_targets: &[ProcessIdentity],
 ) -> ResourceRun {
+    let memory_caps = checked_observation_targets(plan, observed_targets)
+        .and_then(|targets| checked_memory_cap_plans(plan, &targets));
+    let caps_to_observe = memory_caps.as_deref().unwrap_or(&[]);
     let mut run = begin_resource_run_with(
         action_dir,
         plan,
         plan_sha256,
         settle_ms,
         observed_targets,
-        |duration, targets, sample| collect_resource_window(duration, targets, sample),
+        |duration, targets, sample| {
+            collect_resource_window_with_memory_caps(duration, targets, caps_to_observe, sample)
+        },
     );
+    match memory_caps {
+        Ok(caps) => run.observed_memory_caps = caps,
+        Err(reason) => missing(&mut run.unavailable, "memory_cap_observations", reason),
+    }
     if let Some(predictions) = predictions {
         match predictions.snapshot().validate(plan) {
             Ok(predictions) => run.predictions = Some(predictions),
@@ -274,6 +285,45 @@ pub fn begin_resource_run(
         }
     }
     run
+}
+
+/// Observe only immutable cap requests attached to the selected canonical
+/// process births. Selection is process-wide because several stages may act on
+/// one target; replay subsequently reports only cap stages actually attempted.
+/// A conflicting request cannot select an arbitrary scope for that process.
+fn checked_memory_cap_plans(
+    plan: &Plan,
+    targets: &[ProcessIdentity],
+) -> Result<Vec<MemoryCapPlan>, String> {
+    let mut caps: Vec<MemoryCapPlan> = Vec::new();
+    for action in &plan.actions {
+        if action.blocked || action.action != Action::CapMemory || !targets.contains(&action.target)
+        {
+            continue;
+        }
+        if action.routing != crate::plan::ActionRouting::Direct
+            || action.original_zombie_target.is_some()
+            || action.supervisor_restart.is_some()
+        {
+            return Err("memory-cap observation requires a direct canonical action".into());
+        }
+        let cap = action.memory_cap.as_ref().ok_or_else(|| {
+            "a selected memory-cap action has no recorded cgroup binding".to_string()
+        })?;
+        cap.validate(&action.target)
+            .map_err(|error| error.to_string())?;
+        if let Some(existing) = caps.iter().find(|existing| existing.target == cap.target) {
+            if existing != cap {
+                return Err("conflicting memory-cap scopes or limits for one selected process; no partial cap set was sampled".into());
+            }
+            continue;
+        }
+        if caps.len() >= MAX_PROCESS_RESOURCE_TARGETS {
+            return Err("memory-cap selection exceeds the bounded observation set".into());
+        }
+        caps.push(cap.clone());
+    }
+    Ok(caps)
 }
 
 fn checked_observation_targets(
@@ -325,6 +375,7 @@ fn begin_resource_run_with(
         plan_sha256: plan_sha256.to_string(),
         settle_ms,
         observed_targets: Vec::new(),
+        observed_memory_caps: Vec::new(),
         enabled: true,
         predictions: None,
     };
@@ -407,11 +458,14 @@ pub fn finish_resource_run(
     saved_outcomes: &[SavedActionOutcome],
 ) -> ResourceRunResult {
     let targets = run.observed_targets.clone();
+    let memory_caps = run.observed_memory_caps.clone();
     finish_resource_run_with(
         run,
         plan,
         saved_outcomes,
-        |duration, sample| collect_resource_window(duration, &targets, sample),
+        |duration, sample| {
+            collect_resource_window_with_memory_caps(duration, &targets, &memory_caps, sample)
+        },
         capture_resource_observation,
     )
 }
@@ -733,6 +787,7 @@ mod tests {
             monotonic_end_ns: Some(ms * 1_000_000),
             cpu_times: None,
             processes: Vec::new(),
+            memory_caps: Vec::new(),
             unavailable: Vec::new(),
             pressure: PressureSnapshot {
                 sampled_at_ms: ms,
@@ -914,6 +969,60 @@ mod tests {
             checked_observation_targets(&many, &targets).unwrap().len(),
             MAX_PROCESS_RESOURCE_TARGETS
         );
+    }
+
+    #[test]
+    fn memory_cap_collection_uses_only_selected_canonical_scopes_without_ambiguity() {
+        let (mut plan, _, _) = fixture();
+        let target = plan.actions[0].target.clone();
+        let cap = MemoryCapPlan {
+            target: target.clone(),
+            scope: crate::action::reversal::ReversalScope {
+                cgroup_path: "/user.slice/delegated/workload".into(),
+                device: 1,
+                inode: 42,
+                mount_id: 3,
+                boot_id: BOOT.into(),
+                mount_namespace_device: 4,
+                mount_namespace_inode: 5,
+                cgroup_namespace_device: 6,
+                cgroup_namespace_inode: 7,
+            },
+            limit_bytes: 180 * 1024 * 1024,
+            observed_high_bytes: None,
+            observed_current_bytes: 200 * 1024 * 1024,
+            observed_low_bytes: 0,
+            observed_min_bytes: 0,
+            page_size_bytes: 4096,
+        };
+        cap.validate(&target).unwrap();
+        plan.actions[0].action = Action::CapMemory;
+        plan.actions[0].memory_cap = Some(cap.clone());
+        let selected = std::slice::from_ref(&target);
+        assert_eq!(
+            checked_memory_cap_plans(&plan, selected).unwrap(),
+            [cap.clone()]
+        );
+        assert!(checked_memory_cap_plans(&plan, &[]).unwrap().is_empty());
+
+        let mut second_stage = plan.actions[0].clone();
+        second_stage.action_id = "later-cap-42".into();
+        second_stage.order = 1;
+        plan.actions.push(second_stage);
+        assert_eq!(checked_memory_cap_plans(&plan, selected).unwrap(), [cap]);
+        plan.actions[1].memory_cap.as_mut().unwrap().scope.inode += 1;
+        assert!(checked_memory_cap_plans(&plan, selected)
+            .unwrap_err()
+            .contains("conflicting"));
+        plan.actions[1].blocked = true;
+        assert_eq!(checked_memory_cap_plans(&plan, selected).unwrap().len(), 1);
+
+        plan.actions[0].memory_cap = None;
+        assert!(checked_memory_cap_plans(&plan, selected)
+            .unwrap_err()
+            .contains("no recorded cgroup binding"));
+        plan.actions[0].blocked = true;
+        assert!(checked_memory_cap_plans(&plan, selected).unwrap().is_empty());
     }
 
     #[test]

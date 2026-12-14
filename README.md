@@ -2240,8 +2240,32 @@ The write uses `O_NONBLOCK` to avoid synchronous reclaim by the controller write
 it does not impose a strict deadline on every filesystem or journal operation.
 `memory.high` is a soft reclaim/throttling boundary, and memory use can exceed it.
 Successful verification confirms the configured limit; it does not imply that
-bytes were freed. Post-apply observations report actual resource changes
-separately. This action never writes `memory.max`, `memory.low`, or `memory.min`.
+bytes were freed. This action never writes `memory.max`, `memory.low`, or
+`memory.min`.
+
+Apply records `memory.current`, the observed `memory.high`, local
+`memory.events.local` counters, and cgroup memory PSI around attempted caps.
+The cap's full process identity, physical cgroup identity, namespaces and read
+interval must remain valid. The structured `resource_delta.memory_caps` report
+keeps charged-memory changes, local event increments, and before/after PSI
+separate from host-wide resource changes. `planned_limit_observed` requires the
+planned limit throughout the after window; `high_throttling_observed` additionally
+requires a positive local `high` event increment. Neither establishes that the
+cap freed bytes, prevented an OOM, or caused a host pressure improvement. Local
+PSI may rise while the workload pays reclaim or throttling costs.
+
+Missing counters, changed process or cgroup identities, and invalid timing
+remain unknown rather than zero. A reset event counter invalidates its delta
+without discarding independently valid charged-memory or PSI readings.
+`--settle 0` can retain point observations and comparable event increments, but
+cannot supply before/after PSI window rates. The collector never substitutes
+hierarchical `memory.events` for missing local counters.
+
+Later `agent verify` replays the saved measurements under
+`resource_runs.reports[].memory_caps`, using the exact saved plan and execution
+records. It does not reapply a cap or replace the historical measurements with
+current cgroup state. Older artifacts without cap observations report those
+measurements as unavailable; live action verification remains a separate result.
 
 ## Goal-Based Kill Set Selection
 

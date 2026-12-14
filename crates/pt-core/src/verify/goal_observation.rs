@@ -798,6 +798,7 @@ mod tests {
                 steal: 0,
             }),
             processes: Vec::new(),
+            memory_caps: Vec::new(),
             unavailable: Vec::new(),
             pressure: PressureSnapshot {
                 sampled_at_ms: ms,

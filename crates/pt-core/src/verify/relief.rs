@@ -14,6 +14,11 @@ use super::resource_prediction::{
     ValidatedResourcePredictions,
 };
 use super::{ExecutionClock, SavedActionOutcome};
+use crate::action::memory_cap::{
+    observe_memory_cap_effect, MemoryCapObservation, MemoryCapObservedHigh, MemoryCapPlan,
+    MEMORY_CAP_EVENTS_SOURCE,
+};
+use crate::action::reversal::ReversalScope;
 use crate::collect::pressure::{
     read_pressure_snapshot, PressureSnapshot, PressureWindow, PsiLine, PsiResource, StallFractions,
     Unavailable, VmStat,
@@ -23,7 +28,7 @@ use crate::plan::Plan;
 use chrono::{DateTime, Utc};
 use pt_common::ProcessIdentity;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_SETTLE_MS: u64 = 15_000;
@@ -81,6 +86,10 @@ pub struct ResourceObservation {
     /// not observations of zero CPU or zero resident memory.
     #[serde(default)]
     pub processes: Vec<ProcessResourceObservation>,
+    /// Cgroup-local observations for the exact memory caps selected for this
+    /// run. Absence in older artifacts is unknown evidence, never zero events.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_caps: Vec<MemoryCapObservation>,
     #[serde(default)]
     pub unavailable: Vec<Unavailable>,
 }
@@ -241,6 +250,56 @@ pub struct ProcessResourceDelta {
     pub unavailable: Vec<Unavailable>,
 }
 
+/// Independent cgroup readings over one full baseline or settle interval.
+/// Missing one controller does not erase evidence from the other controllers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemoryCapResourceWindowSummary {
+    pub sample_count: usize,
+    pub complete: bool,
+    pub first_read_start_ns: Option<u64>,
+    pub first_read_end_ns: Option<u64>,
+    pub last_read_start_ns: Option<u64>,
+    pub last_read_end_ns: Option<u64>,
+    pub observed_duration_ms: Option<f64>,
+    pub minimum_duration_ms: Option<f64>,
+    pub maximum_duration_ms: Option<f64>,
+    pub time_namespace_device: Option<u64>,
+    pub time_namespace_inode: Option<u64>,
+    pub memory_current_bytes: Option<u64>,
+    pub memory_high: Option<MemoryCapObservedHigh>,
+    pub events: Option<BTreeMap<String, u64>>,
+    pub pressure: Option<PsiResource>,
+    pub pressure_rates: Option<StallFractions>,
+    pub unavailable: Vec<Unavailable>,
+}
+
+/// Measured effects within one planned cgroup, kept separate from host relief
+/// and from the success of the memory.high control write itself.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryCapResourceDelta {
+    pub action_id: String,
+    pub target: ProcessIdentity,
+    pub scope: ReversalScope,
+    pub attribution: String,
+    pub comparable: bool,
+    pub before_window: MemoryCapResourceWindowSummary,
+    pub after_window: MemoryCapResourceWindowSummary,
+    pub memory_current_bytes: ObservedMetricDelta,
+    pub memory_pressure: PsiResourceDelta,
+    pub events_source: String,
+    /// Last baseline endpoint to last settle endpoint, including the action
+    /// gap. A missing key is unavailable, not an observed zero increment.
+    pub event_deltas: BTreeMap<String, u64>,
+    pub high_events_delta: Option<u64>,
+    /// Whether every after-window sample observed this plan's exact high limit.
+    pub planned_limit_observed: Option<bool>,
+    /// Local high events increased while the planned limit was observed after
+    /// the attempt. This does not prove that this action caused those events,
+    /// reclaimed memory, or benefited the host.
+    pub high_throttling_observed: Option<bool>,
+    pub unavailable: Vec<Unavailable>,
+}
+
 /// Boot-clock bounds recovered from the validated raw resource windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceObservationBounds {
@@ -295,6 +354,9 @@ pub struct ResourceDelta {
     /// canonical execution attempts; unexecuted selected targets are excluded.
     #[serde(default)]
     pub processes: Vec<ProcessResourceDelta>,
+    /// Only canonical memory-cap attempts recorded for this apply run appear.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_caps: Vec<MemoryCapResourceDelta>,
     pub binding: Option<ResourceEvidenceBinding>,
     #[serde(default)]
     pub prediction_comparison: Option<RunResourcePredictionComparison>,
@@ -679,6 +741,15 @@ pub fn capture_resource_observation() -> ResourceObservation {
 pub fn capture_resource_observation_for_targets(
     targets: &[ProcessIdentity],
 ) -> ResourceObservation {
+    capture_resource_observation_with_memory_caps(targets, &[])
+}
+
+/// Capture cgroup-local memory-cap counters in the same host clock bracket.
+/// Cap observations never borrow host PSI or process RSS for absent controls.
+pub fn capture_resource_observation_with_memory_caps(
+    targets: &[ProcessIdentity],
+    memory_caps: &[MemoryCapPlan],
+) -> ResourceObservation {
     let mut errors = Vec::new();
     #[cfg(target_os = "linux")]
     let (start, boot_id, hz) = {
@@ -728,6 +799,29 @@ pub fn capture_resource_observation_for_targets(
             .map(|target| capture_process_resources(target, boot_id.as_deref()))
             .collect()
     };
+    let memory_caps = if memory_caps.len() > MAX_PROCESS_RESOURCE_TARGETS {
+        unavailable(
+            &mut errors,
+            "memory_cap_observations",
+            format!("selection exceeds the {MAX_PROCESS_RESOURCE_TARGETS}-cgroup observation bound; no partial subset was sampled"),
+        );
+        Vec::new()
+    } else {
+        memory_caps
+            .iter()
+            .filter_map(|plan| match observe_memory_cap_effect(&plan.target, plan) {
+                Ok(observation) => Some(observation),
+                Err(error) => {
+                    unavailable(
+                        &mut errors,
+                        format!("memory_cap.{}", plan.target.pid.0),
+                        error.to_string(),
+                    );
+                    None
+                }
+            })
+            .collect()
+    };
     let pressure = read_pressure_snapshot();
     #[cfg(target_os = "linux")]
     let cpu_times = std::fs::read_to_string("/proc/stat")
@@ -751,6 +845,7 @@ pub fn capture_resource_observation_for_targets(
         pressure,
         cpu_times,
         processes,
+        memory_caps,
         unavailable: errors,
     }
 }
@@ -763,10 +858,21 @@ pub fn collect_resource_window(
     targets: &[ProcessIdentity],
     on_sample: impl FnMut(&ResourceObservation),
 ) -> Result<ResourceObservationWindow, String> {
+    collect_resource_window_with_memory_caps(duration, targets, &[], on_sample)
+}
+
+/// Sample selected cap scopes as well as process and host resources. A failure
+/// to inspect one cap remains evidence unavailability rather than an action error.
+pub fn collect_resource_window_with_memory_caps(
+    duration: Duration,
+    targets: &[ProcessIdentity],
+    memory_caps: &[MemoryCapPlan],
+    on_sample: impl FnMut(&ResourceObservation),
+) -> Result<ResourceObservationWindow, String> {
     let clock = Instant::now();
     collect_window_with(
         duration,
-        || capture_resource_observation_for_targets(targets),
+        || capture_resource_observation_with_memory_caps(targets, memory_caps),
         std::thread::sleep,
         || clock.elapsed(),
         on_sample,
@@ -1478,6 +1584,450 @@ fn process_resource_deltas(
         .collect())
 }
 
+/// Check every intermediate reading, not merely endpoints that may conceal a
+/// reset. An absent counter is unavailable rather than a zero increment.
+fn memory_cap_counter_delta(
+    observations: &[&MemoryCapObservation],
+    source: &str,
+    read: impl Fn(&MemoryCapObservation) -> Option<u64>,
+    errors: &mut Vec<Unavailable>,
+) -> Option<u64> {
+    let mut first = None;
+    let mut previous = None;
+    for observation in observations {
+        let Some(value) = read(observation) else {
+            unavailable(errors, source, "counter unavailable in the observed interval");
+            return None;
+        };
+        if previous.is_some_and(|previous| value < previous) {
+            unavailable(
+                errors,
+                source,
+                "counter decreased within or between the observation windows",
+            );
+            return None;
+        }
+        first.get_or_insert(value);
+        previous = Some(value);
+    }
+    let Some((first, last)) = first.zip(previous) else {
+        unavailable(errors, source, "no identity-bound counter observations");
+        return None;
+    };
+    last.checked_sub(first)
+}
+
+fn memory_cap_pressure_rates(
+    observations: &[&MemoryCapObservation],
+    seconds: f64,
+    errors: &mut Vec<Unavailable>,
+) -> Option<StallFractions> {
+    let mut fraction = |full: bool| {
+        let source = if full {
+            "memory.pressure.full.window"
+        } else {
+            "memory.pressure.some.window"
+        };
+        let delta = memory_cap_counter_delta(
+            observations,
+            source,
+            |observation| {
+                observation
+                    .pressure
+                    .and_then(|pressure| if full { pressure.full } else { pressure.some })
+                    .map(|line| line.total_us)
+            },
+            errors,
+        )?;
+        let fraction = delta as f64 / (seconds * 1_000_000.0);
+        if !(0.0..=1.0).contains(&fraction) {
+            unavailable(
+                errors,
+                source,
+                "stall counter exceeds the measured cgroup read interval",
+            );
+            return None;
+        }
+        Some(fraction)
+    };
+    let some = fraction(false);
+    let full = fraction(true);
+    (some.is_some() || full.is_some()).then_some(StallFractions { some, full })
+}
+
+fn summarize_memory_cap_window<'a>(
+    window: &'a ResourceObservationWindow,
+    plan: &MemoryCapPlan,
+) -> (MemoryCapResourceWindowSummary, Vec<&'a MemoryCapObservation>) {
+    let mut summary = MemoryCapResourceWindowSummary::default();
+    let mut observations = Vec::new();
+    let valid = match validate_window(window) {
+        Ok(valid) if target_belongs_to_boot(&plan.target, valid.boot_id) => valid,
+        Ok(_) => {
+            unavailable(
+                &mut summary.unavailable,
+                "memory_cap_identity",
+                "the planned target does not belong to this observation boot",
+            );
+            return (summary, observations);
+        }
+        Err(reason) => {
+            unavailable(&mut summary.unavailable, "memory_cap_window", reason);
+            return (summary, observations);
+        }
+    };
+    let mut complete = valid.complete;
+    let mut previous_end = None;
+    let mut time_namespace = None;
+    for sample in &window.samples {
+        if sample.memory_caps.len() > MAX_PROCESS_RESOURCE_TARGETS {
+            unavailable(
+                &mut summary.unavailable,
+                "memory_cap_observations",
+                "sample exceeds the bounded cgroup observation count",
+            );
+            complete = false;
+            continue;
+        }
+        // Conflicting incarnations of the same numeric PID are ambiguous even
+        // if one happens to match. Never select a convenient duplicate.
+        let mut matching = sample
+            .memory_caps
+            .iter()
+            .filter(|observation| observation.target.pid == plan.target.pid);
+        let Some(observation) = matching.next() else {
+            unavailable(
+                &mut summary.unavailable,
+                "memory_cap_identity",
+                "an exact cgroup observation is missing; exit, migration and omitted data are not zero usage",
+            );
+            complete = false;
+            continue;
+        };
+        if matching.next().is_some() {
+            unavailable(
+                &mut summary.unavailable,
+                "memory_cap_identity",
+                "a sample repeats or replaces the selected cap target",
+            );
+            complete = false;
+            continue;
+        }
+        if let Err(error) = observation.validate_binding(plan) {
+            unavailable(
+                &mut summary.unavailable,
+                "memory_cap_identity",
+                error.to_string(),
+            );
+            complete = false;
+            continue;
+        }
+        let observed_namespace = (
+            observation.time_namespace_device,
+            observation.time_namespace_inode,
+        );
+        if time_namespace.is_some_and(|previous| previous != observed_namespace) {
+            unavailable(
+                &mut summary.unavailable,
+                "memory_cap_clock",
+                "time namespace changed inside the cgroup observation window",
+            );
+            complete = false;
+        }
+        time_namespace.get_or_insert(observed_namespace);
+        if sample.boot_id.as_deref() != Some(observation.scope.boot_id.as_str())
+            || sample
+                .monotonic_start_ns
+                .is_none_or(|outer| observation.monotonic_start_ns < outer)
+            || sample
+                .monotonic_end_ns
+                .is_none_or(|outer| observation.monotonic_end_ns > outer)
+            || previous_end.is_some_and(|previous| observation.monotonic_start_ns < previous)
+        {
+            unavailable(
+                &mut summary.unavailable,
+                "memory_cap_clock",
+                "cgroup read brackets overlap or escape their bound host observation",
+            );
+            complete = false;
+        }
+        previous_end = Some(observation.monotonic_end_ns);
+        summary
+            .unavailable
+            .extend(observation.unavailable.iter().map(|reason| Unavailable {
+                source: "memory_cap_sensor".into(),
+                reason: reason.clone(),
+            }));
+        observations.push(observation);
+    }
+    summary.sample_count = observations.len();
+    if let Some((device, inode)) = time_namespace {
+        summary.time_namespace_device = Some(device);
+        summary.time_namespace_inode = Some(inode);
+    }
+    if let (Some(first), Some(last)) = (observations.first(), observations.last()) {
+        summary.first_read_start_ns = Some(first.monotonic_start_ns);
+        summary.first_read_end_ns = Some(first.monotonic_end_ns);
+        summary.last_read_start_ns = Some(last.monotonic_start_ns);
+        summary.last_read_end_ns = Some(last.monotonic_end_ns);
+    }
+    summary.complete = complete && observations.len() == window.samples.len();
+    if !summary.complete {
+        deduplicate_unavailable(&mut summary.unavailable);
+        return (summary, observations);
+    }
+    let first = observations[0];
+    let last = observations[observations.len() - 1];
+    if window.requested_duration_ms != 0 {
+        let minimum_ns = last.monotonic_start_ns - first.monotonic_end_ns;
+        let maximum_ns = last.monotonic_end_ns - first.monotonic_start_ns;
+        let midpoint_ns = ((u128::from(last.monotonic_start_ns)
+            + u128::from(last.monotonic_end_ns))
+            - (u128::from(first.monotonic_start_ns)
+                + u128::from(first.monotonic_end_ns))) as f64
+            / 2.0;
+        summary.observed_duration_ms = Some(midpoint_ns / 1_000_000.0);
+        summary.minimum_duration_ms = Some(minimum_ns as f64 / 1_000_000.0);
+        summary.maximum_duration_ms = Some(maximum_ns as f64 / 1_000_000.0);
+        if minimum_ns < window.requested_duration_ms * 1_000_000 {
+            summary.complete = false;
+            unavailable(
+                &mut summary.unavailable,
+                "memory_cap_window",
+                "cgroup read brackets do not span the full requested observation interval",
+            );
+            deduplicate_unavailable(&mut summary.unavailable);
+            return (summary, observations);
+        }
+        summary.pressure_rates = memory_cap_pressure_rates(
+            &observations,
+            midpoint_ns / 1_000_000_000.0,
+            &mut summary.unavailable,
+        );
+    } else {
+        unavailable(
+            &mut summary.unavailable,
+            "memory.pressure.window",
+            "a point observation cannot establish cgroup pressure rates",
+        );
+    }
+    summary.memory_current_bytes = last.memory_current_bytes;
+    summary.memory_high = last.memory_high;
+    summary.events = last.events.clone();
+    summary.pressure = last.pressure;
+    deduplicate_unavailable(&mut summary.unavailable);
+    (summary, observations)
+}
+
+fn memory_cap_resource_deltas(
+    artifact: &ResourceObservationArtifact,
+    plan: &Plan,
+    host: &ResourceDelta,
+) -> Result<Vec<MemoryCapResourceDelta>, String> {
+    let mut selected = Vec::new();
+    for binding in artifact
+        .actions
+        .iter()
+        .filter(|binding| binding.action == Action::CapMemory)
+    {
+        let action = plan
+            .actions
+            .iter()
+            .find(|action| action.action_id == binding.action_id)
+            .ok_or("memory cap has no canonical plan action")?;
+        let cap = action
+            .memory_cap
+            .as_ref()
+            .ok_or("executed memory cap has no canonical scope binding")?;
+        cap.validate(&action.target)
+            .map_err(|error| error.to_string())?;
+        if selected.len() >= MAX_PROCESS_RESOURCE_TARGETS {
+            return Err("executed memory caps exceed the cgroup observation bound; no partial subset is reported".into());
+        }
+        selected.push((binding, cap));
+    }
+    Ok(selected
+        .iter()
+        .map(|(binding, cap)| {
+            let (before, before_samples) = summarize_memory_cap_window(&artifact.before, cap);
+            let (after, after_samples) = summarize_memory_cap_window(&artifact.after, cap);
+            let namespace_matches = before.time_namespace_device.is_some()
+                && before.time_namespace_inode.is_some()
+                && before.time_namespace_device == after.time_namespace_device
+                && before.time_namespace_inode == after.time_namespace_inode;
+            let unique_scope = selected
+                .iter()
+                .filter(|(_, other)| {
+                    other.target.pid == cap.target.pid || other.scope == cap.scope
+                })
+                .count()
+                == 1;
+            let comparable = host.comparable
+                && before.complete
+                && after.complete
+                && namespace_matches
+                && unique_scope;
+            let mut errors = Vec::new();
+            if !namespace_matches {
+                unavailable(
+                    &mut errors,
+                    "memory_cap_clock",
+                    "matching observed time namespace is required across both cgroup windows",
+                );
+            }
+            if !unique_scope {
+                unavailable(
+                    &mut errors,
+                    "memory_cap_identity",
+                    "several attempted caps share the same target or scope; no per-cap effect is inferred",
+                );
+            }
+            let numeric_bytes = |bytes: Option<u64>| {
+                bytes
+                    .filter(|bytes| *bytes < 1u64 << 53)
+                    .map(|bytes| bytes as f64)
+            };
+            let memory_current_bytes = metric_delta(
+                "memory.current",
+                numeric_bytes(before.memory_current_bytes),
+                numeric_bytes(after.memory_current_bytes),
+                comparable,
+                &mut errors,
+            );
+            let mut memory_pressure = psi_delta(
+                "cgroup_memory",
+                before.pressure,
+                after.pressure,
+                before.pressure_rates,
+                after.pressure_rates,
+                comparable,
+                &mut errors,
+            );
+            let samples: Vec<_> = before_samples
+                .iter()
+                .chain(&after_samples)
+                .copied()
+                .collect();
+            // A reset hidden in the action gap invalidates the corresponding
+            // PSI comparison even when each window looks monotonic alone.
+            for full in [false, true] {
+                let source = if full {
+                    "memory.pressure.full"
+                } else {
+                    "memory.pressure.some"
+                };
+                let continuous = comparable
+                    && memory_cap_counter_delta(
+                        &samples,
+                        source,
+                        |observation| {
+                            observation
+                                .pressure
+                                .and_then(|pressure| {
+                                    if full { pressure.full } else { pressure.some }
+                                })
+                                .map(|line| line.total_us)
+                        },
+                        &mut errors,
+                    )
+                    .is_some();
+                if !continuous {
+                    if full {
+                        memory_pressure.full_avg10_percent.delta = None;
+                        memory_pressure.full_window_percent.delta = None;
+                    } else {
+                        memory_pressure.some_avg10_percent.delta = None;
+                        memory_pressure.some_window_percent.delta = None;
+                    }
+                }
+            }
+            let mut event_deltas = BTreeMap::new();
+            if comparable {
+                // Keep optional kernel extensions and absent fields explicit.
+                // The collector's validator bounds and recognizes these names.
+                let keys: HashSet<_> = samples
+                    .iter()
+                    .filter_map(|sample| sample.events.as_ref())
+                    .flat_map(|events| events.keys().cloned())
+                    .chain(["high".to_string(), "oom".to_string(), "oom_kill".to_string()])
+                    .collect();
+                let mut keys: Vec<_> = keys.into_iter().collect();
+                keys.sort();
+                for key in keys {
+                    let source = format!("{MEMORY_CAP_EVENTS_SOURCE}.{key}");
+                    if memory_cap_counter_delta(
+                        &samples,
+                        &source,
+                        |observation| observation.events.as_ref()?.get(&key).copied(),
+                        &mut errors,
+                    )
+                    .is_none()
+                    {
+                        continue;
+                    }
+                    if let Some(delta) = before
+                        .events
+                        .as_ref()
+                        .and_then(|events| events.get(&key))
+                        .zip(after.events.as_ref().and_then(|events| events.get(&key)))
+                        .and_then(|(before, after)| after.checked_sub(*before))
+                    {
+                        event_deltas.insert(key, delta);
+                    }
+                }
+            }
+            let planned_limit_observed = if after.complete
+                && after_samples.iter().all(|sample| sample.memory_high.is_some())
+            {
+                Some(after_samples.iter().all(|sample| {
+                    sample.memory_high.as_ref()
+                        == Some(&MemoryCapObservedHigh::Bytes {
+                            bytes: cap.limit_bytes,
+                        })
+                }))
+            } else {
+                None
+            };
+            if planned_limit_observed != Some(true) {
+                unavailable(
+                    &mut errors,
+                    "memory.high",
+                    "the planned high limit was not observed throughout the complete after window",
+                );
+            }
+            let high_events_delta = event_deltas.get("high").copied();
+            let high_throttling_observed = (planned_limit_observed == Some(true))
+                .then_some(high_events_delta)
+                .flatten()
+                .map(|delta| delta > 0);
+            for (label, window) in [("before", &before), ("after", &after)] {
+                errors.extend(window.unavailable.iter().map(|error| Unavailable {
+                    source: format!("{label}.{}", error.source),
+                    reason: error.reason.clone(),
+                }));
+            }
+            deduplicate_unavailable(&mut errors);
+            MemoryCapResourceDelta {
+                action_id: binding.action_id.clone(),
+                target: cap.target.clone(),
+                scope: cap.scope.clone(),
+                attribution: "cgroup_local_observed_change_not_causal_host_relief".into(),
+                comparable,
+                before_window: before,
+                after_window: after,
+                memory_current_bytes,
+                memory_pressure,
+                events_source: MEMORY_CAP_EVENTS_SOURCE.into(),
+                event_deltas,
+                high_events_delta,
+                planned_limit_observed,
+                high_throttling_observed,
+                unavailable: errors,
+            }
+        })
+        .collect())
+}
+
 fn metric_delta(
     name: &str,
     before: Option<f64>,
@@ -1744,7 +2294,7 @@ pub fn compare_resource_windows(
         before_at_ms: before_point.map(|point| point.sampled_at_ms), after_at_ms: after_point.map(|point| point.sampled_at_ms), interval_ms,
         before_window, after_window, available_memory_bytes, swap_used_bytes, allocated_file_handles,
         load1, load5, load15, load_ratio, cpu, cpu_pressure, memory_pressure, io_pressure,
-        processes: Vec::new(), binding: None, prediction_comparison: None, unavailable: errors,
+        processes: Vec::new(), memory_caps: Vec::new(), binding: None, prediction_comparison: None, unavailable: errors,
         limitations: vec![
             "Host changes can include unrelated workloads, caches, reclaim and changing capacity; they are not causal proof of per-action recovery.".into(),
             "The observation duration is a settle opportunity, not proof that the system reached a stable state.".into(),
@@ -1985,6 +2535,10 @@ pub fn replay_resource_artifact(
         Ok(processes) => report.processes = processes,
         Err(reason) => unavailable(&mut report.unavailable, "process_observations", reason),
     }
+    match memory_cap_resource_deltas(artifact, plan, &report) {
+        Ok(memory_caps) => report.memory_caps = memory_caps,
+        Err(reason) => unavailable(&mut report.unavailable, "memory_cap_observations", reason),
+    }
     report.binding = Some(ResourceEvidenceBinding {
         run_id: artifact.run_id.clone(),
         action_ids: artifact
@@ -2016,6 +2570,9 @@ pub fn replay_resource_artifact(
     report.limitations.push("Saved execution timestamps and target identities bind this apply run; boot-clock ordering is validated only to USER_HZ tick precision, not atomically within a tick. Wall-clock future checks use the host observation's millisecond resolution.".into());
     report.limitations.push("This is the historical observation window for the named apply run and bound action IDs, not a fresh verify-time measurement or an aggregate over every plan action.".into());
     report.limitations.push("Process rows cover only the exact executed PID incarnations, including their threads; they exclude child processes and whole service/cgroup workloads. RSS includes shared pages and is not reclaimable memory. CPU rates use each process's own read brackets; observed changes do not prove individual-action efficacy.".into());
+    if !report.memory_caps.is_empty() {
+        report.limitations.push("Cgroup memory.high effects are historical local observations of the bound scope, not host pressure or causal proof of reclaimed bytes. High events include the action gap; a higher count records throttling/direct reclaim, while cgroup PSI may intentionally worsen. Missing/reset counters remain unknown independently of other sensors.".into());
+    }
     Ok(report)
 }
 
@@ -2099,6 +2656,7 @@ mod tests {
                 steal: 0,
             }),
             processes: Vec::new(),
+            memory_caps: Vec::new(),
             unavailable: Vec::new(),
         }
     }
@@ -2768,6 +3326,333 @@ mod tests {
         )
         .unwrap_err()
         .contains("sample bound"));
+    }
+
+    fn memory_cap_artifact_fixture() -> (
+        ResourceObservationArtifact,
+        Plan,
+        Vec<SavedActionOutcome>,
+        ResourceObservation,
+    ) {
+        let (mut artifact, mut plan, mut saved, now) = artifact_fixture();
+        let target = plan.actions[0].target.clone();
+        let mib = 1024 * 1024;
+        let cap = MemoryCapPlan {
+            target: target.clone(),
+            scope: ReversalScope {
+                cgroup_path: "/user.slice/cap-test.scope".into(),
+                device: 7,
+                inode: 101,
+                mount_id: 11,
+                boot_id: BOOT.into(),
+                mount_namespace_device: 4,
+                mount_namespace_inode: 102,
+                cgroup_namespace_device: 4,
+                cgroup_namespace_inode: 103,
+            },
+            limit_bytes: 90 * mib,
+            observed_high_bytes: None,
+            observed_current_bytes: 100 * mib,
+            observed_low_bytes: 0,
+            observed_min_bytes: 0,
+            page_size_bytes: 4096,
+        };
+        cap.validate(&target).unwrap();
+        plan.actions[0].action_id = "cap-42".into();
+        plan.actions[0].action = Action::CapMemory;
+        plan.actions[0].stage = 0;
+        plan.actions[0].memory_cap = Some(cap.clone());
+        saved[0].action_id = "cap-42".into();
+        saved[0].action = Some(Action::CapMemory);
+        artifact.actions = vec![ResourceActionBinding::from_saved(&saved[0]).unwrap()];
+        artifact.plan_sha256 = plan_digest(&plan);
+        for (index, sample) in artifact
+            .before
+            .samples
+            .iter_mut()
+            .chain(&mut artifact.after.samples)
+            .enumerate()
+        {
+            let total_us = [100_000, 200_000, 300_000, 500_000][index];
+            let line = PsiLine {
+                avg10: 10.0,
+                avg60: 5.0,
+                avg300: 2.0,
+                total_us,
+            };
+            sample.memory_caps = vec![MemoryCapObservation {
+                target: target.clone(),
+                scope: cap.scope.clone(),
+                monotonic_start_ns: sample.monotonic_start_ns.unwrap(),
+                monotonic_end_ns: sample.monotonic_end_ns.unwrap(),
+                time_namespace_device: 4,
+                time_namespace_inode: 104,
+                memory_current_bytes: Some([100, 96, 84, 80][index] * mib),
+                memory_high: Some(if index < 2 {
+                    MemoryCapObservedHigh::Unlimited
+                } else {
+                    MemoryCapObservedHigh::Bytes {
+                        bytes: cap.limit_bytes,
+                    }
+                }),
+                events: Some(BTreeMap::from([
+                    ("high".into(), [10, 12, 15, 19][index]),
+                    ("oom".into(), 0),
+                    ("oom_kill".into(), 0),
+                ])),
+                pressure: Some(PsiResource {
+                    some: Some(line),
+                    full: Some(PsiLine {
+                        total_us: total_us / 2,
+                        ..line
+                    }),
+                }),
+                unavailable: Vec::new(),
+            }];
+        }
+        (artifact, plan, saved, now)
+    }
+
+    fn replay_cap_fixture(
+        artifact: &ResourceObservationArtifact,
+        plan: &Plan,
+        saved: &[SavedActionOutcome],
+        now: &ResourceObservation,
+    ) -> ResourceDelta {
+        replay_resource_artifact(artifact, plan, &artifact.plan_sha256, saved, now, None).unwrap()
+    }
+
+    #[test]
+    fn memory_cap_replay_separates_local_engagement_from_host_relief() {
+        let (artifact, plan, saved, now) = memory_cap_artifact_fixture();
+        let report = replay_cap_fixture(&artifact, &plan, &saved, &now);
+        assert!(report.comparable);
+        assert_eq!(report.scope, "host");
+        assert_eq!(report.memory_caps.len(), 1);
+        let cap = &report.memory_caps[0];
+        assert_eq!(cap.action_id, "cap-42");
+        assert_eq!(cap.target, plan.actions[0].target);
+        assert_eq!(cap.scope, plan.actions[0].memory_cap.as_ref().unwrap().scope);
+        assert!(cap.comparable);
+        assert!(cap.before_window.complete);
+        assert!(cap.after_window.complete);
+        assert_eq!(cap.events_source, "memory.events.local");
+        assert_eq!(cap.high_events_delta, Some(7));
+        assert_eq!(cap.event_deltas.get("oom_kill"), Some(&0));
+        assert_eq!(cap.planned_limit_observed, Some(true));
+        assert_eq!(cap.high_throttling_observed, Some(true));
+        assert_eq!(cap.memory_current_bytes.delta, Some(-16.0 * 1024.0 * 1024.0));
+        assert_eq!(cap.memory_pressure.some_window_percent.before, Some(10.0));
+        assert_eq!(cap.memory_pressure.some_window_percent.after, Some(20.0));
+        assert_eq!(cap.memory_pressure.some_window_percent.delta, Some(10.0));
+        assert!(cap.attribution.contains("not_causal_host_relief"));
+    }
+
+    #[test]
+    fn memory_cap_sensor_gaps_and_resets_preserve_independent_observations() {
+        let (artifact, plan, saved, now) = memory_cap_artifact_fixture();
+        for fault in ["missing_high", "reset_high", "missing_pressure", "reset_pressure"] {
+            let mut changed = artifact.clone();
+            let first_after = &mut changed.after.samples[0].memory_caps[0];
+            match fault {
+                "missing_high" => {
+                    first_after.events.as_mut().unwrap().remove("high");
+                }
+                "reset_high" => {
+                    first_after.events.as_mut().unwrap().insert("high".into(), 1);
+                }
+                "missing_pressure" => first_after.pressure = None,
+                "reset_pressure" => {
+                    first_after.pressure.as_mut().unwrap().some.as_mut().unwrap().total_us =
+                        150_000;
+                }
+                _ => unreachable!(),
+            }
+            let report = replay_cap_fixture(&changed, &plan, &saved, &now);
+            assert!(report.comparable, "{fault}");
+            let cap = &report.memory_caps[0];
+            assert!(cap.comparable, "{fault}");
+            assert_eq!(cap.memory_current_bytes.delta, Some(-16.0 * 1024.0 * 1024.0));
+            if fault.ends_with("high") {
+                assert_eq!(cap.high_events_delta, None, "{fault}");
+                assert_eq!(cap.high_throttling_observed, None, "{fault}");
+                assert_eq!(cap.memory_pressure.some_window_percent.delta, Some(10.0));
+            } else {
+                assert_eq!(cap.high_events_delta, Some(7), "{fault}");
+                assert_eq!(cap.high_throttling_observed, Some(true), "{fault}");
+                assert_eq!(cap.memory_pressure.some_window_percent.delta, None);
+                assert_eq!(cap.memory_pressure.some_avg10_percent.delta, None);
+                if fault == "reset_pressure" {
+                    assert_eq!(cap.memory_pressure.full_window_percent.delta, Some(5.0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn memory_cap_replay_refuses_missing_replaced_or_migrated_samples() {
+        let (artifact, plan, saved, now) = memory_cap_artifact_fixture();
+        for fault in ["missing", "pid_reuse", "uid", "scope", "time_namespace", "duplicate"] {
+            let mut changed = artifact.clone();
+            let sample = &mut changed.after.samples[0];
+            match fault {
+                "missing" => sample.memory_caps.clear(),
+                "pid_reuse" => {
+                    sample.memory_caps[0].target.start_id = StartId::from_linux(BOOT, 11, 42);
+                }
+                "uid" => sample.memory_caps[0].target.uid += 1,
+                "scope" => sample.memory_caps[0].scope.inode += 1,
+                "time_namespace" => sample.memory_caps[0].time_namespace_inode += 1,
+                "duplicate" => {
+                    let duplicate = sample.memory_caps[0].clone();
+                    sample.memory_caps.push(duplicate);
+                }
+                _ => unreachable!(),
+            }
+            let report = replay_cap_fixture(&changed, &plan, &saved, &now);
+            assert!(report.comparable, "{fault}");
+            let cap = &report.memory_caps[0];
+            assert!(!cap.comparable, "{fault}");
+            assert_eq!(cap.high_events_delta, None, "{fault}");
+            assert_eq!(cap.high_throttling_observed, None, "{fault}");
+            assert_eq!(cap.memory_current_bytes.delta, None, "{fault}");
+            assert_eq!(cap.memory_pressure.some_window_percent.delta, None, "{fault}");
+            assert!(!cap.unavailable.is_empty(), "{fault}");
+        }
+    }
+
+    #[test]
+    fn memory_cap_engagement_requires_observed_limit_and_exact_event_counts() {
+        let (artifact, plan, saved, now) = memory_cap_artifact_fixture();
+        for changed_high in [None, Some(MemoryCapObservedHigh::Unlimited)] {
+            let mut changed = artifact.clone();
+            changed.after.samples[0].memory_caps[0].memory_high = changed_high;
+            let report = replay_cap_fixture(&changed, &plan, &saved, &now);
+            let cap = &report.memory_caps[0];
+            assert_eq!(cap.high_events_delta, Some(7));
+            assert_eq!(cap.high_throttling_observed, None);
+            assert_eq!(cap.planned_limit_observed, changed_high.map(|_| false));
+            assert_eq!(cap.memory_pressure.some_window_percent.delta, Some(10.0));
+        }
+        let mut large = artifact.clone();
+        for (index, sample) in large
+            .before
+            .samples
+            .iter_mut()
+            .chain(&mut large.after.samples)
+            .enumerate()
+        {
+            sample.memory_caps[0].events.as_mut().unwrap().insert(
+                "high".into(),
+                [u64::MAX - 9, u64::MAX - 7, u64::MAX - 4, u64::MAX][index],
+            );
+        }
+        let report = replay_cap_fixture(&large, &plan, &saved, &now);
+        assert_eq!(report.memory_caps[0].high_events_delta, Some(7));
+        assert_eq!(report.memory_caps[0].high_throttling_observed, Some(true));
+        let mut unchanged = artifact;
+        for sample in &mut unchanged.after.samples {
+            sample.memory_caps[0].events.as_mut().unwrap().insert("high".into(), 12);
+        }
+        let report = replay_cap_fixture(&unchanged, &plan, &saved, &now);
+        assert_eq!(report.memory_caps[0].high_events_delta, Some(0));
+        assert_eq!(report.memory_caps[0].high_throttling_observed, Some(false));
+    }
+
+    #[test]
+    fn memory_cap_point_windows_retain_changes_without_inventing_pressure_rates() {
+        let (mut artifact, plan, saved, now) = memory_cap_artifact_fixture();
+        for window in [&mut artifact.before, &mut artifact.after] {
+            let last = window.samples.last().unwrap().clone();
+            window.samples = vec![last];
+            window.requested_duration_ms = 0;
+        }
+        let report = replay_cap_fixture(&artifact, &plan, &saved, &now);
+        let cap = &report.memory_caps[0];
+        assert!(cap.comparable);
+        assert_eq!(cap.high_events_delta, Some(7));
+        assert_eq!(cap.high_throttling_observed, Some(true));
+        assert_eq!(cap.memory_current_bytes.delta, Some(-16.0 * 1024.0 * 1024.0));
+        assert_eq!(cap.memory_pressure.some_window_percent.before, None);
+        assert_eq!(cap.memory_pressure.some_window_percent.after, None);
+        assert_eq!(cap.memory_pressure.some_window_percent.delta, None);
+        assert_eq!(cap.memory_pressure.some_avg10_percent.delta, Some(0.0));
+    }
+
+    #[test]
+    fn memory_cap_window_cannot_borrow_host_collection_latency() {
+        let (mut artifact, plan, saved, now) = memory_cap_artifact_fixture();
+        artifact.before.samples[0].monotonic_end_ns = Some(1_001_000_000);
+        artifact.before.samples[0].memory_caps[0].monotonic_end_ns = 1_001_000_000;
+        artifact.before.samples[1].monotonic_end_ns = Some(2_001_000_000);
+        // The host covers 1000 ms; the cap's own minimum interval is 999 ms.
+        let report = replay_cap_fixture(&artifact, &plan, &saved, &now);
+        assert!(report.comparable);
+        let cap = &report.memory_caps[0];
+        assert!(!cap.before_window.complete);
+        assert!(!cap.comparable);
+        assert_eq!(cap.high_events_delta, None);
+        assert_eq!(cap.memory_current_bytes.delta, None);
+        assert!(cap.unavailable.iter().any(|error| {
+            error.reason.contains("full requested observation interval")
+        }));
+    }
+
+    #[test]
+    fn memory_cap_legacy_evidence_is_unknown_and_unexecuted_caps_are_not_reported() {
+        let (mut artifact, plan, saved, now) = memory_cap_artifact_fixture();
+        for sample in artifact.before.samples.iter_mut().chain(&mut artifact.after.samples) {
+            sample.memory_caps.clear();
+        }
+        let encoded = serde_json::to_value(&artifact).unwrap();
+        assert!(encoded["before"]["samples"][0].get("memory_caps").is_none());
+        let legacy = serde_json::from_value(encoded).unwrap();
+        let report = replay_cap_fixture(&legacy, &plan, &saved, &now);
+        assert!(report.comparable);
+        assert_eq!(report.memory_caps.len(), 1);
+        assert!(!report.memory_caps[0].comparable);
+        assert_eq!(report.memory_caps[0].high_events_delta, None);
+        assert_eq!(report.memory_caps[0].high_throttling_observed, None);
+
+        let (cap_artifact, _, _, _) = memory_cap_artifact_fixture();
+        let (mut ordinary, plan, saved, now) = artifact_fixture();
+        for (sample, cap_sample) in ordinary
+            .before
+            .samples
+            .iter_mut()
+            .chain(&mut ordinary.after.samples)
+            .zip(cap_artifact.before.samples.iter().chain(&cap_artifact.after.samples))
+        {
+            sample.memory_caps = cap_sample.memory_caps.clone();
+        }
+        let report = replay_cap_fixture(&ordinary, &plan, &saved, &now);
+        assert!(report.comparable);
+        assert!(report.memory_caps.is_empty());
+    }
+
+    #[test]
+    fn memory_cap_scope_comparison_is_independent_of_host_cpu_capacity() {
+        let (mut artifact, plan, saved, now) = memory_cap_artifact_fixture();
+        for sample in &mut artifact.after.samples {
+            sample.pressure.cpus = 8;
+        }
+        let report = replay_cap_fixture(&artifact, &plan, &saved, &now);
+        assert!(report.comparable);
+        assert!(!report.cpu_capacity_comparable);
+        assert!(report.memory_caps[0].comparable);
+        assert_eq!(report.memory_caps[0].high_events_delta, Some(7));
+
+        for sample in &mut artifact.after.samples {
+            sample.memory_caps[0].time_namespace_inode += 1;
+        }
+        let report = replay_cap_fixture(&artifact, &plan, &saved, &now);
+        assert!(report.comparable);
+        let cap = &report.memory_caps[0];
+        assert!(cap.before_window.complete);
+        assert!(cap.after_window.complete);
+        assert!(!cap.comparable);
+        assert_eq!(cap.high_events_delta, None);
+        assert_eq!(cap.high_throttling_observed, None);
     }
 
     fn plan_digest(plan: &Plan) -> String {
