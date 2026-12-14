@@ -44,6 +44,91 @@ pub struct MemoryCapPlan {
     pub page_size_bytes: u64,
 }
 
+/// The local counter file excludes events from descendant cgroups. Observation
+/// additionally requires the same exclusive leaf that was approved in the plan.
+pub const MEMORY_CAP_EVENTS_SOURCE: &str = "memory.events.local";
+
+/// An observed unlimited value is different from an unavailable controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MemoryCapObservedHigh {
+    Unlimited,
+    Bytes { bytes: u64 },
+}
+
+/// Read-only evidence from the exact cgroup and process named in a memory cap.
+///
+/// Counters are cumulative observations, not deltas or proof that this action
+/// caused an event. Missing files and missing counter keys remain unknown;
+/// neither is an observed zero. CLOCK_BOOTTIME brackets the complete read, in
+/// the recorded time namespace. A successful sample never changes a control.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryCapObservation {
+    pub target: ProcessIdentity,
+    pub scope: ReversalScope,
+    pub monotonic_start_ns: u64,
+    pub monotonic_end_ns: u64,
+    pub time_namespace_device: u64,
+    pub time_namespace_inode: u64,
+    pub memory_current_bytes: Option<u64>,
+    pub memory_high: Option<MemoryCapObservedHigh>,
+    pub events: Option<crate::collect::cgroup_memory_events::MemoryEventCounts>,
+    pub pressure: Option<crate::collect::pressure::PsiResource>,
+    pub unavailable: Vec<String>,
+}
+
+impl MemoryCapObservation {
+    /// Validate saved evidence without making a new live observation. This
+    /// binds the sample to the approved action; callers must additionally bind
+    /// its interval to the recorded apply run before comparing any counters.
+    pub fn validate_binding(&self, plan: &MemoryCapPlan) -> Result<(), ActionError> {
+        plan.validate(&self.target)?;
+        if self.target != plan.target || self.scope != plan.scope {
+            return Err(failed(
+                "memory-cap observation differs from the planned process or cgroup identity",
+            ));
+        }
+        if self.monotonic_start_ns == 0
+            || self.monotonic_end_ns < self.monotonic_start_ns
+            || self.time_namespace_inode == 0
+        {
+            return Err(failed(
+                "memory-cap observation lacks an ordered boot-clock interval and time namespace",
+            ));
+        }
+        if self.events.as_ref().is_some_and(|events| {
+            events.is_empty()
+                || events.keys().any(|name| {
+                    !matches!(
+                        name.as_str(),
+                        "low"
+                            | "high"
+                            | "max"
+                            | "oom"
+                            | "oom_kill"
+                            | "oom_group_kill"
+                            | "sock_throttled"
+                    )
+                })
+        }) {
+            return Err(failed(
+                "memory-cap observation has invalid local event counters",
+            ));
+        }
+        if self.pressure.is_some_and(|pressure| {
+            (pressure.some.is_none() && pressure.full.is_none())
+                || pressure.some.is_some_and(|line| !line.is_valid())
+                || pressure.full.is_some_and(|line| !line.is_valid())
+        }) {
+            return Err(failed(
+                "memory-cap observation has invalid memory pressure",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl MemoryCapPlan {
     /// Validate the immutable plan without collecting or changing live state.
     pub fn validate(&self, target: &ProcessIdentity) -> Result<(), ActionError> {
@@ -185,6 +270,202 @@ pub fn observe_memory_cap(
     }
     scope.revalidate(target, &plan.scope)?;
     Ok(observed)
+}
+
+/// Capture local events, charged memory and memory PSI for an approved cap.
+/// Incarnation, ownership, membership and physical cgroup identity are checked
+/// around the reads. An exited/moved target is unknown, never zero relief.
+#[cfg(target_os = "linux")]
+pub fn observe_memory_cap_effect(
+    target: &ProcessIdentity,
+    plan: &MemoryCapPlan,
+) -> Result<MemoryCapObservation, ActionError> {
+    plan.validate(target)?;
+    let scope = LiveScope::open(target, &plan.scope.cgroup_path)?;
+    observe_memory_cap_effect_at(
+        &scope.pinned(),
+        plan,
+        || scope.revalidate(target, &plan.scope),
+        effect_boot_clock_ns,
+        effect_time_namespace,
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn observe_memory_cap_effect(
+    _target: &ProcessIdentity,
+    _plan: &MemoryCapPlan,
+) -> Result<MemoryCapObservation, ActionError> {
+    Err(failed(
+        "memory-cap effect observations require Linux cgroup v2",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn effect_boot_clock_ns() -> Result<u64, ActionError> {
+    let mut clock = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes into a valid stack-allocated timespec.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut clock) } != 0 {
+        return Err(failed(format!(
+            "cannot read memory-cap observation boot clock: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let seconds = u64::try_from(clock.tv_sec)
+        .map_err(|_| failed("negative memory-cap observation boot clock"))?;
+    let nanos = u64::try_from(clock.tv_nsec)
+        .map_err(|_| failed("negative memory-cap observation clock fraction"))?;
+    if nanos >= 1_000_000_000 {
+        return Err(failed("invalid memory-cap observation clock fraction"));
+    }
+    seconds
+        .checked_mul(1_000_000_000)
+        .and_then(|value| value.checked_add(nanos))
+        .ok_or_else(|| failed("memory-cap observation clock overflow"))
+}
+
+#[cfg(target_os = "linux")]
+fn effect_time_namespace() -> Result<(u64, u64), ActionError> {
+    let namespace = fs::metadata("/proc/self/ns/time")
+        .map_err(|error| failed(format!("cannot bind memory-cap observation clock: {error}")))?;
+    Ok((namespace.dev(), namespace.ino()))
+}
+
+/// Bounded reads through the pinned directory. A replaced, linked, special or
+/// overlong control is unavailable. Kernel cgroup files are regular files; an
+/// unavailable local event source never falls back to hierarchical events.
+#[cfg(target_os = "linux")]
+fn read_effect_text(directory: &Path, name: &str, max_bytes: u64) -> Result<String, ActionError> {
+    let path = directory.join(name);
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&path)
+        .map_err(|error| failed(format!("cannot read {name}: {error}")))?;
+    let before = file
+        .metadata()
+        .map_err(|error| failed(format!("cannot inspect {name}: {error}")))?;
+    let directory_metadata = fs::metadata(directory)
+        .map_err(|error| failed(format!("cannot inspect memory cgroup: {error}")))?;
+    if !before.is_file() || before.dev() != directory_metadata.dev() {
+        return Err(failed(format!(
+            "{name} is not a regular control in the observed cgroup filesystem",
+        )));
+    }
+    let mut text = String::new();
+    (&file)
+        .take(max_bytes + 1)
+        .read_to_string(&mut text)
+        .map_err(|error| failed(format!("cannot read {name}: {error}")))?;
+    if text.len() as u64 > max_bytes {
+        return Err(failed(format!("{name} exceeds its bounded read size")));
+    }
+    let after = fs::symlink_metadata(&path)
+        .map_err(|error| failed(format!("cannot recheck {name}: {error}")))?;
+    if !after.is_file()
+        || before.dev() != after.dev()
+        || before.ino() != after.ino()
+    {
+        return Err(failed(format!("{name} changed during observation")));
+    }
+    Ok(text)
+}
+
+#[cfg(target_os = "linux")]
+fn observe_memory_cap_effect_at(
+    directory: &Path,
+    plan: &MemoryCapPlan,
+    mut revalidate: impl FnMut() -> Result<(), ActionError>,
+    mut clock: impl FnMut() -> Result<u64, ActionError>,
+    mut namespace: impl FnMut() -> Result<(u64, u64), ActionError>,
+) -> Result<MemoryCapObservation, ActionError> {
+    plan.validate(&plan.target)?;
+    let before_namespace = namespace()?;
+    let monotonic_start_ns = clock()?;
+    revalidate()?;
+
+    let current = read_effect_text(directory, "memory.current", 128)
+        .and_then(|text| parse_memory_value(&text))
+        .and_then(|value| value.ok_or_else(|| failed("memory.current is not a byte count")));
+    let read_observed_high = || {
+        read_effect_text(directory, "memory.high", 128)
+            .and_then(|text| parse_memory_value(&text))
+            .map(|value| match value {
+                Some(bytes) => MemoryCapObservedHigh::Bytes { bytes },
+                None => MemoryCapObservedHigh::Unlimited,
+            })
+    };
+    let mut high = read_observed_high();
+    let events = read_effect_text(directory, MEMORY_CAP_EVENTS_SOURCE, 4096).and_then(|text| {
+        crate::collect::cgroup_memory_events::parse_local_memory_events(&text)
+            .map_err(failed)
+    });
+    let pressure = read_effect_text(directory, "memory.pressure", 4096).and_then(|text| {
+        crate::collect::pressure::parse_psi(&text)
+            .ok_or_else(|| failed("memory.pressure is malformed or unavailable"))
+    });
+    // Current usage and event counters may advance; the configured limit must
+    // remain stable within this sample before it can describe a capped window.
+    let high_after = read_observed_high();
+    if let Ok(before) = high.as_ref() {
+        if high_after.as_ref().ok() != Some(before) {
+            high = Err(failed("memory.high changed or became unreadable during observation"));
+        }
+    }
+
+    revalidate()?;
+    let monotonic_end_ns = clock()?;
+    if namespace()? != before_namespace {
+        return Err(failed(
+            "time namespace changed during memory-cap effect observation",
+        ));
+    }
+    let mut unavailable = Vec::new();
+    let memory_current_bytes = current
+        .map_err(|error| unavailable.push(format!("memory.current: {error}")))
+        .ok();
+    let memory_high = high
+        .map_err(|error| unavailable.push(format!("memory.high: {error}")))
+        .ok();
+    let events = events
+        .map_err(|error| unavailable.push(format!("{MEMORY_CAP_EVENTS_SOURCE}: {error}")))
+        .ok();
+    if let Some(events) = &events {
+        for name in ["high", "oom", "oom_kill"] {
+            if !events.contains_key(name) {
+                unavailable.push(format!("{MEMORY_CAP_EVENTS_SOURCE}: {name} counter unavailable"));
+            }
+        }
+    }
+    let pressure = pressure
+        .map_err(|error| unavailable.push(format!("memory.pressure: {error}")))
+        .ok();
+    if let Some(pressure) = &pressure {
+        if pressure.some.is_none() {
+            unavailable.push("memory.pressure: some line unavailable".into());
+        }
+        if pressure.full.is_none() {
+            unavailable.push("memory.pressure: full line unavailable".into());
+        }
+    }
+    let observation = MemoryCapObservation {
+        target: plan.target.clone(),
+        scope: plan.scope.clone(),
+        monotonic_start_ns,
+        monotonic_end_ns,
+        time_namespace_device: before_namespace.0,
+        time_namespace_inode: before_namespace.1,
+        memory_current_bytes,
+        memory_high,
+        events,
+        pressure,
+        unavailable,
+    };
+    observation.validate_binding(plan)?;
+    Ok(observation)
 }
 
 #[cfg(target_os = "linux")]
@@ -836,6 +1117,277 @@ mod tests {
             fs::write(temp.path().join(name), value).unwrap();
         }
         temp
+    }
+
+    #[cfg(target_os = "linux")]
+    fn effect_fixture(plan: &MemoryCapPlan) -> tempfile::TempDir {
+        let temp = fixture(plan);
+        fs::write(
+            temp.path().join(MEMORY_CAP_EVENTS_SOURCE),
+            "low 0\nhigh 8\nmax 0\noom 2\noom_kill 1\n",
+        )
+        .unwrap();
+        // The hierarchical file must never substitute for the local source.
+        fs::write(
+            temp.path().join("memory.events"),
+            "high 900\noom 900\noom_kill 900\n",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("memory.pressure"),
+            "some avg10=2.00 avg60=1.00 avg300=0.50 total=2000\n\
+             full avg10=0.50 avg60=0.25 avg300=0.10 total=1000\n",
+        )
+        .unwrap();
+        temp
+    }
+
+    #[cfg(target_os = "linux")]
+    fn observe_fixture(directory: &Path, plan: &MemoryCapPlan) -> MemoryCapObservation {
+        let mut clocks = [1_000_000_000, 1_001_000_000].into_iter();
+        observe_memory_cap_effect_at(
+            directory,
+            plan,
+            || Ok(()),
+            || Ok(clocks.next().unwrap()),
+            || Ok((41, 42)),
+        )
+        .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memory_cap_effect_observes_local_counters_and_pressure_without_writing() {
+        let plan = plan();
+        let temp = effect_fixture(&plan);
+        let before = observe_fixture(temp.path(), &plan);
+        before.validate_binding(&plan).unwrap();
+        assert_eq!(before.target, plan.target);
+        assert_eq!(before.scope, plan.scope);
+        assert_eq!(
+            before.memory_current_bytes,
+            Some(plan.observed_current_bytes)
+        );
+        assert_eq!(before.memory_high, Some(MemoryCapObservedHigh::Unlimited));
+        let events = before.events.as_ref().unwrap();
+        assert_eq!(events["high"], 8);
+        assert_eq!(events["oom"], 2);
+        assert_eq!(events["oom_kill"], 1);
+        assert_eq!(before.pressure.unwrap().some.unwrap().total_us, 2000);
+        assert_eq!(before.pressure.unwrap().full.unwrap().total_us, 1000);
+        assert_eq!(before.time_namespace_inode, 42);
+        assert!(before.unavailable.is_empty());
+        assert_eq!(
+            fs::read_to_string(temp.path().join("memory.high")).unwrap(),
+            "max\n"
+        );
+        assert_eq!(
+            fs::read_to_string(temp.path().join("memory.max")).unwrap(),
+            "max\n"
+        );
+
+        // A later observation preserves the actual limit rather than reusing
+        // the planning-time unlimited value or inferring memory was reclaimed.
+        fs::write(temp.path().join("memory.high"), plan.limit_bytes.to_string()).unwrap();
+        fs::write(temp.path().join("memory.current"), "0\n").unwrap();
+        fs::write(
+            temp.path().join(MEMORY_CAP_EVENTS_SOURCE),
+            "high 0\noom 0\noom_kill 0\n",
+        )
+        .unwrap();
+        let after = observe_fixture(temp.path(), &plan);
+        assert_eq!(
+            after.memory_high,
+            Some(MemoryCapObservedHigh::Bytes {
+                bytes: plan.limit_bytes
+            }),
+        );
+        assert_eq!(after.memory_current_bytes, Some(0));
+        assert_eq!(after.events.as_ref().unwrap()["high"], 0);
+        assert!(after.unavailable.is_empty());
+        let restored: MemoryCapObservation =
+            serde_json::from_str(&serde_json::to_string(&after).unwrap()).unwrap();
+        assert_eq!(restored, after);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memory_cap_effect_preserves_partial_and_unavailable_sources() {
+        let plan = plan();
+        let temp = effect_fixture(&plan);
+        fs::rename(
+            temp.path().join(MEMORY_CAP_EVENTS_SOURCE),
+            temp.path().join("retained-local-events"),
+        )
+        .unwrap();
+        fs::rename(
+            temp.path().join("memory.high"),
+            temp.path().join("retained-memory-high"),
+        )
+        .unwrap();
+        fs::write(temp.path().join("memory.current"), "max\n").unwrap();
+        fs::write(
+            temp.path().join("memory.pressure"),
+            "some avg10=0 avg60=0 avg300=0 total=0\n",
+        )
+        .unwrap();
+        let observed = observe_fixture(temp.path(), &plan);
+        assert!(
+            observed.events.is_none(),
+            "hierarchical events are not a fallback"
+        );
+        assert!(observed.memory_high.is_none(), "unknown is not unlimited");
+        assert!(
+            observed.memory_current_bytes.is_none(),
+            "invalid is not zero"
+        );
+        assert_eq!(observed.pressure.unwrap().some.unwrap().total_us, 0);
+        assert!(observed.pressure.unwrap().full.is_none());
+        for source in [
+            "memory.current",
+            "memory.high",
+            "memory.events.local",
+            "memory.pressure: full",
+        ] {
+            assert!(
+                observed
+                    .unavailable
+                    .iter()
+                    .any(|reason| reason.starts_with(source)),
+                "{source}"
+            );
+        }
+        observed.validate_binding(&plan).unwrap();
+
+        fs::write(temp.path().join(MEMORY_CAP_EVENTS_SOURCE), "high 0\n").unwrap();
+        let partial = observe_fixture(temp.path(), &plan);
+        assert_eq!(partial.events.as_ref().unwrap().get("high"), Some(&0));
+        assert!(!partial.events.as_ref().unwrap().contains_key("oom"));
+        assert!(partial
+            .unavailable
+            .iter()
+            .any(|reason| reason.contains("oom counter unavailable")));
+        assert!(partial
+            .unavailable
+            .iter()
+            .any(|reason| reason.contains("oom_kill counter unavailable")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memory_cap_effect_rejects_malformed_overlong_linked_and_special_sources() {
+        let plan = plan();
+        let temp = effect_fixture(&plan);
+        for invalid in [
+            "high 1\nhigh 2\n",
+            "high -1\n",
+            "high 18446744073709551616\n",
+        ] {
+            fs::write(temp.path().join(MEMORY_CAP_EVENTS_SOURCE), invalid).unwrap();
+            let observed = observe_fixture(temp.path(), &plan);
+            assert!(observed.events.is_none(), "{invalid}");
+            assert!(observed.memory_current_bytes.is_some());
+        }
+        fs::write(
+            temp.path().join(MEMORY_CAP_EVENTS_SOURCE),
+            " ".repeat(4097),
+        )
+        .unwrap();
+        assert!(observe_fixture(temp.path(), &plan).events.is_none());
+        fs::write(
+            temp.path().join("memory.pressure"),
+            "some avg10=NaN avg60=0 avg300=0 total=0\n",
+        )
+        .unwrap();
+        assert!(observe_fixture(temp.path(), &plan).pressure.is_none());
+
+        fs::rename(
+            temp.path().join("memory.high"),
+            temp.path().join("high-before-link"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("high-before-link", temp.path().join("memory.high")).unwrap();
+        assert!(observe_fixture(temp.path(), &plan).memory_high.is_none());
+        fs::rename(
+            temp.path().join("memory.current"),
+            temp.path().join("current-before-directory"),
+        )
+        .unwrap();
+        fs::create_dir(temp.path().join("memory.current")).unwrap();
+        assert!(observe_fixture(temp.path(), &plan).memory_current_bytes.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memory_cap_effect_discards_reads_when_scope_or_clock_binding_changes() {
+        let plan = plan();
+        let temp = effect_fixture(&plan);
+        for fail_at in [0, 1] {
+            let mut validations = 0;
+            let result = observe_memory_cap_effect_at(
+                temp.path(),
+                &plan,
+                || {
+                    let at = validations;
+                    validations += 1;
+                    if at == fail_at {
+                        Err(ActionError::IdentityMismatch)
+                    } else {
+                        Ok(())
+                    }
+                },
+                || Ok(1_000_000_000),
+                || Ok((41, 42)),
+            );
+            assert!(matches!(result, Err(ActionError::IdentityMismatch)));
+        }
+        for (clocks, namespaces) in [
+            ([0, 1], [(41, 42), (41, 42)]),
+            ([2, 1], [(41, 42), (41, 42)]),
+            ([1, 2], [(41, 42), (41, 43)]),
+            ([1, 2], [(41, 42), (40, 42)]),
+            ([1, 2], [(41, 0), (41, 0)]),
+        ] {
+            let mut clocks = clocks.into_iter();
+            let mut namespaces = namespaces.into_iter();
+            assert!(observe_memory_cap_effect_at(
+                temp.path(),
+                &plan,
+                || Ok(()),
+                || Ok(clocks.next().unwrap()),
+                || Ok(namespaces.next().unwrap()),
+            )
+            .is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn saved_memory_cap_observations_cannot_be_rebound_or_hide_invalid_readings() {
+        let plan = plan();
+        let temp = effect_fixture(&plan);
+        let observed = observe_fixture(temp.path(), &plan);
+        for case in 0..10 {
+            let mut changed = observed.clone();
+            match case {
+                0 => changed.target.uid += 1,
+                1 => changed.target.start_id = StartId::from_linux(&plan.scope.boot_id, 101, 123),
+                2 => changed.target.sid = None,
+                3 => changed.scope.inode += 1,
+                4 => changed.scope.mount_id += 1,
+                5 => changed.scope.cgroup_namespace_inode += 1,
+                6 => changed.monotonic_end_ns = changed.monotonic_start_ns - 1,
+                7 => changed.time_namespace_inode = 0,
+                8 => {
+                    changed.events.as_mut().unwrap().insert("invented_counter".into(), 0);
+                }
+                _ => changed.pressure.as_mut().unwrap().full.as_mut().unwrap().avg10 = 101.0,
+            }
+            assert!(changed.validate_binding(&plan).is_err(), "case {case}");
+        }
+        let mut encoded = serde_json::to_value(&observed).unwrap();
+        encoded["claimed_success"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<MemoryCapObservation>(encoded).is_err());
     }
 
     #[cfg(target_os = "linux")]
