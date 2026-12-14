@@ -5100,7 +5100,10 @@ mod tests {
                     _ => unreachable!(),
                 }
             }
-            assert!(validate_record(&altered).is_err(), "accepted changed {change}");
+            assert!(
+                validate_record(&altered).is_err(),
+                "accepted changed {change}"
+            );
         }
         let mut manual = serde_json::to_value(&record).unwrap();
         manual.as_object_mut().unwrap().remove("freeze_lease");

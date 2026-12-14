@@ -1,4 +1,4 @@
-//! Durable admission for the daemon's explicitly enabled memory.high remedy.
+//! Durable admission for explicitly enabled memory.high and cpu.max remedies.
 //!
 //! This module never writes a process controller. A reservation is persisted
 //! before the shared apply path may act; only that path's exact reversal receipt
@@ -12,8 +12,10 @@ use pt_config::policy::{AutoMitigationAction, AutoMitigationPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::decision::pressure_regime::RegimeKind;
+use crate::action::cgroup_throttle::CpuThrottleAdmission;
+use crate::action::reversal::ReversalScope;
 use crate::decision::Action;
+use crate::decision::pressure_regime::RegimeKind;
 use crate::plan::{ActionConfidence, ActionRouting, Plan, PlanAction};
 
 pub const MITIGATION_LEDGER_FILE: &str = "daemon-mitigations.json";
@@ -87,7 +89,7 @@ impl MitigationClock {
 
     #[cfg(not(target_os = "linux"))]
     pub fn read() -> Result<Self, String> {
-        Err("automatic memory mitigation requires Linux boot-clock evidence".into())
+        Err("automatic pressure mitigation requires Linux boot-clock evidence".into())
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -165,6 +167,16 @@ pub struct MitigationAdmissionRequest {
     pub regime: RegimeKind,
     pub affected_memory_bytes: u64,
     pub host_memory_total_bytes: u64,
+    /// Exact controller values captured for an automatic CPU throttle. Old
+    /// memory-only requests and ledgers retain their original meaning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_throttle: Option<CpuThrottleAdmission>,
+    #[serde(default)]
+    pub host_cpu_count: u32,
+    /// The full capacity affected by the control, not the quota reduction or
+    /// recently sampled CPU use. Unlimited prior quotas charge the whole host.
+    #[serde(default)]
+    pub affected_cpu_cores: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,6 +193,12 @@ pub struct MitigationReservation {
     pub regime: RegimeKind,
     pub affected_memory_bytes: u64,
     pub host_memory_total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_throttle: Option<CpuThrottleAdmission>,
+    #[serde(default)]
+    pub host_cpu_count: u32,
+    #[serde(default)]
+    pub affected_cpu_cores: f64,
     pub clock: MitigationClock,
     pub expires_boottime_ms: u64,
     pub state: MitigationState,
@@ -205,8 +223,52 @@ impl MitigationReservation {
         let [record] = records else {
             return Err("expected exactly one automatic control receipt");
         };
-        let invalid = "the receipt does not prove this admitted memory cap and recovery lease";
+        let invalid = "the receipt does not prove this admitted control and recovery lease";
         let lease = record.freeze_lease.as_ref().ok_or(invalid)?;
+        let exact_control = match (&record.operation, self.action.action) {
+            (
+                ReversalOperation::CgroupV2 {
+                    scope,
+                    before,
+                    applied,
+                    ..
+                },
+                Action::CapMemory,
+            ) => self.action.memory_cap.as_ref().is_some_and(|cap| {
+                scope == &cap.scope
+                    && before
+                        == &ReversalValue::MemoryHigh {
+                            limit_bytes: cap.observed_high_bytes,
+                        }
+                    && applied
+                        == &ReversalValue::MemoryHigh {
+                            limit_bytes: Some(cap.limit_bytes),
+                        }
+            }),
+            (
+                ReversalOperation::CgroupV2 {
+                    scope,
+                    before,
+                    applied,
+                    ..
+                },
+                Action::Throttle,
+            ) => self.cpu_throttle.as_ref().is_some_and(|cpu| {
+                cpu.target == record.target
+                    && scope == &cpu.scope
+                    && before
+                        == &ReversalValue::CpuMax {
+                            quota_us: cpu.before_quota_us,
+                            period_us: cpu.before_period_us,
+                        }
+                    && applied
+                        == &ReversalValue::CpuMax {
+                            quota_us: cpu.applied_quota_us,
+                            period_us: cpu.applied_period_us,
+                        }
+            }),
+            _ => false,
+        };
         if self
             .receipt_attempt_id
             .as_ref()
@@ -218,14 +280,12 @@ impl MitigationReservation {
                     | ReversalStatus::Prepared
                     | ReversalStatus::Failed
             )
-            || !matches!(
-                &record.operation,
-                ReversalOperation::CgroupV2 {
-                    before: ReversalValue::MemoryHigh { .. },
-                    applied: ReversalValue::MemoryHigh { .. },
-                    ..
-                }
-            )
+            || !exact_control
+            || record.target != self.action.target
+            || record.action != self.action.action
+            || record.action_id != self.action.action_id
+            || record.session_id != self.session_id
+            || record.plan_sha256 != self.raw_plan_sha256
             || lease.approved_plan_sha256 != self.raw_plan_sha256
             || serde_json::to_value(&lease.approved_action).map_err(|_| invalid)?
                 != serde_json::to_value(&self.action).map_err(|_| invalid)?
@@ -237,7 +297,36 @@ impl MitigationReservation {
 
     fn validate(&self, host_id: &str) -> Result<(), String> {
         self.clock.validate()?;
-        let charge = validate_cap_action(&self.action)?;
+        match self.action.action {
+            Action::CapMemory => {
+                let charge = validate_cap_action(&self.action)?;
+                if !is_memory_regime(self.regime)
+                    || self.affected_memory_bytes != charge
+                    || self.host_memory_total_bytes == 0
+                    || charge > self.host_memory_total_bytes
+                    || self.cpu_throttle.is_some()
+                    || self.host_cpu_count != 0
+                    || self.affected_cpu_cores != 0.0
+                {
+                    return Err("invalid memory mitigation charge or regime".into());
+                }
+            }
+            Action::Throttle => {
+                let cpu = self
+                    .cpu_throttle
+                    .as_ref()
+                    .ok_or("automatic throttle has no immutable CPU admission")?;
+                let charge = validate_throttle_action(&self.action, cpu, self.host_cpu_count)?;
+                if self.regime != RegimeKind::CpuContention
+                    || self.affected_memory_bytes != 0
+                    || self.host_memory_total_bytes != 0
+                    || self.affected_cpu_cores.to_bits() != charge.to_bits()
+                {
+                    return Err("invalid CPU mitigation charge or regime".into());
+                }
+            }
+            _ => return Err("unsupported automatic mitigation action".into()),
+        }
         if self.host_id != host_id
             || !uuid::Uuid::parse_str(&self.id).is_ok_and(|id| id.to_string() == self.id)
             || !valid_session(&self.session_id)
@@ -245,15 +334,7 @@ impl MitigationReservation {
             || !valid_digest(&self.canonical_plan_sha256)
             || !valid_digest(&self.raw_plan_sha256)
             || !valid_digest(&self.pressure_config_sha256)
-            || !is_memory_regime(self.regime)
-            || self.affected_memory_bytes != charge
-            || self.host_memory_total_bytes == 0
-            || charge > self.host_memory_total_bytes
-            || self
-                .action
-                .memory_cap
-                .as_ref()
-                .is_none_or(|cap| cap.scope.boot_id != self.clock.boot_id)
+            || self.scope()?.boot_id != self.clock.boot_id
             || self.expires_boottime_ms.checked_sub(self.clock.boottime_ms)
                 != Some(MITIGATION_TTL_MS)
             || self.restoration_attempts > MAX_RESTORE_ATTEMPTS
@@ -290,6 +371,15 @@ impl MitigationReservation {
         Ok(())
     }
 
+    fn scope(&self) -> Result<&ReversalScope, String> {
+        match self.action.action {
+            Action::CapMemory => self.action.memory_cap.as_ref().map(|cap| &cap.scope),
+            Action::Throttle => self.cpu_throttle.as_ref().map(|cpu| &cpu.scope),
+            _ => None,
+        }
+        .ok_or_else(|| "missing mitigation cgroup binding".into())
+    }
+
     /// Additional authority restriction for the ordinary shared apply path.
     /// This does not replace that path's live checks, locks or receipt writer.
     #[allow(clippy::too_many_arguments)]
@@ -305,6 +395,7 @@ impl MitigationReservation {
     ) -> Result<(), String> {
         self.validate(host_id)?;
         require_enabled(policy)?;
+        require_allowed_action(policy, self.action.action)?;
         let age = clock
             .elapsed_since(&self.clock)?
             .ok_or("mitigation belongs to a previous boot")?;
@@ -319,11 +410,21 @@ impl MitigationReservation {
         {
             return Err("mitigation is stale, already attempted, or does not bind this exact action and plan".into());
         }
-        check_memory_budget(
-            policy,
-            self.affected_memory_bytes,
-            self.host_memory_total_bytes,
-        )
+        self.check_budget(policy)
+    }
+
+    fn check_budget(&self, policy: &AutoMitigationPolicy) -> Result<(), String> {
+        match self.action.action {
+            Action::CapMemory => check_memory_budget(
+                policy,
+                self.affected_memory_bytes,
+                self.host_memory_total_bytes,
+            ),
+            Action::Throttle => {
+                check_cpu_budget(policy, self.affected_cpu_cores, self.host_cpu_count)
+            }
+            _ => Err("unsupported automatic mitigation action".into()),
+        }
     }
 }
 
@@ -374,7 +475,7 @@ impl MitigationLedger {
                 return Err("duplicate mitigation reservation identity".into());
             }
             if record.state.is_pending()
-                && (!targets.insert(scope_key(&record.action)?)
+                && (!targets.insert(scope_key(record)?)
                     || !pids.insert((record.clock.boot_id.clone(), record.action.target.pid.0)))
             {
                 return Err("overlapping unresolved mitigation controls".into());
@@ -459,6 +560,34 @@ impl MitigationLedger {
         id: &str,
         clock: &MitigationClock,
     ) -> Result<(), String> {
+        self.validate_admission_inner(policy, id, clock, None)
+    }
+
+    /// Execution must reobserve the capacity of every resource whose control
+    /// remains outstanding. A missing observation cannot free a retained charge.
+    pub fn validate_admission_with_capacity(
+        &self,
+        policy: &AutoMitigationPolicy,
+        id: &str,
+        clock: &MitigationClock,
+        current_memory_total_bytes: Option<u64>,
+        current_cpu_count: Option<u32>,
+    ) -> Result<(), String> {
+        self.validate_admission_inner(
+            policy,
+            id,
+            clock,
+            Some((current_memory_total_bytes, current_cpu_count)),
+        )
+    }
+
+    fn validate_admission_inner(
+        &self,
+        policy: &AutoMitigationPolicy,
+        id: &str,
+        clock: &MitigationClock,
+        live_capacity: Option<(Option<u64>, Option<u32>)>,
+    ) -> Result<(), String> {
         require_enabled(policy)?;
         let selected = self
             .reservations
@@ -468,9 +597,13 @@ impl MitigationLedger {
         if selected.state != MitigationState::Reserved {
             return Err("mitigation reservation is not awaiting its first execution".into());
         }
+        require_allowed_action(policy, selected.action.action)?;
         let mut hourly = 0u32;
         let mut active = 0u32;
         let mut bytes = 0u64;
+        let mut cores = 0.0;
+        let mut memory_capacity: Option<u64> = None;
+        let mut cpu_capacity: Option<u32> = None;
         for record in &self.reservations {
             if clock.within_hour(&record.clock)? {
                 hourly = hourly.saturating_add(1);
@@ -480,12 +613,50 @@ impl MitigationLedger {
                 bytes = bytes
                     .checked_add(record.affected_memory_bytes)
                     .ok_or("mitigation memory budget overflow")?;
+                cores = add_cpu_charge(cores, record.affected_cpu_cores)?;
+                match record.action.action {
+                    Action::CapMemory => {
+                        memory_capacity = Some(
+                            memory_capacity.map_or(record.host_memory_total_bytes, |prior| {
+                                prior.min(record.host_memory_total_bytes)
+                            }),
+                        )
+                    }
+                    Action::Throttle => {
+                        if cpu_capacity.is_some_and(|prior| prior != record.host_cpu_count)
+                            || live_capacity
+                                .is_some_and(|(_, current)| current != Some(record.host_cpu_count))
+                        {
+                            return Err("host CPU capacity changed or is unavailable for an outstanding mitigation; its saved charge cannot authorize another control".into());
+                        }
+                        cpu_capacity = Some(record.host_cpu_count)
+                    }
+                    _ => return Err("unsupported outstanding mitigation".into()),
+                }
             }
         }
         if hourly > policy.max_units_per_hour || active > policy.max_active {
             return Err("current mitigation policy is tighter than the retained admissions".into());
         }
-        check_memory_budget(policy, bytes, selected.host_memory_total_bytes)
+        if let Some(mut total) = memory_capacity {
+            if let Some((current, _)) = live_capacity {
+                total = total
+                    .min(current.ok_or(
+                        "live memory capacity is unavailable for outstanding mitigations",
+                    )?);
+            }
+            check_memory_budget(policy, bytes, total)?;
+        }
+        if let Some(mut total) = cpu_capacity {
+            if let Some((_, current)) = live_capacity {
+                total = total.min(
+                    current
+                        .ok_or("live CPU capacity is unavailable for outstanding mitigations")?,
+                );
+            }
+            check_cpu_budget(policy, cores, total)?;
+        }
+        Ok(())
     }
 }
 
@@ -535,7 +706,7 @@ impl MitigationStore {
     pub fn open(base_dir: &Path, host_id: &str) -> Result<Self, String> {
         validate_host(host_id)?;
         #[cfg(not(target_os = "linux"))]
-        return Err("automatic memory mitigation is supported only on Linux".into());
+        return Err("automatic pressure mitigation is supported only on Linux".into());
         #[cfg(target_os = "linux")]
         {
             create_private_dir(base_dir).map_err(|e| e.to_string())?;
@@ -630,6 +801,9 @@ impl MitigationStore {
             regime: request.regime,
             affected_memory_bytes: request.affected_memory_bytes,
             host_memory_total_bytes: request.host_memory_total_bytes,
+            cpu_throttle: request.cpu_throttle,
+            host_cpu_count: request.host_cpu_count,
+            affected_cpu_cores: request.affected_cpu_cores,
             clock: clock.clone(),
             expires_boottime_ms: clock
                 .boottime_ms
@@ -658,11 +832,11 @@ impl MitigationStore {
             if ledger.reservations.len() >= MAX_RECORDS {
                 return Err("mitigation ledger is full".into());
             }
-            let key = scope_key(&record.action)?;
+            let key = scope_key(&record)?;
             if ledger.reservations.iter().any(|prior| {
                 prior.state.is_pending()
                     && (prior.action.target.pid == record.action.target.pid
-                        || scope_key(&prior.action).is_ok_and(|scope| scope == key))
+                        || scope_key(prior).is_ok_and(|scope| scope == key))
             }) {
                 return Err(
                     "target or cgroup already has an unresolved mitigation reservation".into(),
@@ -817,7 +991,7 @@ impl MitigationStore {
         _clock: &MitigationClock,
         _change: impl FnOnce(&mut MitigationLedger) -> Result<T, String>,
     ) -> Result<T, String> {
-        Err("automatic memory mitigation is supported only on Linux".into())
+        Err("automatic pressure mitigation is supported only on Linux".into())
     }
 
     #[cfg(target_os = "linux")]
@@ -871,8 +1045,20 @@ pub fn is_memory_regime(regime: RegimeKind) -> bool {
 
 fn require_enabled(policy: &AutoMitigationPolicy) -> Result<(), String> {
     policy.validate()?;
-    if !policy.enabled || policy.allowed_actions != [AutoMitigationAction::CapMemory] {
-        return Err("automatic memory mitigation is not explicitly enabled".into());
+    if !policy.enabled || policy.allowed_actions.is_empty() {
+        return Err("automatic pressure mitigation is not explicitly enabled".into());
+    }
+    Ok(())
+}
+
+fn require_allowed_action(policy: &AutoMitigationPolicy, action: Action) -> Result<(), String> {
+    let control = match action {
+        Action::CapMemory => AutoMitigationAction::CapMemory,
+        Action::Throttle => AutoMitigationAction::Throttle,
+        _ => return Err("action is not an automatic pressure remedy".into()),
+    };
+    if !policy.allowed_actions.contains(&control) {
+        return Err("the automatic pressure remedy is not explicitly allowed".into());
     }
     Ok(())
 }
@@ -904,8 +1090,82 @@ pub fn check_memory_budget(
     Ok(())
 }
 
-fn validate_cap_action(action: &PlanAction) -> Result<u64, String> {
-    if action.action != Action::CapMemory
+/// CPU charges describe the entire capacity touched by a throttle. Arithmetic
+/// never rounds a charge down onto a fractional policy boundary.
+pub fn check_cpu_budget(
+    policy: &AutoMitigationPolicy,
+    cores: f64,
+    host_cpu_count: u32,
+) -> Result<(), String> {
+    policy.validate()?;
+    if !cores.is_finite()
+        || cores <= 0.0
+        || host_cpu_count == 0
+        || cores > f64::from(host_cpu_count)
+        || cores > policy.max_affected_cpu_cores
+        || !within_cpu_fraction(cores, host_cpu_count, policy.max_affected_cpu_fraction)
+    {
+        return Err("mitigation exceeds the affected-CPU budget".into());
+    }
+    Ok(())
+}
+
+/// Compare exact binary representations, avoiding a rounded-up product of
+/// host capacity and the configured fraction accepting an oversized charge.
+fn within_cpu_fraction(cores: f64, count: u32, fraction: f64) -> bool {
+    let parts = |value: f64| {
+        let bits = value.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i32;
+        let mantissa = (bits & ((1u64 << 52) - 1)) | if exponent == 0 { 0 } else { 1u64 << 52 };
+        (
+            u128::from(mantissa),
+            if exponent == 0 {
+                -1074
+            } else {
+                exponent - 1075
+            },
+        )
+    };
+    let (left, left_exponent) = parts(cores);
+    let (right, right_exponent) = parts(fraction);
+    let right = right * u128::from(count);
+    let shift = left_exponent - right_exponent;
+    if shift >= 0 {
+        u32::try_from(shift)
+            .ok()
+            .and_then(|shift| 1u128.checked_shl(shift))
+            .and_then(|factor| left.checked_mul(factor))
+            .is_some_and(|left| left <= right)
+    } else {
+        u32::try_from(-shift)
+            .ok()
+            .and_then(|shift| 1u128.checked_shl(shift))
+            .and_then(|factor| right.checked_mul(factor))
+            .is_none_or(|right| left <= right)
+    }
+}
+
+/// Error-free addition exposes a positive rounding residual. Round upward only
+/// then; exact boundaries such as two half-core controls remain exactly one.
+pub fn add_cpu_charge(total: f64, additional: f64) -> Result<f64, String> {
+    if !total.is_finite() || !additional.is_finite() || total < 0.0 || additional < 0.0 {
+        return Err("invalid CPU mitigation charge".into());
+    }
+    let sum = total + additional;
+    if !sum.is_finite() {
+        return Err("mitigation CPU budget overflow".into());
+    }
+    let second = sum - total;
+    let residual = (total - (sum - second)) + (additional - second);
+    let charged = if residual > 0.0 { sum.next_up() } else { sum };
+    if !charged.is_finite() {
+        return Err("mitigation CPU budget overflow".into());
+    }
+    Ok(charged)
+}
+
+fn validate_automatic_action(action: &PlanAction, expected: Action) -> Result<(), String> {
+    if action.action != expected
         || action.routing != ActionRouting::Direct
         || action.stage != 0
         || action.blocked
@@ -923,26 +1183,87 @@ fn validate_cap_action(action: &PlanAction) -> Result<u64, String> {
             .any(|hook| hook.action != "report_failure")
     {
         return Err(
-            "automated mitigation requires one direct, unblocked memory cap without other effects"
+            "automated mitigation requires one direct, unblocked pressure control without other effects"
                 .into(),
         );
     }
     action.validate_signal_timing().map_err(str::to_string)?;
+    if serde_json::to_vec(action).map_err(|e| e.to_string())?.len() > 64 * 1024 {
+        return Err("automated control action exceeds its size budget".into());
+    }
+    Ok(())
+}
+
+fn validate_cap_action(action: &PlanAction) -> Result<u64, String> {
+    validate_automatic_action(action, Action::CapMemory)?;
     let cap = action
         .memory_cap
         .as_ref()
         .ok_or("automated cap has no exact memory.high binding")?;
     cap.validate(&action.target).map_err(|e| e.to_string())?;
-    if serde_json::to_vec(action).map_err(|e| e.to_string())?.len() > 64 * 1024 {
-        return Err("automated cap action exceeds its size budget".into());
-    }
     Ok(cap.observed_current_bytes)
+}
+
+pub fn validate_throttle_action(
+    action: &PlanAction,
+    admission: &CpuThrottleAdmission,
+    host_cpu_count: u32,
+) -> Result<f64, String> {
+    validate_automatic_action(action, Action::Throttle)?;
+    if action.memory_cap.is_some() {
+        return Err("automatic CPU throttle cannot carry a memory control".into());
+    }
+    admission
+        .validate(&action.target)
+        .map_err(|e| e.to_string())?;
+    let charge = admission
+        .affected_cpu_cores(host_cpu_count)
+        .map_err(|e| e.to_string())?;
+    if !charge.is_finite() || charge <= 0.0 || charge > f64::from(host_cpu_count) {
+        return Err("automatic CPU throttle has an invalid affected capacity".into());
+    }
+    Ok(charge)
 }
 
 /// Validate the final public plan, not an intermediate expected-loss winner.
 /// The shared apply guard must independently recollect live safety evidence.
 pub fn validate_cap_memory_candidate(document: &Value, action: &PlanAction) -> Result<u64, String> {
     let charge = validate_cap_action(action)?;
+    let candidate = validate_pressure_candidate(document, action, "cap_memory", "memory")?;
+    if candidate["memory_cap"]
+        != serde_json::to_value(&action.memory_cap).map_err(|e| e.to_string())?
+    {
+        return Err("final candidate changed the exact admitted memory cap".into());
+    }
+    Ok(charge)
+}
+
+/// Require the ordinary planner's final CPU-pressure recommendation. Capturing
+/// a writable controller alone never makes its process an automatic candidate.
+pub fn validate_throttle_candidate(
+    document: &Value,
+    action: &PlanAction,
+    admission: &CpuThrottleAdmission,
+    host_cpu_count: u32,
+) -> Result<f64, String> {
+    let charge = validate_throttle_action(action, admission, host_cpu_count)?;
+    let candidate = validate_pressure_candidate(document, action, "throttle", "cpu")?;
+    if !candidate["memory_cap"].is_null()
+        || !candidate["pressure_decision"]["shares"]["cpu"]
+            .as_f64()
+            .is_some_and(|value| value.is_finite() && value > 0.0 && value <= 1.0)
+    {
+        return Err("final CPU remedy lacks a positive attributed CPU share".into());
+    }
+    Ok(charge)
+}
+
+fn validate_pressure_candidate<'a>(
+    document: &'a Value,
+    action: &PlanAction,
+    action_name: &str,
+    resource: &str,
+) -> Result<&'a Value, String> {
     if document["command"] != "agent plan" || !document["error"].is_null() {
         return Err("mitigation requires a successful agent plan document".into());
     }
@@ -977,7 +1298,7 @@ pub fn validate_cap_memory_candidate(document: &Value, action: &PlanAction) -> R
     }
     let candidate = matching[0];
     let pressure = &candidate["pressure_decision"];
-    if candidate["recommended_action"] != "cap_memory"
+    if candidate["recommended_action"] != action_name
         || candidate["policy_blocked"] != false
         || candidate["start_id"] != action.target.start_id.0
         || candidate["uid"] != action.target.uid
@@ -988,12 +1309,10 @@ pub fn validate_cap_memory_candidate(document: &Value, action: &PlanAction) -> R
         || candidate["supervisor"]["detected"] != false
         || !candidate["supervisor"]["human_supervision_refusal"].is_null()
         || !candidate["tree_safety"].is_null()
-        || candidate["memory_cap"]
-            != serde_json::to_value(&action.memory_cap).map_err(|e| e.to_string())?
         || pressure["enabled"] != true
         || pressure["applied"] != true
-        || pressure["chosen_action"] != "cap_memory"
-        || !pressure["severity"]["memory"]
+        || pressure["chosen_action"] != action_name
+        || !pressure["severity"][resource]
             .as_f64()
             .is_some_and(|value| value.is_finite() && value > 0.0)
         || !pressure["modeled_pressure_relief"]
@@ -1001,19 +1320,14 @@ pub fn validate_cap_memory_candidate(document: &Value, action: &PlanAction) -> R
             .is_some_and(|value| value.is_finite() && value > 0.0)
     {
         return Err(
-            "final candidate does not establish an eligible unsupervised memory-pressure remedy"
-                .into(),
+            "final candidate does not establish an eligible unsupervised pressure remedy".into(),
         );
     }
-    Ok(charge)
+    Ok(candidate)
 }
 
-fn scope_key(action: &PlanAction) -> Result<(String, u64, u64, u64), String> {
-    let scope = &action
-        .memory_cap
-        .as_ref()
-        .ok_or("missing mitigation cgroup")?
-        .scope;
+fn scope_key(record: &MitigationReservation) -> Result<(String, u64, u64, u64), String> {
+    let scope = record.scope()?;
     Ok((
         scope.boot_id.clone(),
         scope.device,
@@ -1441,6 +1755,563 @@ mod tests {
             regime: RegimeKind::MemoryExhaustion,
             affected_memory_bytes: 200 * MIB,
             host_memory_total_bytes: 8 * 1024 * MIB,
+            cpu_throttle: None,
+            host_cpu_count: 0,
+            affected_cpu_cores: 0.0,
+        }
+    }
+
+    fn cpu_policy() -> AutoMitigationPolicy {
+        AutoMitigationPolicy {
+            enabled: true,
+            allowed_actions: vec![
+                AutoMitigationAction::CapMemory,
+                AutoMitigationAction::Throttle,
+            ],
+            max_affected_cpu_cores: 2.0,
+            max_affected_cpu_fraction: 0.25,
+            max_active: 4,
+            max_units_per_hour: 8,
+            ..AutoMitigationPolicy::default()
+        }
+    }
+
+    fn cpu_request(pid: u32) -> MitigationAdmissionRequest {
+        let mut request = request(pid);
+        let cap = request.action.memory_cap.take().unwrap();
+        request.action.action = Action::Throttle;
+        request.regime = RegimeKind::CpuContention;
+        request.affected_memory_bytes = 0;
+        request.host_memory_total_bytes = 0;
+        request.host_cpu_count = 8;
+        request.affected_cpu_cores = 1.0;
+        request.cpu_throttle = Some(CpuThrottleAdmission {
+            target: request.action.target.clone(),
+            scope: cap.scope,
+            before_quota_us: 100_000,
+            before_period_us: 100_000,
+            applied_quota_us: 25_000,
+            applied_period_us: 100_000,
+        });
+        request
+    }
+
+    fn cpu_document(action: &PlanAction) -> Value {
+        let mut document = document(action);
+        let candidate = &mut document["candidates"][0];
+        candidate["recommended_action"] = json!("throttle");
+        candidate["pressure_decision"] = json!({
+            "enabled":true, "applied":true, "chosen_action":"throttle",
+            "severity":{"cpu":1.0}, "shares":{"cpu":0.125},
+            "modeled_pressure_relief":0.1
+        });
+        document
+    }
+
+    #[test]
+    fn cpu_candidate_requires_exact_final_cpu_remedy_and_controller() {
+        let request = cpu_request(42);
+        let admission = request.cpu_throttle.as_ref().unwrap();
+        let original = cpu_document(&request.action);
+        let validate = |document: &Value, action: &PlanAction, cpu: &CpuThrottleAdmission| {
+            validate_throttle_candidate(document, action, cpu, request.host_cpu_count)
+        };
+        assert_eq!(
+            validate(&original, &request.action, admission).unwrap(),
+            1.0
+        );
+        for mutation in [
+            "review",
+            "memory",
+            "zero_share",
+            "missing_share",
+            "too_large_share",
+            "mixed",
+            "protected",
+            "agent",
+            "supervised",
+        ] {
+            let mut changed = original.clone();
+            match mutation {
+                "review" => changed["candidates"][0]["recommended_action"] = json!("review"),
+                "memory" => {
+                    changed["candidates"][0]["pressure_decision"]["severity"] =
+                        json!({"memory":1.0})
+                }
+                "zero_share" => {
+                    changed["candidates"][0]["pressure_decision"]["shares"]["cpu"] = json!(0.0)
+                }
+                "missing_share" => {
+                    changed["candidates"][0]["pressure_decision"]["shares"] = Value::Null
+                }
+                "too_large_share" => {
+                    changed["candidates"][0]["pressure_decision"]["shares"]["cpu"] = json!(1.01)
+                }
+                "mixed" => changed["actions"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::to_value(&request.action).unwrap()),
+                "protected" => changed["candidates"][0]["policy_blocked"] = json!(true),
+                "agent" => changed["candidates"][0]["agent_kind"] = json!("codex"),
+                "supervised" => changed["candidates"][0]["supervisor"]["detected"] = json!(true),
+                _ => unreachable!(),
+            }
+            assert!(
+                validate(&changed, &request.action, admission).is_err(),
+                "{mutation}"
+            );
+        }
+        let mut foreign = admission.clone();
+        foreign.target.uid += 1;
+        assert!(validate(&original, &request.action, &foreign).is_err());
+        let mut different_effect = request.action.clone();
+        different_effect.memory_cap = action(42).memory_cap;
+        assert!(validate(&original, &different_effect, admission).is_err());
+        different_effect = request.action.clone();
+        different_effect.stage = 1;
+        assert!(validate(&original, &different_effect, admission).is_err());
+    }
+
+    #[test]
+    fn cpu_budget_charges_prior_capacity_and_exact_fraction_boundaries() {
+        let settings = cpu_policy();
+        let request = cpu_request(42);
+        let mut admission = request.cpu_throttle.clone().unwrap();
+        assert_eq!(
+            validate_throttle_action(&request.action, &admission, 8).unwrap(),
+            1.0
+        );
+        let mut tight = settings.clone();
+        tight.max_affected_cpu_cores = 0.5;
+        assert!(
+            check_cpu_budget(&tight, 1.0, 8).is_err(),
+            "the quarter-core new limit is not the affected-capacity charge"
+        );
+        admission.before_quota_us = -1;
+        let full = validate_throttle_action(&request.action, &admission, 8).unwrap();
+        assert_eq!(full, 8.0);
+        assert!(check_cpu_budget(&settings, full, 8).is_err());
+        admission.before_quota_us = 1_600_000;
+        assert_eq!(
+            validate_throttle_action(&request.action, &admission, 8).unwrap(),
+            8.0
+        );
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(check_cpu_budget(&settings, invalid, 8).is_err());
+        }
+        assert!(check_cpu_budget(&settings, 1.0, 0).is_err());
+        tight = settings.clone();
+        tight.max_affected_cpu_fraction = 0.1;
+        assert!(check_cpu_budget(&tight, 0.3, 3).is_ok());
+        assert!(
+            check_cpu_budget(&tight, 0.3_f64.next_up(), 3).is_err(),
+            "a rounded-up host*fraction product must not admit an oversized charge"
+        );
+        tight.max_affected_cpu_fraction = 0.5;
+        assert!(check_cpu_budget(&tight, 1.0, 2).is_ok());
+        assert!(check_cpu_budget(&tight, 1.0_f64.next_up(), 2).is_err());
+        tight.max_affected_cpu_fraction = f64::MIN_POSITIVE;
+        assert!(check_cpu_budget(&tight, 0.001, u32::MAX).is_err());
+        assert_eq!(add_cpu_charge(0.5, 0.5).unwrap(), 1.0);
+        assert!(add_cpu_charge(1.0, f64::EPSILON / 4.0).unwrap() > 1.0);
+        assert!(add_cpu_charge(f64::MAX, 1.0).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cpu_reservations_bind_charges_and_preserve_legacy_memory_ledgers() {
+        let dir = private_dir();
+        let store = MitigationStore::open(dir.path(), HOST).unwrap();
+        let original = cpu_request(42);
+        assert!(
+            store
+                .reserve(&policy(), original.clone(), &clock(1000))
+                .is_err(),
+            "CPU control needs its own explicit allowlist entry"
+        );
+        for mutation in [
+            "missing",
+            "undercharge",
+            "capacity",
+            "regime",
+            "mixed",
+            "target",
+            "quota",
+        ] {
+            let mut changed = original.clone();
+            match mutation {
+                "missing" => changed.cpu_throttle = None,
+                "undercharge" => changed.affected_cpu_cores = 0.25,
+                "capacity" => changed.host_cpu_count = 0,
+                "regime" => changed.regime = RegimeKind::MemoryExhaustion,
+                "mixed" => changed.affected_memory_bytes = 1,
+                "target" => changed.cpu_throttle.as_mut().unwrap().target.uid += 1,
+                "quota" => changed.cpu_throttle.as_mut().unwrap().applied_quota_us = 50_000,
+                _ => unreachable!(),
+            }
+            assert!(
+                store.reserve(&cpu_policy(), changed, &clock(1000)).is_err(),
+                "{mutation}"
+            );
+        }
+        let saved = store
+            .reserve(&cpu_policy(), original, &clock(1000))
+            .unwrap();
+        let reopened = MitigationStore::open(dir.path(), HOST)
+            .unwrap()
+            .find(&saved.id)
+            .unwrap();
+        assert_eq!(reopened.cpu_throttle, saved.cpu_throttle);
+        assert_eq!(reopened.affected_cpu_cores, 1.0);
+        assert!(
+            reopened
+                .validate_for_apply(
+                    &cpu_policy(),
+                    HOST,
+                    &reopened.session_id,
+                    &reopened.canonical_plan_sha256,
+                    &reopened.raw_plan_sha256,
+                    &reopened.action,
+                    &clock(1001),
+                )
+                .is_ok()
+        );
+        assert!(
+            reopened
+                .validate_for_apply(
+                    &policy(),
+                    HOST,
+                    &reopened.session_id,
+                    &reopened.canonical_plan_sha256,
+                    &reopened.raw_plan_sha256,
+                    &reopened.action,
+                    &clock(1001),
+                )
+                .is_err()
+        );
+        let mut legacy = serde_json::to_value(request(43)).unwrap();
+        for field in ["cpu_throttle", "host_cpu_count", "affected_cpu_cores"] {
+            legacy.as_object_mut().unwrap().remove(field);
+        }
+        let legacy: MitigationAdmissionRequest = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.cpu_throttle.is_none());
+        assert_eq!(legacy.affected_cpu_cores, 0.0);
+        let memory = store.reserve(&cpu_policy(), legacy, &clock(1002)).unwrap();
+        let mut legacy_record = serde_json::to_value(memory).unwrap();
+        for field in ["cpu_throttle", "host_cpu_count", "affected_cpu_cores"] {
+            legacy_record.as_object_mut().unwrap().remove(field);
+        }
+        serde_json::from_value::<MitigationReservation>(legacy_record)
+            .unwrap()
+            .validate(HOST)
+            .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mixed_controls_share_admission_counts_and_recheck_both_resource_budgets() {
+        let dir = private_dir();
+        let store = MitigationStore::open(dir.path(), HOST).unwrap();
+        let settings = cpu_policy();
+        let memory = store.reserve(&settings, request(42), &clock(1000)).unwrap();
+        let cpu = store
+            .reserve(&settings, cpu_request(43), &clock(1001))
+            .unwrap();
+        let mut overlapping = cpu_request(44);
+        overlapping.cpu_throttle.as_mut().unwrap().scope =
+            memory.action.memory_cap.as_ref().unwrap().scope.clone();
+        assert!(
+            store.reserve(&settings, overlapping, &clock(1002)).is_err(),
+            "different controllers cannot take ownership of the same cgroup"
+        );
+        let mut limited = settings.clone();
+        limited.max_active = 2;
+        assert!(
+            store
+                .reserve(&limited, cpu_request(44), &clock(1002))
+                .is_err()
+        );
+        limited = settings.clone();
+        limited.max_active = 2;
+        limited.max_units_per_hour = 2;
+        assert!(store.reserve(&limited, request(44), &clock(1002)).is_err());
+        let other = store
+            .reserve(&settings, cpu_request(44), &clock(1002))
+            .unwrap();
+        assert!(
+            store
+                .reserve(&settings, cpu_request(45), &clock(1003))
+                .is_err(),
+            "full affected CPU charges accumulate"
+        );
+        let ledger = store.snapshot().unwrap();
+        let total_memory = Some(memory.host_memory_total_bytes);
+        assert!(
+            ledger
+                .validate_admission_with_capacity(
+                    &settings,
+                    &other.id,
+                    &clock(1003),
+                    total_memory,
+                    Some(8)
+                )
+                .is_ok()
+        );
+        assert!(
+            ledger
+                .validate_admission_with_capacity(
+                    &settings,
+                    &memory.id,
+                    &clock(1003),
+                    total_memory,
+                    Some(4)
+                )
+                .is_err(),
+            "memory admission must recheck outstanding CPU capacity after hotplug"
+        );
+        assert!(
+            ledger
+                .validate_admission_with_capacity(
+                    &settings,
+                    &memory.id,
+                    &clock(1003),
+                    total_memory,
+                    Some(16)
+                )
+                .is_err(),
+            "CPU capacity increases can expand the full affected scope of an existing quota"
+        );
+        assert!(
+            ledger
+                .validate_admission_with_capacity(&settings, &cpu.id, &clock(1003), None, Some(8))
+                .is_err()
+        );
+        assert!(
+            ledger
+                .validate_admission_with_capacity(
+                    &settings,
+                    &memory.id,
+                    &clock(1003),
+                    total_memory,
+                    None
+                )
+                .is_err()
+        );
+        limited = settings.clone();
+        limited.max_affected_cpu_cores = 1.5;
+        assert!(
+            ledger
+                .validate_admission(&limited, &memory.id, &clock(1003))
+                .is_err()
+        );
+        limited = settings.clone();
+        limited.max_affected_memory_bytes = 199 * MIB;
+        assert!(
+            ledger
+                .validate_admission(&limited, &cpu.id, &clock(1003))
+                .is_err()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uncertain_cpu_restore_retains_capacity_and_only_cpu_recovery_releases_control() {
+        let dir = private_dir();
+        let store = MitigationStore::open(dir.path(), HOST).unwrap();
+        let mut settings = cpu_policy();
+        settings.max_affected_cpu_cores = 1.0;
+        let saved = store
+            .reserve(&settings, cpu_request(42), &clock(1000))
+            .unwrap();
+        store
+            .update(
+                &saved.id,
+                MitigationUpdate::Applied {
+                    attempt_id: "cpu-receipt".into(),
+                },
+                &clock(1001),
+            )
+            .unwrap();
+        let ledger = store.snapshot().unwrap();
+        assert!(
+            ledger
+                .records_due_for_restore(
+                    &clock(1002),
+                    &BTreeSet::from([RegimeKind::MemoryExhaustion]),
+                    false
+                )
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            ledger
+                .records_due_for_restore(
+                    &clock(1002),
+                    &BTreeSet::from([RegimeKind::CpuContention]),
+                    false
+                )
+                .unwrap()
+                .len(),
+            1
+        );
+        store
+            .update(&saved.id, MitigationUpdate::Restoring, &clock(1002))
+            .unwrap();
+        let failed = store
+            .update(
+                &saved.id,
+                MitigationUpdate::RestoreFailed {
+                    reason: "quota readback unavailable".into(),
+                },
+                &clock(1003),
+            )
+            .unwrap();
+        assert_eq!(failed.state, MitigationState::Restoring);
+        assert_eq!(failed.affected_cpu_cores, 1.0);
+        assert!(
+            store
+                .reserve(&settings, cpu_request(43), &clock(HOUR_MS + 2000))
+                .is_err(),
+            "TTL and hourly expiry cannot refund uncertain CPU capacity"
+        );
+        store
+            .update(
+                &saved.id,
+                MitigationUpdate::ObservedRestored {
+                    attempt_id: "cpu-receipt".into(),
+                },
+                &clock(HOUR_MS + 2001),
+            )
+            .unwrap();
+        assert!(
+            store
+                .reserve(&settings, cpu_request(43), &clock(HOUR_MS + 2002))
+                .is_ok()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cpu_restore_requires_exact_admitted_quota_scope_and_recovery_lease() {
+        use crate::action::reversal::{
+            FreezeLease, ReversalOperation, ReversalRecord, ReversalStatus, ReversalValue,
+        };
+        use sha2::{Digest, Sha256};
+        let dir = private_dir();
+        let store = MitigationStore::open(dir.path(), HOST).unwrap();
+        let saved = store
+            .reserve(&cpu_policy(), cpu_request(42), &clock(1000))
+            .unwrap();
+        let saved = store
+            .update(
+                &saved.id,
+                MitigationUpdate::Applied {
+                    attempt_id: "cpu-receipt".into(),
+                },
+                &clock(1001),
+            )
+            .unwrap();
+        let cpu = saved.cpu_throttle.as_ref().unwrap();
+        let receipt = ReversalRecord {
+            version: 1,
+            sequence: 1,
+            session_id: saved.session_id.clone(),
+            plan_sha256: saved.raw_plan_sha256.clone(),
+            attempt_id: "cpu-receipt".into(),
+            action_id: saved.action.action_id.clone(),
+            action: Action::Throttle,
+            target: saved.action.target.clone(),
+            routing: saved.action.routing.clone(),
+            original_zombie_target: None,
+            memory_cap: None,
+            status: ReversalStatus::Applied,
+            operation: ReversalOperation::CgroupV2 {
+                scope: cpu.scope.clone(),
+                before: ReversalValue::CpuMax {
+                    quota_us: cpu.before_quota_us,
+                    period_us: cpu.before_period_us,
+                },
+                applied: ReversalValue::CpuMax {
+                    quota_us: cpu.applied_quota_us,
+                    period_us: cpu.applied_period_us,
+                },
+                verify_timeout_ms: saved.action.timeouts.verify_ms,
+            },
+            detail: None,
+            prepared_at: "2026-01-15T12:00:01Z".into(),
+            updated_at: "2026-01-15T12:00:01Z".into(),
+            restorations: Vec::new(),
+            freeze_lease: Some(FreezeLease {
+                created_boottime_ms: 1000,
+                expires_boottime_ms: saved.expires_boottime_ms,
+                time_namespace_device: 1,
+                time_namespace_inode: 2,
+                approved_action: saved.action.clone(),
+                approved_action_sha256: hex::encode(Sha256::digest(
+                    serde_json::to_vec(&saved.action).unwrap(),
+                )),
+                approved_plan_sha256: saved.raw_plan_sha256.clone(),
+                recovery_attempts: 0,
+                last_recovery_boottime_ms: None,
+            }),
+        };
+        assert!(
+            saved
+                .inspected_restore_receipt(std::slice::from_ref(&receipt))
+                .is_ok()
+        );
+        for mutation in [
+            "before", "applied", "period", "scope", "target", "attempt", "kind", "lease",
+        ] {
+            let mut changed = receipt.clone();
+            match mutation {
+                "before" | "applied" | "period" | "scope" | "kind" => {
+                    let ReversalOperation::CgroupV2 {
+                        scope,
+                        before,
+                        applied,
+                        ..
+                    } = &mut changed.operation
+                    else {
+                        unreachable!()
+                    };
+                    match mutation {
+                        "before" => {
+                            *before = ReversalValue::CpuMax {
+                                quota_us: 200_000,
+                                period_us: 100_000,
+                            }
+                        }
+                        "applied" => {
+                            *applied = ReversalValue::CpuMax {
+                                quota_us: 50_000,
+                                period_us: 100_000,
+                            }
+                        }
+                        "period" => {
+                            *applied = ReversalValue::CpuMax {
+                                quota_us: 50_000,
+                                period_us: 200_000,
+                            }
+                        }
+                        "scope" => scope.inode += 1,
+                        "kind" => {
+                            *applied = ReversalValue::MemoryHigh {
+                                limit_bytes: Some(1024),
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                "target" => changed.target.uid += 1,
+                "attempt" => changed.attempt_id = "other-attempt".into(),
+                "lease" => changed.freeze_lease = None,
+                _ => unreachable!(),
+            }
+            assert!(
+                saved.inspected_restore_receipt(&[changed]).is_err(),
+                "{mutation}"
+            );
         }
     }
 
@@ -1576,9 +2447,11 @@ mod tests {
             .unwrap()
             .remove("pressure_config_sha256");
         assert!(serde_json::from_value::<MitigationAdmissionRequest>(missing).is_err());
-        assert!(store
-            .reserve(&AutoMitigationPolicy::default(), request(42), &now)
-            .is_err());
+        assert!(
+            store
+                .reserve(&AutoMitigationPolicy::default(), request(42), &now)
+                .is_err()
+        );
         let admission = store.reserve(&policy(), request(42), &now).unwrap();
         let restored = MitigationStore::open(dir.path(), HOST)
             .unwrap()
@@ -1604,12 +2477,14 @@ mod tests {
                 )
             };
         assert!(validate(&restored, &clock(10_001), &restored.action).is_ok());
-        assert!(validate(
-            &restored,
-            &clock(10_000 + MAX_ADMISSION_AGE_MS + 1),
-            &restored.action
-        )
-        .is_err());
+        assert!(
+            validate(
+                &restored,
+                &clock(10_000 + MAX_ADMISSION_AGE_MS + 1),
+                &restored.action
+            )
+            .is_err()
+        );
         let mut changed = restored.action.clone();
         changed.target.uid += 1;
         assert!(validate(&restored, &now, &changed).is_err());
@@ -1678,39 +2553,47 @@ mod tests {
             )
             .unwrap();
         assert_eq!(uncertain.receipt_attempt_id.as_deref(), Some("receipt-42"));
-        assert!(store
-            .update(
-                &saved.id,
-                MitigationUpdate::Uncertain {
-                    reason: "unknown".into(),
-                    attempt_id: None
-                },
-                &clock(1002)
-            )
-            .is_err());
-        assert!(store
-            .update(
-                &saved.id,
-                MitigationUpdate::NotApplied {
-                    reason: "exit code failed".into()
-                },
-                &clock(1002)
-            )
-            .is_err());
-        assert!(store
-            .update(
-                &saved.id,
-                MitigationUpdate::Applied {
-                    attempt_id: "different-receipt".into()
-                },
-                &clock(1002)
-            )
-            .is_err());
-        assert!(store
-            .snapshot()
-            .unwrap()
-            .validate_admission(&policy(), &saved.id, &clock(1002))
-            .is_err());
+        assert!(
+            store
+                .update(
+                    &saved.id,
+                    MitigationUpdate::Uncertain {
+                        reason: "unknown".into(),
+                        attempt_id: None
+                    },
+                    &clock(1002)
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .update(
+                    &saved.id,
+                    MitigationUpdate::NotApplied {
+                        reason: "exit code failed".into()
+                    },
+                    &clock(1002)
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .update(
+                    &saved.id,
+                    MitigationUpdate::Applied {
+                        attempt_id: "different-receipt".into()
+                    },
+                    &clock(1002)
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .snapshot()
+                .unwrap()
+                .validate_admission(&policy(), &saved.id, &clock(1002))
+                .is_err()
+        );
         assert!(store.reserve(&policy(), request(43), &clock(1002)).is_err());
         store
             .update(
@@ -1729,9 +2612,11 @@ mod tests {
         let dir = private_dir();
         let store = MitigationStore::open(dir.path(), HOST).unwrap();
         let saved = store.reserve(&policy(), request(42), &clock(1000)).unwrap();
-        assert!(store
-            .update(&saved.id, MitigationUpdate::Restoring, &clock(1001))
-            .is_err());
+        assert!(
+            store
+                .update(&saved.id, MitigationUpdate::Restoring, &clock(1001))
+                .is_err()
+        );
         store
             .update(
                 &saved.id,
@@ -1759,18 +2644,22 @@ mod tests {
         assert_eq!(uncertain.state, MitigationState::Restoring);
         assert_eq!(uncertain.restoration_attempts, 1);
         assert_eq!(uncertain.last_restoration_boottime_ms, Some(1003));
-        assert!(store
-            .update(&saved.id, MitigationUpdate::Restoring, &clock(1005))
-            .is_err());
-        assert!(store
-            .update(
-                &saved.id,
-                MitigationUpdate::ObservedRestored {
-                    attempt_id: "wrong-receipt".into()
-                },
-                &clock(1005)
-            )
-            .is_err());
+        assert!(
+            store
+                .update(&saved.id, MitigationUpdate::Restoring, &clock(1005))
+                .is_err()
+        );
+        assert!(
+            store
+                .update(
+                    &saved.id,
+                    MitigationUpdate::ObservedRestored {
+                        attempt_id: "wrong-receipt".into()
+                    },
+                    &clock(1005)
+                )
+                .is_err()
+        );
         let restored = store
             .update(
                 &saved.id,
@@ -1992,15 +2881,19 @@ mod tests {
             )
             .unwrap();
         let ledger = store.snapshot().unwrap();
-        assert!(ledger
-            .records_due_for_restore(&clock(2000), &BTreeSet::new(), false)
-            .unwrap()
-            .is_empty());
+        assert!(
+            ledger
+                .records_due_for_restore(&clock(2000), &BTreeSet::new(), false)
+                .unwrap()
+                .is_empty()
+        );
         let unrelated = BTreeSet::from([RegimeKind::CpuContention]);
-        assert!(ledger
-            .records_due_for_restore(&clock(2000), &unrelated, false)
-            .unwrap()
-            .is_empty());
+        assert!(
+            ledger
+                .records_due_for_restore(&clock(2000), &unrelated, false)
+                .unwrap()
+                .is_empty()
+        );
         let recovered = BTreeSet::from([RegimeKind::MemoryExhaustion]);
         assert_eq!(
             ledger
@@ -2036,15 +2929,19 @@ mod tests {
             )
             .unwrap();
         let reopened = MitigationStore::open(dir.path(), HOST).unwrap();
-        assert!(reopened
-            .snapshot()
-            .unwrap()
-            .records_due_for_restore(&clock(2002), &recovered, true)
-            .unwrap()
-            .is_empty());
-        assert!(reopened
-            .update(&saved.id, MitigationUpdate::Restoring, &clock(2002))
-            .is_err());
+        assert!(
+            reopened
+                .snapshot()
+                .unwrap()
+                .records_due_for_restore(&clock(2002), &recovered, true)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            reopened
+                .update(&saved.id, MitigationUpdate::Restoring, &clock(2002))
+                .is_err()
+        );
         assert_eq!(
             reopened
                 .snapshot()
@@ -2134,7 +3031,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn storage_refuses_links_shared_permissions_and_parallel_admission() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::fs::{PermissionsExt, symlink};
         let dir = private_dir();
         let store = MitigationStore::open(dir.path(), HOST).unwrap();
         let directory = open_directory(dir.path()).unwrap().unwrap();
@@ -2180,22 +3077,28 @@ mod tests {
         let second = store.reserve(&settings, request(43), &clock(1001)).unwrap();
         let mut tighter = settings.clone();
         tighter.max_active = 1;
-        assert!(store
-            .snapshot()
-            .unwrap()
-            .validate_admission(&tighter, &second.id, &clock(1002))
-            .is_err());
+        assert!(
+            store
+                .snapshot()
+                .unwrap()
+                .validate_admission(&tighter, &second.id, &clock(1002))
+                .is_err()
+        );
         tighter = settings.clone();
         tighter.max_affected_memory_bytes = 300 * MIB;
-        assert!(store
-            .snapshot()
-            .unwrap()
-            .validate_admission(&tighter, &second.id, &clock(1002))
-            .is_err());
-        assert!(store
-            .snapshot()
-            .unwrap()
-            .validate_admission(&settings, &second.id, &clock(1002))
-            .is_ok());
+        assert!(
+            store
+                .snapshot()
+                .unwrap()
+                .validate_admission(&tighter, &second.id, &clock(1002))
+                .is_err()
+        );
+        assert!(
+            store
+                .snapshot()
+                .unwrap()
+                .validate_admission(&settings, &second.id, &clock(1002))
+                .is_ok()
+        );
     }
 }

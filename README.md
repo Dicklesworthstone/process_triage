@@ -1876,19 +1876,28 @@ Desktop notification clients and `notifications.notify_cmd` hooks have a two-sec
 
 Hook arguments are passed literally, with notification metadata in `PT_NOTIFY_LEVEL`, `PT_NOTIFY_SEVERITY`, `PT_NOTIFY_TITLE`, `PT_NOTIFY_BODY`, `PT_NOTIFY_DEDUPE_KEY`, and, when present, `PT_NOTIFY_SESSION_ID`. Hooks inherit `PATH`, home/user and XDG configuration locations, and desktop bus/display variables; unrelated environment values are not forwarded. A hook requiring additional settings can load them from its own configuration. Notification text stays outside shell or AppleScript source, and hook output is never stored in the status history.
 
-### Opt-in Automatic Memory Caps (Linux)
+### Opt-in Automatic Memory and CPU Caps (Linux)
 
-The daemon can apply an ordinary plan's `cap_memory` recommendation during
-sustained **critical memory exhaustion or memory full stalls**. This lowers
-`memory.high` in the target's existing exclusive delegated leaf cgroup. It requires
-the same Linux 6.16+ nonblocking controller support as manual memory caps and does
-not create a cgroup or move processes. Shared groups, supervised or protected
-workloads, agents, retained terminal descriptors, file locks, and incomplete live
-safety evidence prevent automatic execution. The cap may induce reclaim or
-throttling; it does not guarantee that a particular amount of RAM is freed.
+The daemon can execute an ordinary plan's reversible recommendation when fresh
+observations confirm sustained critical pressure:
+
+- `cap_memory` handles **memory exhaustion or memory full stalls** by lowering
+  `memory.high`. It requires the same Linux 6.16+ nonblocking controller support
+  as manual memory caps. The cap may induce reclaim or throttling; it does not
+  guarantee that a particular amount of RAM is freed.
+- `throttle` handles **CPU contention confirmed by native CPU PSI** by lowering
+  `cpu.max` to 25,000 microseconds per 100,000-microsecond period (one quarter of
+  one CPU). It requires a strict reduction from the existing quota. Load alone
+  cannot authorize it, and a bandwidth limit does not guarantee a particular
+  reduction in host pressure.
+
+Both controls require an existing exclusive delegated cgroup-v2 leaf; automatic
+execution does not create a cgroup or move processes. Shared groups, supervised
+or protected workloads, agents, retained terminal descriptors, file locks, and
+incomplete live safety evidence prevent automatic execution.
 
 Both daemon and action policy must explicitly permit automation. A minimal
-`daemon.json` using the supported compact file format is:
+memory-only `daemon.json` using the supported compact file format is:
 
 ```json
 {
@@ -1944,25 +1953,69 @@ smaller contributor, but the tradeoff depends on the posterior, loss matrix,
 measured contribution and competing actions. It does not guarantee a cap will be
 selected, and the byte/fraction limits and live safety gates still apply.
 
-These budget values are the defaults. The memory budget charges the target's
-**entire observed cgroup usage**, with both the byte and host-memory fraction
-limits enforced. A durable reservation records that charge, the exact process and
-cgroup identities, plan digests, and incident before execution. Restoring a cap
-does not refund its hourly admission. Uncertain execution continues to occupy
-active capacity; missing or corrupt admission history inhibits further actions.
-The complete action policy and the pressure thresholds used for admission must
-remain unchanged; a policy change requires a fresh plan. Only a single direct
-`cap_memory` action can use a reservation; other remedies and multi-stage action
-sets cannot use this authorization.
+To enable CPU throttling, explicitly include `"throttle"` in the compact daemon
+configuration's `auto_mitigate.allowed_actions` and in the action policy's
+`pressure.auto_mitigation.allowed_actions`. An existing `"cap_memory"` permission
+does not authorize it. For both controls, use `["cap_memory", "throttle"]` in both
+lists. The action policy also needs `throttle` loss-matrix costs and a positive
+`load_aware.pressure.throttle_cpu_relief`; the built-in defaults provide both.
+Every live reload checks that the compact daemon list contains all automatic
+actions allowed by the current action policy. A broader action policy is a
+configuration error; changing that policy cannot expand a memory-only daemon
+permission. Enabled compact lists must be nonempty and contain no duplicates.
+For CPU-only automation, merge these fields into the complete policy alongside
+the robot-mode and protection settings above:
+
+```json
+{
+  "load_aware": {
+    "enabled": true,
+    "pressure": { "kappa": 1.0, "throttle_cpu_relief": 0.5 }
+  },
+  "pressure": {
+    "auto_mitigation": {
+      "enabled": true,
+      "allowed_actions": ["throttle"],
+      "max_affected_cpu_cores": 1.0,
+      "max_affected_cpu_fraction": 0.1
+    }
+  }
+}
+```
+
+These memory and CPU budgets are the defaults. Memory admission charges the
+target's **entire observed cgroup usage**, enforcing both the byte and host-memory
+fraction limits. CPU admission charges the scope's **entire permitted capacity
+before throttling**, bounded by the observed online host CPU count. It enforces
+both the core and host-capacity fraction limits across outstanding CPU
+reservations. An unlimited prior quota charges the whole host, so the default
+10% fraction intentionally prevents its automatic admission. Permitting such a
+scope requires an explicit fraction of `1.0` and a core budget at least as large
+as the host CPU count. Recent CPU use and the size of the proposed quota reduction
+do not reduce that charge.
+
+A durable reservation records the charge, exact process and cgroup identities,
+plan digests, and incident before execution. CPU reservations also bind the
+previous and proposed quota and period; changed controller values invalidate the
+admission. Restoring a cap does not refund its hourly admission. Uncertain
+execution continues to occupy active capacity; missing or corrupt admission
+history inhibits further actions. The complete action policy and the pressure
+thresholds used for admission must remain unchanged; a policy change requires a
+fresh plan. Each reservation authorizes one direct `cap_memory` or `throttle`
+action. Other remedies and multi-stage action sets cannot use this authorization.
 
 Three consecutive fresh critical observations are required by default, in addition
 to the normal incident and planning gates. Missing readings, restart gaps and
 changed settings break the confirmation streak. Observed recovery requires
 `exit_ticks` consecutive healthy readings for the admitted pressure cause.
-Recovery, a valid automation disable, pause, or graceful daemon shutdown requests
-conditional restoration through the original action receipt. The same process,
+Memory recovery does not release a CPU-contention reservation, and CPU recovery
+does not release a memory-pressure reservation. Recovery, a valid automation
+disable, pause, or graceful daemon shutdown requests conditional restoration
+through the original action receipt. The same process,
 cgroup and controller ownership checks apply to undo; a changed control or
-unreadable receipt stays pending for review.
+unreadable receipt stays pending for review. A fork that adds another member to
+the controlled group, target exit, or cgroup migration prevents automatic
+restoration because the original exclusive scope can no longer be established.
 
 ```bash
 pt-core --format json daemon status       # Permissions, reservations, errors, undo commands

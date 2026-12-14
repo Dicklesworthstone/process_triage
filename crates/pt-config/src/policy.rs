@@ -53,17 +53,20 @@ pub struct PressurePolicy {
     pub auto_mitigation: AutoMitigationPolicy,
 }
 
-/// Only the already journaled Linux memory.high action is supported initially.
-/// New action kinds require their own admission and automatic restoration proof.
+/// Reversible Linux controls with bounded admission and automatic restoration.
+/// Each action requires explicit permission; memory caps do not permit CPU caps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AutoMitigationAction {
     CapMemory,
+    Throttle,
 }
 
 /// Automatic execution remains disabled even when ordinary robot mode is on.
 /// Affected memory is the complete observed charge of every admitted target,
 /// not the smaller proposed reduction or an assumed amount of reclaimed RAM.
+/// Affected CPU is the existing scope's full permitted capacity before throttling;
+/// an unlimited scope is charged the full host capacity, not its recent usage.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct AutoMitigationPolicy {
@@ -77,6 +80,10 @@ pub struct AutoMitigationPolicy {
     pub max_affected_memory_bytes: u64,
     #[schemars(range(min = 0, max = 1))]
     pub max_affected_memory_fraction: f64,
+    #[schemars(range(min = 0))]
+    pub max_affected_cpu_cores: f64,
+    #[schemars(range(min = 0, max = 1))]
+    pub max_affected_cpu_fraction: f64,
     #[schemars(range(min = 1, max = 120))]
     pub sustained_crit_ticks: u32,
     #[schemars(range(min = 1, max = 120))]
@@ -92,6 +99,8 @@ impl Default for AutoMitigationPolicy {
             max_active: 1,
             max_affected_memory_bytes: 1024 * 1024 * 1024,
             max_affected_memory_fraction: 0.1,
+            max_affected_cpu_cores: 1.0,
+            max_affected_cpu_fraction: 0.1,
             sustained_crit_ticks: 3,
             exit_ticks: 3,
         }
@@ -100,10 +109,14 @@ impl Default for AutoMitigationPolicy {
 
 impl AutoMitigationPolicy {
     pub fn validate(&self) -> Result<(), String> {
-        if self.allowed_actions.len() > 1
-            || (self.enabled && self.allowed_actions != [AutoMitigationAction::CapMemory])
+        if (self.enabled && self.allowed_actions.is_empty())
+            || self
+                .allowed_actions
+                .iter()
+                .enumerate()
+                .any(|(index, action)| self.allowed_actions[..index].contains(action))
         {
-            return Err("enabled auto-mitigation requires exactly [\"cap_memory\"]".into());
+            return Err("auto-mitigation requires unique allowed_actions from [\"cap_memory\", \"throttle\"], with at least one action when enabled".into());
         }
         if !(1..=64).contains(&self.max_units_per_hour)
             || !(1..=16).contains(&self.max_active)
@@ -112,6 +125,11 @@ impl AutoMitigationPolicy {
             || !self.max_affected_memory_fraction.is_finite()
             || self.max_affected_memory_fraction <= 0.0
             || self.max_affected_memory_fraction > 1.0
+            || !self.max_affected_cpu_cores.is_finite()
+            || self.max_affected_cpu_cores <= 0.0
+            || !self.max_affected_cpu_fraction.is_finite()
+            || self.max_affected_cpu_fraction <= 0.0
+            || self.max_affected_cpu_fraction > 1.0
             || !(1..=120).contains(&self.sustained_crit_ticks)
             || !(1..=120).contains(&self.exit_ticks)
         {
@@ -126,12 +144,15 @@ impl AutoMitigationPolicy {
         recorded.validate()?;
         let policy = Self {
             enabled: self.enabled && recorded.enabled,
-            allowed_actions: self
-                .allowed_actions
-                .iter()
-                .copied()
-                .filter(|action| recorded.allowed_actions.contains(action))
-                .collect(),
+            allowed_actions: [
+                AutoMitigationAction::CapMemory,
+                AutoMitigationAction::Throttle,
+            ]
+            .into_iter()
+            .filter(|action| {
+                self.allowed_actions.contains(action) && recorded.allowed_actions.contains(action)
+            })
+            .collect(),
             max_units_per_hour: self.max_units_per_hour.min(recorded.max_units_per_hour),
             max_active: self.max_active.min(recorded.max_active),
             max_affected_memory_bytes: self
@@ -140,6 +161,12 @@ impl AutoMitigationPolicy {
             max_affected_memory_fraction: self
                 .max_affected_memory_fraction
                 .min(recorded.max_affected_memory_fraction),
+            max_affected_cpu_cores: self
+                .max_affected_cpu_cores
+                .min(recorded.max_affected_cpu_cores),
+            max_affected_cpu_fraction: self
+                .max_affected_cpu_fraction
+                .min(recorded.max_affected_cpu_fraction),
             sustained_crit_ticks: self.sustained_crit_ticks.max(recorded.sustained_crit_ticks),
             exit_ticks: self.exit_ticks.max(recorded.exit_ticks),
         };
@@ -1009,6 +1036,8 @@ mod tests {
         let empty: AutoMitigationPolicy = serde_json::from_str("{}").unwrap();
         assert!(!empty.enabled);
         assert!(empty.allowed_actions.is_empty());
+        assert_eq!(empty.max_affected_cpu_cores, 1.0);
+        assert_eq!(empty.max_affected_cpu_fraction, 0.1);
         assert!(empty.validate().is_ok());
         let mut enabled = empty.clone();
         enabled.enabled = true;
@@ -1028,15 +1057,28 @@ mod tests {
             .is_err(),
             "misspelled automation permission must not be ignored"
         );
-        for invalid in [0.0, -0.1, 1.1, f64::NAN, f64::INFINITY] {
+        for invalid in [0.0, -0.1, 1.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for cpu in [false, true] {
+                let mut settings = enabled.clone();
+                if cpu {
+                    settings.max_affected_cpu_fraction = invalid;
+                } else {
+                    settings.max_affected_memory_fraction = invalid;
+                }
+                assert!(settings.validate().is_err());
+            }
+        }
+        for invalid in [0.0, -0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let mut settings = enabled.clone();
-            settings.max_affected_memory_fraction = invalid;
+            settings.max_affected_cpu_cores = invalid;
             assert!(settings.validate().is_err());
         }
         for field in [
             "hourly",
             "active",
             "bytes",
+            "cpu_cores",
+            "cpu_fraction",
             "sustain",
             "exit",
             "duplicate",
@@ -1047,6 +1089,8 @@ mod tests {
                 "hourly" => settings.max_units_per_hour = 65,
                 "active" => settings.max_active = 0,
                 "bytes" => settings.max_affected_memory_bytes = 0,
+                "cpu_cores" => settings.max_affected_cpu_cores = 0.0,
+                "cpu_fraction" => settings.max_affected_cpu_fraction = 0.0,
                 "sustain" => settings.sustained_crit_ticks = 121,
                 "exit" => settings.exit_ticks = 0,
                 "duplicate" => settings
@@ -1066,6 +1110,69 @@ mod tests {
     }
 
     #[test]
+    fn automatic_cpu_throttle_requires_its_own_explicit_permission() {
+        let memory_only: AutoMitigationPolicy =
+            serde_json::from_str(r#"{"enabled":true,"allowed_actions":["cap_memory"]}"#).unwrap();
+        assert!(memory_only.validate().is_ok());
+        assert_eq!(
+            memory_only.allowed_actions,
+            [AutoMitigationAction::CapMemory]
+        );
+        assert_eq!(memory_only.max_affected_cpu_cores, 1.0);
+        assert_eq!(memory_only.max_affected_cpu_fraction, 0.1);
+
+        let cpu_only: AutoMitigationPolicy = serde_json::from_str(
+            r#"{"enabled":true,"allowed_actions":["throttle"],"max_affected_cpu_cores":4.0,"max_affected_cpu_fraction":0.25}"#,
+        )
+        .unwrap();
+        assert!(cpu_only.validate().is_ok());
+        assert_eq!(cpu_only.allowed_actions, [AutoMitigationAction::Throttle]);
+        assert_eq!(cpu_only.max_affected_cpu_cores, 4.0);
+        assert_eq!(cpu_only.max_affected_cpu_fraction, 0.25);
+        assert!(cpu_only.intersection(&memory_only).is_err());
+        assert!(memory_only.intersection(&cpu_only).is_err());
+
+        let both = AutoMitigationPolicy {
+            allowed_actions: vec![
+                AutoMitigationAction::Throttle,
+                AutoMitigationAction::CapMemory,
+            ],
+            ..cpu_only.clone()
+        };
+        assert!(both.validate().is_ok());
+        assert_eq!(
+            both.intersection(&memory_only).unwrap().allowed_actions,
+            [AutoMitigationAction::CapMemory]
+        );
+        assert_eq!(
+            both.intersection(&cpu_only).unwrap().allowed_actions,
+            [AutoMitigationAction::Throttle]
+        );
+        let reversed = AutoMitigationPolicy {
+            allowed_actions: vec![
+                AutoMitigationAction::CapMemory,
+                AutoMitigationAction::Throttle,
+            ],
+            ..both.clone()
+        };
+        assert_eq!(
+            serde_json::to_value(both.intersection(&reversed).unwrap()).unwrap(),
+            serde_json::to_value(reversed.intersection(&both).unwrap()).unwrap()
+        );
+        for enabled in [false, true] {
+            let duplicated = AutoMitigationPolicy {
+                enabled,
+                allowed_actions: vec![
+                    AutoMitigationAction::Throttle,
+                    AutoMitigationAction::Throttle,
+                ],
+                ..cpu_only.clone()
+            };
+            assert!(duplicated.validate().is_err());
+        }
+    }
+
+    #[test]
     fn current_and_recorded_mitigation_policies_can_only_narrow_permissions() {
         let recorded = AutoMitigationPolicy {
             enabled: true,
@@ -1074,6 +1181,8 @@ mod tests {
             max_active: 3,
             max_affected_memory_bytes: 1000,
             max_affected_memory_fraction: 0.25,
+            max_affected_cpu_cores: 4.0,
+            max_affected_cpu_fraction: 0.25,
             sustained_crit_ticks: 4,
             exit_ticks: 2,
         };
@@ -1082,6 +1191,8 @@ mod tests {
             max_active: 2,
             max_affected_memory_bytes: 2000,
             max_affected_memory_fraction: 0.1,
+            max_affected_cpu_cores: 2.0,
+            max_affected_cpu_fraction: 0.5,
             sustained_crit_ticks: 2,
             exit_ticks: 5,
             ..recorded.clone()
@@ -1096,6 +1207,8 @@ mod tests {
         assert_eq!(intersection.max_active, 2);
         assert_eq!(intersection.max_affected_memory_bytes, 1000);
         assert_eq!(intersection.max_affected_memory_fraction, 0.1);
+        assert_eq!(intersection.max_affected_cpu_cores, 2.0);
+        assert_eq!(intersection.max_affected_cpu_fraction, 0.25);
         assert_eq!(intersection.sustained_crit_ticks, 4);
         assert_eq!(intersection.exit_ticks, 5);
         assert_eq!(

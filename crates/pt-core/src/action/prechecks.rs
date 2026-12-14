@@ -3161,13 +3161,16 @@ fn read_io_sample(pid: u32) -> Result<IoSample, String> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn automated_memory_cap_shape(action: &PlanAction) -> Result<(), String> {
-    if action.action != Action::CapMemory
+fn automated_pressure_control_shape(action: &PlanAction) -> Result<(), String> {
+    if !matches!(action.action, Action::CapMemory | Action::Throttle)
         || action.routing != crate::plan::ActionRouting::Direct
         || action.stage != 0
         || action.blocked
         || action.confidence != crate::plan::ActionConfidence::Normal
         || action.action_id.trim().is_empty()
+        || action.target.pid.0 <= 1
+        || action.target.quality != pt_common::IdentityQuality::Full
+        || !action.target.can_safely_revalidate()
         || !action.target.pgid.is_some_and(|pgid| pgid > 0)
         || !action.target.sid.is_some_and(|sid| sid > 0)
         || action.original_zombie_target.is_some()
@@ -3179,18 +3182,26 @@ fn automated_memory_cap_shape(action: &PlanAction) -> Result<(), String> {
             .iter()
             .any(|hook| hook.action != "report_failure")
     {
-        return Err("only one direct, unstaged, unblocked cap_memory action is permitted".into());
+        return Err(
+            "only one direct, unstaged, unblocked cap_memory or throttle action is permitted"
+                .into(),
+        );
     }
     action.validate_signal_timing().map_err(str::to_string)?;
     if action.timeouts.preflight_ms == 0 {
         return Err("a nonzero live preflight budget is required".into());
     }
-    action
-        .memory_cap
-        .as_ref()
-        .ok_or_else(|| "a validated memory-cap binding is required".to_string())?
-        .validate(&action.target)
-        .map_err(|error| error.to_string())
+    match action.action {
+        Action::CapMemory => action
+            .memory_cap
+            .as_ref()
+            .ok_or_else(|| "a validated memory-cap binding is required".to_string())?
+            .validate(&action.target)
+            .map_err(|error| error.to_string()),
+        Action::Throttle if action.memory_cap.is_none() => Ok(()),
+        Action::Throttle => Err("CPU throttling cannot carry a memory-cap binding".into()),
+        _ => Err("unsupported unattended pressure control".into()),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -3495,29 +3506,29 @@ pub struct LivePreCheckProvider {
     /// Ephemeral explicit row confirmations; never consulted by PID-only checks.
     confirmed_agent_children: Vec<ConfirmedAgentChildAction>,
     /// Ephemeral executor restriction, never authority inherited from a plan.
-    automated_memory_cap_only: bool,
+    automated_pressure_controls_only: bool,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl LivePreCheckProvider {
-    /// Restrict this execution to unattended, direct memory caps. The caller
+    /// Restrict this execution to unattended, direct memory or CPU caps. The caller
     /// must also bind the selected action set to its admitted daemon attempt.
     /// These extra live gates cannot be relaxed by saved checks or interactive
     /// agent-child confirmations, and run at the executor's actual preflight.
-    pub fn with_automated_memory_cap_only(mut self) -> Self {
-        self.automated_memory_cap_only = true;
+    pub fn with_automated_pressure_controls_only(mut self) -> Self {
+        self.automated_pressure_controls_only = true;
         self
     }
 
     /// This restriction belongs to the executor, not to serialized plan flags.
     /// In particular, an interactive agent-child exception cannot authorize an
-    /// unattended cap, and disabled optional gates do not relax this boundary.
-    fn automated_memory_cap_precheck(&self, action: &PlanAction) -> PreCheckResult {
+    /// unattended control, and disabled optional gates do not relax this boundary.
+    fn automated_pressure_control_precheck(&self, action: &PlanAction) -> PreCheckResult {
         let blocked = |check, reason: String| PreCheckResult::Blocked {
             check,
-            reason: format!("automated memory cap refused: {reason}"),
+            reason: format!("automated pressure control refused: {reason}"),
         };
-        if let Err(reason) = automated_memory_cap_shape(action) {
+        if let Err(reason) = automated_pressure_control_shape(action) {
             return blocked(PreCheck::CheckNotProtected, reason);
         }
         if !self
@@ -3534,7 +3545,7 @@ impl LivePreCheckProvider {
         {
             blocked(
                 PreCheck::CheckNotProtected,
-                "complete unattended memory-cap evidence requires Linux".to_string(),
+                "complete unattended pressure-control evidence requires Linux".to_string(),
             )
         }
         #[cfg(target_os = "linux")]
@@ -3638,12 +3649,25 @@ impl LivePreCheckProvider {
             if let Err(reason) = validate_identity() {
                 return blocked(PreCheck::VerifyIdentity, reason);
             }
-            // The memory-cap runner repeats this scope binding immediately at
-            // mutation; no scan-time shared-cgroup assumption is authority here.
-            if let Err(error) = super::memory_cap::validate_live_scope(
-                target,
-                action.memory_cap.as_ref().expect("shape validated binding"),
-            ) {
+            // Check current controller feasibility after the common live gates.
+            // The runners repeat these checks at mutation; automatic CPU writes
+            // additionally match the exact quota/scope reserved by the daemon.
+            let controller = match action.action {
+                Action::CapMemory => super::memory_cap::validate_live_scope(
+                    target,
+                    action.memory_cap.as_ref().expect("shape validated binding"),
+                ),
+                Action::Throttle => {
+                    super::cgroup_throttle::capture_cpu_throttle_admission(target).map(|_| ())
+                }
+                _ => {
+                    return blocked(
+                        PreCheck::CheckNotProtected,
+                        "unsupported unattended pressure control".to_string(),
+                    )
+                }
+            };
+            if let Err(error) = controller {
                 return blocked(PreCheck::VerifyIdentity, error.to_string());
             }
             if Instant::now() >= deadline {
@@ -3918,7 +3942,7 @@ impl LivePreCheckProvider {
             known_supervisors,
             recent_io: Default::default(),
             confirmed_agent_children: Vec::new(),
-            automated_memory_cap_only: false,
+            automated_pressure_controls_only: false,
         })
     }
 
@@ -4046,7 +4070,7 @@ impl LivePreCheckProvider {
             known_supervisors,
             recent_io: Default::default(),
             confirmed_agent_children: Vec::new(),
-            automated_memory_cap_only: false,
+            automated_pressure_controls_only: false,
         }
     }
 
@@ -4673,11 +4697,11 @@ impl PreCheckProvider for LivePreCheckProvider {
     }
 
     fn run_checks_for_plan(&self, action: &PlanAction) -> Vec<PreCheckResult> {
-        if self.automated_memory_cap_only {
+        if self.automated_pressure_controls_only {
             return vec![precheck_with_deadline(
                 self.deadline,
                 PreCheck::CheckNotProtected,
-                || self.automated_memory_cap_precheck(action),
+                || self.automated_pressure_control_precheck(action),
             )];
         }
         if action.routing == crate::plan::ActionRouting::Supervisor
@@ -4970,10 +4994,19 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn automated_throttle_fixture() -> PlanAction {
+        let mut action = automated_cap_fixture();
+        action.action = Action::Throttle;
+        action.action_id = "bounded-cpu-throttle".into();
+        action.memory_cap = None;
+        action
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn automated_memory_cap_requires_exact_single_direct_stage_and_bound_request() {
         let action = automated_cap_fixture();
-        assert!(automated_memory_cap_shape(&action).is_ok());
+        assert!(automated_pressure_control_shape(&action).is_ok());
         for invalid in [
             "kill",
             "pause",
@@ -5024,40 +5057,113 @@ mod tests {
                 }),
                 _ => unreachable!(),
             }
-            assert!(automated_memory_cap_shape(&action).is_err(), "{invalid}");
+            assert!(
+                automated_pressure_control_shape(&action).is_err(),
+                "{invalid}"
+            );
         }
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn automated_memory_cap_cannot_inherit_disabled_builtins_or_interactive_consent() {
-        let action = automated_cap_fixture();
+    fn automated_cpu_throttle_requires_full_identity_and_unmixed_direct_control() {
+        let action = automated_throttle_fixture();
+        assert!(automated_pressure_control_shape(&action).is_ok());
+        for invalid in [
+            "memory_binding",
+            "unbound_memory_cap",
+            "pause",
+            "kill",
+            "renice",
+            "freeze",
+            "quarantine",
+            "staged",
+            "blocked",
+            "routed",
+            "low_confidence",
+            "weak_identity",
+            "unknown_birth",
+            "init",
+            "missing_session",
+            "signal_timing",
+            "zero_budget",
+            "success_hook",
+            "retry_hook",
+        ] {
+            let mut invalid_action = action.clone();
+            match invalid {
+                "memory_binding" => invalid_action.memory_cap = automated_cap_fixture().memory_cap,
+                "unbound_memory_cap" => invalid_action.action = Action::CapMemory,
+                "pause" => invalid_action.action = Action::Pause,
+                "kill" => invalid_action.action = Action::Kill,
+                "renice" => invalid_action.action = Action::Renice,
+                "freeze" => invalid_action.action = Action::Freeze,
+                "quarantine" => invalid_action.action = Action::Quarantine,
+                "staged" => invalid_action.stage = 1,
+                "blocked" => invalid_action.blocked = true,
+                "routed" => invalid_action.routing = crate::plan::ActionRouting::Supervisor,
+                "low_confidence" => invalid_action.confidence = crate::plan::ActionConfidence::Low,
+                "weak_identity" => {
+                    invalid_action.target.quality = pt_common::IdentityQuality::PidOnly
+                }
+                "unknown_birth" => {
+                    invalid_action.target.start_id =
+                        pt_common::StartId::unverified(invalid_action.target.pid.0);
+                }
+                "init" => invalid_action.target.pid.0 = 1,
+                "missing_session" => invalid_action.target.sid = None,
+                "signal_timing" => invalid_action.timeouts.term_grace_ms = Some(1_000),
+                "zero_budget" => invalid_action.timeouts.preflight_ms = 0,
+                "success_hook" => invalid_action.on_success.push(crate::plan::ActionHook {
+                    action: "kill".into(),
+                    details: None,
+                }),
+                "retry_hook" => invalid_action.on_failure.push(crate::plan::ActionHook {
+                    action: "retry".into(),
+                    details: None,
+                }),
+                _ => unreachable!(),
+            }
+            assert!(
+                automated_pressure_control_shape(&invalid_action).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn automated_pressure_controls_cannot_inherit_disabled_builtins_or_interactive_consent() {
         let guardrails = Guardrails {
             builtin_protection: false,
             ..Default::default()
         };
-        for provider in [
-            LivePreCheckProvider::new(None, LivePreCheckConfig::default()).unwrap(),
-            LivePreCheckProvider::new(Some(&guardrails), LivePreCheckConfig::default()).unwrap(),
-        ] {
-            let results = provider
-                .with_automated_memory_cap_only()
-                .run_checks_for_plan(&action);
-            assert!(
-                matches!(&results[..], [PreCheckResult::Blocked { reason, .. }] if reason.contains("built-in process protections"))
-            );
+        for action in [automated_cap_fixture(), automated_throttle_fixture()] {
+            for provider in [
+                LivePreCheckProvider::new(None, LivePreCheckConfig::default()).unwrap(),
+                LivePreCheckProvider::new(Some(&guardrails), LivePreCheckConfig::default())
+                    .unwrap(),
+            ] {
+                let results = provider
+                    .with_automated_pressure_controls_only()
+                    .run_checks_for_plan(&action);
+                assert!(
+                    matches!(&results[..], [PreCheckResult::Blocked { reason, .. }] if reason.contains("built-in process protections"))
+                );
+            }
         }
 
         let (child, parent) = reviewed_agent_family();
         let review = AgentChildReview::from_records(&child, &parent).unwrap();
         let kill = reviewed_child_action(&review);
         let consent = review.confirm_kill(&kill).unwrap();
-        let mut provider = LivePreCheckProvider::with_defaults().with_automated_memory_cap_only();
+        let mut provider =
+            LivePreCheckProvider::with_defaults().with_automated_pressure_controls_only();
         provider.confirmed_agent_children.push(consent);
         assert!(
             matches!(&provider.run_checks_for_plan(&kill)[..], [PreCheckResult::Blocked { reason, .. }] if reason.contains("only one direct"))
         );
-        assert!(!LivePreCheckProvider::with_defaults().automated_memory_cap_only);
+        assert!(!LivePreCheckProvider::with_defaults().automated_pressure_controls_only);
     }
 
     #[cfg(target_os = "linux")]

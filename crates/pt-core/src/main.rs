@@ -1691,7 +1691,7 @@ struct AgentApplyArgs {
     #[arg(long, requires = "expected_host_id")]
     expected_plan_sha256: Option<String>,
 
-    /// Enforce a durable daemon admission for one automatic memory cap
+    /// Enforce a durable daemon admission for one automatic pressure control
     #[arg(long, hide = true, requires_all = ["expected_host_id", "expected_plan_sha256"])]
     daemon_mitigation: Option<String>,
 }
@@ -23079,7 +23079,7 @@ fn run_daemon_foreground(
                 Err(error) => {
                     state_bundle.daemon.record_event(
                         pt_core::daemon::DaemonEventType::MitigationObserved,
-                        &format!("automatic memory mitigation inhibited: {error}"),
+                        &format!("automatic pressure mitigation inhibited: {error}"),
                     );
                     None
                 }
@@ -23319,7 +23319,7 @@ fn run_daemon_foreground(
         if !budget_exceeded && !DAEMON_SIGNALS.should_stop() {
             if let Some(policy) = mitigation_policy.as_ref() {
                 if !mitigation_readiness.critical.is_empty() {
-                    let result = daemon_try_memory_mitigation(
+                    let result = daemon_try_pressure_mitigation(
                         global,
                         &config,
                         policy,
@@ -24272,7 +24272,7 @@ fn run_daemon_status(global: &GlobalOpts) -> ExitCode {
             }
             let mitigation = daemon_mitigation_status(config.as_ref(), global);
             if mitigation["paused"] == true {
-                println!("Automatic memory mitigation is paused.");
+                println!("Automatic pressure mitigation is paused.");
             }
             if let Some(error) = mitigation["state_error"].as_str() {
                 println!("Automatic mitigation storage unavailable: {error}.");
@@ -26135,6 +26135,9 @@ fn daemon_mitigation_status(
                     "action": reservation.action.action,
                     "state": reservation.state,
                     "affected_memory_bytes": reservation.affected_memory_bytes,
+                    "affected_cpu_cores": reservation.affected_cpu_cores,
+                    "host_cpu_count": reservation.host_cpu_count,
+                    "cpu_throttle": reservation.cpu_throttle,
                     "expires_boottime_ms": reservation.expires_boottime_ms,
                     "receipt_attempt_id": reservation.receipt_attempt_id,
                     "restoration_attempts": reservation.restoration_attempts,
@@ -26155,7 +26158,7 @@ fn daemon_mitigation_status(
         "paused": pause.as_ref().copied().unwrap_or(true),
         "pause_error": pause.err(),
         "state_error": ledger.err(),
-        "supported_actions": ["cap_memory"],
+        "supported_actions": ["cap_memory", "throttle"],
         "fallback_ttl_seconds": pt_core::action::reversal::DEFAULT_FREEZE_TTL_SECS,
         "reservations": reservations,
     })
@@ -26164,6 +26167,13 @@ fn daemon_mitigation_status(
 #[cfg(target_os = "linux")]
 const MITIGATION_MEMORY_REGIMES: [RegimeKind; 2] =
     [RegimeKind::MemoryExhaustion, RegimeKind::MemoryFullStall];
+
+#[cfg(all(feature = "daemon", target_os = "linux"))]
+const MITIGATION_PRESSURE_REGIMES: [RegimeKind; 3] = [
+    RegimeKind::MemoryExhaustion,
+    RegimeKind::MemoryFullStall,
+    RegimeKind::CpuContention,
+];
 
 /// Pressure authorizes this bounded remedy only while the same native cause
 /// remains critical. Forecasts, load and unavailable samples are insufficient.
@@ -26198,6 +26208,50 @@ fn current_memory_mitigation_cause(
     Ok((cause, total))
 }
 
+/// Require native CPU stalls; load alone cannot authorize an unattended cap.
+/// The complete online host capacity is the denominator for admission budgets.
+#[cfg(target_os = "linux")]
+fn current_cpu_mitigation_cause(
+    snapshot: &pt_core::collect::pressure::PressureSnapshot,
+    config: &pt_core::daemon::triggers::PressureRegimeConfig,
+    requested: &std::collections::BTreeSet<RegimeKind>,
+) -> Result<(RegimeKind, u32), String> {
+    use pt_core::decision::pressure_regime::{assess, regime_evidence_available};
+    let cause = RegimeKind::CpuContention;
+    if !config.enabled || !config.valid() || snapshot.cpus == 0 {
+        return Err("native CPU pressure monitoring or host capacity is unavailable".into());
+    }
+    if !requested.contains(&cause)
+        || !regime_evidence_available(cause, snapshot, None, None, true, false)
+        || !assess(snapshot, None, None, &config.thresholds)
+            .regimes
+            .iter()
+            .any(|regime| regime.kind == cause && regime.severity == PressureSeverity::Crit)
+    {
+        return Err("the admitted CPU contention is no longer observed critical".into());
+    }
+    Ok((cause, snapshot.cpus))
+}
+
+#[cfg(feature = "daemon")]
+fn automatic_pressure_model_authorized(policy: &pt_core::config::Policy) -> bool {
+    use pt_core::config::policy::AutoMitigationAction;
+    let model = &policy.load_aware.pressure;
+    policy.load_aware.enabled
+        && model.validation_error().is_none()
+        && model.kappa > 0.0
+        && !policy.pressure.auto_mitigation.allowed_actions.is_empty()
+        && policy
+            .pressure
+            .auto_mitigation
+            .allowed_actions
+            .iter()
+            .all(|action| match action {
+                AutoMitigationAction::CapMemory => model.cap_memory_relief > 0.0,
+                AutoMitigationAction::Throttle => model.throttle_cpu_relief > 0.0,
+            })
+}
+
 #[cfg(all(feature = "daemon", target_os = "linux"))]
 fn daemon_live_mitigation_policy(
     global: &GlobalOpts,
@@ -26209,7 +26263,11 @@ fn daemon_live_mitigation_policy(
     if daemon_mitigation_paused()? {
         return Ok(None);
     }
-    let Some((live, enabled)) = load_daemon_config(global).map_err(|error| error.to_string())?
+    let policy = load_config(&config_options(global))
+        .map_err(|error| error.to_string())?
+        .policy;
+    let Some((live, enabled)) =
+        load_daemon_config_for_policy(global, Some(&policy)).map_err(|error| error.to_string())?
     else {
         return Ok(None);
     };
@@ -26221,16 +26279,11 @@ fn daemon_live_mitigation_policy(
             "pressure thresholds changed; reload the daemon before new automatic admissions".into(),
         );
     }
-    let policy = load_config(&config_options(global))
-        .map_err(|error| error.to_string())?
-        .policy;
     policy.pressure.auto_mitigation.validate()?;
     if !policy.pressure.auto_mitigation.enabled
         || !policy.robot_mode.enabled
         || !policy.guardrails.builtin_protection
-        || !policy.load_aware.enabled
-        || policy.load_aware.pressure.kappa <= 0.0
-        || policy.load_aware.pressure.cap_memory_relief <= 0.0
+        || !automatic_pressure_model_authorized(&policy)
     {
         return Err("explicit action policy or pressure-model authorization is disabled".into());
     }
@@ -26253,7 +26306,7 @@ fn daemon_record_mitigation_result(
         }
         Err(error) => state.record_event(
             pt_core::daemon::DaemonEventType::MitigationObserved,
-            &format!("automatic memory mitigation: {error}"),
+            &format!("automatic pressure mitigation: {error}"),
         ),
     }
 }
@@ -26262,7 +26315,7 @@ fn daemon_record_mitigation_result(
 /// references, then use the same bounded shared apply command as a human agent.
 #[cfg(all(feature = "daemon", target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
-fn daemon_try_memory_mitigation(
+fn daemon_try_pressure_mitigation(
     global: &GlobalOpts,
     config: &pt_core::daemon::DaemonConfig,
     observed_policy: &pt_core::config::Policy,
@@ -26271,10 +26324,13 @@ fn daemon_try_memory_mitigation(
     sessions: Option<&SessionStore>,
     inbox: Option<&pt_core::inbox::InboxStore>,
 ) -> Result<Vec<serde_json::Value>, String> {
+    use pt_core::action::cgroup_throttle::capture_cpu_throttle_admission;
     use pt_core::action::{LivePreCheckConfig, LivePreCheckProvider};
+    use pt_core::config::policy::AutoMitigationAction;
     use pt_core::daemon::mitigation::{
-        check_memory_budget, validate_cap_memory_candidate, MitigationAdmissionRequest,
-        MitigationClock, MitigationStore, MitigationUpdate,
+        add_cpu_charge, check_cpu_budget, check_memory_budget, validate_cap_memory_candidate,
+        validate_throttle_candidate, MitigationAdmissionRequest, MitigationClock, MitigationStore,
+        MitigationUpdate,
     };
     use pt_core::inbox::{InboxItem, InboxItemType};
 
@@ -26349,7 +26405,7 @@ fn daemon_try_memory_mitigation(
         .auto_mitigation
         .intersection(&recorded.pressure.auto_mitigation)?;
     if !policy.enabled || !recorded.guardrails.builtin_protection || !recorded.robot_mode.enabled {
-        return Err("the recorded policy does not authorize automatic memory mitigation".into());
+        return Err("the recorded policy does not authorize automatic pressure mitigation".into());
     }
     // A later tick cannot inherit a less restrictive sustained-observation
     // requirement from a newly changed policy. A fresh plan is required instead.
@@ -26380,11 +26436,20 @@ fn daemon_try_memory_mitigation(
             sum.checked_add(reservation.affected_memory_bytes)
         })
         .ok_or("retained automatic memory charge overflow")?;
-    let (_, observed_total) = current_memory_mitigation_cause(
-        &pt_core::collect::pressure::read_pressure_snapshot(),
-        &config.triggers.pressure_regimes,
-        critical,
-    )?;
+    let retained_cpu = ledger
+        .as_ref()
+        .into_iter()
+        .flat_map(|ledger| &ledger.reservations)
+        .filter(|reservation| {
+            reservation.is_pending() && reservation.clock.boot_id == clock.boot_id
+        })
+        .try_fold(0.0_f64, |sum, reservation| {
+            add_cpu_charge(sum, reservation.affected_cpu_cores)
+        })?;
+    let observed = pt_core::collect::pressure::read_pressure_snapshot();
+    let pressure_config_sha256 = hex::encode(Sha256::digest(
+        serde_json::to_vec(&config.triggers.pressure_regimes).map_err(|error| error.to_string())?,
+    ));
 
     // Avoid spending an hourly reservation on a visibly unsafe target. These
     // probes do not replace the shared executor's later live checks.
@@ -26399,7 +26464,7 @@ fn daemon_try_memory_mitigation(
             .map(|provider| {
                 provider
                     .with_deadline(Some(deadline))
-                    .with_automated_memory_cap_only()
+                    .with_automated_pressure_controls_only()
             })
             .map_err(|error| error.to_string())
         })
@@ -26408,66 +26473,165 @@ fn daemon_try_memory_mitigation(
     for action in plan
         .actions
         .iter()
-        .filter(|action| action.action == pt_core::decision::Action::CapMemory)
+        .filter(|action| matches!(action.action, Action::CapMemory | Action::Throttle))
     {
         if std::time::Instant::now() >= deadline || DAEMON_SIGNALS.should_stop() {
             break;
         }
-        let Ok(charge) = validate_cap_memory_candidate(&document, action) else {
-            continue;
+        let (regime, charge, total, cpu_throttle, cpu_cores, host_cpus) = match action.action {
+            Action::CapMemory
+                if policy
+                    .allowed_actions
+                    .contains(&AutoMitigationAction::CapMemory) =>
+            {
+                let Ok((regime, total)) = current_memory_mitigation_cause(
+                    &observed,
+                    &config.triggers.pressure_regimes,
+                    critical,
+                ) else {
+                    continue;
+                };
+                let Ok(charge) = validate_cap_memory_candidate(&document, action) else {
+                    continue;
+                };
+                let Some(proposed_bytes) = retained_bytes.checked_add(charge) else {
+                    continue;
+                };
+                if check_memory_budget(&policy, proposed_bytes, total).is_err() {
+                    continue;
+                }
+                (regime, charge, total, None, 0.0, 0)
+            }
+            Action::Throttle
+                if policy
+                    .allowed_actions
+                    .contains(&AutoMitigationAction::Throttle) =>
+            {
+                let Ok((regime, host_cpus)) = current_cpu_mitigation_cause(
+                    &observed,
+                    &config.triggers.pressure_regimes,
+                    critical,
+                ) else {
+                    continue;
+                };
+                let Ok(admission) = capture_cpu_throttle_admission(&action.target) else {
+                    continue;
+                };
+                let Ok(charge) =
+                    validate_throttle_candidate(&document, action, &admission, host_cpus)
+                else {
+                    continue;
+                };
+                let Ok(proposed_cores) = add_cpu_charge(retained_cpu, charge) else {
+                    continue;
+                };
+                if check_cpu_budget(&policy, proposed_cores, host_cpus).is_err() {
+                    continue;
+                }
+                (regime, 0, 0, Some(admission), charge, host_cpus)
+            }
+            _ => continue,
         };
-        let Some(proposed_bytes) = retained_bytes.checked_add(charge) else {
-            continue;
-        };
-        if check_memory_budget(&policy, proposed_bytes, observed_total).is_err() {
-            continue;
-        }
         if providers
             .iter()
             .any(|provider| first_precheck_block(provider, action).is_some())
         {
             continue;
         }
-        selected = Some((action.clone(), charge));
+        selected = Some(MitigationAdmissionRequest {
+            incident_session_id: incident.session_id.clone(),
+            session_id: plan.session_id.clone(),
+            canonical_plan_sha256: canonical.clone(),
+            raw_plan_sha256: hex::encode(Sha256::digest(&bytes)),
+            pressure_config_sha256: pressure_config_sha256.clone(),
+            action: action.clone(),
+            regime,
+            affected_memory_bytes: charge,
+            host_memory_total_bytes: total,
+            cpu_throttle,
+            affected_cpu_cores: cpu_cores,
+            host_cpu_count: host_cpus,
+        });
         break;
     }
-    let Some((action, charge)) = selected else {
+    let Some(request) = selected else {
         return Ok(Vec::new());
     };
     if daemon_mitigation_paused()? || DAEMON_SIGNALS.should_stop() {
         return Ok(Vec::new());
     }
-    let (regime, total) = current_memory_mitigation_cause(
-        &pt_core::collect::pressure::read_pressure_snapshot(),
-        &config.triggers.pressure_regimes,
-        critical,
-    )?;
+    let fresh = pt_core::collect::pressure::read_pressure_snapshot();
+    let requested = std::collections::BTreeSet::from([request.regime]);
+    match request.action.action {
+        Action::CapMemory => {
+            let (_, total) = current_memory_mitigation_cause(
+                &fresh,
+                &config.triggers.pressure_regimes,
+                &requested,
+            )?;
+            if total != request.host_memory_total_bytes {
+                return Err("host memory capacity changed during admission".into());
+            }
+        }
+        Action::Throttle => {
+            let (_, cpus) = current_cpu_mitigation_cause(
+                &fresh,
+                &config.triggers.pressure_regimes,
+                &requested,
+            )?;
+            if cpus != request.host_cpu_count {
+                return Err("host CPU capacity changed during admission".into());
+            }
+            pt_core::action::cgroup_throttle::validate_cpu_throttle_admission_live(
+                &request.action.target,
+                request
+                    .cpu_throttle
+                    .as_ref()
+                    .ok_or("CPU admission is missing")?,
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        _ => return Err("automatic admission has an unsupported control".into()),
+    }
+    let proposed_memory = retained_bytes
+        .checked_add(request.affected_memory_bytes)
+        .ok_or("automatic memory charge overflow")?;
+    if proposed_memory > 0 {
+        let total = fresh
+            .meminfo
+            .and_then(|memory| memory.total)
+            .ok_or("live memory capacity is required by an outstanding admission")?;
+        check_memory_budget(&policy, proposed_memory, total)?;
+    }
+    let proposed_cpu = add_cpu_charge(retained_cpu, request.affected_cpu_cores)?;
+    if proposed_cpu > 0.0 {
+        if ledger.as_ref().is_some_and(|ledger| {
+            ledger.reservations.iter().any(|reservation| {
+                reservation.is_pending()
+                    && reservation.clock.boot_id == clock.boot_id
+                    && reservation.cpu_throttle.is_some()
+                    && reservation.host_cpu_count != fresh.cpus
+            })
+        }) {
+            return Err("host CPU capacity changed for an outstanding admission".into());
+        }
+        check_cpu_budget(&policy, proposed_cpu, fresh.cpus)?;
+    }
+    let regime = request.regime;
     let store = MitigationStore::open(&daemon_base_dir(), &host)?;
-    let reservation = store.reserve(
-        &policy,
-        MitigationAdmissionRequest {
-            incident_session_id: incident.session_id.clone(),
-            session_id: plan.session_id.clone(),
-            canonical_plan_sha256: canonical,
-            raw_plan_sha256: hex::encode(Sha256::digest(&bytes)),
-            pressure_config_sha256: hex::encode(Sha256::digest(
-                serde_json::to_vec(&config.triggers.pressure_regimes)
-                    .map_err(|error| error.to_string())?,
-            )),
-            action,
-            regime,
-            affected_memory_bytes: charge,
-            host_memory_total_bytes: total,
-        },
-        &MitigationClock::read()?,
-    )?;
+    let reservation = store.reserve(&policy, request, &MitigationClock::read()?)?;
+    let control = if reservation.action.action == Action::Throttle {
+        "CPU throttle"
+    } else {
+        "memory cap"
+    };
     let publication = (|| -> Result<(), String> {
         incidents.attach_mitigation_reference(&incident.session_id, &reservation.id)?;
         incidents.persist(sessions)?;
         let mut item = InboxItem::new(
             InboxItemType::DormantEscalation,
             format!(
-                "Automatic memory cap admitted for PID {}; inspect its receipt for the execution outcome",
+                "Automatic {control} admitted for PID {}; inspect its receipt for the execution outcome",
                 reservation.action.target.pid.0,
             ),
         );
@@ -26572,7 +26736,7 @@ fn run_daemon_memory_apply(
 ) -> Result<serde_json::Value, String> {
     use pt_core::collect::tool_runner::{ToolConfig, ToolRunner};
     if global.dry_run || global.shadow {
-        return Err("preview mode cannot execute automatic memory mitigation".into());
+        return Err("preview mode cannot execute automatic pressure mitigation".into());
     }
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     let spec = daemon_memory_apply_spec(global, &exe, reservation)?;
@@ -26672,7 +26836,7 @@ impl DaemonMitigationPressure {
             &config.triggers.pressure_regimes.thresholds,
         );
         let mut readiness = DaemonMitigationReadiness::default();
-        for kind in MITIGATION_MEMORY_REGIMES {
+        for kind in MITIGATION_PRESSURE_REGIMES {
             if !regime_evidence_available(
                 kind,
                 snapshot,
@@ -27014,12 +27178,12 @@ fn run_daemon_mitigation_control(global: &GlobalOpts, paused: bool) -> ExitCode 
         println!("{}", format_structured_output(global, response));
     } else if preview {
         println!(
-            "Would {} automatic memory mitigation.",
+            "Would {} automatic pressure mitigation.",
             if paused { "pause" } else { "resume" }
         );
     } else {
         println!(
-            "Automatic memory mitigation {}. Explicit daemon and action policy are still required.",
+            "Automatic pressure mitigation {}. Explicit daemon and action policy are still required.",
             if paused { "paused" } else { "resumed" }
         );
         if let Some(error) = &restore_error {
@@ -28194,7 +28358,7 @@ mod daemon_pressure_tests {
         }
     }
 
-    /// Automatic mitigation (only memory caps) needs the action policy's
+    /// Automatic pressure mitigation needs the action policy's
     /// explicit, bounded authorization as well. Without it, asking for
     /// automation is a load error in both schemas rather than an accepted
     /// setting that silently does nothing.
@@ -28215,7 +28379,8 @@ mod daemon_pressure_tests {
         native.escalation.allow_auto_mitigation = true;
         for content in [
             serde_json::to_string(&native).unwrap(),
-            r#"{"auto_mitigate":{"enabled":true}}"#.to_string(),
+            r#"{"auto_mitigate":{"enabled":true,"allowed_actions":["cap_memory"]}}"#
+                .to_string(),
         ] {
             std::fs::write(&config_path, &content).unwrap();
             match load_daemon_config(&cli.global) {
@@ -28236,6 +28401,184 @@ mod daemon_pressure_tests {
         .unwrap();
         let (config, _) = load_daemon_config(&cli.global).unwrap().unwrap();
         assert!(!config.escalation.allow_auto_mitigation);
+    }
+
+    #[test]
+    fn daemon_compact_actions_require_valid_explicit_permission_even_in_previews() {
+        let directory = tempfile::tempdir().unwrap().keep();
+        let config_path = directory.join("daemon.json");
+        let mut cli =
+            Cli::try_parse_from(["pt-core", "--config", directory.to_str().unwrap(), "daemon"])
+                .unwrap();
+        for preview in [false, true] {
+            cli.global.dry_run = preview;
+            for content in [
+                r#"{"auto_mitigate":{"enabled":true}}"#,
+                r#"{"auto_mitigate":{"enabled":true,"allowed_actions":null}}"#,
+                r#"{"auto_mitigate":{"enabled":true,"allowed_actions":[]}}"#,
+                r#"{"auto_mitigate":{"enabled":true,"allowed_actions":["cap_memory","cap_memory"]}}"#,
+                r#"{"auto_mitigate":{"enabled":true,"allowed_actions":["throttle","throttle"]}}"#,
+                r#"{"auto_mitigate":{"enabled":false,"allowed_actions":["throttle","throttle"]}}"#,
+                r#"{"auto_mitigate":{"enabled":true,"allowed_actions":["freeze"]}}"#,
+                r#"{"auto_mitigate":{"enabled":false,"allowed_actions":["kill"]}}"#,
+                r#"{"auto_mitigate":{"enabled":true,"allowed_actions":"throttle"}}"#,
+                r#"{"auto_mitigate":{"enabled":true,"allowed_actions":["cap_memory"],"allowed_actions":["throttle"]}}"#,
+                r#"{"auto_mitigate":{"enabled":true,"allowed_action":["throttle"]}}"#,
+            ] {
+                std::fs::write(&config_path, content).unwrap();
+                match load_daemon_config(&cli.global) {
+                    Err(ConfigError::SchemaError { message, .. }) => {
+                        assert!(
+                            message.contains("allowed_actions")
+                                || message.contains("unknown variant")
+                                || message.contains("unknown field")
+                                || message.contains("invalid type"),
+                            "preview={preview}, {content}: {message}"
+                        );
+                    }
+                    other => panic!("preview={preview}, {content}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_compact_actions_bind_every_live_action_policy_reload() {
+        use pt_core::config::policy::AutoMitigationAction::{self, CapMemory, Throttle};
+
+        let directory = tempfile::tempdir().unwrap().keep();
+        let config_path = directory.join("daemon.json");
+        let policy_path = directory.join("policy.json");
+        let cli =
+            Cli::try_parse_from(["pt-core", "--config", directory.to_str().unwrap(), "daemon"])
+                .unwrap();
+        let mut policy = pt_core::config::Policy::default();
+        policy.robot_mode.enabled = true;
+        policy.guardrails.builtin_protection = true;
+        policy.load_aware.enabled = true;
+        policy.pressure.auto_mitigation.enabled = true;
+        let cases: &[(&[AutoMitigationAction], &[AutoMitigationAction], bool)] = &[
+            (&[CapMemory], &[CapMemory], true),
+            (&[CapMemory], &[Throttle], false),
+            (&[Throttle], &[Throttle], true),
+            (&[Throttle], &[CapMemory], false),
+            (&[Throttle], &[CapMemory, Throttle], false),
+            (&[CapMemory, Throttle], &[CapMemory, Throttle], true),
+            (&[Throttle, CapMemory], &[CapMemory], true),
+            (&[CapMemory], &[CapMemory, Throttle], false),
+        ];
+        for (daemon_actions, policy_actions, accepted) in cases {
+            policy.pressure.auto_mitigation.allowed_actions = policy_actions.to_vec();
+            std::fs::write(&policy_path, serde_json::to_vec(&policy).unwrap()).unwrap();
+            std::fs::write(
+                &config_path,
+                serde_json::to_vec(&serde_json::json!({
+                    "auto_mitigate": {
+                        "enabled": true,
+                        "allowed_actions": daemon_actions,
+                    },
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let loaded = load_daemon_config(&cli.global);
+            if *accepted {
+                let (config, enabled) = loaded.unwrap().unwrap();
+                assert!(enabled);
+                assert!(config.escalation.allow_auto_mitigation);
+            } else {
+                match loaded {
+                    Err(ConfigError::SchemaError { message, .. }) => {
+                        assert!(message.contains("absent from daemon auto_mitigate.allowed_actions"));
+                    }
+                    other => panic!("daemon={daemon_actions:?}, policy={policy_actions:?}: {other:?}"),
+                }
+            }
+        }
+
+        // The native format deliberately delegates action selection to the
+        // same explicit policy while retaining its independent enable switch.
+        let mut native = DaemonConfig::default();
+        native.escalation.allow_auto_mitigation = true;
+        std::fs::write(&config_path, serde_json::to_vec(&native).unwrap()).unwrap();
+        let (config, _) = load_daemon_config(&cli.global).unwrap().unwrap();
+        assert!(config.escalation.allow_auto_mitigation);
+        policy.pressure.auto_mitigation.enabled = false;
+        std::fs::write(&policy_path, serde_json::to_vec(&policy).unwrap()).unwrap();
+        assert!(load_daemon_config(&cli.global).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_compact_actions_validate_the_supplied_execution_policy() {
+        use pt_core::config::policy::AutoMitigationAction::{CapMemory, Throttle};
+
+        let directory = tempfile::tempdir().unwrap().keep();
+        let config_path = directory.join("daemon.json");
+        let policy_path = directory.join("policy.json");
+        let cli =
+            Cli::try_parse_from(["pt-core", "--config", directory.to_str().unwrap(), "daemon"])
+                .unwrap();
+        let mut policy = pt_core::config::Policy::default();
+        policy.robot_mode.enabled = true;
+        policy.guardrails.builtin_protection = true;
+        policy.load_aware.enabled = true;
+        policy.pressure.auto_mitigation.enabled = true;
+        policy.pressure.auto_mitigation.allowed_actions = vec![CapMemory];
+        std::fs::write(
+            &config_path,
+            r#"{"auto_mitigate":{"enabled":true,"allowed_actions":["cap_memory"]}}"#,
+        )
+        .unwrap();
+
+        // The loader must validate the policy the caller will execute, even if
+        // the disk policy observed by a separate reader grants different actions.
+        for (disk_action, supplied_action, accepted) in [
+            (CapMemory, Throttle, false),
+            (Throttle, CapMemory, true),
+            (CapMemory, CapMemory, true),
+            (Throttle, Throttle, false),
+        ] {
+            let mut disk_policy = policy.clone();
+            disk_policy.pressure.auto_mitigation.allowed_actions = vec![disk_action];
+            std::fs::write(&policy_path, serde_json::to_vec(&disk_policy).unwrap()).unwrap();
+            let mut supplied_policy = policy.clone();
+            supplied_policy.pressure.auto_mitigation.allowed_actions = vec![supplied_action];
+            let loaded = load_daemon_config_for_policy(&cli.global, Some(&supplied_policy));
+            if accepted {
+                let (config, enabled) = loaded.unwrap().unwrap();
+                assert!(enabled && config.escalation.allow_auto_mitigation);
+            } else {
+                match loaded {
+                    Err(ConfigError::SchemaError { message, .. }) => {
+                        assert!(message.contains("absent from daemon auto_mitigate.allowed_actions"));
+                    }
+                    other => panic!(
+                        "disk={disk_action:?}, supplied={supplied_action:?}: {other:?}"
+                    ),
+                }
+            }
+            assert_eq!(
+                daemon_automatic_pressure_config(&cli.global, &supplied_policy).is_ok(),
+                accepted
+            );
+        }
+
+        std::fs::write(
+            &config_path,
+            r#"{"auto_mitigate":{"enabled":true,"allowed_actions":["throttle"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(&policy_path, serde_json::to_vec(&policy).unwrap()).unwrap();
+        let mut cpu_policy = policy.clone();
+        cpu_policy.pressure.auto_mitigation.allowed_actions = vec![Throttle];
+        let (config, enabled) =
+            load_daemon_config_for_policy(&cli.global, Some(&cpu_policy)).unwrap().unwrap();
+        assert!(enabled && config.escalation.allow_auto_mitigation);
+        assert!(daemon_automatic_pressure_config(&cli.global, &cpu_policy).is_ok());
+        assert!(load_daemon_config_for_policy(&cli.global, Some(&policy)).is_err());
+        assert!(daemon_automatic_pressure_config(&cli.global, &policy).is_err());
     }
 
     #[test]
@@ -28400,7 +28743,10 @@ mod daemon_pressure_tests {
             assert_eq!(child.global.dry_run, parent.global.dry_run);
             assert_eq!(child.global.capabilities, parent.global.capabilities);
             assert_eq!(child.global.timeout, Some(7));
-            for content in [native.as_str(), r#"{"auto_mitigate":{"enabled":true}}"#] {
+            for content in [
+                native.as_str(),
+                r#"{"auto_mitigate":{"enabled":true,"allowed_actions":["cap_memory"]}}"#,
+            ] {
                 std::fs::write(&config_path, content).unwrap();
                 let (config, enabled) = load_daemon_config(&child.global).unwrap().unwrap();
                 assert!(enabled);
@@ -30434,6 +30780,17 @@ fn apply_daemon_nice() {
 fn load_daemon_config(
     global: &GlobalOpts,
 ) -> Result<Option<(pt_core::daemon::DaemonConfig, bool)>, ConfigError> {
+    load_daemon_config_for_policy(global, None)
+}
+
+/// Execution callers supply the exact policy they will authorize. Re-reading a
+/// different policy here could validate a narrower compact permission than the
+/// caller's later policy permits.
+#[cfg(feature = "daemon")]
+fn load_daemon_config_for_policy(
+    global: &GlobalOpts,
+    authorization_policy: Option<&pt_core::config::Policy>,
+) -> Result<Option<(pt_core::daemon::DaemonConfig, bool)>, ConfigError> {
     let config_dir = resolve_config_dir(global);
     let path = config_dir.join("daemon.json");
     let content = match std::fs::read_to_string(&path) {
@@ -30543,7 +30900,14 @@ fn load_daemon_config(
                 path: path.clone(),
                 message: error.to_string(),
             })?;
-        return validate_daemon_auto_mitigation(global, path, config, enabled);
+        return validate_daemon_auto_mitigation(
+            global,
+            path,
+            config,
+            enabled,
+            None,
+            authorization_policy,
+        );
     }
 
     #[derive(Deserialize)]
@@ -30590,9 +30954,10 @@ fn load_daemon_config(
     }
 
     #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct DaemonAutoMitigate {
         enabled: Option<bool>,
-        allowed_actions: Option<Vec<String>>,
+        allowed_actions: Option<Vec<pt_core::config::policy::AutoMitigationAction>>,
     }
 
     #[derive(Deserialize)]
@@ -30655,21 +31020,24 @@ fn load_daemon_config(
             }
         }
     }
+    let mut compact_allowed_actions = None;
     if let Some(auto) = file_cfg.auto_mitigate {
-        if auto.enabled == Some(true)
-            && auto
-                .allowed_actions
-                .as_ref()
-                .is_some_and(|actions| actions.len() != 1 || actions[0] != "cap_memory")
+        let actions = auto.allowed_actions.unwrap_or_default();
+        if (auto.enabled == Some(true) && actions.is_empty())
+            || actions
+                .iter()
+                .enumerate()
+                .any(|(index, action)| actions[..index].contains(action))
         {
             return Err(ConfigError::SchemaError {
                 path,
-                message: "automatic mitigation currently supports only cap_memory; configure its explicit policy budgets".into(),
+                message: "automatic mitigation requires unique allowed_actions from [\"cap_memory\", \"throttle\"], with at least one action when enabled".into(),
             });
         }
         if let Some(enabled) = auto.enabled {
             config.escalation.allow_auto_mitigation = enabled;
         }
+        compact_allowed_actions = Some(actions);
     }
     if let Some(cooldown) = file_cfg.cooldown {
         if let Some(seconds) = cooldown.after_escalation_seconds {
@@ -30677,17 +31045,26 @@ fn load_daemon_config(
         }
     }
 
-    validate_daemon_auto_mitigation(global, path, config, enabled)
+    validate_daemon_auto_mitigation(
+        global,
+        path,
+        config,
+        enabled,
+        compact_allowed_actions.as_deref(),
+        authorization_policy,
+    )
 }
 
 /// The daemon's opt-in cannot stand in for the action policy's authorization.
-/// Only the implemented, budgeted memory.high slice may be armed.
+/// Only explicitly allowed, budgeted pressure controls may be armed.
 #[cfg(feature = "daemon")]
 fn validate_daemon_auto_mitigation(
     global: &GlobalOpts,
     path: PathBuf,
     mut config: pt_core::daemon::DaemonConfig,
     enabled: bool,
+    compact_allowed_actions: Option<&[pt_core::config::policy::AutoMitigationAction]>,
+    authorization_policy: Option<&pt_core::config::Policy>,
 ) -> Result<Option<(pt_core::daemon::DaemonConfig, bool)>, ConfigError> {
     if global.dry_run || global.shadow {
         config.escalation.allow_auto_mitigation = false;
@@ -30695,32 +31072,49 @@ fn validate_daemon_auto_mitigation(
     if config.escalation.allow_auto_mitigation {
         let validate = || -> Result<(), String> {
             if !cfg!(target_os = "linux") {
-                return Err("automatic memory mitigation requires Linux".into());
+                return Err("automatic pressure mitigation requires Linux".into());
             }
-            let policy = load_config(&config_options(global))
-                .map_err(|error| error.to_string())?
-                .policy;
+            let disk_policy;
+            let policy = match authorization_policy {
+                Some(policy) => policy,
+                None => {
+                    disk_policy = load_config(&config_options(global))
+                        .map_err(|error| error.to_string())?
+                        .policy;
+                    &disk_policy
+                }
+            };
             policy.pressure.auto_mitigation.validate()?;
             if !policy.pressure.auto_mitigation.enabled {
-                return Err("automatic mitigation also requires policy.pressure.auto_mitigation.enabled and explicit bounded cap_memory policy".into());
+                return Err("automatic mitigation also requires policy.pressure.auto_mitigation.enabled and explicit bounded action policy".into());
+            }
+            // Retain compact-file authority when translating it to the native
+            // boolean. Bind the caller's actual policy, or the policy loaded for
+            // an ordinary inspection, so a second read cannot broaden authority.
+            if compact_allowed_actions.is_some_and(|allowed| {
+                policy
+                    .pressure
+                    .auto_mitigation
+                    .allowed_actions
+                    .iter()
+                    .any(|action| !allowed.contains(action))
+            }) {
+                return Err("action policy permits an automatic control absent from daemon auto_mitigate.allowed_actions".into());
             }
             if !policy.guardrails.builtin_protection || !policy.robot_mode.enabled {
                 return Err(
-                    "automatic memory mitigation requires built-in protection and robot mode"
+                    "automatic pressure mitigation requires built-in protection and robot mode"
                         .into(),
                 );
             }
-            if !policy.load_aware.enabled
-                || policy.load_aware.pressure.kappa <= 0.0
-                || policy.load_aware.pressure.cap_memory_relief <= 0.0
-            {
-                return Err("automatic memory mitigation requires load_aware.enabled and positive pressure.kappa and cap_memory_relief; ordinary planning must recommend the cap".into());
+            if !automatic_pressure_model_authorized(policy) {
+                return Err("automatic mitigation requires load_aware.enabled and positive pressure.kappa and relief credit for each allowed control; ordinary planning must recommend the action".into());
             }
             if !config.triggers.pressure_regimes.enabled
                 || !config.triggers.pressure_regimes.valid()
             {
                 return Err(
-                    "automatic memory mitigation requires valid native pressure-regime monitoring"
+                    "automatic pressure mitigation requires valid native pressure-regime monitoring"
                         .into(),
                 );
             }
@@ -49461,10 +49855,11 @@ const APPLY_SCOPE_FILE: &str = "action/apply_scope.json";
 #[cfg(target_os = "linux")]
 fn daemon_automatic_pressure_config(
     global: &GlobalOpts,
+    policy: &pt_core::config::Policy,
 ) -> Result<pt_core::daemon::triggers::PressureRegimeConfig, String> {
     #[cfg(feature = "daemon")]
     {
-        load_daemon_config(global)
+        load_daemon_config_for_policy(global, Some(policy))
             .map_err(|error| error.to_string())?
             .filter(|(config, enabled)| *enabled && config.escalation.allow_auto_mitigation)
             .map(|(config, _)| config.triggers.pressure_regimes)
@@ -49474,7 +49869,7 @@ fn daemon_automatic_pressure_config(
     }
     #[cfg(not(feature = "daemon"))]
     {
-        let _ = global;
+        let _ = (global, policy);
         Err("automatic apply requires a daemon-enabled binary".into())
     }
 }
@@ -49490,14 +49885,15 @@ fn validate_daemon_apply_admission(
     selected: &std::collections::BTreeSet<String>,
     current: &pt_core::config::Policy,
     recorded: Option<&pt_core::config::Policy>,
-) -> Result<(), String> {
+) -> Result<Option<pt_core::action::cgroup_throttle::CpuThrottleAdmission>, String> {
+    use pt_core::action::cgroup_throttle::CpuThrottleAdmission;
     use pt_core::daemon::mitigation::{
-        validate_cap_memory_candidate, MitigationClock, MitigationStore,
+        validate_cap_memory_candidate, validate_throttle_candidate, MitigationClock, MitigationStore,
     };
     let Some(id) = args.daemon_mitigation.as_deref() else {
-        return Ok(());
+        return Ok(None);
     };
-    let check = || -> Result<(), String> {
+    let check = || -> Result<Option<CpuThrottleAdmission>, String> {
         if args.resume
             || args.recommended
             || !args.pids.is_empty()
@@ -49512,11 +49908,11 @@ fn validate_daemon_apply_admission(
         if daemon_mitigation_paused()? {
             return Err("automatic mitigation is paused".into());
         }
-        let pressure_config = daemon_automatic_pressure_config(global)?;
         let recorded = recorded.ok_or("automatic mitigation requires its recorded policy")?;
         let live_policy = load_config(&config_options(global))
             .map_err(|error| error.to_string())?
             .policy;
+        let pressure_config = daemon_automatic_pressure_config(global, &live_policy)?;
         // Policy changes cannot inherit earlier observation counts or reuse
         // providers built before a new protection/threshold was configured.
         let approved_policy = serde_json::to_value(recorded).map_err(|error| error.to_string())?;
@@ -49555,11 +49951,17 @@ fn validate_daemon_apply_admission(
             .iter()
             .find(|action| selected.contains(&action.action_id))
             .ok_or("the admitted action is missing from the saved plan")?;
-        validate_cap_memory_candidate(document, action)?;
         let ledger = MitigationStore::load(&daemon_base_dir(), &host)?
             .ok_or("no durable daemon admission exists")?;
         let clock = MitigationClock::read()?;
-        ledger.validate_admission(&policy, id, &clock)?;
+        let pressure = pt_core::collect::pressure::read_pressure_snapshot();
+        ledger.validate_admission_with_capacity(
+            &policy,
+            id,
+            &clock,
+            pressure.meminfo.and_then(|memory| memory.total),
+            (pressure.cpus > 0).then_some(pressure.cpus),
+        )?;
         let reservation = ledger
             .reservations
             .iter()
@@ -49573,13 +49975,34 @@ fn validate_daemon_apply_admission(
                 "pressure thresholds changed after the sustained-critical admission".into(),
             );
         }
-        let (_, total) = current_memory_mitigation_cause(
-            &pt_core::collect::pressure::read_pressure_snapshot(),
-            &pressure_config,
-            &std::collections::BTreeSet::from([reservation.regime]),
-        )?;
-        if total != reservation.host_memory_total_bytes {
-            return Err("host memory capacity changed after budget admission".into());
+        let requested = std::collections::BTreeSet::from([reservation.regime]);
+        match action.action {
+            Action::CapMemory => {
+                validate_cap_memory_candidate(document, action)?;
+                let (_, total) =
+                    current_memory_mitigation_cause(&pressure, &pressure_config, &requested)?;
+                if total != reservation.host_memory_total_bytes {
+                    return Err("host memory capacity changed after budget admission".into());
+                }
+            }
+            Action::Throttle => {
+                let (_, cpus) =
+                    current_cpu_mitigation_cause(&pressure, &pressure_config, &requested)?;
+                if cpus != reservation.host_cpu_count {
+                    return Err("host CPU capacity changed after budget admission".into());
+                }
+                let admission = reservation
+                    .cpu_throttle
+                    .as_ref()
+                    .ok_or("CPU admission is missing")?;
+                validate_throttle_candidate(document, action, admission, cpus)?;
+                pt_core::action::cgroup_throttle::validate_cpu_throttle_admission_live(
+                    &action.target,
+                    admission,
+                )
+                .map_err(|error| error.to_string())?;
+            }
+            _ => return Err("automatic mitigation cannot execute this action kind".into()),
         }
         reservation.validate_for_apply(
             &policy,
@@ -49589,9 +50012,10 @@ fn validate_daemon_apply_admission(
             &hex::encode(Sha256::digest(plan_content.as_bytes())),
             action,
             &clock,
-        )
+        )?;
+        Ok(reservation.cpu_throttle.clone())
     };
-    check().map_err(|error| format!("automatic memory mitigation refused: {error}"))
+    check().map_err(|error| format!("automatic pressure mitigation refused: {error}"))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -49607,7 +50031,7 @@ fn validate_daemon_apply_admission(
     _recorded: Option<&pt_core::config::Policy>,
 ) -> Result<(), String> {
     if args.daemon_mitigation.is_some() {
-        Err("automatic memory mitigation requires Linux".into())
+        Err("automatic pressure mitigation requires Linux".into())
     } else {
         Ok(())
     }
@@ -50743,7 +51167,7 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                     let provider = provider.with_deadline(apply_deadline);
                     #[cfg(target_os = "linux")]
                     let provider = if args.daemon_mitigation.is_some() {
-                        provider.with_automated_memory_cap_only()
+                        provider.with_automated_pressure_controls_only()
                     } else {
                         provider
                     };
@@ -51560,6 +51984,19 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                 .with_swap_relief(swap_relief.clone());
             #[cfg(target_os = "linux")]
             let action_runner = if args.daemon_mitigation.is_some() || memory_scope.is_some() {
+                let cpu_admission = match validate_daemon_apply_admission(
+                    global,
+                    args,
+                    &saved_document,
+                    &plan_content,
+                    &plan,
+                    &selected_ids,
+                    &config.policy,
+                    recorded_policy.as_ref(),
+                ) {
+                    Ok(admission) => admission,
+                    Err(reason) => return refuse_scope(reason),
+                };
                 let callback_global = (*global).clone();
                 let callback_args = (*args).clone();
                 let callback_document = saved_document.clone();
@@ -51569,7 +52006,7 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                 let callback_policy = config.policy.clone();
                 let callback_recorded = recorded_policy.clone();
                 let callback_memory_scope = memory_scope.clone();
-                action_runner.with_memory_cap_prewrite_check(move |action| {
+                let check = Arc::new(move |action: &PlanAction| {
                     use pt_core::action::{ActionError, LivePreCheckConfig, LivePreCheckProvider};
                     if apply_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
                     {
@@ -51618,7 +52055,7 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                     )
                     .map_err(|error| ActionError::Failed(error.to_string()))?
                     .with_deadline(apply_deadline)
-                    .with_automated_memory_cap_only();
+                    .with_automated_pressure_controls_only();
                     if let Some((_, reason)) = first_precheck_block(&provider, action) {
                         return Err(ActionError::Failed(reason));
                     }
@@ -51635,8 +52072,17 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
                         &callback_policy,
                         callback_recorded.as_ref(),
                     )
+                    .map(|_| ())
                     .map_err(ActionError::Failed)
-                })
+                });
+                let memory_check = Arc::clone(&check);
+                let action_runner = action_runner
+                    .with_memory_cap_prewrite_check(move |action| memory_check(action));
+                match cpu_admission {
+                    Some(admission) => action_runner
+                        .with_cpu_throttle_admission(admission, move |action| check(action)),
+                    None => action_runner,
+                }
             } else {
                 action_runner
             };
@@ -64785,6 +65231,122 @@ mod daemon_memory_mitigation_tests {
         );
     }
 
+    fn cpu_reading(started: Instant, second: u64, average: f64, total_us: u64) -> TickMetrics {
+        let mut metrics = reading(started, second, (0.0, 0), (0.0, 0), 50);
+        let snapshot = metrics.pressure.as_mut().unwrap();
+        snapshot.memory = None;
+        snapshot.meminfo = None;
+        snapshot.cpu = Some(PsiResource {
+            some: Some(PsiLine {
+                avg10: average,
+                avg60: average,
+                avg300: average,
+                total_us,
+            }),
+            full: None,
+        });
+        metrics
+    }
+
+    #[test]
+    fn automatic_cpu_readiness_requires_sustained_stalls_and_observed_recovery() {
+        let started = Instant::now();
+        let config = DaemonConfig::default();
+        let mut settings = policy();
+        settings.allowed_actions = vec![AutoMitigationAction::Throttle];
+        let cause = RegimeKind::CpuContention;
+        let mut tracker = DaemonMitigationPressure::default();
+        for tick in 1..=3 {
+            let result = tracker.observe(
+                &cpu_reading(started, tick, 40.0, tick * 400_000),
+                &config,
+                &settings,
+            );
+            assert_eq!(result.critical.contains(&cause), tick == 3);
+            assert!(!result.recovered.contains(&cause));
+        }
+        // Missing CPU evidence cannot establish recovery even with quiet load.
+        let unknown = reading(started, 4, (0.0, 0), (0.0, 0), 50);
+        let result = tracker.observe(&unknown, &config, &settings);
+        assert!(!result.critical.contains(&cause));
+        assert!(!result.recovered.contains(&cause));
+        for tick in 5..=7 {
+            let result = tracker.observe(
+                &cpu_reading(started, tick, 0.0, 1_200_000),
+                &config,
+                &settings,
+            );
+            assert!(!result.critical.contains(&cause));
+            assert_eq!(result.recovered.contains(&cause), tick == 7);
+        }
+    }
+
+    #[test]
+    fn live_cpu_admission_requires_native_stalls_capacity_and_the_same_cause() {
+        let config = pt_core::daemon::triggers::PressureRegimeConfig::default();
+        let requested = BTreeSet::from([RegimeKind::CpuContention]);
+        let snapshot = cpu_reading(Instant::now(), 1, 40.0, 400_000)
+            .pressure
+            .unwrap();
+        assert_eq!(
+            current_cpu_mitigation_cause(&snapshot, &config, &requested).unwrap(),
+            (RegimeKind::CpuContention, 4),
+        );
+        assert!(current_cpu_mitigation_cause(
+            &snapshot,
+            &config,
+            &BTreeSet::from([RegimeKind::MemoryExhaustion]),
+        )
+        .is_err());
+        for case in ["no_psi", "warn", "invalid_psi", "no_capacity", "disabled"] {
+            let mut changed = snapshot.clone();
+            let mut settings = config;
+            changed.load =
+                pt_core::collect::pressure::parse_loadavg("100.0 100.0 100.0 200/300 400");
+            match case {
+                "no_psi" => changed.cpu = None,
+                "warn" => changed.cpu.as_mut().unwrap().some.as_mut().unwrap().avg10 = 15.0,
+                "invalid_psi" => {
+                    changed.cpu.as_mut().unwrap().some.as_mut().unwrap().avg10 = f64::NAN
+                }
+                "no_capacity" => changed.cpus = 0,
+                "disabled" => settings.enabled = false,
+                _ => unreachable!(),
+            }
+            assert!(
+                current_cpu_mitigation_cause(&changed, &settings, &requested).is_err(),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_pressure_model_requires_credit_for_each_explicitly_allowed_control() {
+        let mut policy = pt_core::config::Policy::default();
+        policy.load_aware.enabled = true;
+        policy.pressure.auto_mitigation = AutoMitigationPolicy {
+            enabled: true,
+            allowed_actions: vec![AutoMitigationAction::Throttle],
+            ..AutoMitigationPolicy::default()
+        };
+        policy.load_aware.pressure.cap_memory_relief = 0.0;
+        assert!(automatic_pressure_model_authorized(&policy));
+        policy
+            .pressure
+            .auto_mitigation
+            .allowed_actions
+            .push(AutoMitigationAction::CapMemory);
+        assert!(!automatic_pressure_model_authorized(&policy));
+        policy.load_aware.pressure.cap_memory_relief = 0.1;
+        assert!(automatic_pressure_model_authorized(&policy));
+        policy.load_aware.pressure.throttle_cpu_relief = 0.0;
+        assert!(!automatic_pressure_model_authorized(&policy));
+        policy.pressure.auto_mitigation.allowed_actions = vec![AutoMitigationAction::CapMemory];
+        assert!(automatic_pressure_model_authorized(&policy));
+        policy.load_aware.enabled = false;
+        assert!(!automatic_pressure_model_authorized(&policy));
+    }
+
     fn reservation() -> MitigationReservation {
         let target = pt_common::ProcessIdentity::full(
             4242,
@@ -64834,6 +65396,9 @@ mod daemon_memory_mitigation_tests {
             regime: RegimeKind::MemoryExhaustion,
             affected_memory_bytes: 200 * 1024 * 1024,
             host_memory_total_bytes: TOTAL_MEMORY,
+            cpu_throttle: None,
+            affected_cpu_cores: 0.0,
+            host_cpu_count: 0,
             clock: MitigationClock {
                 boot_id: BOOT.into(),
                 boottime_ms: 1000,
