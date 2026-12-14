@@ -38,9 +38,9 @@ const MAX_RESTORATIONS: usize = 64;
 #[cfg(target_os = "linux")]
 const MAX_RESTORE_VERIFY_MS: u64 = 10_000;
 
-/// New journaled freezes, pauses and memory caps schedule recovery after this
-/// many seconds. The daemon or next mutating invocation attempts conditional
-/// restoration; read-only scans do not.
+/// New journaled freezes, pauses, memory caps and explicitly admitted automatic
+/// CPU caps schedule recovery after this many seconds. The daemon or next
+/// mutating invocation attempts conditional restoration; read-only scans do not.
 pub const DEFAULT_FREEZE_TTL_SECS: u64 = 30 * 60;
 
 #[cfg(target_os = "linux")]
@@ -56,7 +56,8 @@ const MAX_AUTOMATIC_THAW_ATTEMPTS: u8 = 8;
 
 /// A deadline in Linux's suspend-aware boot clock. The recorded cgroup or process
 /// supplies the boot identity; the time namespace must match before clocks compare.
-/// Only a newly owned freeze, pause or memory.high reduction is eligible.
+/// Only a newly owned freeze, pause, memory.high reduction or explicitly admitted
+/// automatic CPU cap is eligible. Manual CPU caps retain unleased durable undo.
 /// The existing type and serialized field names also cover pause and cap leases.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -247,8 +248,20 @@ impl FreezeLease {
     fn validate(&self, record: &ReversalRecord) -> Result<(), ActionError> {
         let owns_control = match &record.operation {
             ReversalOperation::CgroupV2 {
-                before, applied, ..
-            } => owns_automatic_cgroup_recovery(record.action, before, applied),
+                scope,
+                before,
+                applied,
+                ..
+            } => {
+                owns_automatic_cgroup_recovery(record.action, before, applied)
+                    || (record.action == Action::Throttle
+                        && owns_automatic_throttle_recovery(
+                            &self.approved_action,
+                            scope,
+                            before,
+                            applied,
+                        ))
+            }
             ReversalOperation::SignalStop { was_stopped, .. } => {
                 record.action == Action::Pause && !was_stopped
             }
@@ -309,6 +322,42 @@ fn owns_automatic_cgroup_recovery(
     }
 }
 
+/// CPU restoration authority exists only on explicitly leased automatic
+/// receipts. Ordinary manual throttle preparation never calls this branch.
+/// The exact scope and before/applied transition reconstruct the admission;
+/// validation refuses unchanged caps, widening, v1 and noncanonical actions.
+#[cfg(target_os = "linux")]
+fn owns_automatic_throttle_recovery(
+    action: &PlanAction,
+    scope: &ReversalScope,
+    before: &ReversalValue,
+    applied: &ReversalValue,
+) -> bool {
+    let (
+        ReversalValue::CpuMax {
+            quota_us: before_quota_us,
+            period_us: before_period_us,
+        },
+        ReversalValue::CpuMax {
+            quota_us: applied_quota_us,
+            period_us: applied_period_us,
+        },
+    ) = (before, applied)
+    else {
+        return false;
+    };
+    super::cgroup_throttle::CpuThrottleAdmission {
+        target: action.target.clone(),
+        scope: scope.clone(),
+        before_quota_us: *before_quota_us,
+        before_period_us: *before_period_us,
+        applied_quota_us: *applied_quota_us,
+        applied_period_us: *applied_period_us,
+    }
+    .validate_action(action)
+    .is_ok()
+}
+
 #[cfg(target_os = "linux")]
 fn freeze_lease_due(
     record: &ReversalRecord,
@@ -328,7 +377,7 @@ fn freeze_lease_due(
         }
         _ => {
             return Err(failed(
-                "automatic recovery requires a recorded freeze, pause or memory cap",
+                "automatic recovery requires a recorded leased cgroup control or pause",
             ))
         }
     };
@@ -606,8 +655,9 @@ pub struct ReversalRecord {
     pub original_zombie_target: Option<ProcessIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_cap: Option<super::memory_cap::MemoryCapPlan>,
-    /// Present only for a new, owned freeze, pause or memory cap. Older unleased
-    /// records and pre-existing controls never acquire recovery authority on read.
+    /// Present only for a new, owned freeze, pause, memory cap or explicitly
+    /// admitted automatic CPU cap. Older unleased records and pre-existing
+    /// controls never acquire recovery authority on read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freeze_lease: Option<FreezeLease>,
     pub operation: ReversalOperation,
@@ -1233,6 +1283,60 @@ impl ReversalJournal {
         })
     }
 
+    /// Grant finite recovery only to an explicitly admitted automatic CPU
+    /// restriction. The normal `prepare` path keeps manual throttle semantics.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn prepare_automatic_throttle(
+        self: &Arc<Self>,
+        action: &PlanAction,
+        admission: &super::cgroup_throttle::CpuThrottleAdmission,
+        handle: &File,
+    ) -> Result<PreparedReversal, ActionError> {
+        admission.validate_action(action)?;
+        let scope = ReversalScope::capture(&admission.scope.cgroup_path, handle)?;
+        if scope != admission.scope {
+            return Err(failed(
+                "CPU cgroup identity changed before preparing automatic recovery",
+            ));
+        }
+        validate_target(&action.target, &scope.boot_id)?;
+        if handle
+            .metadata()
+            .map_err(|error| failed(error.to_string()))?
+            .uid()
+            != action.target.uid
+        {
+            return Err(failed(
+                "automatic CPU recovery requires the delegated target-owned cgroup",
+            ));
+        }
+        let clock = FreezeRecoveryClock::read()?;
+        if clock.boot_id != scope.boot_id {
+            return Err(failed(
+                "boot changed before preparing the CPU recovery lease",
+            ));
+        }
+        let lease = clock.lease(action, &self.plan_sha256)?;
+        let operation = ReversalOperation::CgroupV2 {
+            scope,
+            before: ReversalValue::CpuMax {
+                quota_us: admission.before_quota_us,
+                period_us: admission.before_period_us,
+            },
+            applied: ReversalValue::CpuMax {
+                quota_us: admission.applied_quota_us,
+                period_us: admission.applied_period_us,
+            },
+            verify_timeout_ms: 0,
+        };
+        let record =
+            self.insert_with_lease(action, operation, ReversalStatus::Prepared, Some(lease))?;
+        Ok(PreparedReversal {
+            journal: Arc::clone(self),
+            attempt_id: record.attempt_id,
+        })
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn prepare_renice(
         self: &Arc<Self>,
@@ -1426,7 +1530,8 @@ impl ReversalJournal {
     }
 }
 
-/// Restore due, owned freezes, signal pauses and memory caps using their approved action.
+/// Restore due, owned freezes, pauses, memory caps and admitted automatic CPU caps
+/// using their approved action and exact recorded controller transition.
 ///
 /// The caller must hold the same execution-policy lock as apply/undo for this
 /// entire call and must not invoke it from dry-run, shadow, or read-only paths.
@@ -4894,6 +4999,306 @@ mod tests {
             );
             assert!(sent.get(), "{failure}");
             assert!(result.is_err(), "{failure}");
+        }
+    }
+
+    fn leased_cpu_throttle(
+        journal: &ReversalJournal,
+        before_quota_us: i64,
+        before_period_us: u64,
+        status: ReversalStatus,
+    ) -> (PlanAction, ReversalRecord) {
+        let action = action(Action::Throttle);
+        let operation = operation(
+            ReversalValue::CpuMax {
+                quota_us: before_quota_us,
+                period_us: before_period_us,
+            },
+            ReversalValue::CpuMax {
+                quota_us: 25_000,
+                period_us: 100_000,
+            },
+        );
+        let ReversalOperation::CgroupV2 {
+            scope,
+            before,
+            applied,
+            ..
+        } = &operation
+        else {
+            unreachable!()
+        };
+        assert!(!owns_automatic_cgroup_recovery(
+            action.action,
+            before,
+            applied
+        ));
+        assert!(owns_automatic_throttle_recovery(
+            &action, scope, before, applied
+        ));
+        let lease = freeze_clock(1000)
+            .lease(&action, &journal.plan_sha256)
+            .unwrap();
+        let record = journal
+            .insert_with_lease(&action, operation, status, Some(lease))
+            .unwrap();
+        (action, record)
+    }
+
+    #[test]
+    fn automatic_cpu_leases_bind_strict_reductions_and_leave_manual_undo_unleased() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = journal(directory.path());
+        let (action, record) = leased_cpu_throttle(&journal, -1, 100_000, ReversalStatus::Prepared);
+        let expired = freeze_clock(record.freeze_lease.as_ref().unwrap().expires_boottime_ms);
+        assert!(!freeze_lease_due(&record, &freeze_clock(expired.boottime_ms - 1)).unwrap());
+        assert!(freeze_lease_due(&record, &expired).unwrap());
+        let mut changed_clock = expired.clone();
+        changed_clock.boot_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into();
+        assert!(!freeze_lease_due(&record, &changed_clock).unwrap());
+        changed_clock = expired.clone();
+        changed_clock.time_namespace_inode += 1;
+        assert!(freeze_lease_due(&record, &changed_clock).is_err());
+
+        for change in [
+            "unchanged",
+            "widening",
+            "applied",
+            "period",
+            "target",
+            "plan",
+            "snapshot",
+        ] {
+            let mut altered = record.clone();
+            if let ReversalOperation::CgroupV2 {
+                before, applied, ..
+            } = &mut altered.operation
+            {
+                match change {
+                    "unchanged" => *before = applied.clone(),
+                    "widening" => {
+                        *before = ReversalValue::CpuMax {
+                            quota_us: 20_000,
+                            period_us: 100_000,
+                        };
+                    }
+                    "applied" => {
+                        *applied = ReversalValue::CpuMax {
+                            quota_us: 20_000,
+                            period_us: 100_000,
+                        };
+                    }
+                    "period" => {
+                        *before = ReversalValue::CpuMax {
+                            quota_us: -1,
+                            period_us: 1_000_001,
+                        };
+                    }
+                    "target" => altered.target.uid += 1,
+                    "plan" => altered.plan_sha256 = "b".repeat(64),
+                    "snapshot" => altered.freeze_lease.as_mut().unwrap().approved_action.order += 1,
+                    _ => unreachable!(),
+                }
+            }
+            assert!(validate_record(&altered).is_err(), "accepted changed {change}");
+        }
+        let mut manual = serde_json::to_value(&record).unwrap();
+        manual.as_object_mut().unwrap().remove("freeze_lease");
+        let manual: ReversalRecord = serde_json::from_value(manual).unwrap();
+        validate_record(&manual).unwrap();
+        manual.check_action(&action).unwrap();
+        assert!(!freeze_lease_due(&manual, &expired).unwrap());
+    }
+
+    #[test]
+    fn automatic_cpu_prewrite_refusal_releases_only_known_unapplied_ownership() {
+        for attempted in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let journal = journal(directory.path());
+            let (action, record) =
+                leased_cpu_throttle(&journal, 50_000, 100_000, ReversalStatus::Prepared);
+            let expires = record.freeze_lease.as_ref().unwrap().expires_boottime_ms;
+            let receipt = PreparedReversal {
+                journal: Arc::clone(&journal),
+                attempt_id: record.attempt_id,
+            };
+            assert!(receipt
+                .finish_cgroup_execution::<()>(
+                    Err(failed("revoked automatic CPU authority")),
+                    attempted
+                )
+                .is_err());
+            let saved = journal.inspect(&action).unwrap().remove(0);
+            if attempted {
+                assert_eq!(saved.status, ReversalStatus::Failed);
+                assert!(saved.has_unresolved_control());
+                assert!(freeze_lease_due(&saved, &freeze_clock(expires)).unwrap());
+                assert!(journal.check_retry(&action).is_err());
+            } else {
+                assert_eq!(saved.status, ReversalStatus::NotApplied);
+                assert!(!saved.has_unresolved_control());
+                assert!(saved.freeze_lease.is_none());
+                assert!(!freeze_lease_due(&saved, &freeze_clock(expires)).unwrap());
+                journal.check_retry(&action).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn expired_automatic_cpu_caps_restore_exact_prior_bandwidth_once() {
+        for (before_quota, before_period) in [(-1, 100_000), (100_000, 200_000)] {
+            for status in [
+                ReversalStatus::Prepared,
+                ReversalStatus::Applied,
+                ReversalStatus::Verified,
+                ReversalStatus::Failed,
+            ] {
+                let directory = tempfile::tempdir().unwrap();
+                let journal = journal(directory.path());
+                let (action, record) =
+                    leased_cpu_throttle(&journal, before_quota, before_period, status);
+                let expires = record.freeze_lease.as_ref().unwrap().expires_boottime_ms;
+                let expired = freeze_clock(expires);
+                let control = directory.path().join("control");
+                fs::create_dir(&control).unwrap();
+                fs::write(control.join("cpu.max"), "25000 100000").unwrap();
+                let early = recover_expired_freezes_with(
+                    &journal.sessions_root,
+                    None,
+                    &freeze_clock(expires - 1),
+                    &FreezeRecoveryLimits::default(),
+                    |_, _, _, _, _| panic!("an automatic CPU cap cannot expire early"),
+                )
+                .unwrap();
+                assert!(early.outcomes.is_empty());
+                // Ordinary file fixtures exercise the real durable recovery and
+                // conditional writer without pretending to be delegated cgroups.
+                let report = recover_expired_freezes_with(
+                    &journal.sessions_root,
+                    None,
+                    &expired,
+                    &FreezeRecoveryLimits::default(),
+                    |journal, action, attempt, clock, deadline| {
+                        journal.restore_before_with(
+                            action,
+                            Some(attempt),
+                            Some((clock, deadline)),
+                            |record, deadline| {
+                                let ReversalOperation::CgroupV2 {
+                                    before, applied, ..
+                                } = &record.operation
+                                else {
+                                    unreachable!()
+                                };
+                                restore_control_before(
+                                    &control,
+                                    before,
+                                    applied,
+                                    0,
+                                    true,
+                                    deadline,
+                                    || Ok(()),
+                                )
+                            },
+                        )
+                    },
+                )
+                .unwrap();
+                assert!(report.errors.is_empty(), "{:?}", report.errors);
+                assert_eq!(report.candidates.len(), 1);
+                assert_eq!(report.outcomes.len(), 1);
+                let outcome = report.outcomes[0].outcome.as_ref().unwrap();
+                assert_eq!(outcome.status, RestorationStatus::Restored);
+                assert_eq!(outcome.changed, Some(true));
+                let before = ReversalValue::CpuMax {
+                    quota_us: before_quota,
+                    period_us: before_period,
+                };
+                assert_eq!(read_control(&control, &before).unwrap(), before);
+                assert_eq!(
+                    journal.inspect(&action).unwrap()[0]
+                        .freeze_lease
+                        .as_ref()
+                        .unwrap()
+                        .recovery_attempts,
+                    1
+                );
+                fs::write(control.join("cpu.max"), "17000 100000").unwrap();
+                let repeat = recover_expired_freezes_with(
+                    &journal.sessions_root,
+                    None,
+                    &expired,
+                    &FreezeRecoveryLimits::default(),
+                    |_, _, _, _, _| panic!("restored CPU receipt cannot authorize another write"),
+                )
+                .unwrap();
+                assert!(repeat.candidates.is_empty());
+                assert!(repeat.outcomes.is_empty());
+                assert_eq!(
+                    fs::read_to_string(control.join("cpu.max")).unwrap(),
+                    "17000 100000"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn expired_automatic_cpu_caps_preserve_external_values_and_newer_owners() {
+        for newer_owner in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let journal = journal(directory.path());
+            let (action, record) =
+                leased_cpu_throttle(&journal, -1, 100_000, ReversalStatus::Verified);
+            let expired = freeze_clock(record.freeze_lease.as_ref().unwrap().expires_boottime_ms);
+            let control = directory.path().join("control");
+            fs::create_dir(&control).unwrap();
+            let unchanged = if newer_owner {
+                "25000 100000"
+            } else {
+                "17000 100000"
+            };
+            fs::write(control.join("cpu.max"), unchanged).unwrap();
+            if newer_owner {
+                let mut later = action.clone();
+                later.action_id = "later-cpu-owner".into();
+                journal
+                    .insert(&later, record.operation.clone(), ReversalStatus::Applied)
+                    .unwrap();
+            }
+            let report = recover_expired_freezes_with(
+                &journal.sessions_root,
+                None,
+                &expired,
+                &FreezeRecoveryLimits::default(),
+                |journal, action, attempt, clock, deadline| {
+                    journal.restore_before_with(
+                        action,
+                        Some(attempt),
+                        Some((clock, deadline)),
+                        |record, _| {
+                            assert!(
+                                !newer_owner,
+                                "newer receipt must block before controller access"
+                            );
+                            restore_record_at(record, &control, || Ok(()))
+                        },
+                    )
+                },
+            )
+            .unwrap();
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert_eq!(report.outcomes.len(), 1);
+            assert_eq!(
+                report.outcomes[0].outcome.as_ref().unwrap().status,
+                RestorationStatus::Failed
+            );
+            assert_eq!(
+                fs::read_to_string(control.join("cpu.max")).unwrap(),
+                unchanged
+            );
+            let retained = journal.inspect(&action).unwrap();
+            assert!(retained[0].has_unresolved_control());
+            assert!(!freeze_lease_due(&retained[0], &expired).unwrap());
         }
     }
 

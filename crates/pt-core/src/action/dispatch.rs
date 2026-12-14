@@ -105,6 +105,18 @@ impl CompositeActionRunner {
         self
     }
 
+    /// Bind automatic CPU execution to one reserved scope and transition. The
+    /// revocable guard runs again after its finite recovery receipt is durable.
+    #[cfg(target_os = "linux")]
+    pub fn with_cpu_throttle_admission(
+        mut self,
+        admission: super::cgroup_throttle::CpuThrottleAdmission,
+        check: impl Fn(&PlanAction) -> Result<(), ActionError> + Send + Sync + 'static,
+    ) -> Self {
+        self.throttle = self.throttle.with_cpu_throttle_admission(admission, check);
+        self
+    }
+
     /// Keep unjournaled writers from superseding an unresolved durable undo.
     /// This guard reads ownership evidence but does not create reversal receipts.
     pub fn with_reversal_ownership_guard(self, sessions_root: PathBuf) -> Self {

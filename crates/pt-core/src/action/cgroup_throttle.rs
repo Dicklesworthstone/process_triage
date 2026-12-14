@@ -10,11 +10,13 @@
 #[cfg(target_os = "linux")]
 use super::executor::ActionDeadline;
 use super::executor::{ActionError, ActionRunner};
+use super::reversal::ReversalScope;
 #[cfg(target_os = "linux")]
 use super::reversal::{PreparedReversal, ReversalJournal, ReversalStatus, ReversalValue};
 use crate::collect::cgroup::{collect_cgroup_details, CpuLimitSource};
 use crate::decision::Action;
 use crate::plan::PlanAction;
+use pt_common::{IdentityQuality, ProcessIdentity};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -147,6 +149,232 @@ fn desired_cpu_limit(
     }
 }
 
+/// Exact, read-only admission evidence for an automatic CPU restriction.
+/// This execution-local authority is separate from the saved manual plan. Its
+/// prior bandwidth is also the conservative charge against the daemon budget.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CpuThrottleAdmission {
+    pub target: ProcessIdentity,
+    pub scope: ReversalScope,
+    /// The kernel's -1 sentinel denotes an unlimited prior quota.
+    pub before_quota_us: i64,
+    pub before_period_us: u64,
+    pub applied_quota_us: i64,
+    pub applied_period_us: u64,
+}
+
+impl CpuThrottleAdmission {
+    /// Validate serialized evidence without consulting or changing the kernel.
+    pub fn validate(&self, target: &ProcessIdentity) -> Result<(), ActionError> {
+        let path = &self.scope.cgroup_path;
+        let mut birth = target.start_id.0.split(':');
+        if self.target != *target
+            || target.quality != IdentityQuality::Full
+            || target.pid.0 <= 1
+            || !uuid::Uuid::parse_str(&self.scope.boot_id)
+                .is_ok_and(|id| id.to_string() == self.scope.boot_id)
+            || birth.next() != Some(self.scope.boot_id.as_str())
+            || !birth
+                .next()
+                .is_some_and(|ticks| ticks.parse::<u64>().is_ok_and(|value| value > 0))
+            || !birth
+                .next()
+                .is_some_and(|pid| pid.parse::<u32>() == Ok(target.pid.0))
+            || birth.next().is_some()
+            || !path.starts_with('/')
+            || path == "/"
+            || path.len() > 4096
+            || path.chars().any(char::is_control)
+            || path[1..]
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+            || self.scope.inode == 0
+            || self.scope.mount_id == 0
+            || self.scope.mount_namespace_inode == 0
+            || self.scope.cgroup_namespace_inode == 0
+        {
+            return Err(ActionError::Failed(
+                "automatic CPU throttle requires an exact process and cgroup-v2 identity".into(),
+            ));
+        }
+        let before = CpuBandwidthLimit::new(self.before_quota_us, self.before_period_us)?;
+        let applied = CpuBandwidthLimit::new(self.applied_quota_us, self.applied_period_us)?;
+        if applied != CpuThrottleConfig::default().validated_limit()? || before.within(applied) {
+            return Err(ActionError::Failed(
+                "automatic CPU throttle must strictly tighten to the default quarter-core cap"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn validate_action(&self, action: &PlanAction) -> Result<(), ActionError> {
+        self.validate(&action.target)?;
+        if action.action != Action::Throttle
+            || action.blocked
+            || action.stage != 0
+            || action.routing != crate::plan::ActionRouting::Direct
+            || action.original_zombie_target.is_some()
+            || action.d_state_diagnostics.is_some()
+            || action.supervisor_restart.is_some()
+            || action.memory_cap.is_some()
+            || action
+                .on_success
+                .iter()
+                .chain(&action.on_failure)
+                .any(|hook| hook.action != "report_failure")
+        {
+            return Err(ActionError::Failed(
+                "automatic CPU admission requires one direct, unstaged throttle action".into(),
+            ));
+        }
+        action
+            .validate_signal_timing()
+            .map_err(|error| ActionError::Failed(error.into()))
+    }
+
+    /// Charge prior runnable capacity, not sampled utilization or expected
+    /// savings. An unlimited cgroup can consume the entire observed host.
+    pub fn affected_cpu_cores(&self, host_cpu_count: u32) -> Result<f64, ActionError> {
+        self.validate(&self.target)?;
+        if host_cpu_count == 0 {
+            return Err(ActionError::Failed(
+                "automatic CPU admission requires a positive host CPU count".into(),
+            ));
+        }
+        let host = f64::from(host_cpu_count);
+        if self.before_quota_us == -1
+            || self.before_quota_us as u128
+                >= u128::from(host_cpu_count) * u128::from(self.before_period_us)
+        {
+            return Ok(host);
+        }
+        // The host bound makes both integer conversions exact (< 2^52).
+        // Round division upward only when its exact rational was rounded down;
+        // an over-budget quota must not become admissible at an f64 boundary.
+        let quota = self.before_quota_us as u64;
+        let value = quota as f64 / self.before_period_us as f64;
+        let bits = value.to_bits();
+        let significand = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
+        let shift = 1075 - ((bits >> 52) & 0x7ff) as u32;
+        let rounded_down = u128::from(significand) * u128::from(self.before_period_us)
+            < u128::from(quota) << shift;
+        Ok(if rounded_down {
+            f64::from_bits(bits + 1)
+        } else {
+            value
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_limits(
+        &self,
+        current: CpuBandwidthLimit,
+        desired: CpuBandwidthLimit,
+    ) -> Result<(), ActionError> {
+        if current.quota_us != self.before_quota_us
+            || current.period_us != self.before_period_us
+            || desired.quota_us != self.applied_quota_us
+            || desired.period_us != self.applied_period_us
+        {
+            return Err(ActionError::Failed(
+                "CPU limits differ from the reserved automatic admission".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Capture an exclusive, delegated cgroup-v2 controller without changing it.
+#[cfg(target_os = "linux")]
+pub fn capture_cpu_throttle_admission(
+    target: &ProcessIdentity,
+) -> Result<CpuThrottleAdmission, ActionError> {
+    let checked_path = super::dispatch::ensure_cgroup_target(target)?;
+    let group = ThrottleCgroup::open(
+        checked_path.clone(),
+        PathBuf::from(format!("/sys/fs/cgroup{checked_path}")),
+    )?;
+    group.check_owner(target.uid)?;
+    let scope = ReversalScope::capture(&checked_path, &group.handle)?;
+    let before = read_cpu_limit(&group.pinned_directory(), true)?;
+    let applied = CpuThrottleConfig::default().validated_limit()?;
+    let admission = CpuThrottleAdmission {
+        target: target.clone(),
+        scope,
+        before_quota_us: before.quota_us,
+        before_period_us: before.period_us,
+        applied_quota_us: applied.quota_us,
+        applied_period_us: applied.period_us,
+    };
+    admission.validate(target)?;
+    check_admission_scope(target, &admission, &group)?;
+    open_cpu_max(&group.pinned_directory())?;
+    admission.check_limits(read_cpu_limit(&group.pinned_directory(), true)?, applied)?;
+    check_admission_scope(target, &admission, &group)?;
+    Ok(admission)
+}
+
+/// Recheck exact scope, ownership, writable controller and unchanged prior
+/// quota. This intentionally does not scan receipt ownership: the runner owns
+/// that protocol, and its Prepared receipt already exists on the second check.
+#[cfg(target_os = "linux")]
+pub fn validate_cpu_throttle_admission_live(
+    target: &ProcessIdentity,
+    admission: &CpuThrottleAdmission,
+) -> Result<(), ActionError> {
+    admission.validate(target)?;
+    let group = ThrottleCgroup::open(
+        admission.scope.cgroup_path.clone(),
+        PathBuf::from(format!("/sys/fs/cgroup{}", admission.scope.cgroup_path)),
+    )?;
+    check_admission_scope(target, admission, &group)?;
+    let desired = CpuBandwidthLimit::new(admission.applied_quota_us, admission.applied_period_us)?;
+    admission.check_limits(read_cpu_limit(&group.pinned_directory(), true)?, desired)?;
+    open_cpu_max(&group.pinned_directory())?;
+    check_admission_scope(target, admission, &group)?;
+    admission.check_limits(read_cpu_limit(&group.pinned_directory(), true)?, desired)?;
+    check_admission_scope(target, admission, &group)
+}
+
+#[cfg(target_os = "linux")]
+fn check_admission_scope(
+    target: &ProcessIdentity,
+    admission: &CpuThrottleAdmission,
+    group: &ThrottleCgroup,
+) -> Result<(), ActionError> {
+    let current = super::dispatch::ensure_cgroup_target(target)?;
+    group.check_current_path(&current)?;
+    group.check_owner(target.uid)?;
+    if ReversalScope::capture(&current, &group.handle)? != admission.scope {
+        return Err(ActionError::Failed(
+            "automatic CPU throttle cgroup or namespace identity changed".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn capture_cpu_throttle_admission(
+    _target: &ProcessIdentity,
+) -> Result<CpuThrottleAdmission, ActionError> {
+    Err(ActionError::Failed(
+        "automatic CPU throttle requires Linux cgroup v2".into(),
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn validate_cpu_throttle_admission_live(
+    _target: &ProcessIdentity,
+    _admission: &CpuThrottleAdmission,
+) -> Result<(), ActionError> {
+    Err(ActionError::Failed(
+        "automatic CPU throttle requires Linux cgroup v2".into(),
+    ))
+}
+
 /// Check a finite controller limit against the requested maximum bandwidth.
 /// Invalid observations/configuration are errors; a valid unlimited limit (-1)
 /// is an observed failure to meet the cap, not missing evidence.
@@ -215,6 +443,29 @@ pub struct CpuThrottleActionRunner {
     reversal_journal: Option<Arc<ReversalJournal>>,
     #[cfg(target_os = "linux")]
     reversal_ownership_root: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    automatic_authority: Option<CpuThrottleAuthority>,
+}
+
+#[cfg(target_os = "linux")]
+type CpuThrottlePrewriteFn = dyn Fn(&PlanAction) -> Result<(), ActionError> + Send + Sync;
+
+/// A serialized admission alone cannot authorize an automatic write. Keep its
+/// revocable guard attached to the same execution-local runner configuration.
+#[cfg(target_os = "linux")]
+struct CpuThrottleAuthority {
+    admission: CpuThrottleAdmission,
+    check: Arc<CpuThrottlePrewriteFn>,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for CpuThrottleAuthority {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CpuThrottleAuthority")
+            .field("admission", &self.admission)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -375,6 +626,19 @@ impl ThrottleCgroup {
         }
         Ok(())
     }
+
+    fn check_owner(&self, uid: u32) -> Result<(), ActionError> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = self.handle.metadata().map_err(|error| {
+            ActionError::Failed(format!("cannot inspect delegated CPU cgroup: {error}"))
+        })?;
+        if !metadata.is_dir() || metadata.uid() != uid {
+            return Err(ActionError::Failed(
+                "automatic CPU throttle requires a cgroup owned by the target user".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl CpuThrottleActionRunner {
@@ -387,6 +651,8 @@ impl CpuThrottleActionRunner {
             reversal_journal: None,
             #[cfg(target_os = "linux")]
             reversal_ownership_root: None,
+            #[cfg(target_os = "linux")]
+            automatic_authority: None,
         }
     }
 
@@ -409,6 +675,22 @@ impl CpuThrottleActionRunner {
         self
     }
 
+    /// Require this exact reserved scope and quota transition, with revocable
+    /// authority checked before and after durable receipt synchronization.
+    /// Automatic execution additionally requires an attached reversal journal.
+    #[cfg(target_os = "linux")]
+    pub fn with_cpu_throttle_admission(
+        mut self,
+        admission: CpuThrottleAdmission,
+        check: impl Fn(&PlanAction) -> Result<(), ActionError> + Send + Sync + 'static,
+    ) -> Self {
+        self.automatic_authority = Some(CpuThrottleAuthority {
+            admission,
+            check: Arc::new(check),
+        });
+        self
+    }
+
     /// Execute a throttle action on a process.
     #[cfg(target_os = "linux")]
     fn execute_throttle(
@@ -417,7 +699,19 @@ impl CpuThrottleActionRunner {
         deadline: &ActionDeadline,
     ) -> Result<AppliedThrottle, ActionError> {
         deadline.check()?;
-        self.config.validated_limit()?;
+        let maximum = self.config.validated_limit()?;
+        if let Some(authority) = &self.automatic_authority {
+            authority.admission.validate_action(action)?;
+            if self.reversal_journal.is_none()
+                || maximum.quota_us != authority.admission.applied_quota_us
+                || maximum.period_us != authority.admission.applied_period_us
+            {
+                return Err(ActionError::Failed(
+                    "automatic CPU throttle requires its admitted cap and a durable reversal journal"
+                        .into(),
+                ));
+            }
+        }
         let pid = action.target.pid.0;
         let checked_path = super::dispatch::ensure_cgroup_target(&action.target)?;
         debug!(
@@ -455,6 +749,11 @@ impl CpuThrottleActionRunner {
             },
         };
         deadline.check()?;
+        if self.automatic_authority.is_some() && !scope.is_v2() {
+            return Err(ActionError::Failed(
+                "automatic CPU throttle requires the admitted cgroup-v2 controller".into(),
+            ));
+        }
         if !scope.is_v2() {
             if let Some(journal) = &self.reversal_journal {
                 journal.record_unsupported(
@@ -463,7 +762,7 @@ impl CpuThrottleActionRunner {
                 )?;
             }
         }
-        let (limit, reversal) = self.apply_throttle_with_reversal(
+        let (limit, reversal) = self.apply_throttle_with_authority(
             &scope.controller().pinned_directory(),
             scope.is_v2(),
             || {
@@ -474,7 +773,28 @@ impl CpuThrottleActionRunner {
                 scope.unified.check_current_path(&checked_path)?;
                 deadline.check()
             },
+            |before, applied| {
+                if let Some(authority) = &self.automatic_authority {
+                    authority.admission.check_limits(before, applied)?;
+                    check_admission_scope(&action.target, &authority.admission, &scope.unified)?;
+                    open_cpu_max(&scope.controller().pinned_directory())?;
+                    (authority.check)(action)?;
+                }
+                deadline.check()
+            },
             |before, applied| match &self.reversal_journal {
+                Some(journal) if self.automatic_authority.is_some() => {
+                    let authority = self.automatic_authority.as_ref().ok_or_else(|| {
+                        ActionError::Failed("automatic CPU authority became unavailable".into())
+                    })?;
+                    journal
+                        .prepare_automatic_throttle(
+                            action,
+                            &authority.admission,
+                            &scope.unified.handle,
+                        )
+                        .map(Some)
+                }
                 Some(journal) if scope.is_v2() => journal
                     .prepare(
                         action,
@@ -545,7 +865,11 @@ impl CpuThrottleActionRunner {
                 &expected.pinned_directory(),
             )?;
         }
-        scope.check_directories()
+        scope.check_directories()?;
+        if let Some(authority) = &self.automatic_authority {
+            check_admission_scope(&action.target, &authority.admission, &scope.unified)?;
+        }
+        Ok(())
     }
 
     /// Tighten a controller without increasing a pre-existing bandwidth limit.
@@ -562,7 +886,7 @@ impl CpuThrottleActionRunner {
             .map(|(limit, _)| limit)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", test))]
     fn apply_throttle_with_reversal(
         &self,
         directory: &Path,
@@ -573,10 +897,26 @@ impl CpuThrottleActionRunner {
             CpuBandwidthLimit,
         ) -> Result<Option<PreparedReversal>, ActionError>,
     ) -> Result<(CpuBandwidthLimit, Option<PreparedReversal>), ActionError> {
+        self.apply_throttle_with_authority(directory, is_v2, revalidate, |_, _| Ok(()), prepare)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn apply_throttle_with_authority(
+        &self,
+        directory: &Path,
+        is_v2: bool,
+        revalidate: impl Fn() -> Result<(), ActionError>,
+        before_write: impl Fn(CpuBandwidthLimit, CpuBandwidthLimit) -> Result<(), ActionError>,
+        prepare: impl FnOnce(
+            CpuBandwidthLimit,
+            CpuBandwidthLimit,
+        ) -> Result<Option<PreparedReversal>, ActionError>,
+    ) -> Result<(CpuBandwidthLimit, Option<PreparedReversal>), ActionError> {
         let maximum = self.config.validated_limit()?;
         revalidate()?;
         let current = read_cpu_limit(directory, is_v2)?;
         let desired = desired_cpu_limit(current, maximum, is_v2)?;
+        before_write(current, desired)?;
         // The durable before/applied values come from this exact observation,
         // followed by the existing final revalidation and concurrent-change check.
         let reversal = prepare(current, desired)?;
@@ -601,9 +941,15 @@ impl CpuThrottleActionRunner {
                     )
                 };
                 // Controller reads and receipt persistence can consume the budget.
+                before_write(current, desired)?;
+                if read_cpu_limit(directory, is_v2)? != current {
+                    return Err(ActionError::Failed(
+                        "CPU limits changed during final throttle authorization".into(),
+                    ));
+                }
                 revalidate()?;
                 write_attempted = true;
-                fs::write(&path, value).map_err(|error| {
+                write_cpu_control(&path, &value).map_err(|error| {
                     if error.kind() == std::io::ErrorKind::PermissionDenied {
                         ActionError::PermissionDenied
                     } else {
@@ -921,8 +1267,68 @@ fn select_cpu_controller(
 
 #[cfg(target_os = "linux")]
 fn read_cpu_control(path: &Path) -> Result<String, ActionError> {
-    fs::read_to_string(path)
-        .map_err(|error| ActionError::Failed(format!("cannot read {}: {error}", path.display())))
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|error| ActionError::Failed(format!("cannot read {}: {error}", path.display())))?;
+    if !file
+        .metadata()
+        .map_err(|error| ActionError::Failed(error.to_string()))?
+        .is_file()
+    {
+        return Err(ActionError::Failed(
+            "CPU controller is not a regular kernel file".into(),
+        ));
+    }
+    let mut content = String::new();
+    file.take(129)
+        .read_to_string(&mut content)
+        .map_err(|error| ActionError::Failed(format!("cannot read {}: {error}", path.display())))?;
+    if content.len() > 128 {
+        return Err(ActionError::Failed(
+            "CPU controller observation exceeds its bounded size".into(),
+        ));
+    }
+    Ok(content)
+}
+
+/// Opening without truncation proves access but never changes a CPU limit.
+#[cfg(target_os = "linux")]
+fn open_cpu_max(directory: &Path) -> Result<fs::File, ActionError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(directory.join("cpu.max"))
+        .map_err(|error| {
+            ActionError::Failed(format!("cpu.max requires read/write access: {error}"))
+        })?;
+    if !file
+        .metadata()
+        .map_err(|error| ActionError::Failed(error.to_string()))?
+        .is_file()
+    {
+        return Err(ActionError::Failed(
+            "cpu.max is not a regular kernel controller file".into(),
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(target_os = "linux")]
+fn write_cpu_control(path: &Path, value: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?
+        .write_all(value.as_bytes())
 }
 
 fn parse_cpu_limit(
@@ -981,6 +1387,114 @@ fn read_cpu_limit(directory: &Path, is_v2: bool) -> Result<CpuBandwidthLimit, Ac
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cpu_admission() -> CpuThrottleAdmission {
+        let boot = "11111111-2222-4333-8444-555555555555";
+        CpuThrottleAdmission {
+            target: ProcessIdentity::new(123, pt_common::StartId::from_linux(boot, 456, 123), 1000),
+            scope: ReversalScope {
+                cgroup_path: "/delegated-leaf".into(),
+                device: 42,
+                inode: 43,
+                mount_id: 44,
+                boot_id: boot.into(),
+                mount_namespace_device: 45,
+                mount_namespace_inode: 46,
+                cgroup_namespace_device: 45,
+                cgroup_namespace_inode: 47,
+            },
+            before_quota_us: 50_000,
+            before_period_us: 100_000,
+            applied_quota_us: 25_000,
+            applied_period_us: 100_000,
+        }
+    }
+
+    #[test]
+    fn automatic_admission_requires_complete_bound_identity_and_strict_tightening() {
+        let admission = cpu_admission();
+        admission.validate(&admission.target).unwrap();
+        for change in [
+            "target",
+            "pid",
+            "birth",
+            "quality",
+            "path",
+            "root",
+            "inode",
+            "mount",
+            "namespace",
+            "unlimited_applied",
+            "equivalent",
+            "stricter",
+            "period",
+            "different_default",
+        ] {
+            let mut altered = admission.clone();
+            let mut target = admission.target.clone();
+            match change {
+                "target" => target.uid += 1,
+                "pid" => altered.target.pid.0 = 1,
+                "birth" => altered.target.start_id.0.push_str(":unexpected"),
+                "quality" => altered.target.quality = IdentityQuality::PidOnly,
+                "path" => altered.scope.cgroup_path = "/a/../b".into(),
+                "root" => altered.scope.cgroup_path = "/".into(),
+                "inode" => altered.scope.inode = 0,
+                "mount" => altered.scope.mount_id = 0,
+                "namespace" => altered.scope.cgroup_namespace_inode = 0,
+                "unlimited_applied" => altered.applied_quota_us = -1,
+                "equivalent" => {
+                    altered.before_quota_us = 50_000;
+                    altered.before_period_us = 200_000;
+                }
+                "stricter" => altered.before_quota_us = 20_000,
+                "period" => altered.before_period_us = 0,
+                "different_default" => altered.applied_quota_us = 20_000,
+                _ => unreachable!(),
+            }
+            if change != "target" {
+                target = altered.target.clone();
+            }
+            assert!(altered.validate(&target).is_err(), "accepted {change}");
+        }
+        let mut encoded = serde_json::to_value(&admission).unwrap();
+        encoded["untrusted_override"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<CpuThrottleAdmission>(encoded).is_err());
+    }
+
+    #[test]
+    fn automatic_cpu_charge_uses_conservative_prior_capacity() {
+        let mut admission = cpu_admission();
+        assert_eq!(admission.affected_cpu_cores(8).unwrap(), 0.5);
+        admission.before_quota_us = 100_000;
+        assert_eq!(admission.affected_cpu_cores(8).unwrap(), 1.0);
+        admission.before_quota_us = 200_000;
+        assert_eq!(admission.affected_cpu_cores(1).unwrap(), 1.0);
+        admission.before_quota_us = -1;
+        assert_eq!(admission.affected_cpu_cores(128).unwrap(), 128.0);
+        assert!(admission.affected_cpu_cores(0).is_err());
+        admission.before_quota_us = i64::MAX;
+        assert_eq!(
+            admission.affected_cpu_cores(u32::MAX).unwrap(),
+            f64::from(u32::MAX)
+        );
+
+        admission.before_quota_us = 30_000;
+        // 0.3 is rounded below 3/10 in IEEE binary64. Charging that lower
+        // value would admit capacity just beyond an exact budget boundary.
+        assert_eq!(
+            admission.affected_cpu_cores(8).unwrap().to_bits(),
+            0.3_f64.to_bits() + 1,
+        );
+        admission.before_quota_us = 60_000;
+        assert_eq!(
+            admission.affected_cpu_cores(8).unwrap().to_bits(),
+            0.6_f64.to_bits() + 1,
+        );
+        admission.before_quota_us = 50_000;
+        admission.before_period_us = 125_000;
+        assert_eq!(admission.affected_cpu_cores(8).unwrap(), 0.4);
+    }
 
     #[test]
     fn cpu_throttle_config_defaults() {
@@ -1161,6 +1675,133 @@ mod tests {
                 supervisor_restart: None,
                 memory_cap: None,
             }
+        }
+
+        #[test]
+        fn automatic_admission_accepts_reporting_but_rejects_staged_or_mutating_hooks() {
+            let admission = cpu_admission();
+            let mut action = throttle_action();
+            action.target = admission.target.clone();
+            action.on_failure.push(crate::plan::ActionHook {
+                action: "report_failure".into(),
+                details: None,
+            });
+            admission.validate_action(&action).unwrap();
+            let mut changed = action.clone();
+            changed.stage = 1;
+            assert!(admission.validate_action(&changed).is_err());
+            changed = action.clone();
+            changed.on_failure[0].action = "kill".into();
+            assert!(admission.validate_action(&changed).is_err());
+            let runner = CpuThrottleActionRunner::with_defaults()
+                .with_cpu_throttle_admission(admission, |_| Ok(()));
+            let error = runner.execute(&action).unwrap_err().to_string();
+            assert!(error.contains("durable reversal journal"), "{error}");
+        }
+
+        #[test]
+        fn automatic_prewrite_guard_rechecks_after_receipt_and_preserves_revoked_controls() {
+            for revoke_at in [1, 2, 3] {
+                let fixture = controller_fixture(true, "50000", "100000");
+                let before = fs::read_to_string(fixture.path().join("cpu.max")).unwrap();
+                let calls = std::cell::Cell::new(0);
+                let prepared = std::cell::Cell::new(false);
+                let admission = cpu_admission();
+                let result = CpuThrottleActionRunner::with_defaults()
+                    .apply_throttle_with_authority(
+                        fixture.path(),
+                        true,
+                        || Ok(()),
+                        |current, desired| {
+                            calls.set(calls.get() + 1);
+                            assert_eq!(prepared.get(), calls.get() > 1);
+                            admission.check_limits(current, desired)?;
+                            if calls.get() == revoke_at {
+                                return Err(ActionError::Failed(
+                                    "automatic authority revoked".into(),
+                                ));
+                            }
+                            Ok(())
+                        },
+                        |_, _| {
+                            prepared.set(true);
+                            Ok(None)
+                        },
+                    );
+                if revoke_at <= 2 {
+                    assert!(result.is_err());
+                    assert_eq!(calls.get(), revoke_at);
+                    assert_eq!(
+                        fs::read_to_string(fixture.path().join("cpu.max")).unwrap(),
+                        before
+                    );
+                } else {
+                    assert!(result.is_ok());
+                    assert_eq!(calls.get(), 2, "authority is checked only before mutation");
+                    assert_eq!(
+                        fs::read_to_string(fixture.path().join("cpu.max")).unwrap(),
+                        "25000 100000"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn automatic_prewrite_refuses_changed_exact_limits_and_last_moment_interference() {
+            let admission = cpu_admission();
+            for (quota, period) in [(100_000, 200_000), (75_000, 100_000)] {
+                let fixture = controller_fixture(true, &quota.to_string(), &period.to_string());
+                let before = fs::read_to_string(fixture.path().join("cpu.max")).unwrap();
+                assert!(CpuThrottleActionRunner::with_defaults()
+                    .apply_throttle_with_authority(
+                        fixture.path(),
+                        true,
+                        || Ok(()),
+                        |current, desired| admission.check_limits(current, desired),
+                        |_, _| panic!("changed admission must refuse before creating a receipt"),
+                    )
+                    .is_err());
+                assert_eq!(
+                    fs::read_to_string(fixture.path().join("cpu.max")).unwrap(),
+                    before
+                );
+            }
+            let fixture = controller_fixture(true, "50000", "100000");
+            let path = fixture.path().join("cpu.max");
+            let checks = std::cell::Cell::new(0);
+            assert!(CpuThrottleActionRunner::with_defaults()
+                .apply_throttle_with_authority(
+                    fixture.path(),
+                    true,
+                    || Ok(()),
+                    |current, desired| {
+                        checks.set(checks.get() + 1);
+                        admission.check_limits(current, desired)?;
+                        if checks.get() == 2 {
+                            fs::write(&path, "17000 100000").unwrap();
+                        }
+                        Ok(())
+                    },
+                    |_, _| Ok(None),
+                )
+                .is_err());
+            assert_eq!(checks.get(), 2);
+            assert_eq!(fs::read_to_string(path).unwrap(), "17000 100000");
+        }
+
+        #[test]
+        fn automatic_access_probe_is_read_only_and_controller_evidence_is_bounded() {
+            let fixture = controller_fixture(true, "50000", "100000");
+            let path = fixture.path().join("cpu.max");
+            let before = fs::read(&path).unwrap();
+            open_cpu_max(fixture.path()).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), before);
+            let linked = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(&path, linked.path().join("cpu.max")).unwrap();
+            assert!(open_cpu_max(linked.path()).is_err());
+            assert!(read_cpu_limit(linked.path(), true).is_err());
+            fs::write(&path, "9".repeat(129)).unwrap();
+            assert!(read_cpu_limit(fixture.path(), true).is_err());
         }
 
         fn throttle_scope_fixture(
