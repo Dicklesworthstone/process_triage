@@ -13311,7 +13311,8 @@ fn build_goal_plan_from_executable_actions(
                     return None;
                 }
             }
-            seen.insert(identity).then_some(action)
+            seen.insert((identity.pid.0, identity.start_id, identity.uid))
+                .then_some(action)
         })
         .collect();
     let executable_candidates: Vec<_> = candidates
@@ -13345,7 +13346,10 @@ fn build_goal_plan_from_executable_actions(
             fields.remove("goal_action_id");
             if let (Some(rank), Some(action)) = (rank, action) {
                 fields.insert("goal_rank".to_string(), serde_json::json!(rank));
-                fields.insert("goal_action_id".to_string(), serde_json::json!(action.action_id));
+                fields.insert(
+                    "goal_action_id".to_string(),
+                    serde_json::json!(action.action_id),
+                );
             }
         }
     }
@@ -16554,6 +16558,33 @@ mod executable_goal_tests {
         );
         assert_eq!(output.selected_pids, [100]);
         assert_eq!(candidates[1]["goal_selected"], false);
+        // Changing process-group metadata also cannot create a new process
+        // contribution, even if two otherwise valid stages retain that history.
+        let mut later = plan.actions[0].clone();
+        later.action_id = "throttle-later-group".into();
+        later.target.pgid = Some(999);
+        later.cpu_throttle.as_mut().unwrap().admission.target = later.target.clone();
+        let mut later_forecast = forecast.clone();
+        later_forecast.control = later.cpu_throttle.clone().unwrap();
+        candidates[1]["action_target"] = serde_json::json!(&later.target);
+        candidates[1]["cpu_throttle_prediction"] = serde_json::json!(&later_forecast);
+        plan.actions.push(later);
+        let output = build_goal_plan_from_executable_actions(
+            "CPU < 30%",
+            &parse_goal("CPU < 30%").unwrap(),
+            75.0,
+            &mut candidates,
+            &plan,
+            &GoalResourceSnapshot::default(),
+        )
+        .unwrap();
+        assert!(!output.result.feasible);
+        assert_eq!(output.selected_pids, [100]);
+        assert_eq!(
+            output.result.total_contributions,
+            [forecast.expected_host_fraction * 100.0]
+        );
+        plan.actions.truncate(1);
         let pressure = PlanningPressure {
             cpu_usage: Some(pt_core::collect::pressure::HostCpuWindow {
                 total_ticks: 400,
@@ -54856,7 +54887,7 @@ fn output_apply_nothing(
 fn run_agent_efficacy(global: &GlobalOpts, args: &AgentEfficacyArgs) -> ExitCode {
     use pt_core::collect::pressure::Unavailable;
     use pt_core::session::read_session_artifact_bounded;
-    use pt_core::verify::efficacy::summarize_resource_runs;
+    use pt_core::verify::efficacy::{summarize_resource_runs, SupplementalGoalEvidence};
 
     const MAX_PLAN_BYTES: u64 = 8 * 1024 * 1024;
     const MAX_OUTCOME_BYTES: u64 = 16 * 1024 * 1024;
@@ -55073,6 +55104,40 @@ fn run_agent_efficacy(global: &GlobalOpts, args: &AgentEfficacyArgs) -> ExitCode
             reason,
         });
     }
+    // Apply collects supplementary censuses only for a goal that needs them.
+    // Missing requested evidence is explicit; an ordinary host-only plan did
+    // not promise a separate descriptor, process, disk or port artifact.
+    let supplemental = needs_supplementary_goal_observations(&document).then(|| {
+        let all_actions: Vec<_> = plan.actions.iter().collect();
+        let (disk_mount, disk_error) =
+            match saved_disk_goal_mount(&document, predictions.as_ref(), &all_actions) {
+                Ok(mount) => (mount, None),
+                Err(reason) => (None, Some(reason)),
+            };
+        let scope = GoalObservationScope {
+            include_kernel_threads: document
+                .pointer("/args/include_kernel_threads")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            requested_ports: saved_goal_ports(&document),
+            disk_mount,
+        };
+        let mut observations = load_goal_observations(
+            &handle.dir.join("action"),
+            &plan,
+            &plan_sha256,
+            &replay.reports,
+            &current,
+            &scope,
+        );
+        if let Some(reason) = disk_error {
+            observations.unavailable.push(Unavailable {
+                source: "goal_disk_mount".into(),
+                reason,
+            });
+        }
+        (scope, observations)
+    });
     let plan_unchanged = match read_session_artifact_bounded(&plan_path, MAX_PLAN_BYTES) {
         Ok(bytes) => bytes.as_deref() == Some(plan_bytes.as_slice()),
         Err(error) => return unavailable("plan_recheck", error.to_string(), ExitCode::IoError),
@@ -55095,7 +55160,20 @@ fn run_agent_efficacy(global: &GlobalOpts, args: &AgentEfficacyArgs) -> ExitCode
             ExitCode::TimeoutError,
         );
     }
-    let report = summarize_resource_runs(&sid.0, &host_id, &replay, &saved_outcomes, &plan);
+    let report = summarize_resource_runs(
+        &sid.0,
+        &host_id,
+        &replay,
+        &saved_outcomes,
+        &plan,
+        supplemental
+            .as_ref()
+            .map(|(scope, observations)| SupplementalGoalEvidence {
+                observations,
+                predictions: predictions.as_ref(),
+                scope,
+            }),
+    );
     let partial = report.coverage.accepted_runs == 0
         || report.coverage.excluded_run_reports > 0
         || !replay.rejected.is_empty()
@@ -55134,6 +55212,7 @@ fn run_agent_efficacy(global: &GlobalOpts, args: &AgentEfficacyArgs) -> ExitCode
         "resource_artifact_bytes": pt_core::verify::relief_store::MAX_RESOURCE_ARTIFACT_BYTES,
         "resource_replay_bytes": pt_core::verify::relief_store::MAX_RESOURCE_REPLAY_BYTES,
         "resource_artifacts": pt_core::verify::relief_store::MAX_RESOURCE_ARTIFACTS,
+        "goal_observation_artifact_bytes": pt_core::verify::goal_observation::MAX_GOAL_OBSERVATION_BYTES,
     });
     match global.format {
         OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon => {
@@ -55156,9 +55235,11 @@ fn run_agent_efficacy(global: &GlobalOpts, args: &AgentEfficacyArgs) -> ExitCode
             };
             for resource in &report.resources {
                 println!(
-                    "  {} ({}): {} comparable, {} unavailable; mean observed-minus-predicted {}, mean absolute error {}; ratio mean {}, median {} ({} positive forecasts; {} zero forecasts)",
+                    "  {} ({}): {} observed ({} worsened), {} comparable forecasts, {} unavailable comparisons; mean observed-minus-predicted {}, mean absolute error {}; ratio mean {}, median {} ({} positive forecasts; {} zero forecasts)",
                     resource.resource,
                     resource.unit,
+                    resource.observed_runs,
+                    resource.worsened_observed_runs,
                     resource.comparable_runs,
                     resource.unavailable_runs,
                     show(resource.mean_signed_error),
@@ -55168,6 +55249,47 @@ fn run_agent_efficacy(global: &GlobalOpts, args: &AgentEfficacyArgs) -> ExitCode
                     resource.ratio_runs,
                     resource.zero_forecast_runs,
                 );
+            }
+            if let Some(coverage) = &report.goal_coverage {
+                println!(
+                    "  Saved goal observations: {} accepted, {} missing, {} rejected artifacts, {} excluded reports",
+                    coverage.accepted_runs,
+                    coverage.missing_runs,
+                    coverage.rejected_artifacts,
+                    coverage.excluded_run_reports,
+                );
+                let occupied = |value: Option<bool>| match value {
+                    Some(true) => "occupied",
+                    Some(false) => "available",
+                    None => "unknown",
+                };
+                for run in report.runs.iter().take(8) {
+                    println!("  Apply run {}:", run.binding.run_id);
+                    for resource in run.resources.iter().filter(|resource| {
+                        matches!(
+                            resource.resource.as_str(),
+                            "file_descriptors" | "process_count" | "disk"
+                        )
+                    }) {
+                        println!(
+                            "    {} ({}): {} -> {}; observed improvement {}, original forecast {}",
+                            resource.resource,
+                            resource.unit,
+                            show(resource.before),
+                            show(resource.after),
+                            show(resource.observed),
+                            show(resource.predicted),
+                        );
+                    }
+                    for port in run.ports.iter().take(8) {
+                        println!(
+                            "    Port {}: {} -> {}",
+                            port.port,
+                            occupied(port.before_occupied),
+                            occupied(port.after_occupied),
+                        );
+                    }
+                }
             }
             for delta in replay.reports.iter().take(8) {
                 if !delta.memory_caps.is_empty() {
@@ -55182,6 +55304,12 @@ fn run_agent_efficacy(global: &GlobalOpts, args: &AgentEfficacyArgs) -> ExitCode
             }
             for rejected in &replay.rejected {
                 println!("  Rejected {}: {}", rejected.artifact_file, rejected.reason);
+            }
+            for rejected in &report.goal_rejected {
+                println!(
+                    "  Rejected goal observation {}: {}",
+                    rejected.artifact_file, rejected.reason
+                );
             }
             for unavailable in &report.unavailable {
                 println!(

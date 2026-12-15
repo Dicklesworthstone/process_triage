@@ -1481,17 +1481,30 @@ so an empty or incomplete history remains visible. This command reviews
 historical measurements from the current boot. Use `agent verify` to inspect
 the actions' current postconditions.
 
-For memory, host CPU and file-descriptor forecasts, the report counts complete,
-comparable and unknown observations and summarizes prediction errors. Each
-accepted apply run contributes its host measurement once, even when it contains
-several actions or process rows. These are per-run comparisons, not a sum of
-memory freed or a claim about which action caused a host-wide change.
+For memory and host CPU, the report compares the original forecasts with the
+saved host observations. When a session requested descriptor, process-count,
+disk or port goals, it also joins the saved goal observations by the exact apply
+run. Descriptor and process recovery use the decrease between complete censuses
+in the same observer scope. Disk recovery uses the increase in available bytes
+on the planned filesystem, with its mount identity and total capacity checked.
+The report shows observation coverage separately from forecast comparability;
+missing requested artifacts and rejected supplemental history remain explicit
+without discarding independent host measurements.
+
+Descriptor, process-count and disk forecasts cover successful direct kills,
+counting each process incarnation once across execution stages. Known subtotals
+remain visible when a complete forecast is unavailable. Each accepted apply run
+contributes its measured change once, even when it contains several actions.
+These comparisons describe run-level associations; other workloads can affect
+the observed host, process-census and filesystem changes.
 Observed-to-predicted ratios and prediction-relative absolute error percentages
 require a positive prediction; missing or zero forecasts cannot produce a ratio.
 A negative observed recovery remains a deterioration rather than being clipped
-to zero. Missing measurements remain unknown. Process descriptor forecasts
-are never compared with host file-handle counts; their error statistics remain
-unavailable until a matching descriptor observation exists.
+to zero. Missing measurements remain unknown, and host file-handle counts remain
+separate from process descriptor censuses. Requested ports have separate
+before/after occupancy rows: an already free port is not a new release, and a
+partial census cannot establish absence. Port transitions have no invented
+numerical forecast or per-action release attribution.
 
 Memory-cap rows retain the separately observed local high/OOM events, charged
 memory and PSI effects. An engaged `memory.high` cap can increase local stalls;
@@ -2420,7 +2433,7 @@ The existing abandonment, policy, protection, identity, process-tree, and data-l
 
 After a quantitative goal run, `agent apply` reports `goal_progress.goal_attainment` and saves it in `action/goal_progress.json`. The `met` field compares each requested threshold with the measured host or filesystem change. CPU and process-count upper bounds use the final measured level. A port is free when the comparable endpoint census shows it unoccupied. For an AND goal one measured failure decides the result, and for an OR goal one measured success decides it. If missing evidence could change the answer, `met` is `null`. Each branch includes its observed value or the reason it could not be measured. A no-op or preview reports an unmeasured goal in the response.
 
-`agent verify` replays the original request against each validated apply window and lists the results in `goal_attainment.runs`, alongside the corresponding run and action IDs. The saved host windows retain available memory and interval CPU. Branches requiring a port-binding, process, descriptor or filesystem census stay unmeasured during replay. A resumed session can have several windows, each with its own verdict.
+`agent verify` replays the original request against each validated apply window and lists the results in `goal_attainment.runs`, alongside the corresponding run and action IDs. The saved host windows retain available memory and interval CPU. Port, process, descriptor and filesystem goals use their separately saved censuses when the exact run, observation scope and filesystem identities validate; missing or incompatible measurements stay unknown. `agent efficacy` uses those same saved observations to compare original forecasts with measured changes. A resumed session can have several windows, each with its own verdict.
 
 For `cpu-pressure`, `mem-pressure`, and `io-pressure`, apply and historical verify report the before and after host PSI **some avg10** percentages for the requested resource. `observed_effect` is improved, unchanged, worsened, or unknown. `relieve` reports each resource and marks opposing changes as mixed. Missing readings leave the combined direction unknown unless opposing changes are already established. These qualitative requests have no numerical pass threshold, so `met` stays null. A goal with an explicit limit also reports `met` from the observed endpoint. For example, falling from 20% to 5% improves CPU pressure, meets `cpu-pressure <= 5%`, and leaves `cpu-pressure < 5%` unmet. Missing or incomparable execution windows leave the verdict unknown. The measurements describe the whole host during the recorded execution window.
 

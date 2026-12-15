@@ -5503,6 +5503,237 @@ fn agent_verify_and_efficacy_replay_memory_caps_without_confusing_history_with_c
     );
 }
 
+/// Replay constructed historical artifacts through the real read-only command.
+/// The recorded target is absent; this never signals a process or reclaims disk.
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_efficacy_replays_saved_goal_censuses_disk_and_ports_read_only() {
+    use pt_common::StartId;
+    use pt_core::verify::goal_observation::GoalObservationArtifact;
+    use pt_core::verify::relief::{capture_resource_observation, ResourceObservationArtifact};
+    use pt_core::verify::resource_prediction::{
+        ResourcePredictionSnapshot, RESOURCE_PREDICTION_SCHEMA_VERSION,
+    };
+    use sha2::Digest;
+
+    let data_dir = TempDir::new().unwrap().keep();
+    let config_dir = TempDir::new().unwrap().keep();
+    write_test_policy(&config_dir);
+    let current = capture_resource_observation();
+    let boot = current.boot_id.as_deref().expect("Linux boot identity");
+    let hz = current.clock_ticks_per_second.expect("kernel clock rate");
+    let base_ns = current
+        .monotonic_start_ns
+        .expect("Linux boot clock")
+        .checked_sub(10_000_000_000)
+        .expect("fixture host has been up for ten seconds");
+    let pid = i32::MAX as u32;
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    let target = ProcessIdentity::new(pid, StartId::from_linux(boot, 1, pid), 1000);
+    let action = plan_action(Action::Kill, &target);
+    let session = session_with_plan(&data_dir, action.clone());
+    let handle = SessionStore::at_data_dir(&data_dir)
+        .open(&SessionId::parse(&session).unwrap())
+        .unwrap();
+    let plan_path = handle.dir.join("decision/plan.json");
+    let mut document: Value = serde_json::from_slice(&fs::read(&plan_path).unwrap()).unwrap();
+    let planning_at = chrono::Utc::now() - chrono::Duration::seconds(12);
+    let executed_at = chrono::Utc::now() - chrono::Duration::seconds(8);
+    let mount = serde_json::json!({
+        "boot_id": boot, "mount_namespace_device": 1, "mount_namespace_inode": 13,
+        "mount_id": 3, "device_major": 8, "device_minor": 1, "filesystem_type": "ext4",
+        "mount_root_sha256": "1".repeat(64), "mount_source_sha256": "2".repeat(64),
+        "mount_options_sha256": "3".repeat(64),
+    });
+    let disk = |available: u64| {
+        serde_json::json!({
+            "identity": mount, "mount_point": "/recorded-fixture-filesystem",
+            "total_bytes": 16384, "free_bytes": available, "available_bytes": available,
+            "error": null, "deleted_allocated_bytes": 4096,
+            "known_holder_count": 1, "ownership_complete": true,
+        })
+    };
+    document["generated_at"] = serde_json::json!(planning_at);
+    document["goal"] = serde_json::json!(
+        "free 8 FDs AND free 1 processes AND free-disk 4KB on /recorded-fixture-filesystem AND release port 9000 AND release port 9001"
+    );
+    document["goal_summary"] =
+        serde_json::json!({"resource_observations": {"disk": {"mount": disk(1000)}}});
+    let predictions = serde_json::json!({
+        "schema_version": RESOURCE_PREDICTION_SCHEMA_VERSION,
+        "session_id": session, "plan_id": document["plan_id"], "generated_at": planning_at,
+        "actions": [{
+            "action_id": action.action_id, "action": "kill", "target": target,
+            "memory": null, "cpu": null,
+            "file_descriptors": {"count": 8, "observed_at_unix_ms": planning_at.timestamp_millis()},
+            "disk": {"mount": mount, "allocated_bytes": 4096, "observed_at_unix_ms": planning_at.timestamp_millis()},
+            "unavailable": [],
+        }],
+    });
+    document["resource_predictions"] = predictions.clone();
+    let plan_bytes = serde_json::to_vec_pretty(&document).unwrap();
+    fs::write(&plan_path, &plan_bytes).unwrap();
+    let plan: Plan = serde_json::from_slice(&plan_bytes).unwrap();
+    serde_json::from_value::<ResourcePredictionSnapshot>(predictions.clone())
+        .unwrap()
+        .validate(&plan)
+        .expect("valid original planning forecasts");
+    let plan_sha256 = hex::encode(sha2::Sha256::digest(&plan_bytes));
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let execution_clock = serde_json::json!({
+        "boot_id": boot,
+        "ticks": u64::try_from(u128::from(base_ns + 2_000_000_000) * u128::from(hz) / 1_000_000_000).unwrap(),
+    });
+    let outcome = serde_json::json!({
+        "action_id": action.action_id, "pid": pid, "action": "kill", "target": target,
+        "status": "success", "executed_at": executed_at, "execution_clock": execution_clock,
+        "command": "recorded-goal-fixture-target", "parent_pid": 1, "resource_run_id": run_id,
+    });
+    let mut admission = outcome.clone();
+    admission["status"] = serde_json::json!("execution_started");
+    let action_dir = handle.dir.join("action");
+    fs::create_dir_all(&action_dir).unwrap();
+    fs::write(
+        action_dir.join("outcomes.jsonl"),
+        format!("{admission}\n{outcome}\n"),
+    )
+    .unwrap();
+    let sample = |offset_ms: u64, after: bool| {
+        let start = base_ns + offset_ms * 1_000_000;
+        let mut sample = serde_json::to_value(&current).unwrap();
+        sample["monotonic_start_ns"] = serde_json::json!(start);
+        sample["monotonic_end_ns"] = serde_json::json!(start + 1_000_000);
+        sample["pressure"]["sampled_at_ms"] =
+            serde_json::json!(current.pressure.sampled_at_ms - 10_000 + offset_ms);
+        sample["pressure"]["meminfo"]["total"] = serde_json::json!(512 * 1024 * 1024u64);
+        sample["pressure"]["meminfo"]["available"] = serde_json::json!(if after {
+            80 * 1024 * 1024u64
+        } else {
+            64 * 1024 * 1024u64
+        });
+        sample["processes"] = serde_json::json!([]);
+        sample["memory_caps"] = serde_json::json!([]);
+        sample
+    };
+    let artifact = serde_json::json!({
+        "schema_version": 1, "session_id": session, "plan_id": plan.plan_id,
+        "plan_sha256": plan_sha256, "run_id": run_id, "resource_predictions": predictions,
+        "actions": [{
+            "action_id": action.action_id, "action": "kill", "target": target,
+            "status": "success", "executed_at": executed_at, "execution_clock": execution_clock,
+        }],
+        "before": {"requested_duration_ms": 1000, "sample_interval_ms": 1000, "samples": [sample(100, false), sample(1101, false)]},
+        "after": {"requested_duration_ms": 1000, "sample_interval_ms": 1000, "samples": [sample(3000, true), sample(4001, true)]},
+    });
+    serde_json::from_value::<ResourceObservationArtifact>(artifact.clone()).unwrap();
+    fs::write(
+        action_dir.join(format!("resource_delta-{run_id}.json")),
+        serde_json::to_vec_pretty(&artifact).unwrap(),
+    )
+    .unwrap();
+    let snapshot = |after: bool| {
+        serde_json::json!({
+            "clock": {
+                "boot_id": boot,
+                "monotonic_start_ns": base_ns + if after { 5_000_000_000 } else { 0 },
+                "monotonic_end_ns": base_ns + if after { 5_001_000_000 } else { 1_000_000 },
+            },
+            "process_scope": {
+                "pid_namespace": {"device": 1, "inode": 12},
+                "mount_namespace": {"device": 1, "inode": 13},
+                "procfs": {"device": 2, "inode": 14}, "effective_uid": 1000, "include_kernel_threads": false,
+            },
+            "process_count": if after { 7 } else { 8 }, "total_fds": if after { 92 } else { 100 },
+            "network_namespace": {"device": 1, "inode": 15}, "ports_complete": true,
+            "ports": [{"port": 9000, "occupied": !after}, {"port": 9001, "occupied": false}],
+            "disk_space": disk(if after { 5096 } else { 1000 }),
+        })
+    };
+    let goals = serde_json::json!({
+        "schema_version": 1, "session_id": session, "plan_id": plan.plan_id,
+        "plan_sha256": plan_sha256, "run_id": run_id, "action_ids": [action.action_id],
+        "before": snapshot(false), "after": snapshot(true),
+    });
+    let goal_path = action_dir.join(format!("goal_observations-{run_id}.json"));
+    let persist_goals = |goals: &Value| {
+        serde_json::from_value::<GoalObservationArtifact>(goals.clone())
+            .expect("real saved goal schema");
+        fs::write(&goal_path, serde_json::to_vec_pretty(goals).unwrap()).unwrap();
+    };
+    let efficacy = |step: &str, expected_code: i32| {
+        let (code, document) = recorded_efficacy_command(&data_dir, &config_dir, &session, step);
+        assert_eq!(code, Some(expected_code), "{document}");
+        assert_eq!(document["read_only"], true);
+        document
+    };
+    let missing = efficacy("efficacy-requested-goals-missing", 3);
+    assert_eq!(missing["coverage"]["accepted_runs"], 1);
+    assert_eq!(missing["goal_coverage"]["accepted_runs"], 0);
+    assert_eq!(missing["goal_coverage"]["missing_runs"], 1);
+    persist_goals(&goals);
+    let reported = efficacy("efficacy-saved-goal-observations", 0);
+    assert_eq!(reported["goal_coverage"]["accepted_runs"], 1);
+    assert_eq!(reported["goal_coverage"]["missing_runs"], 0);
+    let row = |document: &Value, name: &str| {
+        document["runs"][0]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["resource"] == name)
+            .unwrap()
+            .clone()
+    };
+    for (name, expected) in [
+        ("file_descriptors", 8.0),
+        ("process_count", 1.0),
+        ("disk", 4096.0),
+    ] {
+        let resource = row(&reported, name);
+        assert_eq!(resource["predicted"].as_f64(), Some(expected));
+        assert_eq!(resource["observed"].as_f64(), Some(expected));
+        assert_eq!(resource["observed_to_predicted_ratio"].as_f64(), Some(1.0));
+        assert_eq!(resource["comparable"], true);
+    }
+    assert_eq!(reported["runs"][0]["ports"][0]["became_available"], true);
+    assert_eq!(reported["runs"][0]["ports"][1]["became_available"], false);
+
+    let mut partial = goals.clone();
+    partial["after"]["total_fds"] = serde_json::json!(108);
+    partial["after"]["process_count"] = serde_json::json!(9);
+    partial["after"]["disk_space"]["available_bytes"] = serde_json::json!(500);
+    partial["after"]["ports_complete"] = serde_json::json!(false);
+    persist_goals(&partial);
+    let worsened = efficacy("efficacy-signed-goal-changes-partial-ports", 0);
+    for (name, expected) in [
+        ("file_descriptors", -8.0),
+        ("process_count", -1.0),
+        ("disk", -500.0),
+    ] {
+        assert_eq!(row(&worsened, name)["observed"].as_f64(), Some(expected));
+    }
+    assert!(worsened["runs"][0]["ports"][0]["after_occupied"].is_null());
+    assert!(worsened["runs"][0]["ports"][0]["became_available"].is_null());
+
+    let mut foreign = goals.clone();
+    foreign["plan_sha256"] = serde_json::json!("a".repeat(64));
+    persist_goals(&foreign);
+    let rejected = efficacy("efficacy-rejected-goal-plan-binding", 3);
+    assert_eq!(rejected["coverage"]["accepted_runs"], 1);
+    assert_eq!(rejected["goal_coverage"]["accepted_runs"], 0);
+    assert_eq!(rejected["goal_coverage"]["rejected_artifacts"], 1);
+    assert_eq!(rejected["goal_rejected"].as_array().unwrap().len(), 1);
+    assert!(row(&rejected, "file_descriptors")["observed"].is_null());
+    assert_eq!(
+        row(&rejected, "memory")["observed"],
+        row(&reported, "memory")["observed"]
+    );
+    persist_goals(&goals);
+    assert_eq!(
+        efficacy("efficacy-goal-history-restored", 0)["runs"],
+        reported["runs"]
+    );
+}
+
 /// First letter of the process state from ps ('T' = stopped).
 fn state_of(pid: u32) -> Option<char> {
     let out = ProcessCommand::new("ps")

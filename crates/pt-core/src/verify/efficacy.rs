@@ -4,18 +4,33 @@
 //! journal before calling this module. A host-wide change is one observation per
 //! apply run, never a training label or an effect assigned to every action.
 
+use super::goal_observation::{
+    GoalObservationReplayReport, GoalObservationScope, RejectedGoalObservation,
+    ReplayedGoalObservations,
+};
 use super::relief::{
     MemoryCapResourceDelta, ObservedMetricDelta, PsiResourceDelta, ResourceDelta,
     ResourceEvidenceBinding,
 };
 use super::relief_store::{RejectedResourceArtifact, ResourceReplayReport, MAX_RESOURCE_ARTIFACTS};
-use super::resource_prediction::{ResourcePredictionComparison, RunResourcePredictionComparison};
+use super::resource_prediction::{
+    ResourcePredictionComparison, RunResourcePredictionComparison, ValidatedResourcePredictions,
+};
 use super::SavedActionOutcome;
 use crate::collect::pressure::Unavailable;
 use crate::decision::Action;
-use crate::plan::Plan;
+use crate::plan::{ActionRouting, Plan, PlanAction};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// All three inputs must come from the same canonical saved plan and replay.
+/// The optional forecasts are the original snapshot accepted by resource replay.
+#[derive(Clone, Copy)]
+pub struct SupplementalGoalEvidence<'a> {
+    pub observations: &'a GoalObservationReplayReport,
+    pub predictions: Option<&'a ValidatedResourcePredictions>,
+    pub scope: &'a GoalObservationScope,
+}
 
 #[derive(Debug, Serialize)]
 pub struct EfficacyReport {
@@ -23,9 +38,13 @@ pub struct EfficacyReport {
     pub host_id: String,
     pub evidence_scope: String,
     pub coverage: EfficacyCoverage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal_coverage: Option<GoalEfficacyCoverage>,
     pub resources: Vec<ResourceEfficacySummary>,
     pub runs: Vec<EfficacyRun>,
     pub rejected: Vec<RejectedResourceArtifact>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub goal_rejected: Vec<RejectedGoalObservation>,
     pub unavailable: Vec<Unavailable>,
     pub limitations: Vec<String>,
 }
@@ -40,17 +59,30 @@ pub struct EfficacyCoverage {
     pub unavailable_sources: usize,
 }
 
+#[derive(Debug, Default, Serialize)]
+pub struct GoalEfficacyCoverage {
+    pub accepted_runs: usize,
+    pub rejected_artifacts: usize,
+    pub excluded_run_reports: usize,
+    pub missing_runs: usize,
+    pub unavailable_sources: usize,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ResourceEfficacySummary {
     pub resource: String,
     pub unit: String,
     pub run_count: usize,
+    pub observed_runs: usize,
+    pub unavailable_observation_runs: usize,
     pub complete_forecast_runs: usize,
     pub comparable_runs: usize,
     pub unavailable_runs: usize,
     pub zero_forecast_runs: usize,
     /// Comparable observations with negative improvement are retained.
     pub worsened_runs: usize,
+    /// Negative measured change, including runs without a comparable forecast.
+    pub worsened_observed_runs: usize,
     pub ratio_runs: usize,
     pub relative_error_runs: usize,
     pub mean_signed_error: Option<f64>,
@@ -88,6 +120,8 @@ pub struct EfficacyRun {
     pub successful_action_ids: Vec<String>,
     pub resources: Vec<ResourceEfficacyObservation>,
     pub memory_caps: Vec<MemoryCapEfficacyObservation>,
+    pub goal_observations_available: bool,
+    pub ports: Vec<PortEfficacyObservation>,
     pub unavailable: Vec<Unavailable>,
 }
 
@@ -98,14 +132,32 @@ pub struct ResourceEfficacyObservation {
     pub predicted: Option<f64>,
     pub known_subtotal: Option<f64>,
     pub known_targets: usize,
-    /// Positive means more available memory or a lower fraction of busy CPU.
+    /// Positive means resource improvement. Censuses use before minus after;
+    /// memory and disk availability use after minus before.
     pub observed: Option<f64>,
+    pub before: Option<f64>,
+    pub after: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation_scope: Option<String>,
     pub observed_minus_predicted: Option<f64>,
     pub observed_to_predicted_ratio: Option<f64>,
     pub absolute_prediction_relative_error_percent: Option<f64>,
     pub complete: bool,
     pub comparable: bool,
     pub missing_action_ids: Vec<String>,
+    pub unavailable: Vec<String>,
+}
+
+/// Port occupancy is an observation, not a numerical recovery forecast or a
+/// claim that a particular action released an exclusive socket.
+#[derive(Debug, Serialize)]
+pub struct PortEfficacyObservation {
+    pub port: u16,
+    pub before_occupied: Option<bool>,
+    pub after_occupied: Option<bool>,
+    pub comparable: bool,
+    pub became_available: Option<bool>,
+    pub became_occupied: Option<bool>,
     pub unavailable: Vec<String>,
 }
 
@@ -135,9 +187,17 @@ enum Resource {
     Memory,
     Cpu,
     FileDescriptors,
+    ProcessCount,
+    Disk,
 }
 
-const RESOURCES: [Resource; 3] = [Resource::Memory, Resource::Cpu, Resource::FileDescriptors];
+const RESOURCES: [Resource; 5] = [
+    Resource::Memory,
+    Resource::Cpu,
+    Resource::FileDescriptors,
+    Resource::ProcessCount,
+    Resource::Disk,
+];
 
 impl Resource {
     fn name(self) -> &'static str {
@@ -145,6 +205,8 @@ impl Resource {
             Self::Memory => "memory",
             Self::Cpu => "cpu",
             Self::FileDescriptors => "file_descriptors",
+            Self::ProcessCount => "process_count",
+            Self::Disk => "disk",
         }
     }
 
@@ -153,17 +215,20 @@ impl Resource {
             Self::Memory => "bytes",
             Self::Cpu => "fraction_of_host_capacity",
             Self::FileDescriptors => "descriptor_count",
+            Self::ProcessCount => "processes",
+            Self::Disk => "bytes",
         }
     }
 
     fn prediction(
         self,
         comparison: &RunResourcePredictionComparison,
-    ) -> &ResourcePredictionComparison {
+    ) -> Option<&ResourcePredictionComparison> {
         match self {
-            Self::Memory => &comparison.memory,
-            Self::Cpu => &comparison.cpu,
-            Self::FileDescriptors => &comparison.file_descriptors,
+            Self::Memory => Some(&comparison.memory),
+            Self::Cpu => Some(&comparison.cpu),
+            Self::FileDescriptors => Some(&comparison.file_descriptors),
+            Self::ProcessCount | Self::Disk => None,
         }
     }
 
@@ -176,7 +241,7 @@ impl Resource {
             Self::Cpu if delta.cpu_capacity_comparable => {
                 delta.cpu.busy_percent.delta.map(|change| -change / 100.0)
             }
-            Self::Cpu | Self::FileDescriptors => None,
+            Self::Cpu | Self::FileDescriptors | Self::ProcessCount | Self::Disk => None,
         })
     }
 }
@@ -258,6 +323,17 @@ fn resource_observation(
         known_subtotal: None,
         known_targets: 0,
         observed,
+        before: match resource {
+            Resource::Memory => finite(delta.available_memory_bytes.before),
+            Resource::Cpu => finite(delta.cpu.busy_percent.before.map(|value| value / 100.0)),
+            _ => None,
+        },
+        after: match resource {
+            Resource::Memory => finite(delta.available_memory_bytes.after),
+            Resource::Cpu => finite(delta.cpu.busy_percent.after.map(|value| value / 100.0)),
+            _ => None,
+        },
+        observation_scope: None,
         observed_minus_predicted: None,
         observed_to_predicted_ratio: None,
         absolute_prediction_relative_error_percent: None,
@@ -273,7 +349,13 @@ fn resource_observation(
         );
         return row;
     };
-    let prediction = resource.prediction(comparison);
+    let Some(prediction) = resource.prediction(comparison) else {
+        note(
+            &mut row.unavailable,
+            "validated supplemental goal evidence is required for this resource",
+        );
+        return row;
+    };
     row.unavailable.clone_from(&prediction.unavailable);
     row.missing_action_ids
         .clone_from(&prediction.missing_action_ids);
@@ -452,6 +534,8 @@ fn summarize_resource(resource: Resource, runs: &[EfficacyRun]) -> ResourceEffic
         resource: resource.name().into(),
         unit: resource.unit().into(),
         run_count: rows.len(),
+        observed_runs: rows.iter().filter(|row| row.observed.is_some()).count(),
+        unavailable_observation_runs: rows.iter().filter(|row| row.observed.is_none()).count(),
         complete_forecast_runs: rows.iter().filter(|row| row.complete).count(),
         comparable_runs,
         unavailable_runs: rows.len() - comparable_runs,
@@ -462,6 +546,10 @@ fn summarize_resource(resource: Resource, runs: &[EfficacyRun]) -> ResourceEffic
         worsened_runs: rows
             .iter()
             .filter(|row| row.comparable && row.observed.is_some_and(|value| value < 0.0))
+            .count(),
+        worsened_observed_runs: rows
+            .iter()
+            .filter(|row| row.observed.is_some_and(|value| value < 0.0))
             .count(),
         ratio_runs: ratios.len(),
         relative_error_runs: relative.len(),
@@ -475,6 +563,517 @@ fn summarize_resource(resource: Resource, runs: &[EfficacyRun]) -> ResourceEffic
     }
 }
 
+fn goal_run_matches(run: &EfficacyRun, observed: &ReplayedGoalObservations) -> bool {
+    let Some(bounds) = run.binding.observation_bounds else {
+        return false;
+    };
+    !run.goal_observations_available
+        && observed.run_id == run.binding.run_id
+        && run.comparable
+        && run.before_window_complete
+        && run.after_window_complete
+        && bounds.before_first_start_ns <= bounds.before_last_end_ns
+        && bounds.before_last_end_ns <= bounds.after_first_start_ns
+        && bounds.after_first_start_ns <= bounds.after_last_end_ns
+        && bounds.before_last_end_ns < bounds.after_last_end_ns
+        && [&observed.before, &observed.after].iter().all(|snapshot| {
+            snapshot.clock.boot_id == run.binding.boot_id
+                && snapshot.clock.monotonic_start_ns <= snapshot.clock.monotonic_end_ns
+                && snapshot.clock.monotonic_end_ns - snapshot.clock.monotonic_start_ns
+                    <= super::relief::MAX_RESOURCE_WINDOW_MS * 1_000_000
+        })
+        && observed.before.clock.monotonic_end_ns <= bounds.before_first_start_ns
+        && observed.after.clock.monotonic_start_ns >= bounds.after_last_end_ns
+}
+
+fn goal_values(
+    resource: Resource,
+    observed: Option<&ReplayedGoalObservations>,
+    scope: &GoalObservationScope,
+) -> (Option<u64>, Option<u64>, Option<String>, Vec<String>) {
+    let Some(observed) = observed else {
+        return (
+            None,
+            None,
+            None,
+            vec![
+                "matching validated supplemental observations are unavailable for this run".into(),
+            ],
+        );
+    };
+    match resource {
+        Resource::FileDescriptors | Resource::ProcessCount => {
+            let valid_scope = observed
+                .before
+                .process_scope
+                .as_ref()
+                .zip(observed.after.process_scope.as_ref())
+                .is_some_and(|(before, after)| {
+                    before == after
+                        && before.pid_namespace.inode > 0
+                        && before.mount_namespace.inode > 0
+                        && before.procfs.inode > 0
+                        && before.include_kernel_threads == scope.include_kernel_threads
+                });
+            if !valid_scope {
+                return (None, None, None, vec![
+                    "matching complete process census scope is unavailable; host file handles are not a descriptor census".into(),
+                ]);
+            }
+            let (before, after) = match resource {
+                Resource::FileDescriptors => (observed.before.total_fds, observed.after.total_fds),
+                _ => (
+                    observed
+                        .before
+                        .process_count
+                        .filter(|count| *count <= u64::from(u32::MAX)),
+                    observed
+                        .after
+                        .process_count
+                        .filter(|count| *count <= u64::from(u32::MAX)),
+                ),
+            };
+            (
+                before,
+                after,
+                Some("same_observer_uid_pid_namespace_and_procfs_census".into()),
+                Vec::new(),
+            )
+        }
+        Resource::Disk => {
+            let disk = observed
+                .before
+                .disk_space
+                .as_ref()
+                .zip(observed.after.disk_space.as_ref())
+                .filter(|(before, after)| {
+                    before.identity == after.identity
+                        && scope.disk_mount.as_ref() == Some(&before.identity)
+                        && before.identity.boot_id == observed.before.clock.boot_id
+                        && before.total_bytes == after.total_bytes
+                        && before.validate_capacity().is_ok()
+                        && after.validate_capacity().is_ok()
+                });
+            match disk {
+                Some((before, after)) => (
+                    before.available_bytes,
+                    after.available_bytes,
+                    Some(format!("planned_filesystem:{}", before.identity.key())),
+                    Vec::new(),
+                ),
+                None => (None, None, None, vec![
+                    "matching valid available-byte readings on the planned filesystem and capacity are unavailable".into(),
+                ]),
+            }
+        }
+        _ => (None, None, None, Vec::new()),
+    }
+}
+
+fn saved_forecasts_match_run(
+    run: &EfficacyRun,
+    source: &ResourceDelta,
+    predictions: Option<&ValidatedResourcePredictions>,
+) -> bool {
+    let Some(predictions) = predictions else {
+        return false;
+    };
+    let Some(comparison) = source.prediction_comparison.as_ref() else {
+        return false;
+    };
+    let saved: BTreeSet<_> = comparison.successful_action_ids.iter().collect();
+    let actual: BTreeSet<_> = run.successful_action_ids.iter().collect();
+    comparison.prediction_generated_at == predictions.snapshot().generated_at
+        && !saved.is_empty()
+        && saved.len() == comparison.successful_action_ids.len()
+        && saved == actual
+        && run.unknown_attempts == 0
+}
+
+fn target_goal_forecast(
+    resource: Resource,
+    actions: &[&PlanAction],
+    predictions: Option<&ValidatedResourcePredictions>,
+    scope: &GoalObservationScope,
+) -> Option<u64> {
+    if matches!(resource, Resource::ProcessCount) {
+        return Some(1);
+    }
+    let predictions = predictions?;
+    let first = predictions.for_action(actions.first()?)?;
+    match resource {
+        Resource::FileDescriptors => {
+            let count = first.file_descriptors.as_ref()?;
+            actions
+                .iter()
+                .all(|action| {
+                    predictions
+                        .for_action(action)
+                        .and_then(|value| value.file_descriptors.as_ref())
+                        == Some(count)
+                })
+                .then_some(count.count)
+        }
+        Resource::Disk => {
+            let disk = first.disk.as_ref()?;
+            (scope.disk_mount.as_ref() == Some(&disk.mount)
+                && actions.iter().all(|action| {
+                    predictions
+                        .for_action(action)
+                        .and_then(|value| value.disk.as_ref())
+                        == Some(disk)
+                }))
+            .then_some(disk.allocated_bytes)
+        }
+        _ => None,
+    }
+}
+
+fn goal_resource_observation(
+    resource: Resource,
+    run: &EfficacyRun,
+    observed: Option<&ReplayedGoalObservations>,
+    plan: &Plan,
+    predictions: Option<&ValidatedResourcePredictions>,
+    scope: &GoalObservationScope,
+) -> ResourceEfficacyObservation {
+    let (before, after, observation_scope, errors) = goal_values(resource, observed, scope);
+    // Subtract integer counters before conversion, retaining a one-unit change
+    // even when each census exceeds f64's exact integer range.
+    let change = before.zip(after).map(|(before, after)| {
+        let difference = i128::from(after) - i128::from(before);
+        if matches!(resource, Resource::Disk) {
+            difference as f64
+        } else {
+            -difference as f64
+        }
+    });
+    let mut row = ResourceEfficacyObservation {
+        resource: resource.name().into(),
+        unit: resource.unit().into(),
+        predicted: None,
+        known_subtotal: None,
+        known_targets: 0,
+        observed: change,
+        before: before.map(|value| value as f64),
+        after: after.map(|value| value as f64),
+        observation_scope,
+        observed_minus_predicted: None,
+        observed_to_predicted_ratio: None,
+        absolute_prediction_relative_error_percent: None,
+        complete: false,
+        comparable: false,
+        missing_action_ids: Vec::new(),
+        unavailable: errors,
+    };
+    // Process-group and session metadata can change without creating another
+    // process. Credit each birth identity and UID once across recorded stages.
+    let mut targets: HashMap<(u32, &str, u32), Vec<&PlanAction>> = HashMap::new();
+    let mut missing = BTreeSet::new();
+    for attempt in &run.attempts {
+        if attempt.status.is_none() {
+            missing.insert(attempt.action_id.clone());
+        }
+        if attempt.status.as_deref() != Some("success") {
+            continue;
+        }
+        let action = plan
+            .actions
+            .iter()
+            .find(|action| action.action_id == attempt.action_id);
+        match action.filter(|action| {
+            !action.blocked
+                && action.action == Action::Kill
+                && action.routing == ActionRouting::Direct
+                && action.original_zombie_target.is_none()
+                && action.supervisor_restart.is_none()
+                && action.target.can_safely_revalidate()
+        }) {
+            Some(action) => targets
+                .entry((
+                    action.target.pid.0,
+                    action.target.start_id.0.as_str(),
+                    action.target.uid,
+                ))
+                .or_default()
+                .push(action),
+            None => {
+                missing.insert(attempt.action_id.clone());
+            }
+        }
+    }
+    let mut known = Some(0_u64);
+    for actions in targets.values() {
+        match target_goal_forecast(resource, actions, predictions, scope) {
+            Some(value) => {
+                row.known_targets += 1;
+                known = known.and_then(|total| total.checked_add(value));
+            }
+            None => missing.extend(actions.iter().map(|action| action.action_id.clone())),
+        }
+    }
+    if run.successful_attempts > 0 {
+        row.known_subtotal = known.map(|value| value as f64);
+    } else {
+        note(
+            &mut row.unavailable,
+            "no successful canonical execution supplies a resource forecast",
+        );
+    }
+    if known.is_none() {
+        note(
+            &mut row.unavailable,
+            "unique-target forecast total exceeds the resource count range",
+        );
+    }
+    row.missing_action_ids = missing.into_iter().collect();
+    row.complete = run.successful_attempts > 0
+        && run.unknown_attempts == 0
+        && row.missing_action_ids.is_empty()
+        && known.is_some();
+    row.predicted = row.complete.then_some(row.known_subtotal).flatten();
+    if !matches!(resource, Resource::ProcessCount) && predictions.is_none() {
+        note(
+            &mut row.unavailable,
+            "the original saved forecast was not validated for this apply run",
+        );
+    }
+    if !row.complete {
+        note(
+            &mut row.unavailable,
+            "complete direct-kill forecast unavailable; known target subtotals remain partial",
+        );
+    }
+    if row.observed.is_none() {
+        note(
+            &mut row.unavailable,
+            "comparable supplemental resource change is unavailable",
+        );
+    }
+    if row.complete {
+        row.observed_minus_predicted = row
+            .predicted
+            .zip(row.observed)
+            .and_then(|(predicted, observed)| finite(Some(observed - predicted)));
+        row.comparable = row.observed_minus_predicted.is_some();
+    }
+    if let Some(predicted) = row.predicted.filter(|_| row.comparable) {
+        if predicted > 0.0 {
+            row.observed_to_predicted_ratio = row
+                .observed
+                .and_then(|observed| finite(Some(observed / predicted)));
+            row.absolute_prediction_relative_error_percent = row
+                .observed_minus_predicted
+                .and_then(|error| finite(Some(100.0 * (error.abs() / predicted))));
+        } else {
+            note(
+                &mut row.unavailable,
+                "a zero forecast has no defined observed-to-predicted ratio or relative error",
+            );
+        }
+    }
+    row
+}
+
+fn goal_ports(
+    observed: Option<&ReplayedGoalObservations>,
+    scope: &GoalObservationScope,
+) -> Vec<PortEfficacyObservation> {
+    let network_matches = observed.is_some_and(|observed| {
+        observed
+            .before
+            .network_namespace
+            .zip(observed.after.network_namespace)
+            .is_some_and(|(before, after)| before == after && before.inode > 0)
+    });
+    let census = |snapshot: Option<&super::goal_observation::GoalObservationSnapshot>| {
+        let mut result = BTreeMap::new();
+        if let Some(snapshot) = snapshot {
+            for row in &snapshot.ports {
+                if !scope.requested_ports.contains(&row.port) {
+                    continue;
+                }
+                let occupied = row.occupied.filter(|occupied| {
+                    network_matches && row.port > 0 && (*occupied || snapshot.ports_complete)
+                });
+                match result.entry(row.port) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(occupied);
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut entry) => {
+                        entry.insert(None);
+                    }
+                }
+            }
+        }
+        result
+    };
+    let before = census(observed.map(|observed| &observed.before));
+    let after = census(observed.map(|observed| &observed.after));
+    scope.requested_ports.iter().map(|port| {
+        let before_occupied = before.get(port).copied().flatten();
+        let after_occupied = after.get(port).copied().flatten();
+        let pair = before_occupied.zip(after_occupied);
+        let mut unavailable = Vec::new();
+        if !network_matches {
+            note(&mut unavailable, "matching validated observer network namespaces are unavailable");
+        }
+        if before_occupied.is_none() || after_occupied.is_none() {
+            note(&mut unavailable, "before or after occupancy is missing, duplicated, or lacks a complete absence census");
+        }
+        PortEfficacyObservation {
+            port: *port,
+            before_occupied,
+            after_occupied,
+            comparable: pair.is_some(),
+            became_available: pair.map(|(before, after)| before && !after),
+            became_occupied: pair.map(|(before, after)| !before && after),
+            unavailable,
+        }
+    }).collect()
+}
+
+fn attach_goal_efficacy(
+    report: &mut EfficacyReport,
+    replay: &ResourceReplayReport,
+    plan: &Plan,
+    evidence: SupplementalGoalEvidence<'_>,
+) {
+    let original_unavailable = report.unavailable.len();
+    let mut coverage = GoalEfficacyCoverage {
+        rejected_artifacts: evidence.observations.rejected.len(),
+        ..GoalEfficacyCoverage::default()
+    };
+    report
+        .unavailable
+        .extend(evidence.observations.unavailable.iter().cloned());
+    report.goal_rejected = evidence
+        .observations
+        .rejected
+        .iter()
+        .map(|rejected| RejectedGoalObservation {
+            artifact_file: rejected.artifact_file.clone(),
+            reason: rejected.reason.clone(),
+        })
+        .collect();
+    if !report.goal_rejected.is_empty() {
+        report.unavailable.push(Unavailable {
+            source: "efficacy_goal_history".into(),
+            reason: format!(
+                "{} supplemental goal artifacts were rejected",
+                report.goal_rejected.len()
+            ),
+        });
+    }
+    let accepted: BTreeSet<_> = report
+        .runs
+        .iter()
+        .map(|run| run.binding.run_id.as_str())
+        .collect();
+    let mut counts = BTreeMap::new();
+    for observed in &evidence.observations.runs {
+        *counts.entry(observed.run_id.as_str()).or_insert(0_usize) += 1;
+    }
+    let mut by_run = BTreeMap::new();
+    if evidence.observations.runs.len() > MAX_RESOURCE_ARTIFACTS {
+        coverage.excluded_run_reports = evidence.observations.runs.len();
+        report.unavailable.push(Unavailable {
+            source: "efficacy_goal_history".into(),
+            reason:
+                "supplemental replay exceeds the bounded run count; no partial subset was selected"
+                    .into(),
+        });
+    } else {
+        for observed in &evidence.observations.runs {
+            if !canonical_uuid(&observed.run_id)
+                || counts[observed.run_id.as_str()] != 1
+                || !accepted.contains(observed.run_id.as_str())
+            {
+                coverage.excluded_run_reports += 1;
+                continue;
+            }
+            by_run.insert(observed.run_id.as_str(), observed);
+        }
+        if coverage.excluded_run_reports > 0 {
+            report.unavailable.push(Unavailable {
+                source: "efficacy_goal_binding".into(),
+                reason: format!("{} supplemental reports repeat a run or lack an accepted canonical resource run", coverage.excluded_run_reports),
+            });
+        }
+    }
+    let predictions = evidence.predictions.filter(|predictions| {
+        predictions.snapshot().session_id == plan.session_id
+            && predictions.snapshot().plan_id == plan.plan_id
+            && predictions.snapshot().validate(plan).is_ok()
+    });
+    for run in &mut report.runs {
+        let observed = by_run.get(run.binding.run_id.as_str()).copied();
+        let observed = observed.filter(|observed| {
+            if goal_run_matches(run, observed) {
+                true
+            } else {
+                coverage.excluded_run_reports += 1;
+                report.unavailable.push(Unavailable {
+                    source: "efficacy_goal_binding".into(),
+                    reason: format!("supplemental observations for run {} do not surround its accepted execution windows", run.binding.run_id),
+                });
+                false
+            }
+        });
+        if let Some(observed) = observed {
+            coverage.accepted_runs += 1;
+            run.unavailable.extend(observed.unavailable.iter().cloned());
+        } else {
+            coverage.missing_runs += 1;
+        }
+        let source = replay.reports.iter().find(|source| {
+            source
+                .binding
+                .as_ref()
+                .is_some_and(|binding| binding.run_id == run.binding.run_id)
+        });
+        let saved_predictions = predictions.filter(|_| {
+            source.is_some_and(|source| saved_forecasts_match_run(run, source, predictions))
+        });
+        for resource in [
+            Resource::FileDescriptors,
+            Resource::ProcessCount,
+            Resource::Disk,
+        ] {
+            let replacement = goal_resource_observation(
+                resource,
+                run,
+                observed,
+                plan,
+                saved_predictions,
+                evidence.scope,
+            );
+            if let Some(row) = run
+                .resources
+                .iter_mut()
+                .find(|row| row.resource == resource.name())
+            {
+                *row = replacement;
+            }
+        }
+        run.ports = goal_ports(observed, evidence.scope);
+        run.goal_observations_available = observed.is_some();
+    }
+    if coverage.missing_runs > 0 {
+        report.unavailable.push(Unavailable {
+            source: "efficacy_goal_history".into(),
+            reason: format!(
+                "{} accepted apply runs have no uniquely bound supplemental observations",
+                coverage.missing_runs
+            ),
+        });
+    }
+    coverage.unavailable_sources = report.unavailable.len() - original_unavailable;
+    report.goal_coverage = Some(coverage);
+    report.limitations.push("Descriptor and process changes compare complete censuses in one observer scope; disk changes compare available bytes on the planned filesystem. Other workloads may affect all three. Their forecasts cover successful unique direct-kill targets only.".into());
+    report.limitations.push("Port rows report requested occupancy transitions in the same observed network namespace. An already free port is not counted as a release, and neither a transition nor a descriptor forecast proves which action caused it.".into());
+}
+
 /// Summarize a bounded replay produced by load_resource_runs, without reading
 /// files, observing current processes, or changing any learning/planning state.
 /// The saved outcomes must be the same canonical journal snapshot used for
@@ -485,6 +1084,7 @@ pub fn summarize_resource_runs(
     replay: &ResourceReplayReport,
     saved_outcomes: &[SavedActionOutcome],
     plan: &Plan,
+    supplemental: Option<SupplementalGoalEvidence<'_>>,
 ) -> EfficacyReport {
     let mut unavailable = replay.unavailable.clone();
     let canonical = match super::recorded_plan_actions(plan, saved_outcomes) {
@@ -600,6 +1200,8 @@ pub fn summarize_resource_runs(
                     .iter()
                     .map(|cap| memory_cap_observation(cap, report.comparable))
                     .collect(),
+                goal_observations_available: false,
+                ports: Vec::new(),
                 unavailable: report.unavailable.clone(),
             });
         }
@@ -617,21 +1219,19 @@ pub fn summarize_resource_runs(
     }
     coverage.accepted_runs = runs.len();
     coverage.unavailable_sources = unavailable.len();
-    let resources = RESOURCES
-        .iter()
-        .map(|resource| summarize_resource(*resource, &runs))
-        .collect();
-    EfficacyReport {
+    let mut report = EfficacyReport {
         session_id: session_id.into(),
         host_id: host_id.into(),
         evidence_scope: "validated_saved_apply_windows".into(),
         coverage,
-        resources,
+        goal_coverage: None,
+        resources: Vec::new(),
         runs,
         rejected: replay.rejected.iter().map(|rejected| RejectedResourceArtifact {
             artifact_file: rejected.artifact_file.clone(),
             reason: rejected.reason.clone(),
         }).collect(),
+        goal_rejected: Vec::new(),
         unavailable,
         limitations: vec![
             "Host changes are associations for one complete apply run; other workloads, caches and failed-action effects may contribute. A run is counted once, never once per action.".into(),
@@ -641,7 +1241,16 @@ pub fn summarize_resource_runs(
             "Memory-cap rows describe local controller engagement and charge/pressure changes. More high events can coexist with worse cgroup pressure and do not establish host memory recovery.".into(),
             "Coverage follows the canonical replay rules: only the current boot and matching latest execution evidence are accepted. Rejected or missing history remains visible; this report does not verify current action postconditions.".into(),
         ],
+    };
+    if let Some(evidence) = supplemental {
+        attach_goal_efficacy(&mut report, replay, plan, evidence);
     }
+    report.resources = RESOURCES
+        .iter()
+        .map(|resource| summarize_resource(*resource, &report.runs))
+        .collect();
+    report.coverage.unavailable_sources = report.unavailable.len();
+    report
 }
 
 #[cfg(test)]
@@ -793,7 +1402,7 @@ mod tests {
             saved.extend(outcomes);
         }
         let plan = canonical_plan(&saved);
-        summarize_resource_runs("test-session", "test-host", &replay, &saved, &plan)
+        summarize_resource_runs("test-session", "test-host", &replay, &saved, &plan, None)
     }
 
     fn metric<'a>(report: &'a EfficacyReport, resource: &str) -> &'a ResourceEfficacySummary {
@@ -948,6 +1557,7 @@ mod tests {
             &ResourceReplayReport::default(),
             &[],
             &plan,
+            None,
         );
         assert_eq!(empty.coverage.accepted_runs, 0);
         assert!(!empty.unavailable.is_empty());
@@ -960,7 +1570,8 @@ mod tests {
             artifact_file: format!("resource_delta-{RUN_A}.json"),
             reason: "complete canonical plan differs".into(),
         });
-        let report = summarize_resource_runs("test-session", "test-host", &rejected, &[], &plan);
+        let report =
+            summarize_resource_runs("test-session", "test-host", &rejected, &[], &plan, None);
         assert_eq!(report.coverage.rejected_artifacts, 1);
         assert_eq!(report.coverage.accepted_runs, 0);
         assert!(report.rejected[0].reason.contains("canonical plan"));
@@ -1014,7 +1625,8 @@ mod tests {
             reports: vec![delta],
             ..ResourceReplayReport::default()
         };
-        let report = summarize_resource_runs("test-session", "test-host", &replay, &[], &plan);
+        let report =
+            summarize_resource_runs("test-session", "test-host", &replay, &[], &plan, None);
         assert_eq!(report.runs[0].unknown_attempts, 1);
         assert_eq!(report.runs[0].successful_attempts, 0);
         assert_eq!(metric(&report, "memory").comparable_runs, 0);
@@ -1175,5 +1787,443 @@ mod tests {
             .unavailable
             .iter()
             .any(|reason| reason.contains("finite arithmetic")));
+    }
+
+    struct GoalFixture {
+        replay: ResourceReplayReport,
+        saved: Vec<SavedActionOutcome>,
+        plan: Plan,
+        goals: GoalObservationReplayReport,
+        predictions: Option<ValidatedResourcePredictions>,
+        scope: GoalObservationScope,
+    }
+
+    impl GoalFixture {
+        fn new() -> Self {
+            use super::super::goal_observation::{
+                FileIdentity, GoalObservationClock, GoalObservationSnapshot, ProcessCensusScope,
+                RequestedPortObservation,
+            };
+            use crate::collect::disk::{DiskMountIdentity, DiskMountObservation};
+            let (delta, saved) = fixture(RUN_A, 100.0, 80.0);
+            let plan = canonical_plan(&saved);
+            let mount = DiskMountIdentity {
+                boot_id: BOOT.into(),
+                mount_namespace_device: 1,
+                mount_namespace_inode: 13,
+                mount_id: 3,
+                device_major: 8,
+                device_minor: 1,
+                filesystem_type: "ext4".into(),
+                mount_root_sha256: "1".repeat(64),
+                mount_source_sha256: "2".repeat(64),
+                mount_options_sha256: "3".repeat(64),
+            };
+            let scope = GoalObservationScope {
+                include_kernel_threads: false,
+                requested_ports: [9000, 9001, 9002, 9003].into_iter().collect(),
+                disk_mount: Some(mount.clone()),
+            };
+            let before = GoalObservationSnapshot {
+                clock: GoalObservationClock {
+                    boot_id: BOOT.into(),
+                    monotonic_start_ns: 500_000_000,
+                    monotonic_end_ns: 600_000_000,
+                },
+                process_scope: Some(ProcessCensusScope {
+                    pid_namespace: FileIdentity {
+                        device: 1,
+                        inode: 12,
+                    },
+                    mount_namespace: FileIdentity {
+                        device: 1,
+                        inode: 13,
+                    },
+                    procfs: FileIdentity {
+                        device: 2,
+                        inode: 14,
+                    },
+                    effective_uid: 1000,
+                    include_kernel_threads: false,
+                }),
+                process_count: Some(8),
+                total_fds: Some(100),
+                network_namespace: Some(FileIdentity {
+                    device: 1,
+                    inode: 15,
+                }),
+                ports_complete: true,
+                ports: vec![
+                    RequestedPortObservation {
+                        port: 9000,
+                        occupied: Some(true),
+                    },
+                    RequestedPortObservation {
+                        port: 9001,
+                        occupied: Some(false),
+                    },
+                    RequestedPortObservation {
+                        port: 9002,
+                        occupied: Some(true),
+                    },
+                ],
+                disk_space: Some(DiskMountObservation {
+                    identity: mount.clone(),
+                    mount_point: "PRIVATE_MOUNT_SENTINEL".into(),
+                    total_bytes: Some(16384),
+                    free_bytes: Some(1000),
+                    available_bytes: Some(1000),
+                    ..DiskMountObservation::default()
+                }),
+            };
+            let mut after = before.clone();
+            after.clock.monotonic_start_ns = 4_500_000_000;
+            after.clock.monotonic_end_ns = 4_600_000_000;
+            after.process_count = Some(7);
+            after.total_fds = Some(92);
+            after.ports[0].occupied = Some(false);
+            after.disk_space.as_mut().unwrap().free_bytes = Some(5096);
+            after.disk_space.as_mut().unwrap().available_bytes = Some(5096);
+            let snapshot: super::super::resource_prediction::ResourcePredictionSnapshot =
+                serde_json::from_value(serde_json::json!({
+                    "schema_version": super::super::resource_prediction::RESOURCE_PREDICTION_SCHEMA_VERSION,
+                    "session_id": plan.session_id, "plan_id": plan.plan_id,
+                    "generated_at": "2026-01-01T00:00:00Z",
+                    "actions": [{
+                        "action_id": plan.actions[0].action_id, "action": "kill",
+                        "target": plan.actions[0].target,
+                        "memory": null, "cpu": null,
+                        "file_descriptors": {"count": 8, "observed_at_unix_ms": 1000},
+                        "disk": {"mount": mount, "allocated_bytes": 4096, "observed_at_unix_ms": 1000},
+                        "unavailable": [],
+                    }],
+                })).unwrap();
+            let predictions = Some(snapshot.validate(&plan).unwrap());
+            let mut fixture = Self {
+                replay: ResourceReplayReport {
+                    reports: vec![delta],
+                    ..ResourceReplayReport::default()
+                },
+                saved,
+                plan,
+                predictions,
+                scope,
+                goals: GoalObservationReplayReport {
+                    runs: vec![ReplayedGoalObservations {
+                        run_id: RUN_A.into(),
+                        before,
+                        after,
+                        unavailable: Vec::new(),
+                    }],
+                    ..GoalObservationReplayReport::default()
+                },
+            };
+            fixture.refresh_comparison();
+            fixture
+        }
+
+        fn refresh_comparison(&mut self) {
+            self.replay.reports[0].prediction_comparison =
+                self.predictions.as_ref().map(|predictions| {
+                    let actions = self
+                        .saved
+                        .iter()
+                        .filter_map(|outcome| {
+                            super::super::relief::ResourceActionBinding::from_saved(outcome).ok()
+                        })
+                        .collect::<Vec<_>>();
+                    super::super::resource_prediction::compare_run_predictions(
+                        predictions,
+                        &actions,
+                        &self.replay.reports[0],
+                    )
+                });
+        }
+
+        fn report(&self) -> EfficacyReport {
+            summarize_resource_runs(
+                "test-session",
+                "test-host",
+                &self.replay,
+                &self.saved,
+                &self.plan,
+                Some(SupplementalGoalEvidence {
+                    observations: &self.goals,
+                    predictions: self.predictions.as_ref(),
+                    scope: &self.scope,
+                }),
+            )
+        }
+    }
+
+    fn goal_row<'a>(report: &'a EfficacyReport, resource: &str) -> &'a ResourceEfficacyObservation {
+        report.runs[0]
+            .resources
+            .iter()
+            .find(|row| row.resource == resource)
+            .unwrap()
+    }
+
+    #[test]
+    fn saved_goal_censuses_and_filesystem_observations_supply_separate_efficacy() {
+        let report = GoalFixture::new().report();
+        let coverage = report.goal_coverage.as_ref().unwrap();
+        assert_eq!(coverage.accepted_runs, 1);
+        assert_eq!(coverage.missing_runs, 0);
+        assert!(report.runs[0].goal_observations_available);
+        for (name, unit, predicted, observed) in [
+            ("file_descriptors", "descriptor_count", 8.0, 8.0),
+            ("process_count", "processes", 1.0, 1.0),
+            ("disk", "bytes", 4096.0, 4096.0),
+        ] {
+            let row = goal_row(&report, name);
+            assert_eq!(row.unit, unit);
+            assert_eq!(row.predicted, Some(predicted));
+            assert_eq!(row.observed, Some(observed));
+            assert_eq!(row.observed_to_predicted_ratio, Some(1.0));
+            assert_eq!(metric(&report, name).observed_runs, 1);
+            assert_eq!(metric(&report, name).comparable_runs, 1);
+        }
+        assert_eq!(goal_row(&report, "file_descriptors").before, Some(100.0));
+        assert_eq!(goal_row(&report, "file_descriptors").after, Some(92.0));
+        // The source host file-handle delta is -32, not the census change of -8.
+        assert_ne!(goal_row(&report, "file_descriptors").observed, Some(32.0));
+        let ports = &report.runs[0].ports;
+        assert_eq!(ports[0].became_available, Some(true));
+        assert_eq!(ports[1].became_available, Some(false));
+        assert_eq!(ports[2].became_available, Some(false));
+        assert_eq!(ports[3].before_occupied, None);
+        assert_eq!(ports[3].became_available, None);
+        let serialized = serde_json::to_string(&report).unwrap();
+        assert!(!serialized.contains("PRIVATE_MOUNT_SENTINEL"));
+        assert!(!serialized.contains("PRIVATE_COMMAND_SENTINEL"));
+    }
+
+    #[test]
+    fn supplemental_outcomes_preserve_missing_forecasts_and_negative_changes() {
+        let mut fixture = GoalFixture::new();
+        fixture.goals.runs[0].after.total_fds = Some(108);
+        fixture.goals.runs[0].after.process_count = Some(9);
+        fixture.goals.runs[0]
+            .after
+            .disk_space
+            .as_mut()
+            .unwrap()
+            .available_bytes = Some(500);
+        let report = fixture.report();
+        for (name, observed) in [
+            ("file_descriptors", -8.0),
+            ("process_count", -1.0),
+            ("disk", -500.0),
+        ] {
+            assert_eq!(goal_row(&report, name).observed, Some(observed));
+            assert!(goal_row(&report, name).observed_to_predicted_ratio.unwrap() < 0.0);
+            assert_eq!(metric(&report, name).worsened_observed_runs, 1);
+        }
+        fixture.predictions = None;
+        fixture.refresh_comparison();
+        let report = fixture.report();
+        for name in ["file_descriptors", "disk"] {
+            assert!(goal_row(&report, name).observed.is_some());
+            assert_eq!(goal_row(&report, name).predicted, None);
+            assert_eq!(goal_row(&report, name).observed_to_predicted_ratio, None);
+            assert_eq!(metric(&report, name).observed_runs, 1);
+            assert_eq!(metric(&report, name).comparable_runs, 0);
+            assert_eq!(metric(&report, name).worsened_observed_runs, 1);
+        }
+        // One departure is a forecast from the immutable direct kill itself.
+        assert_eq!(goal_row(&report, "process_count").predicted, Some(1.0));
+        assert_eq!(goal_row(&report, "process_count").observed, Some(-1.0));
+        assert_eq!(report.runs[0].resources[0].observed, Some(80.0));
+    }
+
+    #[test]
+    fn supplemental_metrics_fail_independently_on_scope_or_capacity_mismatch() {
+        for mismatch in ["pid", "uid", "mount", "capacity", "network"] {
+            let mut fixture = GoalFixture::new();
+            let after = &mut fixture.goals.runs[0].after;
+            match mismatch {
+                "pid" => after.process_scope.as_mut().unwrap().pid_namespace.inode += 1,
+                "uid" => after.process_scope.as_mut().unwrap().effective_uid += 1,
+                "mount" => after.disk_space.as_mut().unwrap().identity.mount_id += 1,
+                "capacity" => after.disk_space.as_mut().unwrap().total_bytes = Some(32768),
+                "network" => after.network_namespace.as_mut().unwrap().inode += 1,
+                _ => unreachable!(),
+            }
+            let report = fixture.report();
+            let census_matches = !matches!(mismatch, "pid" | "uid");
+            let disk_matches = !matches!(mismatch, "mount" | "capacity");
+            assert_eq!(
+                goal_row(&report, "file_descriptors").observed.is_some(),
+                census_matches
+            );
+            assert_eq!(
+                goal_row(&report, "process_count").observed.is_some(),
+                census_matches
+            );
+            assert_eq!(goal_row(&report, "disk").observed.is_some(), disk_matches);
+            assert_eq!(report.runs[0].ports[0].comparable, mismatch != "network");
+            assert_eq!(report.runs[0].resources[0].observed, Some(80.0));
+        }
+    }
+
+    #[test]
+    fn ambiguous_missing_rejected_and_wrong_window_goal_history_is_never_joined() {
+        for mismatch in ["missing", "duplicate", "foreign", "window", "rejected"] {
+            let mut fixture = GoalFixture::new();
+            match mismatch {
+                "missing" => fixture.goals.runs.clear(),
+                "duplicate" => fixture.goals.runs.push(fixture.goals.runs[0].clone()),
+                "foreign" => fixture.goals.runs[0].run_id = RUN_B.into(),
+                "window" => fixture.goals.runs[0].before.clock.monotonic_end_ns = 1_500_000_000,
+                "rejected" => {
+                    fixture.goals.runs.clear();
+                    fixture.goals.rejected.push(RejectedGoalObservation {
+                        artifact_file: format!("goal_observations-{RUN_A}.json"),
+                        reason: "canonical plan hash differs".into(),
+                    });
+                }
+                _ => unreachable!(),
+            }
+            let report = fixture.report();
+            let coverage = report.goal_coverage.as_ref().unwrap();
+            assert_eq!(report.coverage.accepted_runs, 1);
+            assert_eq!(coverage.accepted_runs, 0);
+            assert_eq!(coverage.missing_runs, 1);
+            assert!(!report.runs[0].goal_observations_available);
+            assert_eq!(goal_row(&report, "file_descriptors").observed, None);
+            assert_eq!(goal_row(&report, "disk").observed, None);
+            assert_eq!(report.runs[0].ports.len(), 4);
+            assert!(report.runs[0]
+                .ports
+                .iter()
+                .all(|port| port.became_available.is_none()));
+            assert_eq!(report.runs[0].resources[0].observed, Some(80.0));
+            assert!(!report.unavailable.is_empty());
+            if mismatch == "duplicate" {
+                assert_eq!(coverage.excluded_run_reports, 2);
+            }
+            if mismatch == "rejected" {
+                assert_eq!(report.goal_rejected.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_or_duplicate_port_censuses_cannot_establish_absence() {
+        let mut fixture = GoalFixture::new();
+        fixture.goals.runs[0].after.ports_complete = false;
+        let report = fixture.report();
+        assert_eq!(report.runs[0].ports[0].before_occupied, Some(true));
+        assert_eq!(report.runs[0].ports[0].after_occupied, None);
+        assert_eq!(report.runs[0].ports[0].became_available, None);
+        assert_eq!(report.runs[0].ports[2].after_occupied, Some(true));
+        fixture.goals.runs[0].after.ports_complete = true;
+        let duplicate = fixture.goals.runs[0].after.ports[0].clone();
+        fixture.goals.runs[0].after.ports.push(duplicate);
+        let report = fixture.report();
+        assert_eq!(report.runs[0].ports[0].after_occupied, None);
+        assert_eq!(report.runs[0].ports[1].became_available, Some(false));
+    }
+
+    #[test]
+    fn direct_kill_forecasts_count_unique_targets_and_keep_other_actions_partial() {
+        let mut fixture = GoalFixture::new();
+        let mut action = fixture.plan.actions[0].clone();
+        action.action_id = "second-stage-same-target".into();
+        action.stage += 1;
+        action.target.pgid = Some(4242);
+        action.target.sid = Some(4343);
+        let mut saved = fixture.saved[0].clone();
+        saved.action_id = action.action_id.clone();
+        saved.target = Some(action.target.clone());
+        let mut snapshot = fixture.predictions.as_ref().unwrap().snapshot().clone();
+        let mut prediction = snapshot.actions[0].clone();
+        prediction.action_id = action.action_id.clone();
+        prediction.target = action.target.clone();
+        snapshot.actions.push(prediction);
+        fixture.replay.reports[0]
+            .binding
+            .as_mut()
+            .unwrap()
+            .action_ids
+            .push(action.action_id.clone());
+        fixture.plan.actions.push(action);
+        fixture.saved.push(saved);
+        fixture.predictions = Some(snapshot.validate(&fixture.plan).unwrap());
+        fixture.refresh_comparison();
+        let report = fixture.report();
+        assert_eq!(report.runs[0].successful_attempts, 2);
+        for (name, value) in [
+            ("file_descriptors", 8.0),
+            ("process_count", 1.0),
+            ("disk", 4096.0),
+        ] {
+            assert_eq!(goal_row(&report, name).predicted, Some(value));
+            assert_eq!(goal_row(&report, name).known_targets, 1);
+        }
+
+        fixture.plan.actions[1].action = Action::Pause;
+        fixture.saved[1].action = Some(Action::Pause);
+        let mut snapshot = fixture.predictions.as_ref().unwrap().snapshot().clone();
+        snapshot.actions[1].action = Action::Pause;
+        snapshot.actions[1].file_descriptors = None;
+        snapshot.actions[1].disk = None;
+        fixture.predictions = Some(snapshot.validate(&fixture.plan).unwrap());
+        fixture.refresh_comparison();
+        let report = fixture.report();
+        for name in ["file_descriptors", "process_count", "disk"] {
+            assert_eq!(goal_row(&report, name).predicted, None);
+            assert_eq!(goal_row(&report, name).known_targets, 1);
+            assert!(goal_row(&report, name).observed.is_some());
+            assert_eq!(
+                goal_row(&report, name).missing_action_ids,
+                vec!["second-stage-same-target"]
+            );
+        }
+    }
+
+    #[test]
+    fn failed_execution_and_unaccepted_forecast_never_receive_supplemental_credit() {
+        let mut fixture = GoalFixture::new();
+        fixture.saved[0].status = "failed".into();
+        fixture.refresh_comparison();
+        let report = fixture.report();
+        assert_eq!(report.runs[0].successful_attempts, 0);
+        for name in ["file_descriptors", "process_count", "disk"] {
+            assert_eq!(goal_row(&report, name).predicted, None);
+            assert_eq!(goal_row(&report, name).known_subtotal, None);
+            assert!(goal_row(&report, name).observed.is_some());
+            assert_eq!(goal_row(&report, name).observed_to_predicted_ratio, None);
+        }
+        let mut fixture = GoalFixture::new();
+        fixture.replay.reports[0].prediction_comparison = None;
+        let report = fixture.report();
+        assert_eq!(goal_row(&report, "file_descriptors").predicted, None);
+        assert_eq!(goal_row(&report, "disk").predicted, None);
+        assert_eq!(goal_row(&report, "process_count").predicted, Some(1.0));
+    }
+
+    #[test]
+    fn large_censuses_retain_small_signed_changes_and_zero_forecasts_have_no_ratio() {
+        let mut fixture = GoalFixture::new();
+        fixture.goals.runs[0].before.total_fds = Some(u64::MAX - 1);
+        fixture.goals.runs[0].after.total_fds = Some(u64::MAX);
+        assert_eq!(
+            goal_row(&fixture.report(), "file_descriptors").observed,
+            Some(-1.0)
+        );
+        let mut snapshot = fixture.predictions.as_ref().unwrap().snapshot().clone();
+        snapshot.actions[0].file_descriptors.as_mut().unwrap().count = 0;
+        snapshot.actions[0].disk.as_mut().unwrap().allocated_bytes = 0;
+        fixture.predictions = Some(snapshot.validate(&fixture.plan).unwrap());
+        fixture.refresh_comparison();
+        let report = fixture.report();
+        for name in ["file_descriptors", "disk"] {
+            assert_eq!(goal_row(&report, name).predicted, Some(0.0));
+            assert!(goal_row(&report, name).comparable);
+            assert_eq!(goal_row(&report, name).observed_to_predicted_ratio, None);
+            assert_eq!(metric(&report, name).zero_forecast_runs, 1);
+        }
     }
 }
