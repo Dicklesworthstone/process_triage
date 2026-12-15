@@ -2498,6 +2498,7 @@ mod tests {
                 d_state_diagnostics: None,
                 supervisor_restart: None,
                 memory_cap: None,
+                cpu_throttle: None,
             }],
             generated_at: Some("2026-11-05T12:00:00Z".into()),
         });

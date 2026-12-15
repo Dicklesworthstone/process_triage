@@ -2443,6 +2443,7 @@ mod automatic_mitigation_cli {
             d_state_diagnostics: None,
             supervisor_restart: None,
             memory_cap: Some(cap.clone()),
+            cpu_throttle: None,
         };
         let mut actions = vec![action.clone()];
         if mixed {

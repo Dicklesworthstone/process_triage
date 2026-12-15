@@ -12,6 +12,7 @@
 //! D-state processes may ignore SIGKILL while waiting on kernel I/O. The planner
 //! marks any kill-like actions as low-confidence and surfaces diagnostics.
 
+use crate::action::cgroup_throttle::CpuThrottlePlan;
 use crate::action::supervisor::SystemdUserServiceBinding;
 use crate::collect::ProcessState;
 use crate::config::Policy;
@@ -49,6 +50,8 @@ pub struct DecisionCandidate {
     pub supervisor_restart: Option<SystemdUserServiceBinding>,
     /// Exact observed leaf-cgroup cap; missing or invalid evidence disables it.
     pub memory_cap: Option<crate::action::memory_cap::MemoryCapPlan>,
+    /// Exact CPU control and host capacity supporting a numeric CPU forecast.
+    pub cpu_throttle: Option<CpuThrottlePlan>,
 }
 
 /// Diagnostics for D-state (uninterruptible sleep) processes.
@@ -182,6 +185,9 @@ pub struct PlanAction {
     /// Bound cgroup identity and exact memory.high bytes observed at planning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_cap: Option<crate::action::memory_cap::MemoryCapPlan>,
+    /// Bound cgroup-v2 CPU quota and the host capacity used by its forecast.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_throttle: Option<CpuThrottlePlan>,
 }
 
 impl PlanAction {
@@ -394,6 +400,19 @@ pub fn generate_plan(bundle: &DecisionBundle) -> Plan {
         // Check for D-state - mark as low-confidence
         let is_d_state = candidate.process_state == Some(ProcessState::DiskSleep);
 
+        let cpu_throttle = candidate
+            .cpu_throttle
+            .as_ref()
+            .filter(|control| control.validate(&candidate.identity).is_ok());
+        if candidate.decision.optimal_action == Action::Throttle
+            && candidate.cpu_throttle.is_some()
+            && (cpu_throttle.is_none() || is_d_state)
+        {
+            // An invalid reviewed control must never silently become an
+            // unbound legacy throttle against whichever quota exists later.
+            continue;
+        }
+
         let mut action_sequence = Vec::new();
         if candidate.decision.optimal_action == Action::Kill && candidate.stage_pause_before_kill {
             action_sequence.push((Action::Pause, 0));
@@ -410,6 +429,15 @@ pub fn generate_plan(bundle: &DecisionBundle) -> Plan {
                 // even when the process incarnation has not changed.
                 let binding = serde_json::to_vec(memory_cap.expect("validated cap binding"))
                     .expect("memory cap contains serializable integer observations");
+                let key = format!(
+                    "{}:{:016x}",
+                    action_id_for(action, &candidate.identity, stage),
+                    fnv1a64(&binding)
+                );
+                format!("act-{:016x}", fnv1a64(key.as_bytes()))
+            } else if let (Action::Throttle, Some(control)) = (action, cpu_throttle) {
+                let binding = serde_json::to_vec(control)
+                    .expect("CPU throttle contains serializable integer observations");
                 let key = format!(
                     "{}:{:016x}",
                     action_id_for(action, &candidate.identity, stage),
@@ -516,6 +544,11 @@ pub fn generate_plan(bundle: &DecisionBundle) -> Plan {
                 },
                 memory_cap: if action == Action::CapMemory {
                     memory_cap.cloned()
+                } else {
+                    None
+                },
+                cpu_throttle: if action == Action::Throttle {
+                    cpu_throttle.cloned()
                 } else {
                     None
                 },
@@ -630,6 +663,7 @@ fn plan_zombie_actions(candidate: &DecisionCandidate, policy: &Policy) -> Option
         d_state_diagnostics: None,
         supervisor_restart: None,
         memory_cap: None,
+        cpu_throttle: None,
     }])
 }
 
@@ -967,6 +1001,7 @@ mod tests {
             d_state_diagnostics: None,
             supervisor_restart: None,
             memory_cap: None,
+            cpu_throttle: None,
         }
     }
 
@@ -996,6 +1031,99 @@ mod tests {
             page_size_bytes: 4096,
         });
         input
+    }
+
+    fn cpu_throttle_candidate(pid: u32) -> DecisionCandidate {
+        let mut input = memory_cap_candidate(pid);
+        let cap = input.memory_cap.take().unwrap();
+        input.decision = decision_with_action(Action::Throttle, 1.0, 0.5);
+        input.cpu_throttle = Some(CpuThrottlePlan {
+            admission: crate::action::cgroup_throttle::CpuThrottleAdmission {
+                target: input.identity.clone(),
+                scope: cap.scope,
+                before_quota_us: 100_000,
+                before_period_us: 100_000,
+                applied_quota_us: 25_000,
+                applied_period_us: 100_000,
+            },
+            logical_cpus: 8,
+        });
+        input
+    }
+
+    #[test]
+    fn numeric_cpu_plan_binds_exact_control_and_capacity_into_action_id() {
+        let input = cpu_throttle_candidate(123);
+        let binding = input.cpu_throttle.clone().unwrap();
+        let bundle = DecisionBundle {
+            session_id: SessionId("pt-20260115-120000-abcd".into()),
+            policy: Policy::default(),
+            candidates: vec![input],
+            generated_at: Some("2026-01-15T12:00:00Z".into()),
+        };
+        let plan = generate_plan(&bundle);
+        assert_eq!(plan.actions.len(), 1);
+        let action = &plan.actions[0];
+        assert_eq!(action.cpu_throttle.as_ref(), Some(&binding));
+        binding.validate_action(action).unwrap();
+        let restored: Plan = serde_json::from_value(serde_json::to_value(&plan).unwrap()).unwrap();
+        assert_eq!(restored.actions[0].cpu_throttle.as_ref(), Some(&binding));
+        assert_eq!(
+            generate_plan(&bundle).actions[0].action_id,
+            action.action_id
+        );
+
+        for change in ["quota", "period", "scope", "capacity"] {
+            let mut changed = bundle.clone();
+            let control = changed.candidates[0].cpu_throttle.as_mut().unwrap();
+            match change {
+                "quota" => control.admission.before_quota_us = 200_000,
+                "period" => control.admission.before_period_us = 200_000,
+                "scope" => control.admission.scope.inode += 1,
+                "capacity" => control.logical_cpus += 1,
+                _ => unreachable!(),
+            }
+            let revised = generate_plan(&changed);
+            assert_eq!(revised.actions.len(), 1, "{change}");
+            assert_ne!(revised.actions[0].action_id, action.action_id, "{change}");
+        }
+    }
+
+    #[test]
+    fn invalid_numeric_cpu_binding_cannot_fall_back_to_legacy_throttle() {
+        let bundle = DecisionBundle {
+            session_id: SessionId("pt-20260115-120000-abcd".into()),
+            policy: Policy::default(),
+            candidates: vec![cpu_throttle_candidate(123)],
+            generated_at: Some("2026-01-15T12:00:00Z".into()),
+        };
+        for change in ["capacity", "target", "scope", "quota", "d_state"] {
+            let mut changed = bundle.clone();
+            let candidate = &mut changed.candidates[0];
+            let control = candidate.cpu_throttle.as_mut().unwrap();
+            match change {
+                "capacity" => control.logical_cpus = 0,
+                "target" => control.admission.target.uid += 1,
+                "scope" => control.admission.scope.inode = 0,
+                "quota" => control.admission.before_quota_us = 25_000,
+                "d_state" => candidate.process_state = Some(ProcessState::DiskSleep),
+                _ => unreachable!(),
+            }
+            assert!(generate_plan(&changed).actions.is_empty(), "{change}");
+        }
+
+        let mut legacy = bundle.clone();
+        legacy.candidates[0].cpu_throttle = None;
+        let legacy_plan = generate_plan(&legacy);
+        assert_eq!(legacy_plan.actions.len(), 1);
+        let encoded = serde_json::to_value(&legacy_plan.actions[0]).unwrap();
+        assert!(encoded.get("cpu_throttle").is_none());
+        let restored: PlanAction = serde_json::from_value(encoded).unwrap();
+        assert!(restored.cpu_throttle.is_none());
+
+        let mut other = bundle;
+        other.candidates[0].decision = decision_with_action(Action::Renice, 1.0, 0.5);
+        assert!(generate_plan(&other).actions[0].cpu_throttle.is_none());
     }
 
     #[test]

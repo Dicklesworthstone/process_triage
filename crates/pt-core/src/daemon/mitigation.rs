@@ -2224,6 +2224,7 @@ mod tests {
             routing: saved.action.routing.clone(),
             original_zombie_target: None,
             memory_cap: None,
+            cpu_throttle: None,
             status: ReversalStatus::Applied,
             operation: ReversalOperation::CgroupV2 {
                 scope: cpu.scope.clone(),
@@ -2799,6 +2800,7 @@ mod tests {
             routing: saved.action.routing.clone(),
             original_zombie_target: None,
             memory_cap: Some(cap.clone()),
+            cpu_throttle: None,
             status: ReversalStatus::Applied,
             operation: ReversalOperation::CgroupV2 {
                 scope: cap.scope.clone(),

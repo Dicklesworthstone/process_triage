@@ -369,6 +369,38 @@ pub enum ActionPostcondition {
 /// Controller observations bind both process identity and cgroup membership around
 /// their reads. Verifying a configured effect does not establish resource relief.
 pub fn observe_live_postcondition(action: &PlanAction) -> ActionPostcondition {
+    if let Some(plan) = &action.cpu_throttle {
+        if let Err(error) = plan.validate_action(action) {
+            return ActionPostcondition::Unavailable {
+                reason: error.to_string(),
+            };
+        }
+        return match crate::action::cgroup_throttle::observe_cpu_throttle(&action.target, plan) {
+            Ok((quota, period))
+                if quota == plan.admission.applied_quota_us
+                    && period == plan.admission.applied_period_us =>
+            {
+                ActionPostcondition::Satisfied {
+                    detail: format!(
+                        "The original isolated cgroup has the planned cpu.max = {quota} {period} at the bound host capacity of {} logical CPUs. This does not establish reduced demand or workload health",
+                        plan.logical_cpus,
+                    ),
+                }
+            }
+            Ok((quota, period)) => ActionPostcondition::NotSatisfied {
+                detail: format!(
+                    "Observed cpu.max = {quota} {period}, expected {} {} in the planned cgroup",
+                    plan.admission.applied_quota_us, plan.admission.applied_period_us,
+                ),
+            },
+            Err(crate::action::ActionError::IdentityMismatch) => {
+                ActionPostcondition::IdentityChanged
+            }
+            Err(error) => ActionPostcondition::Unavailable {
+                reason: error.to_string(),
+            },
+        };
+    }
     if action.action == Action::Restart
         && action.routing == crate::plan::ActionRouting::ZombieToParent
     {
@@ -2696,6 +2728,7 @@ mod tests {
             d_state_diagnostics: None,
             supervisor_restart: None,
             memory_cap: None,
+            cpu_throttle: None,
         }
     }
 
@@ -2912,6 +2945,7 @@ mod tests {
                         target: action.target.clone(),
                         memory: Some(PrivateMemoryPrediction::new(bytes, 0, None, 1_000).unwrap()),
                         cpu: None,
+                        cpu_throttle: None,
                         file_descriptors: None,
                         disk: None,
                         unavailable: Vec::new(),

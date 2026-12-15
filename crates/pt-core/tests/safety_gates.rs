@@ -111,6 +111,7 @@ fn make_test_plan(pid: u32, uid: u32, pre_checks: Vec<PreCheck>) -> Plan {
             parent_identity: None,
             d_state_diagnostics: None,
             memory_cap: None,
+            cpu_throttle: None,
             supervisor_restart: None,
         }],
         generated_at: Some("2026-01-15T12:00:00Z".to_string()),

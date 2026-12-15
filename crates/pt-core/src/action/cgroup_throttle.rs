@@ -17,6 +17,7 @@ use crate::collect::cgroup::{collect_cgroup_details, CpuLimitSource};
 use crate::decision::Action;
 use crate::plan::PlanAction;
 use pt_common::{IdentityQuality, ProcessIdentity};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -149,10 +150,9 @@ fn desired_cpu_limit(
     }
 }
 
-/// Exact, read-only admission evidence for an automatic CPU restriction.
-/// This execution-local authority is separate from the saved manual plan. Its
-/// prior bandwidth is also the conservative charge against the daemon budget.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Exact, read-only evidence for a CPU restriction. Automatic execution also
+/// uses the prior bandwidth as its conservative charge against the daemon budget.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CpuThrottleAdmission {
     pub target: ProcessIdentity,
@@ -162,6 +162,57 @@ pub struct CpuThrottleAdmission {
     pub before_period_us: u64,
     pub applied_quota_us: i64,
     pub applied_period_us: u64,
+}
+
+/// A reviewed CPU control and the observed host capacity used by its forecast.
+/// Persisting this binding does not grant automatic execution or a recovery lease.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CpuThrottlePlan {
+    pub admission: CpuThrottleAdmission,
+    pub logical_cpus: u32,
+}
+
+impl CpuThrottlePlan {
+    pub fn validate(&self, target: &ProcessIdentity) -> Result<(), ActionError> {
+        self.admission.validate(target)?;
+        self.check_capacity(Some(self.logical_cpus))
+    }
+
+    fn check_capacity(&self, observed: Option<u32>) -> Result<(), ActionError> {
+        if self.logical_cpus == 0 || observed != Some(self.logical_cpus) {
+            return Err(ActionError::Failed(
+                "CPU throttle host capacity is unavailable or differs from the saved forecast"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_action(&self, action: &PlanAction) -> Result<(), ActionError> {
+        self.validate(&action.target)?;
+        self.admission.validate_action(action)
+    }
+
+    fn check_live_capacity(&self) -> Result<(), ActionError> {
+        self.check_capacity(crate::collect::cpu_capacity::observed_logical_cpus())
+    }
+}
+
+/// Observe the exact control between two matching host-capacity observations.
+/// Unknown capacity cannot support a numeric CPU forecast.
+pub fn capture_cpu_throttle_plan(target: &ProcessIdentity) -> Result<CpuThrottlePlan, ActionError> {
+    let logical_cpus = crate::collect::cpu_capacity::observed_logical_cpus()
+        .filter(|count| *count > 0)
+        .ok_or_else(|| ActionError::Failed("host logical CPU count is unavailable".into()))?;
+    let admission = capture_cpu_throttle_admission(target)?;
+    let plan = CpuThrottlePlan {
+        admission,
+        logical_cpus,
+    };
+    plan.validate(target)?;
+    plan.check_live_capacity()?;
+    Ok(plan)
 }
 
 impl CpuThrottleAdmission {
@@ -209,9 +260,16 @@ impl CpuThrottleAdmission {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn validate_action(&self, action: &PlanAction) -> Result<(), ActionError> {
         self.validate(&action.target)?;
+        if let Some(plan) = &action.cpu_throttle {
+            plan.validate(&action.target)?;
+            if plan.admission != *self {
+                return Err(ActionError::Failed(
+                    "CPU admission differs from the saved throttle control".into(),
+                ));
+            }
+        }
         if action.action != Action::Throttle
             || action.blocked
             || action.stage != 0
@@ -285,6 +343,16 @@ impl CpuThrottleAdmission {
         }
         Ok(())
     }
+
+    #[cfg(target_os = "linux")]
+    fn check_scope(&self, observed: &ReversalScope) -> Result<(), ActionError> {
+        if self.scope != *observed {
+            return Err(ActionError::Failed(
+                "CPU throttle cgroup or namespace identity changed".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Capture an exclusive, delegated cgroup-v2 controller without changing it.
@@ -339,6 +407,47 @@ pub fn validate_cpu_throttle_admission_live(
     check_admission_scope(target, admission, &group)
 }
 
+/// Read the current quota and period in the saved physical cgroup. Unlike
+/// admission validation, this observes the post-action value and requires no
+/// controller write access. Unknown or changed host capacity remains unknown.
+#[cfg(target_os = "linux")]
+pub fn observe_cpu_throttle(
+    target: &ProcessIdentity,
+    plan: &CpuThrottlePlan,
+) -> Result<(i64, u64), ActionError> {
+    plan.validate(target)?;
+    plan.check_live_capacity()?;
+    let group = ThrottleCgroup::open(
+        plan.admission.scope.cgroup_path.clone(),
+        PathBuf::from(format!(
+            "/sys/fs/cgroup{}",
+            plan.admission.scope.cgroup_path
+        )),
+    )?;
+    check_admission_scope(target, &plan.admission, &group)?;
+    let observed = read_cpu_limit(&group.pinned_directory(), true)?;
+    check_admission_scope(target, &plan.admission, &group)?;
+    let repeated = read_cpu_limit(&group.pinned_directory(), true)?;
+    check_admission_scope(target, &plan.admission, &group)?;
+    plan.check_live_capacity()?;
+    if repeated != observed {
+        return Err(ActionError::Failed(
+            "CPU limits changed during bound throttle observation".into(),
+        ));
+    }
+    Ok((observed.quota_us, observed.period_us))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn observe_cpu_throttle(
+    _target: &ProcessIdentity,
+    _plan: &CpuThrottlePlan,
+) -> Result<(i64, u64), ActionError> {
+    Err(ActionError::Failed(
+        "bound CPU throttle observation requires Linux cgroup v2".into(),
+    ))
+}
+
 #[cfg(target_os = "linux")]
 fn check_admission_scope(
     target: &ProcessIdentity,
@@ -348,12 +457,7 @@ fn check_admission_scope(
     let current = super::dispatch::ensure_cgroup_target(target)?;
     group.check_current_path(&current)?;
     group.check_owner(target.uid)?;
-    if ReversalScope::capture(&current, &group.handle)? != admission.scope {
-        return Err(ActionError::Failed(
-            "automatic CPU throttle cgroup or namespace identity changed".into(),
-        ));
-    }
-    Ok(())
+    admission.check_scope(&ReversalScope::capture(&current, &group.handle)?)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -473,6 +577,7 @@ impl std::fmt::Debug for CpuThrottleAuthority {
 struct AppliedThrottle {
     action_id: String,
     identity: pt_common::ProcessIdentity,
+    cpu_throttle: Option<CpuThrottlePlan>,
     limit: CpuBandwidthLimit,
     scope: ThrottleScope,
     reversal: Option<PreparedReversal>,
@@ -484,6 +589,7 @@ impl AppliedThrottle {
         if self.action_id != action.action_id
             || self.identity != action.target
             || action.action != Action::Throttle
+            || self.cpu_throttle != action.cpu_throttle
         {
             return Err(ActionError::IdentityMismatch);
         }
@@ -700,6 +806,17 @@ impl CpuThrottleActionRunner {
     ) -> Result<AppliedThrottle, ActionError> {
         deadline.check()?;
         let maximum = self.config.validated_limit()?;
+        if let Some(plan) = &action.cpu_throttle {
+            plan.validate_action(action)?;
+            plan.check_live_capacity()?;
+            if maximum.quota_us != plan.admission.applied_quota_us
+                || maximum.period_us != plan.admission.applied_period_us
+            {
+                return Err(ActionError::Failed(
+                    "CPU runner configuration differs from the saved throttle control".into(),
+                ));
+            }
+        }
         if let Some(authority) = &self.automatic_authority {
             authority.admission.validate_action(action)?;
             if self.reversal_journal.is_none()
@@ -749,9 +866,9 @@ impl CpuThrottleActionRunner {
             },
         };
         deadline.check()?;
-        if self.automatic_authority.is_some() && !scope.is_v2() {
+        if (self.automatic_authority.is_some() || action.cpu_throttle.is_some()) && !scope.is_v2() {
             return Err(ActionError::Failed(
-                "automatic CPU throttle requires the admitted cgroup-v2 controller".into(),
+                "bound CPU throttle requires the admitted cgroup-v2 controller".into(),
             ));
         }
         if !scope.is_v2() {
@@ -774,6 +891,13 @@ impl CpuThrottleActionRunner {
                 deadline.check()
             },
             |before, applied| {
+                if let Some(plan) = &action.cpu_throttle {
+                    plan.validate_action(action)?;
+                    plan.admission.check_limits(before, applied)?;
+                    check_admission_scope(&action.target, &plan.admission, &scope.unified)?;
+                    open_cpu_max(&scope.controller().pinned_directory())?;
+                    plan.check_live_capacity()?;
+                }
                 if let Some(authority) = &self.automatic_authority {
                     authority.admission.check_limits(before, applied)?;
                     check_admission_scope(&action.target, &authority.admission, &scope.unified)?;
@@ -832,6 +956,7 @@ impl CpuThrottleActionRunner {
         Ok(AppliedThrottle {
             action_id: action.action_id.clone(),
             identity: action.target.clone(),
+            cpu_throttle: action.cpu_throttle.clone(),
             limit,
             scope,
             reversal,
@@ -868,6 +993,10 @@ impl CpuThrottleActionRunner {
         scope.check_directories()?;
         if let Some(authority) = &self.automatic_authority {
             check_admission_scope(&action.target, &authority.admission, &scope.unified)?;
+        }
+        if let Some(plan) = &action.cpu_throttle {
+            check_admission_scope(&action.target, &plan.admission, &scope.unified)?;
+            plan.check_live_capacity()?;
         }
         Ok(())
     }
@@ -1497,6 +1626,22 @@ mod tests {
     }
 
     #[test]
+    fn planned_cpu_capacity_is_exact_and_never_falls_back_to_one() {
+        let mut plan = CpuThrottlePlan {
+            admission: cpu_admission(),
+            logical_cpus: 8,
+        };
+        plan.validate(&plan.admission.target).unwrap();
+        plan.check_capacity(Some(8)).unwrap();
+        for count in [None, Some(0), Some(1), Some(7), Some(9)] {
+            assert!(plan.check_capacity(count).is_err(), "accepted {count:?}");
+        }
+        plan.logical_cpus = 0;
+        assert!(plan.validate(&plan.admission.target).is_err());
+        assert!(plan.check_capacity(Some(0)).is_err());
+    }
+
+    #[test]
     fn cpu_throttle_config_defaults() {
         let config = CpuThrottleConfig::default();
         assert_eq!(config.target_fraction, DEFAULT_THROTTLE_FRACTION);
@@ -1674,6 +1819,7 @@ mod tests {
                 d_state_diagnostics: None,
                 supervisor_restart: None,
                 memory_cap: None,
+                cpu_throttle: None,
             }
         }
 
@@ -1697,6 +1843,85 @@ mod tests {
                 .with_cpu_throttle_admission(admission, |_| Ok(()));
             let error = runner.execute(&action).unwrap_err().to_string();
             assert!(error.contains("durable reversal journal"), "{error}");
+        }
+
+        #[test]
+        fn planned_control_rejects_other_actions_and_disagrees_with_automatic_authority() {
+            let plan = CpuThrottlePlan {
+                admission: cpu_admission(),
+                logical_cpus: 8,
+            };
+            let mut action = throttle_action();
+            action.target = plan.admission.target.clone();
+            action.cpu_throttle = Some(plan.clone());
+            plan.validate_action(&action).unwrap();
+            for kind in [
+                Action::Keep,
+                Action::Kill,
+                Action::CapMemory,
+                Action::Renice,
+            ] {
+                let mut other = action.clone();
+                other.action = kind;
+                assert!(plan.validate_action(&other).is_err(), "{kind:?}");
+                // The shared dispatcher refuses the payload before calling a
+                // signal, renice or memory runner, even for Keep.
+                assert!(
+                    super::super::super::dispatch::CompositeActionRunner::default()
+                        .execute(&other)
+                        .is_err()
+                );
+            }
+            let mut different = plan.admission.clone();
+            different.before_quota_us += 1;
+            assert!(different.validate_action(&action).is_err());
+        }
+
+        #[test]
+        fn planned_control_rechecks_capacity_and_physical_scope_after_receipt() {
+            for change in ["capacity", "missing_capacity", "scope"] {
+                for change_at in [1, 2] {
+                    let fixture = controller_fixture(true, "50000", "100000");
+                    let before = fs::read(fixture.path().join("cpu.max")).unwrap();
+                    let plan = CpuThrottlePlan {
+                        admission: cpu_admission(),
+                        logical_cpus: 8,
+                    };
+                    let checks = std::cell::Cell::new(0);
+                    let prepared = std::cell::Cell::new(false);
+                    let result = CpuThrottleActionRunner::with_defaults()
+                        .apply_throttle_with_authority(
+                            fixture.path(),
+                            true,
+                            || Ok(()),
+                            |current, desired| {
+                                checks.set(checks.get() + 1);
+                                assert_eq!(prepared.get(), checks.get() > 1);
+                                plan.admission.check_limits(current, desired)?;
+                                let mut scope = plan.admission.scope.clone();
+                                let mut capacity = Some(8);
+                                if checks.get() == change_at {
+                                    match change {
+                                        "capacity" => capacity = Some(16),
+                                        "missing_capacity" => capacity = None,
+                                        "scope" => scope.inode += 1,
+                                        _ => unreachable!(),
+                                    }
+                                }
+                                plan.admission.check_scope(&scope)?;
+                                plan.check_capacity(capacity)
+                            },
+                            |_, _| {
+                                prepared.set(true);
+                                Ok(None)
+                            },
+                        );
+                    assert!(result.is_err(), "{change} at {change_at}");
+                    assert_eq!(checks.get(), change_at);
+                    assert_eq!(prepared.get(), change_at == 2);
+                    assert_eq!(fs::read(fixture.path().join("cpu.max")).unwrap(), before);
+                }
+            }
         }
 
         #[test]
@@ -1844,6 +2069,7 @@ mod tests {
             AppliedThrottle {
                 action_id: action.action_id,
                 identity: action.target,
+                cpu_throttle: None,
                 limit,
                 scope,
                 reversal: None,
@@ -1857,6 +2083,26 @@ mod tests {
             action.timeouts.execute_ms = 0;
             assert!(matches!(runner.execute(&action), Err(ActionError::Timeout)));
             assert!(runner.applied.lock().unwrap().is_none());
+        }
+
+        #[test]
+        fn verification_cannot_drop_or_replace_the_executed_numeric_cpu_binding() {
+            let fixture = tempfile::tempdir().unwrap();
+            let mut record = applied_throttle_fixture(fixture.path(), true, "50000", "100000");
+            let plan = CpuThrottlePlan {
+                admission: cpu_admission(),
+                logical_cpus: 8,
+            };
+            let mut action = throttle_action();
+            action.target = plan.admission.target.clone();
+            action.cpu_throttle = Some(plan.clone());
+            record.identity = action.target.clone();
+            record.cpu_throttle = Some(plan);
+            record.check_action(&action).unwrap();
+            action.cpu_throttle.as_mut().unwrap().logical_cpus = 16;
+            assert!(record.check_action(&action).is_err());
+            action.cpu_throttle = None;
+            assert!(record.check_action(&action).is_err());
         }
 
         #[test]

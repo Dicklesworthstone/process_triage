@@ -368,6 +368,7 @@ fn make_pause_action(pid: u32, pgid: Option<u32>, action_id: &str) -> PlanAction
         original_zombie_target: None,
         d_state_diagnostics: None,
         memory_cap: None,
+        cpu_throttle: None,
         supervisor_restart: None,
     }
 }
@@ -397,6 +398,7 @@ fn make_resume_action(pid: u32, pgid: Option<u32>, action_id: &str) -> PlanActio
         original_zombie_target: None,
         d_state_diagnostics: None,
         memory_cap: None,
+        cpu_throttle: None,
         supervisor_restart: None,
     }
 }
@@ -426,6 +428,7 @@ fn make_renice_action(pid: u32, action_id: &str) -> PlanAction {
         original_zombie_target: None,
         d_state_diagnostics: None,
         memory_cap: None,
+        cpu_throttle: None,
         supervisor_restart: None,
     }
 }
@@ -461,6 +464,7 @@ fn make_kill_action(pid: u32, action_id: &str, pre_checks: Vec<PreCheck>) -> Pla
         original_zombie_target: None,
         d_state_diagnostics: None,
         memory_cap: None,
+        cpu_throttle: None,
         supervisor_restart: None,
     }
 }
@@ -1428,6 +1432,7 @@ mod cgroup_throttle_action {
             original_zombie_target: None,
             d_state_diagnostics: None,
             memory_cap: None,
+            cpu_throttle: None,
             supervisor_restart: None,
         }
     }
@@ -1677,6 +1682,7 @@ mod cgroup_quarantine_undo {
             original_zombie_target: None,
             d_state_diagnostics: None,
             memory_cap: None,
+            cpu_throttle: None,
             supervisor_restart: None,
         };
         let data = tempdir().unwrap();
@@ -1898,6 +1904,7 @@ mod cgroup_freeze_action {
             original_zombie_target: None,
             d_state_diagnostics: None,
             memory_cap: None,
+            cpu_throttle: None,
             supervisor_restart: None,
         }
     }
@@ -1920,6 +1927,7 @@ mod cgroup_freeze_action {
             original_zombie_target: None,
             d_state_diagnostics: None,
             memory_cap: None,
+            cpu_throttle: None,
             supervisor_restart: None,
         }
     }

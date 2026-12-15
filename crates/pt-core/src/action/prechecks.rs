@@ -3162,6 +3162,11 @@ fn read_io_sample(pid: u32) -> Result<IoSample, String> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn automated_pressure_control_shape(action: &PlanAction) -> Result<(), String> {
+    if let Some(control) = &action.cpu_throttle {
+        control
+            .validate_action(action)
+            .map_err(|error| error.to_string())?;
+    }
     if !matches!(action.action, Action::CapMemory | Action::Throttle)
         || action.routing != crate::plan::ActionRouting::Direct
         || action.stage != 0
@@ -4960,6 +4965,7 @@ mod tests {
             d_state_diagnostics: None,
             supervisor_restart: None,
             memory_cap: None,
+            cpu_throttle: None,
         }
     }
 

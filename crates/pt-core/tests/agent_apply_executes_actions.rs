@@ -651,6 +651,7 @@ fn plan_action(action: Action, identity: &ProcessIdentity) -> PlanAction {
         original_zombie_target: None,
         d_state_diagnostics: None,
         memory_cap: None,
+        cpu_throttle: None,
         supervisor_restart: None,
     }
 }

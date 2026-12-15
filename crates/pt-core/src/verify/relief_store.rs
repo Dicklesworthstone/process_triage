@@ -1326,6 +1326,7 @@ mod tests {
                 target: plan.actions[0].target.clone(),
                 memory: Some(PrivateMemoryPrediction::new(40, 60, Some(9000), 900).unwrap()),
                 cpu: None,
+                cpu_throttle: None,
                 file_descriptors: None,
                 disk: None,
                 unavailable: Vec::new(),

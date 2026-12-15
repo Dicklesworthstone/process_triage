@@ -1448,6 +1448,7 @@ mod tests {
                 d_state_diagnostics: None,
                 supervisor_restart: None,
                 memory_cap: None,
+                cpu_throttle: None,
             }
         }
 

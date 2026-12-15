@@ -205,6 +205,7 @@ fn test_throttle_spawned_process() {
         original_zombie_target: None,
         d_state_diagnostics: None,
         memory_cap: None,
+        cpu_throttle: None,
         supervisor_restart: None,
     };
 
@@ -395,6 +396,7 @@ fn test_throttle_permission_denied() {
         original_zombie_target: None,
         d_state_diagnostics: None,
         memory_cap: None,
+        cpu_throttle: None,
         supervisor_restart: None,
     };
 
@@ -469,6 +471,7 @@ fn test_throttle_nonexistent_process() {
         original_zombie_target: None,
         d_state_diagnostics: None,
         memory_cap: None,
+        cpu_throttle: None,
         supervisor_restart: None,
     };
 
@@ -513,6 +516,7 @@ fn test_throttle_wrong_action_type() {
         original_zombie_target: None,
         d_state_diagnostics: None,
         memory_cap: None,
+        cpu_throttle: None,
         supervisor_restart: None,
     };
 
@@ -552,6 +556,7 @@ fn test_throttle_keep_action_noop() {
         original_zombie_target: None,
         d_state_diagnostics: None,
         memory_cap: None,
+        cpu_throttle: None,
         supervisor_restart: None,
     };
 

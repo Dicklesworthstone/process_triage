@@ -114,7 +114,8 @@ use pt_core::verify::relief_store::{
     begin_resource_run, finish_resource_run, load_resource_runs, ResourceRun,
 };
 use pt_core::verify::resource_prediction::{
-    ActionResourcePrediction, DiskRecoveryPrediction, FileDescriptorPrediction, HostCpuPrediction,
+    ActionResourcePrediction, CpuThrottlePrediction, DiskRecoveryPrediction,
+    FileDescriptorPrediction, HostCpuPrediction,
     PrivateMemoryPrediction, ResourcePredictionSnapshot, ValidatedResourcePredictions,
     RESOURCE_PREDICTION_SCHEMA_VERSION,
 };
@@ -3426,6 +3427,7 @@ struct PlanCandidateInput {
     parent_identity: Option<ProcessIdentity>,
     supervisor_restart: Option<pt_core::action::SystemdUserServiceBinding>,
     memory_cap: Option<pt_core::action::memory_cap::MemoryCapPlan>,
+    cpu_throttle: Option<pt_core::action::cgroup_throttle::CpuThrottlePlan>,
     agent_child_review: Option<TuiAgentChildReview>,
 }
 
@@ -3465,6 +3467,7 @@ impl PlanCandidateInput {
             d_state_diagnostics: self.d_state_diagnostics.clone(),
             supervisor_restart: self.supervisor_restart.clone(),
             memory_cap: self.memory_cap.clone(),
+            cpu_throttle: self.cpu_throttle.clone(),
         }
     }
 }
@@ -5050,6 +5053,11 @@ fn remap_adaptive_term_action_ids(
         })
         .collect();
     for candidate in candidates {
+        if let Some(id) = candidate.get_mut("goal_action_id") {
+            if let Some(updated) = id.as_str().and_then(|id| changes.get(id)) {
+                *id = serde_json::json!(updated);
+            }
+        }
         if let Some(ids) = candidate
             .get_mut("plan_action_ids")
             .and_then(serde_json::Value::as_array_mut)
@@ -9237,6 +9245,7 @@ mod planning_probe_tests {
                 d_state_diagnostics: None,
                 supervisor_restart: None,
                 memory_cap: None,
+                cpu_throttle: None,
             },
         )]);
         let session_id = SessionId::new();
@@ -9714,7 +9723,7 @@ fn finalize_tui_goal_selection(
         current_cpu_pct,
         &candidates,
         resources,
-        max_candidates.min(planned_kill_limit(policy, false)),
+        max_candidates,
     ) {
         let ranks: HashMap<_, _> = preliminary
             .selected_pids
@@ -9863,6 +9872,7 @@ fn build_tui_rows(
     let mut plan_candidates = HashMap::new();
     let mut goal_candidates: HashMap<u32, serde_json::Value> = HashMap::new();
     let cpu_total = pressure.cpu_goal_baseline().unwrap_or(f64::NAN);
+    let activity_observed_at_ms = chrono::Utc::now().timestamp_millis();
     let mut decision_skipped = Vec::new();
     let mut supervision = pt_core::supervision::SupervisionDetector::for_scan();
     #[cfg(target_os = "linux")]
@@ -10099,6 +10109,19 @@ fn build_tui_rows(
         } else if recommendation == "keep" {
             decision_outcome.optimal_action = Action::Keep;
         }
+        let (cpu_throttle_prediction, cpu_throttle_unavailable) = if recommendation == "throttle" {
+            match plan_cpu_throttle_prediction(
+                &identity,
+                scorer.activity_for(proc).as_ref(),
+                pressure,
+                activity_observed_at_ms,
+            ) {
+                Ok(forecast) => (Some(forecast), None),
+                Err(reason) => (None, Some(reason)),
+            }
+        } else {
+            (None, None)
+        };
         plan_candidates.insert(
             proc.pid.0,
             PlanCandidateInput {
@@ -10113,6 +10136,9 @@ fn build_tui_rows(
                 parent_identity: parent.map(process_identity_from_record),
                 supervisor_restart: scorer.supervisor_restart_for(proc).cloned(),
                 memory_cap: memory_cap.clone(),
+                cpu_throttle: cpu_throttle_prediction
+                    .as_ref()
+                    .map(|forecast| forecast.control.clone()),
                 agent_child_review: agent_child_review.map(|observation| TuiAgentChildReview {
                     observation,
                     reason: None,
@@ -10169,6 +10195,8 @@ fn build_tui_rows(
                 "supervisor_restart_unavailable": scorer.supervisor_restart_unavailable_for(proc),
                 "memory_cap": memory_cap,
                 "memory_mb": memory_mb,
+                "cpu_throttle_prediction": cpu_throttle_prediction,
+                "cpu_throttle_prediction_unavailable": cpu_throttle_unavailable,
                 "cpu_percent": cpu_percent,
                 "cpu_host_percent": cpu_host_percent,
                 "expected_loss": expected_loss_entries,
@@ -12452,7 +12480,11 @@ fn resource_goal_from_target(
     Ok((goal, warnings))
 }
 
-fn parse_kill_loss(candidate: &serde_json::Value) -> Option<f64> {
+fn parse_goal_action_loss(candidate: &serde_json::Value) -> Option<f64> {
+    let action = candidate["recommended_action"].as_str()?;
+    if !matches!(action, "kill" | "throttle") {
+        return None;
+    }
     let entry = candidate
         .get("expected_loss")?
         .as_array()?
@@ -12460,11 +12492,40 @@ fn parse_kill_loss(candidate: &serde_json::Value) -> Option<f64> {
         .find(|entry| {
             entry["action"]
                 .as_str()
-                .is_some_and(|action| action.eq_ignore_ascii_case("kill"))
+                .is_some_and(|priced| priced.eq_ignore_ascii_case(action))
         })?;
     entry["loss"]
         .as_f64()
         .filter(|loss| loss.is_finite() && *loss >= 0.0)
+}
+
+fn candidate_cpu_throttle_prediction(
+    candidate: &serde_json::Value,
+) -> Option<CpuThrottlePrediction> {
+    if candidate["recommended_action"].as_str() != Some("throttle") {
+        return None;
+    }
+    let prediction: CpuThrottlePrediction =
+        serde_json::from_value(candidate["cpu_throttle_prediction"].clone()).ok()?;
+    let identity = goal_candidate_identity(candidate)?;
+    if !identity.matches(&prediction.control.admission.target) {
+        return None;
+    }
+    prediction
+        .validate_for_target(&prediction.control.admission.target)
+        .ok()?;
+    Some(prediction)
+}
+
+fn goal_candidate_cpu_percent(candidate: &serde_json::Value) -> Option<f64> {
+    match candidate["recommended_action"].as_str()? {
+        "kill" => candidate["cpu_host_percent"]
+            .as_f64()
+            .filter(|value| value.is_finite() && (0.0..=100.0).contains(value)),
+        "throttle" => candidate_cpu_throttle_prediction(candidate)
+            .map(|prediction| prediction.expected_host_fraction * 100.0),
+        _ => None,
+    }
 }
 
 fn build_opt_candidates_for_goals(
@@ -12475,7 +12536,7 @@ fn build_opt_candidates_for_goals(
     let eligible: Vec<_> = candidates
         .iter()
         .filter(|candidate| candidate["recommended_action"].as_str() == Some("kill"))
-        .filter(|candidate| parse_kill_loss(candidate).is_some())
+        .filter(|candidate| parse_goal_action_loss(candidate).is_some())
         .filter_map(goal_candidate_identity)
         .collect();
     // Price and validate the complete observed holder set once per port.
@@ -12504,14 +12565,12 @@ fn build_opt_candidates_for_goals(
                 .get("recommended_action")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            // These contributions estimate termination recovery. Review and
-            // reversible remedies must not supply a kill-set resource budget.
-            let blocked = !action.eq_ignore_ascii_case("kill");
-            let cpu_pct = candidate
-                .get("cpu_host_percent")
-                .and_then(|v| v.as_f64())
-                .filter(|value| value.is_finite() && (0.0..=100.0).contains(value))
-                .unwrap_or(0.0);
+            // A bound throttle models reduced CPU demand only. It cannot
+            // release pages, descriptors, files, ports or process-table slots.
+            let terminating = action == "kill";
+            let blocked = !terminating
+                && (action != "throttle" || candidate_cpu_throttle_prediction(candidate).is_none());
+            let cpu_pct = goal_candidate_cpu_percent(candidate).unwrap_or(0.0);
             let identity = goal_candidate_identity(candidate);
             let memory_mb = identity
                 .as_ref()
@@ -12522,6 +12581,7 @@ fn build_opt_candidates_for_goals(
                 .iter()
                 .enumerate()
                 .map(|(column, goal)| match goal.resource.as_str() {
+                    resource if !terminating && resource != "cpu_pct" => 0.0,
                     "memory_mb" => memory_mb,
                     "cpu_pct" => cpu_pct,
                     "fd_count" => identity
@@ -12557,7 +12617,7 @@ fn build_opt_candidates_for_goals(
 
             Some(OptCandidate {
                 id: pid.to_string(),
-                expected_loss: parse_kill_loss(candidate)?,
+                expected_loss: parse_goal_action_loss(candidate)?,
                 contributions,
                 blocked,
                 block_reason: None,
@@ -12575,7 +12635,10 @@ fn goal_candidate_identity(candidate: &serde_json::Value) -> Option<ProcessIdent
 }
 
 fn goal_candidate_action_identity(candidate: &serde_json::Value) -> Option<ProcessIdentity> {
-    if candidate["recommended_action"].as_str() != Some("kill") {
+    if !matches!(
+        candidate["recommended_action"].as_str(),
+        Some("kill" | "throttle")
+    ) {
         return None;
     }
     let identity: ProcessIdentity =
@@ -12664,6 +12727,50 @@ struct PlanningResourceTimes {
     disk_unix_ms: Option<i64>,
 }
 
+fn measured_host_cpu_prediction(
+    identity: &ProcessIdentity,
+    activity: Option<&pt_core::collect::ProcessActivity>,
+    pressure: &PlanningPressure,
+    observed_at_unix_ms: i64,
+) -> Result<HostCpuPrediction, String> {
+    let sample = activity
+        .filter(|sample| {
+            sample.pid == identity.pid.0
+                && sample.start_id == identity.start_id
+                && sample.uid == identity.uid
+                && sample.source == "procfs_window"
+                && sample.cpu_error.is_none()
+                && sample.requested_window_ms > 0
+        })
+        .ok_or("matching measured process CPU ticks were not observed")?;
+    let host = pressure
+        .cpu_usage
+        .as_ref()
+        .ok_or("an enclosing host CPU window was not observed")?;
+    HostCpuPrediction::from_window(
+        sample
+            .cpu_ticks
+            .ok_or("process CPU ticks are unavailable")?,
+        sample
+            .cpu_window_seconds
+            .ok_or("process CPU duration is unavailable")?,
+        host,
+        observed_at_unix_ms,
+    )
+}
+
+fn plan_cpu_throttle_prediction(
+    identity: &ProcessIdentity,
+    activity: Option<&pt_core::collect::ProcessActivity>,
+    pressure: &PlanningPressure,
+    observed_at_unix_ms: i64,
+) -> Result<CpuThrottlePrediction, String> {
+    let demand = measured_host_cpu_prediction(identity, activity, pressure, observed_at_unix_ms)?;
+    let control = pt_core::action::cgroup_throttle::capture_cpu_throttle_plan(identity)
+        .map_err(|error| error.to_string())?;
+    CpuThrottlePrediction::new(demand, control)
+}
+
 fn build_resource_predictions(
     plan: &Plan,
     resources: &GoalResourceSnapshot,
@@ -12683,10 +12790,38 @@ fn build_resource_predictions(
             target: action.target.clone(),
             memory: None,
             cpu: None,
+            cpu_throttle: None,
             file_descriptors: None,
             disk: None,
             unavailable: Vec::new(),
         };
+        if action.action == Action::Throttle {
+            let activity = activity_for(&action.target);
+            let forecast = action
+                .cpu_throttle
+                .as_ref()
+                .ok_or_else(|| "no planning-time CPU control binding was captured".to_string())
+                .and_then(|control| {
+                    let demand = measured_host_cpu_prediction(
+                        &action.target,
+                        activity.as_ref(),
+                        pressure,
+                        times.activity_unix_ms,
+                    )?;
+                    CpuThrottlePrediction::new(demand, control.clone())
+                });
+            match forecast {
+                Ok(forecast) => prediction.cpu_throttle = Some(forecast),
+                Err(reason) => prediction
+                    .unavailable
+                    .push(format!("cpu_throttle: {reason}")),
+            }
+            prediction.unavailable.push(
+                "a CPU throttle does not predict memory, descriptor, disk or port release".into(),
+            );
+            predictions.push(prediction);
+            continue;
+        }
         if action.action != Action::Kill {
             prediction
                 .unavailable
@@ -12711,32 +12846,15 @@ fn build_resource_predictions(
             Ok(memory) => prediction.memory = Some(memory),
             Err(error) => prediction.unavailable.push(format!("memory: {error}")),
         }
-        let activity = activity_for(&action.target).filter(|sample| {
-            sample.pid == action.target.pid.0
-                && sample.start_id == action.target.start_id
-                && sample.uid == action.target.uid
-                && sample.source == "procfs_window"
-                && sample.cpu_error.is_none()
-                && sample.requested_window_ms > 0
-        });
-        let cpu = pressure
-            .cpu_usage
-            .as_ref()
-            .zip(activity.as_ref())
-            .and_then(|(host, sample)| {
-                Some(HostCpuPrediction::from_window(
-                    sample.cpu_ticks?,
-                    sample.cpu_window_seconds?,
-                    host,
-                    times.activity_unix_ms,
-                ))
-            });
-        match cpu {
-            Some(Ok(cpu)) => prediction.cpu = Some(cpu),
-            Some(Err(error)) => prediction.unavailable.push(format!("cpu: {error}")),
-            None => prediction.unavailable.push(
-                "cpu: matching process ticks and enclosing host window were not observed".into(),
-            ),
+        let activity = activity_for(&action.target);
+        match measured_host_cpu_prediction(
+            &action.target,
+            activity.as_ref(),
+            pressure,
+            times.activity_unix_ms,
+        ) {
+            Ok(cpu) => prediction.cpu = Some(cpu),
+            Err(error) => prediction.unavailable.push(format!("cpu: {error}")),
         }
         prediction.file_descriptors = resources
             .fd_count(&action.target)
@@ -12826,13 +12944,15 @@ fn build_goal_plan_from_candidates(
     let unknown_loss = candidates
         .iter()
         .filter(|candidate| {
-            candidate["recommended_action"].as_str() == Some("kill")
-                && parse_kill_loss(candidate).is_none()
+            matches!(
+                candidate["recommended_action"].as_str(),
+                Some("kill" | "throttle")
+            ) && parse_goal_action_loss(candidate).is_none()
         })
         .count();
     if unknown_loss > 0 {
         warnings.push(format!(
-            "kill_loss_unavailable_for_{unknown_loss}_candidates"
+            "action_loss_unavailable_for_{unknown_loss}_candidates"
         ));
     }
     let requests_cpu = goal_requests_metric(goal, Metric::Cpu);
@@ -12876,12 +12996,10 @@ fn build_goal_plan_from_candidates(
         let unavailable = candidates
             .iter()
             .filter(|candidate| {
-                candidate["recommended_action"].as_str() == Some("kill")
-                    && candidate["cpu_host_percent"]
-                        .as_f64()
-                        .is_none_or(|percent| {
-                            !percent.is_finite() || !(0.0..=100.0).contains(&percent)
-                        })
+                matches!(
+                    candidate["recommended_action"].as_str(),
+                    Some("kill" | "throttle")
+                ) && goal_candidate_cpu_percent(candidate).is_none()
             })
             .count();
         if unavailable > 0 {
@@ -12952,6 +13070,9 @@ fn build_goal_plan_from_candidates(
                 .then_some(current_cpu_pct)
                 .filter(|percent| (0.0..=100.0).contains(percent)),
             "process_contribution": "process_tick_delta_divided_by_host_total_tick_delta",
+            "throttle_contribution": "max(measured_host_fraction - applied_quota_cores / logical_cpus, 0)",
+            "throttle_requires": "exact_process_exclusive_cgroup_quota_and_cpu_capacity_binding",
+            "guaranteed_recovery": false,
         })),
     });
     let alternatives = goal
@@ -13161,28 +13282,42 @@ fn build_goal_plan_from_executable_actions(
     plan: &Plan,
     resources: &GoalResourceSnapshot,
 ) -> Result<GoalPlanOutput, String> {
-    let executable: HashSet<ProcessIdentity> = plan
-        .actions
-        .iter()
-        .filter(|action| {
-            !action.blocked
-                && action.action == Action::Kill
-                && action.routing == pt_core::plan::ActionRouting::Direct
-                && action.original_zombie_target.is_none()
-        })
-        .map(|action| action.target.clone())
-        .collect();
-    let eligible_pids: Vec<Option<u32>> = candidates
+    let mut executable = HashMap::new();
+    for action in plan.actions.iter().filter(|action| {
+        !action.blocked
+            && matches!(action.action, Action::Kill | Action::Throttle)
+            && action.routing == pt_core::plan::ActionRouting::Direct
+            && action.original_zombie_target.is_none()
+    }) {
+        // Ambiguous repeated final stages cannot supply two resource budgets.
+        executable
+            .entry((action.target.clone(), action.action))
+            .and_modify(|existing| *existing = None)
+            .or_insert(Some(action));
+    }
+    let mut seen = HashSet::new();
+    let eligible_actions: Vec<Option<&PlanAction>> = candidates
         .iter()
         .map(|candidate| {
             let identity = goal_candidate_action_identity(candidate)?;
-            executable.contains(&identity).then_some(identity.pid.0)
+            let kind: Action =
+                serde_json::from_value(candidate["recommended_action"].clone()).ok()?;
+            let action = (*executable.get(&(identity.clone(), kind))?)?;
+            if kind == Action::Throttle {
+                let forecast = candidate_cpu_throttle_prediction(candidate)?;
+                if action.cpu_throttle.as_ref() != Some(&forecast.control)
+                    || forecast.control.admission.target != action.target
+                {
+                    return None;
+                }
+            }
+            seen.insert(identity).then_some(action)
         })
         .collect();
     let executable_candidates: Vec<_> = candidates
         .iter()
-        .zip(&eligible_pids)
-        .filter(|(_, pid)| pid.is_some())
+        .zip(&eligible_actions)
+        .filter(|(_, action)| action.is_some())
         .map(|(candidate, _)| candidate.clone())
         .collect();
     let output = build_goal_plan_from_candidates(
@@ -13199,16 +13334,18 @@ fn build_goal_plan_from_executable_actions(
         .enumerate()
         .map(|(rank, &pid)| (pid, rank))
         .collect();
-    for (candidate, pid) in candidates.iter_mut().zip(eligible_pids) {
-        let rank = pid.and_then(|pid| selected_rank.get(&pid).copied());
+    for (candidate, action) in candidates.iter_mut().zip(eligible_actions) {
+        let rank = action.and_then(|action| selected_rank.get(&action.target.pid.0).copied());
         if let Some(fields) = candidate.as_object_mut() {
             fields.insert(
                 "goal_selected".to_string(),
                 serde_json::json!(rank.is_some()),
             );
             fields.remove("goal_rank");
-            if let Some(rank) = rank {
+            fields.remove("goal_action_id");
+            if let (Some(rank), Some(action)) = (rank, action) {
                 fields.insert("goal_rank".to_string(), serde_json::json!(rank));
+                fields.insert("goal_action_id".to_string(), serde_json::json!(action.action_id));
             }
         }
     }
@@ -13224,10 +13361,14 @@ fn constrain_plan_to_goal_selection(
     selected_pids: &[u32],
 ) {
     let selected_pids: HashSet<u32> = selected_pids.iter().copied().collect();
-    let selected_identities: HashSet<ProcessIdentity> = candidates
+    let selected_actions: HashMap<String, ProcessIdentity> = candidates
         .iter()
-        .filter_map(goal_candidate_action_identity)
-        .filter(|identity| selected_pids.contains(&identity.pid.0))
+        .filter_map(|candidate| {
+            let identity = goal_candidate_action_identity(candidate)?;
+            selected_pids
+                .contains(&identity.pid.0)
+                .then_some((candidate["goal_action_id"].as_str()?.to_string(), identity))
+        })
         .collect();
     let kill_stages: HashMap<ProcessIdentity, u8> = plan
         .actions
@@ -13237,7 +13378,7 @@ fn constrain_plan_to_goal_selection(
                 && action.action == Action::Kill
                 && action.routing == pt_core::plan::ActionRouting::Direct
                 && action.original_zombie_target.is_none()
-                && selected_identities.contains(&action.target)
+                && selected_actions.get(&action.action_id) == Some(&action.target)
         })
         .map(|action| (action.target.clone(), action.stage))
         .collect();
@@ -13245,10 +13386,12 @@ fn constrain_plan_to_goal_selection(
         !action.blocked
             && action.routing == pt_core::plan::ActionRouting::Direct
             && action.original_zombie_target.is_none()
-            && kill_stages.get(&action.target).is_some_and(|kill_stage| {
-                action.action == Action::Kill
-                    || (action.action == Action::Pause && action.stage < *kill_stage)
-            })
+            && ((matches!(action.action, Action::Kill | Action::Throttle)
+                && selected_actions.get(&action.action_id) == Some(&action.target))
+                || (action.action == Action::Pause
+                    && kill_stages
+                        .get(&action.target)
+                        .is_some_and(|kill_stage| action.stage < *kill_stage)))
     });
     for (order, action) in plan.actions.iter_mut().enumerate() {
         action.order = order as u32;
@@ -13264,13 +13407,16 @@ fn constrain_plan_to_goal_selection(
 
     for candidate in candidates {
         let identity = goal_candidate_action_identity(candidate);
-        let selected = identity
-            .as_ref()
-            .is_some_and(|identity| kill_stages.contains_key(identity));
+        let selected = identity.as_ref().is_some_and(|identity| {
+            candidate["goal_action_id"].as_str().is_some_and(|id| {
+                selected_actions.get(id) == Some(identity)
+                    && plan.actions.iter().any(|action| action.action_id == id)
+            })
+        });
         let action_ids: Vec<&str> = plan
             .actions
             .iter()
-            .filter(|action| identity.as_ref() == Some(&action.target))
+            .filter(|action| selected && identity.as_ref() == Some(&action.target))
             .map(|action| action.action_id.as_str())
             .collect();
         candidate["goal_selected"] = serde_json::json!(selected);
@@ -13280,6 +13426,7 @@ fn constrain_plan_to_goal_selection(
                 fields.remove("goal_exclusion_reason");
             } else {
                 fields.remove("goal_rank");
+                fields.remove("goal_action_id");
                 fields.remove("action_target");
                 fields.insert(
                     "goal_exclusion_reason".to_string(),
@@ -13507,7 +13654,12 @@ fn finalize_goal_action_plan(
         apply_process_tree_safety(&mut selected_refs, population, builtin_protection);
         let refused: HashMap<ProcessIdentity, serde_json::Value> = selected_candidates
             .into_iter()
-            .filter(|candidate| candidate["recommended_action"].as_str() != Some("kill"))
+            .filter(|candidate| {
+                !matches!(
+                    candidate["recommended_action"].as_str(),
+                    Some("kill" | "throttle")
+                )
+            })
             .filter_map(|candidate| {
                 let identity = serde_json::from_value(candidate["action_target"].clone()).ok()?;
                 Some((identity, candidate))
@@ -13598,6 +13750,7 @@ mod executable_goal_tests {
                     d_state_diagnostics: None,
                     supervisor_restart: None,
                     memory_cap: None,
+                    cpu_throttle: None,
                 }
             })
             .collect();
@@ -13619,6 +13772,62 @@ mod executable_goal_tests {
             actions,
         };
         (candidates, plan)
+    }
+
+    fn throttle_goal_fixture() -> (Vec<serde_json::Value>, Plan, CpuThrottlePrediction) {
+        use pt_core::action::cgroup_throttle::{CpuThrottleAdmission, CpuThrottlePlan};
+        use pt_core::action::reversal::ReversalScope;
+        const BOOT: &str = "12345678-1234-1234-1234-123456789abc";
+        let (mut candidates, mut plan) = fixture(&[(100, 1000, 40.0), (200, 1000, 35.0)]);
+        let target = ProcessIdentity::new(100, StartId::from_linux(BOOT, 1, 100), 1000);
+        let control = CpuThrottlePlan {
+            admission: CpuThrottleAdmission {
+                target: target.clone(),
+                scope: ReversalScope {
+                    cgroup_path: "/user.slice/owned-cpu-worker".into(),
+                    device: 1,
+                    inode: 100,
+                    mount_id: 3,
+                    boot_id: BOOT.into(),
+                    mount_namespace_device: 4,
+                    mount_namespace_inode: 5,
+                    cgroup_namespace_device: 6,
+                    cgroup_namespace_inode: 7,
+                },
+                before_quota_us: -1,
+                before_period_us: 100_000,
+                applied_quota_us: 25_000,
+                applied_period_us: 100_000,
+            },
+            logical_cpus: 4,
+        };
+        let demand = HostCpuPrediction::from_window(
+            160,
+            1.0,
+            &pt_core::collect::pressure::HostCpuWindow {
+                total_ticks: 400,
+                busy_ticks: 300,
+                logical_cpus: 4,
+                window_seconds: 1.0,
+            },
+            1000,
+        )
+        .unwrap();
+        let forecast = CpuThrottlePrediction::new(demand, control.clone()).unwrap();
+        let action = &mut plan.actions[0];
+        action.target = target.clone();
+        action.action = Action::Throttle;
+        action.action_id = "throttle-100".into();
+        action.cpu_throttle = Some(control);
+        plan.pre_toggled[0] = action.action_id.clone();
+        candidates[0]["start_id"] = serde_json::json!(target.start_id);
+        candidates[0]["action_target"] = serde_json::json!(target);
+        candidates[0]["recommended_action"] = serde_json::json!("throttle");
+        candidates[0]["expected_loss"] = serde_json::json!([
+            {"action": "throttle", "loss": 0.1}, {"action": "kill", "loss": 99.0},
+        ]);
+        candidates[0]["cpu_throttle_prediction"] = serde_json::json!(&forecast);
+        (candidates, plan, forecast)
     }
 
     #[test]
@@ -15862,7 +16071,7 @@ mod executable_goal_tests {
             assert!(output
                 .warnings
                 .iter()
-                .any(|w| w.starts_with("kill_loss_unavailable")));
+                .any(|w| w.starts_with("action_loss_unavailable")));
         }
         candidates[0]["expected_loss"] = serde_json::json!([{"action": "kill", "loss": 0.0}]);
         let output =
@@ -16181,6 +16390,215 @@ mod executable_goal_tests {
                 .unwrap();
         assert!(!limited.result.feasible);
         assert_eq!(limited.goals[1].target, 2.0);
+    }
+
+    #[test]
+    fn numeric_cpu_goal_selects_the_lower_loss_bound_throttle_without_a_kill() {
+        let (mut candidates, mut plan, forecast) = throttle_goal_fixture();
+        let goal = parse_goal("CPU < 50%").unwrap();
+        // The displayed lifetime percentage is irrelevant to this calculation.
+        candidates[0]["cpu_percent"] = serde_json::json!(9000.0);
+        let output = finalize_goal_action_plan(
+            Some(&goal),
+            75.0,
+            &mut candidates,
+            &mut plan,
+            &GoalResourceSnapshot::default(),
+            &[],
+            false,
+        )
+        .unwrap();
+        assert!(output.result.feasible);
+        assert_eq!(output.selected_pids, [100]);
+        assert_eq!(output.result.total_loss, 0.1);
+        assert_eq!(
+            output.result.total_contributions,
+            [forecast.expected_host_fraction * 100.0]
+        );
+        assert_eq!(plan.actions.len(), 1);
+        assert_eq!(plan.actions[0].action, Action::Throttle);
+        assert_eq!(plan.pre_toggled, ["throttle-100"]);
+        assert_eq!(candidates[0]["goal_action_id"], "throttle-100");
+        assert_eq!(
+            candidates[0]["plan_action_ids"],
+            serde_json::json!(["throttle-100"])
+        );
+        assert_eq!(candidates[1]["goal_selected"], false);
+    }
+
+    #[test]
+    fn throttle_goal_contributes_only_cpu_and_requires_its_actual_action_loss() {
+        let (mut candidates, plan, forecast) = throttle_goal_fixture();
+        let resources = memory_resources(&plan, &[(100, 1000 * MIB), (200, MIB)]);
+        let goals: Vec<_> = [
+            "memory_mb",
+            "cpu_pct",
+            "fd_count",
+            "process_count",
+            "disk_bytes",
+            "port_3000",
+        ]
+        .into_iter()
+        .map(|resource| ResourceGoal {
+            resource: resource.into(),
+            target: 1.0,
+            weight: 1.0,
+        })
+        .collect();
+        let options = build_opt_candidates_for_goals(&candidates, &goals, &resources);
+        let throttle = options.iter().find(|option| option.id == "100").unwrap();
+        assert_eq!(throttle.expected_loss, 0.1);
+        assert_eq!(
+            throttle.contributions,
+            [
+                0.0,
+                forecast.expected_host_fraction * 100.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+            ]
+        );
+        candidates[0]["expected_loss"] = serde_json::json!([{"action":"kill", "loss":0.0}]);
+        assert!(
+            build_opt_candidates_for_goals(&candidates, &goals, &resources)
+                .iter()
+                .all(|option| option.id != "100")
+        );
+    }
+
+    #[test]
+    fn numeric_cpu_goal_refuses_missing_or_changed_throttle_bindings() {
+        let goal = parse_goal("CPU < 50%").unwrap();
+        for case in [
+            "missing",
+            "quota",
+            "scope",
+            "capacity",
+            "identity",
+            "routed",
+            "blocked",
+            "unpriced",
+            "ambiguous",
+        ] {
+            let (mut candidates, mut plan, _) = throttle_goal_fixture();
+            candidates.truncate(1);
+            plan.actions.truncate(1);
+            match case {
+                "missing" => plan.actions[0].cpu_throttle = None,
+                "quota" => {
+                    plan.actions[0]
+                        .cpu_throttle
+                        .as_mut()
+                        .unwrap()
+                        .admission
+                        .before_quota_us = 50_000
+                }
+                "scope" => {
+                    plan.actions[0]
+                        .cpu_throttle
+                        .as_mut()
+                        .unwrap()
+                        .admission
+                        .scope
+                        .inode += 1
+                }
+                "capacity" => plan.actions[0].cpu_throttle.as_mut().unwrap().logical_cpus = 8,
+                "identity" => plan.actions[0].target.uid += 1,
+                "routed" => plan.actions[0].routing = ActionRouting::Supervisor,
+                "blocked" => plan.actions[0].blocked = true,
+                "unpriced" => candidates[0]["expected_loss"] = serde_json::json!([]),
+                "ambiguous" => {
+                    let mut duplicate = plan.actions[0].clone();
+                    duplicate.action_id = "other-throttle".into();
+                    plan.actions.push(duplicate);
+                }
+                _ => unreachable!(),
+            }
+            let output = finalize_goal_action_plan(
+                Some(&goal),
+                75.0,
+                &mut candidates,
+                &mut plan,
+                &GoalResourceSnapshot::default(),
+                &[],
+                false,
+            )
+            .unwrap();
+            assert!(!output.result.feasible, "{case}");
+            assert!(plan.actions.is_empty(), "{case}");
+            assert!(output.selected_pids.is_empty(), "{case}");
+        }
+    }
+
+    #[test]
+    fn throttle_goal_keeps_saved_forecast_and_apply_contribution_identical() {
+        let (mut candidates, mut plan, forecast) = throttle_goal_fixture();
+        candidates.truncate(1);
+        plan.actions.truncate(1);
+        // Repeated presentation rows must not double the modeled relief.
+        candidates.push(candidates[0].clone());
+        let output = build_goal_plan_from_executable_actions(
+            "CPU < 30%",
+            &parse_goal("CPU < 30%").unwrap(),
+            75.0,
+            &mut candidates,
+            &plan,
+            &GoalResourceSnapshot::default(),
+        )
+        .unwrap();
+        assert!(!output.result.feasible);
+        assert_eq!(
+            output.result.total_contributions,
+            [forecast.expected_host_fraction * 100.0]
+        );
+        assert_eq!(output.selected_pids, [100]);
+        assert_eq!(candidates[1]["goal_selected"], false);
+        let pressure = PlanningPressure {
+            cpu_usage: Some(pt_core::collect::pressure::HostCpuWindow {
+                total_ticks: 400,
+                busy_ticks: 300,
+                logical_cpus: 4,
+                window_seconds: 1.0,
+            }),
+            ..Default::default()
+        };
+        let snapshot = build_resource_predictions(
+            &plan,
+            &GoalResourceSnapshot::default(),
+            &pressure,
+            PlanningResourceTimes {
+                activity_unix_ms: 1000,
+                ..Default::default()
+            },
+            |target| {
+                let mut activity = prediction_activity(target);
+                activity.cpu_ticks = Some(160);
+                activity.cpu_window_seconds = Some(1.0);
+                Some(activity)
+            },
+        )
+        .unwrap();
+        assert_eq!(snapshot.actions[0].cpu_throttle.as_ref(), Some(&forecast));
+        assert!(snapshot.actions[0].cpu.is_none());
+        let validated = snapshot.validate(&plan).unwrap();
+        let contribution = ExpectedGoalContribution::from_saved(
+            &plan.actions[0],
+            Some(&validated),
+            "bounded worker".into(),
+        );
+        assert_eq!(
+            contribution.cpu_host_fraction,
+            Some(forecast.expected_host_fraction)
+        );
+        assert!(contribution.memory_bytes.is_none());
+        assert!(contribution.process_count.is_none());
+        assert!(contribution.disk_bytes.is_none());
+        assert!(
+            ExpectedGoalContribution::from_saved(&plan.actions[0], None, "legacy".into(),)
+                .cpu_host_fraction
+                .is_none()
+        );
     }
 
     #[test]
@@ -31937,6 +32355,7 @@ mod process_tree_safety_tests {
                     d_state_diagnostics: None,
                     supervisor_restart: None,
                     memory_cap: None,
+                    cpu_throttle: None,
                 },
             );
             let mut candidate = cand(pid);
@@ -32452,6 +32871,7 @@ mod process_tree_safety_tests {
                             parent_identity: None,
                             supervisor_restart: None,
                             memory_cap: None,
+                            cpu_throttle: None,
                             agent_child_review: None,
                         },
                     );
@@ -33134,6 +33554,7 @@ mod process_tree_safety_tests {
                 d_state_diagnostics: None,
                 supervisor_restart: None,
                 memory_cap: None,
+                cpu_throttle: None,
             },
         )]
         .into_iter()
@@ -33823,6 +34244,7 @@ mod process_tree_safety_tests {
                         d_state_diagnostics: None,
                         supervisor_restart: None,
                         memory_cap: None,
+                        cpu_throttle: None,
                     },
                 )
             })
@@ -33910,6 +34332,7 @@ mod process_tree_safety_tests {
                         parent_identity: None,
                         supervisor_restart: None,
                         memory_cap: None,
+                        cpu_throttle: None,
                         agent_child_review: None,
                     },
                 )
@@ -33979,6 +34402,7 @@ mod process_tree_safety_tests {
                         parent_identity: None,
                         supervisor_restart: None,
                         memory_cap: None,
+                        cpu_throttle: None,
                         agent_child_review: None,
                     },
                 )
@@ -34221,6 +34645,7 @@ mod process_tree_safety_tests {
                         d_state_diagnostics: None,
                         supervisor_restart: None,
                         memory_cap: None,
+                        cpu_throttle: None,
                     },
                 )
             })
@@ -34303,6 +34728,7 @@ mod process_tree_safety_tests {
                         d_state_diagnostics: None,
                         supervisor_restart: None,
                         memory_cap: None,
+                        cpu_throttle: None,
                     },
                 )
             })
@@ -35918,6 +36344,7 @@ mod process_tree_safety_tests {
                     parent_identity: None,
                     supervisor_restart: None,
                     memory_cap: None,
+                    cpu_throttle: None,
                     agent_child_review: None,
                 },
             )]);
@@ -35993,6 +36420,7 @@ mod process_tree_safety_tests {
                     d_state_diagnostics: None,
                     supervisor_restart: None,
                     memory_cap: None,
+                    cpu_throttle: None,
                 }],
                 generated_at: None,
             });
@@ -37125,6 +37553,7 @@ mod process_tree_safety_tests {
                         d_state_diagnostics: None,
                         supervisor_restart: None,
                         memory_cap: None,
+                        cpu_throttle: None,
                     },
                 )
             })
@@ -37334,6 +37763,7 @@ mod process_tree_safety_tests {
                 parent_identity: Some(parent_identity.clone()),
                 supervisor_restart: None,
                 memory_cap: None,
+                cpu_throttle: None,
                 agent_child_review: Some(super::TuiAgentChildReview {
                     observation: review,
                     reason: None,
@@ -38415,6 +38845,7 @@ mod tui_learning_tests {
             d_state_diagnostics: None,
             supervisor_restart: None,
             memory_cap: None,
+            cpu_throttle: None,
         }
     }
 
@@ -40598,6 +41029,7 @@ fn run_agent_snapshot(global: &GlobalOpts, args: &AgentSnapshotArgs) -> ExitCode
                     d_state_diagnostics: wait.diagnostics(),
                     supervisor_restart: score.supervisor_restart.clone(),
                     memory_cap,
+                    cpu_throttle: None,
                 },
             );
             persisted_inference_records.push(PersistedInference {
@@ -41642,6 +42074,7 @@ mod planning_pressure_tests {
                 d_state_diagnostics: None,
                 supervisor_restart: None,
                 memory_cap: None,
+                cpu_throttle: None,
             }],
             generated_at: Some("2026-12-08T12:00:00Z".into()),
         });
@@ -46612,6 +47045,25 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             }
         }
 
+        let cpu_throttle = if candidate["recommended_action"].as_str() == Some("throttle") {
+            match plan_cpu_throttle_prediction(
+                &process_identity_from_record(proc),
+                activity.as_ref(),
+                &pressure,
+                activity_observed_at_ms,
+            ) {
+                Ok(forecast) => {
+                    candidate["cpu_throttle_prediction"] = serde_json::json!(&forecast);
+                    Some(forecast.control)
+                }
+                Err(reason) => {
+                    candidate["cpu_throttle_prediction_unavailable"] = serde_json::json!(reason);
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let wait = PlanningWaitState::from_activity(proc, activity.as_ref());
         // Store candidate with its ranking key (no early break!)
         action_inputs.insert(
@@ -46627,6 +47079,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
                 d_state_diagnostics: wait.diagnostics(),
                 supervisor_restart: scorer.supervisor_restart_for(proc).cloned(),
                 memory_cap,
+                cpu_throttle,
             },
         );
         all_candidates.push((candidate, persisted_proc, persisted_inf));
@@ -46773,8 +47226,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
                         total_cpu_pct_for_goal,
                         &candidates,
                         &goal_resources,
-                        (args.max_candidates as usize)
-                            .min(planned_kill_limit(&decision_policy, global.robot)),
+                        args.max_candidates as usize,
                     ) {
                         Ok(goal_output) => {
                             let selected_rank: HashMap<u32, usize> = goal_output
@@ -46884,6 +47336,11 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             }
         }
         if let Some(summary) = goal_summary.as_mut() {
+            summary["selected_action_ids"] = serde_json::json!(action_plan
+                .actions
+                .iter()
+                .map(|action| &action.action_id)
+                .collect::<Vec<_>>());
             if let Some(scoped) = &pressure.memory_scope {
                 summary["memory_scope"] = serde_json::json!(scoped.scope);
                 summary["current_recovery_deficit_bytes"] =
@@ -46899,7 +47356,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
                     if parsed_goal.as_ref().and_then(Goal::relief_scope).is_some() {
                         "selected_pressure_remedies"
                     } else {
-                        "selected_direct_kills"
+                        "selected_direct_resource_actions"
                     }
                 );
         }
@@ -47067,7 +47524,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
     };
     let mut review_candidates: Vec<u32> = Vec::new();
     let mut spare_candidates: Vec<u32> = Vec::new();
-    // Goal-selected processes whose own recommendation is not `kill` (policy block,
+    // Goal-selected processes whose own recommendation is ineligible (policy block,
     // agent force-review, tree safety, or simply not confident enough) need a human:
     // a goal must never bypass per-candidate safety.
     let mut goal_selected_needing_review: Vec<u32> = Vec::new();
@@ -47084,7 +47541,7 @@ fn run_agent_plan(global: &GlobalOpts, args: &AgentPlanArgs) -> ExitCode {
             spare_candidates.push(pid);
         }
         if selected_by_goal
-            && action != "kill"
+            && !matches!(action, "kill" | "throttle")
             && parsed_goal.as_ref().and_then(Goal::relief_scope).is_none()
         {
             goal_selected_needing_review.push(pid);
@@ -49578,8 +50035,7 @@ impl ExpectedGoalContribution {
                 .and_then(|prediction| prediction.memory.as_ref())
                 .map(|memory| memory.bytes as f64),
             cpu_host_fraction: prediction
-                .and_then(|prediction| prediction.cpu.as_ref())
-                .map(|cpu| cpu.host_fraction),
+                .and_then(ActionResourcePrediction::expected_cpu_relief),
             // A planning holder census is not proof of exclusive port release.
             ports: None,
             file_descriptors: prediction
@@ -59775,6 +60231,7 @@ fn evaluate_watch_candidate(
             d_state_diagnostics: wait.diagnostics(),
             supervisor_restart: score.supervisor_restart.clone(),
             memory_cap: memory_cap.clone(),
+            cpu_throttle: None,
         },
         recommendation: serde_json::json!({
             "pid": proc.pid.0,
@@ -60591,6 +61048,7 @@ mod pipe_consumer_safety_tests {
             d_state_diagnostics: None,
             supervisor_restart: None,
             memory_cap: None,
+            cpu_throttle: None,
         }
     }
 
@@ -60914,6 +61372,7 @@ mod workload_diagnostics_tests {
                     d_state_diagnostics: None,
                     supervisor_restart: None,
                     memory_cap: None,
+                    cpu_throttle: None,
                 },
             )]);
             let plan = build_agent_action_plan(
@@ -62140,6 +62599,7 @@ mod watch_tests {
                     d_state_diagnostics: None,
                     supervisor_restart: None,
                     memory_cap: None,
+                    cpu_throttle: None,
                 },
             );
             let recommendation = serde_json::json!({

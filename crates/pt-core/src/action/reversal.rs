@@ -655,6 +655,8 @@ pub struct ReversalRecord {
     pub original_zombie_target: Option<ProcessIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_cap: Option<super::memory_cap::MemoryCapPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_throttle: Option<super::cgroup_throttle::CpuThrottlePlan>,
     /// Present only for a new, owned freeze, pause, memory cap or explicitly
     /// admitted automatic CPU cap. Older unleased records and pre-existing
     /// controls never acquire recovery authority on read.
@@ -716,6 +718,7 @@ impl ReversalRecord {
             || self.routing != action.routing
             || self.original_zombie_target != action.original_zombie_target
             || self.memory_cap != action.memory_cap
+            || self.cpu_throttle != action.cpu_throttle
             || action.supervisor_restart.is_some()
         {
             return Err(failed(
@@ -1484,6 +1487,7 @@ impl ReversalJournal {
             routing: action.routing.clone(),
             original_zombie_target: action.original_zombie_target.clone(),
             memory_cap: action.memory_cap.clone(),
+            cpu_throttle: action.cpu_throttle.clone(),
             freeze_lease,
             operation,
             status,
@@ -2228,6 +2232,37 @@ fn validate_record(record: &ReversalRecord) -> Result<(), ActionError> {
         || (record.action != Action::CapMemory && record.memory_cap.is_some())
     {
         return Err(failed("invalid or unsupported undo receipt"));
+    }
+    if let Some(plan) = &record.cpu_throttle {
+        plan.validate(&record.target)?;
+        match &record.operation {
+            ReversalOperation::CgroupV2 {
+                scope,
+                before:
+                    ReversalValue::CpuMax {
+                        quota_us: before_quota,
+                        period_us: before_period,
+                    },
+                applied:
+                    ReversalValue::CpuMax {
+                        quota_us: applied_quota,
+                        period_us: applied_period,
+                    },
+                ..
+            } if record.action == Action::Throttle
+                && record.routing == ActionRouting::Direct
+                && record.original_zombie_target.is_none()
+                && plan.admission.scope == *scope
+                && plan.admission.before_quota_us == *before_quota
+                && plan.admission.before_period_us == *before_period
+                && plan.admission.applied_quota_us == *applied_quota
+                && plan.admission.applied_period_us == *applied_period => {}
+            _ => {
+                return Err(failed(
+                    "CPU throttle receipt differs from the exact planned control",
+                ));
+            }
+        }
     }
     if record.status == ReversalStatus::NotApplied
         && (!matches!(
@@ -3855,6 +3890,7 @@ mod tests {
             d_state_diagnostics: None,
             supervisor_restart: None,
             memory_cap: None,
+            cpu_throttle: None,
         }
     }
 
@@ -5145,6 +5181,96 @@ mod tests {
                 journal.check_retry(&action).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn numeric_cpu_receipts_preserve_exact_reviewed_control_without_automatic_lease() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = journal(directory.path());
+        let mut action = action(Action::Throttle);
+        let before = ReversalValue::CpuMax {
+            quota_us: 50_000,
+            period_us: 100_000,
+        };
+        let applied = ReversalValue::CpuMax {
+            quota_us: 25_000,
+            period_us: 100_000,
+        };
+        let operation = operation(before.clone(), applied.clone());
+        let ReversalOperation::CgroupV2 { scope, .. } = &operation else {
+            unreachable!()
+        };
+        action.cpu_throttle = Some(super::super::cgroup_throttle::CpuThrottlePlan {
+            admission: super::super::cgroup_throttle::CpuThrottleAdmission {
+                target: action.target.clone(),
+                scope: scope.clone(),
+                before_quota_us: 50_000,
+                before_period_us: 100_000,
+                applied_quota_us: 25_000,
+                applied_period_us: 100_000,
+            },
+            logical_cpus: 8,
+        });
+        action
+            .cpu_throttle
+            .as_ref()
+            .unwrap()
+            .validate_action(&action)
+            .unwrap();
+        assert!(!owns_automatic_cgroup_recovery(
+            action.action,
+            &before,
+            &applied
+        ));
+        let record = journal
+            .insert(&action, operation, ReversalStatus::Applied)
+            .unwrap();
+        assert_eq!(record.cpu_throttle, action.cpu_throttle);
+        assert!(record.freeze_lease.is_none());
+        assert!(!freeze_lease_due(&record, &freeze_clock(u64::MAX)).unwrap());
+        record.check_action(&action).unwrap();
+        assert_eq!(
+            journal.inspect(&action).unwrap()[0].cpu_throttle,
+            action.cpu_throttle
+        );
+
+        for change in ["missing", "capacity", "target", "scope", "quota", "applied"] {
+            let mut changed = record.clone();
+            match change {
+                "missing" => changed.cpu_throttle = None,
+                "capacity" => changed.cpu_throttle.as_mut().unwrap().logical_cpus += 1,
+                "target" => changed.cpu_throttle.as_mut().unwrap().admission.target.uid += 1,
+                "scope" => changed.cpu_throttle.as_mut().unwrap().admission.scope.inode += 1,
+                "quota" => {
+                    changed
+                        .cpu_throttle
+                        .as_mut()
+                        .unwrap()
+                        .admission
+                        .before_quota_us += 1
+                }
+                "applied" => {
+                    changed
+                        .cpu_throttle
+                        .as_mut()
+                        .unwrap()
+                        .admission
+                        .applied_quota_us += 1
+                }
+                _ => unreachable!(),
+            }
+            assert!(changed.check_action(&action).is_err(), "{change}");
+            if !matches!(change, "missing" | "capacity") {
+                assert!(validate_record(&changed).is_err(), "{change}");
+            }
+        }
+
+        let mut rebound = action.clone();
+        rebound.cpu_throttle.as_mut().unwrap().logical_cpus = 16;
+        assert!(journal.inspect(&rebound).is_err());
+        let mut legacy = action;
+        legacy.cpu_throttle = None;
+        assert!(journal.inspect(&legacy).is_err());
     }
 
     #[test]

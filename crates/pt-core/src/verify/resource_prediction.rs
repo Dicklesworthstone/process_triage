@@ -5,6 +5,7 @@
 //! Host changes remain observations, never proof of per-action causal recovery.
 
 use super::relief::{ResourceActionBinding, ResourceDelta};
+use crate::action::cgroup_throttle::CpuThrottlePlan;
 use crate::collect::disk::DiskMountIdentity;
 use crate::collect::pressure::HostCpuWindow;
 use crate::decision::Action;
@@ -17,6 +18,7 @@ use std::collections::{BTreeMap, HashMap};
 pub const RESOURCE_PREDICTION_SCHEMA_VERSION: u32 = 1;
 const MEMORY_BASIS: &str = "private_clean_plus_private_dirty";
 const CPU_BASIS: &str = "process_tick_delta_divided_by_host_total_tick_delta";
+const CPU_THROTTLE_BASIS: &str = "measured_host_demand_above_bound_cpu_max";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrivateMemoryPrediction {
@@ -139,6 +141,61 @@ impl HostCpuPrediction {
     }
 }
 
+/// Expected demand reduction from one exact, exclusive cgroup-v2 CPU cap.
+/// The original process/host counters remain unchanged. A quota tighter than
+/// the previous quota may still predict zero relief when measured demand was
+/// already below the new cap; quota reductions alone are not observed demand.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CpuThrottlePrediction {
+    pub basis: String,
+    pub demand: HostCpuPrediction,
+    pub control: CpuThrottlePlan,
+    /// Fraction of whole-host capacity, using the bound logical CPU count.
+    pub expected_host_fraction: f64,
+}
+
+impl CpuThrottlePrediction {
+    pub fn new(demand: HostCpuPrediction, control: CpuThrottlePlan) -> Result<Self, String> {
+        let expected_host_fraction = Self::expected_fraction(&demand, &control);
+        let prediction = Self {
+            basis: CPU_THROTTLE_BASIS.into(),
+            demand,
+            control,
+            expected_host_fraction,
+        };
+        prediction.validate_for_target(&prediction.control.admission.target)?;
+        Ok(prediction)
+    }
+
+    fn expected_fraction(demand: &HostCpuPrediction, control: &CpuThrottlePlan) -> f64 {
+        let cap = control.admission.applied_quota_us as f64
+            / control.admission.applied_period_us as f64
+            / f64::from(control.logical_cpus);
+        (demand.host_fraction - cap).max(0.0)
+    }
+
+    pub fn validate_for_target(&self, target: &ProcessIdentity) -> Result<(), String> {
+        self.demand.validate()?;
+        self.control
+            .validate(target)
+            .map_err(|error| error.to_string())?;
+        if self.basis != CPU_THROTTLE_BASIS
+            || self.demand.logical_cpus != self.control.logical_cpus
+            || !self.expected_host_fraction.is_finite()
+            || self.expected_host_fraction < 0.0
+            || self.expected_host_fraction > self.demand.host_fraction
+            || self.expected_host_fraction != Self::expected_fraction(&self.demand, &self.control)
+        {
+            return Err(
+                "CPU throttle prediction does not match the measured demand, bound quota and host capacity"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileDescriptorPrediction {
     pub count: u64,
@@ -186,11 +243,36 @@ pub struct ActionResourcePrediction {
     pub target: ProcessIdentity,
     pub memory: Option<PrivateMemoryPrediction>,
     pub cpu: Option<HostCpuPrediction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_throttle: Option<CpuThrottlePrediction>,
     pub file_descriptors: Option<FileDescriptorPrediction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk: Option<DiskRecoveryPrediction>,
     #[serde(default)]
     pub unavailable: Vec<String>,
+}
+
+impl ActionResourcePrediction {
+    /// Read the original demand-reduction forecast after binding this row to
+    /// its saved plan. Raw CPU measurements remain available in their own type.
+    pub fn expected_cpu_relief(&self) -> Option<f64> {
+        match self.action {
+            Action::Kill => self.cpu.as_ref().map(|cpu| cpu.host_fraction),
+            Action::Throttle => self
+                .cpu_throttle
+                .as_ref()
+                .map(|cpu| cpu.expected_host_fraction),
+            _ => None,
+        }
+    }
+
+    fn cpu_demand(&self) -> Option<&HostCpuPrediction> {
+        match self.action {
+            Action::Kill => self.cpu.as_ref(),
+            Action::Throttle => self.cpu_throttle.as_ref().map(|cpu| &cpu.demand),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -264,7 +346,8 @@ impl ResourcePredictionSnapshot {
                     || prediction.disk.is_some())
             {
                 return Err(
-                    "this prediction schema supports recovery forecasts only for Kill".into(),
+                    "only Kill supports private-memory, raw CPU, descriptor and disk recovery forecasts"
+                        .into(),
                 );
             }
             if let Some(memory) = &prediction.memory {
@@ -272,6 +355,17 @@ impl ResourcePredictionSnapshot {
             }
             if let Some(cpu) = &prediction.cpu {
                 cpu.validate()?;
+            }
+            if let Some(cpu) = &prediction.cpu_throttle {
+                if prediction.action != Action::Throttle
+                    || action.cpu_throttle.as_ref() != Some(&cpu.control)
+                {
+                    return Err(
+                        "CPU throttle prediction does not match the saved action's exact control"
+                            .into(),
+                    );
+                }
+                cpu.validate_for_target(&prediction.target)?;
             }
             if let Some(disk) = &prediction.disk {
                 disk.validate()?;
@@ -299,6 +393,10 @@ impl ResourcePredictionSnapshot {
                     .cpu
                     .as_ref()
                     .map(|value| value.observed_at_unix_ms),
+                prediction
+                    .cpu_throttle
+                    .as_ref()
+                    .map(|value| value.demand.observed_at_unix_ms),
                 prediction
                     .file_descriptors
                     .as_ref()
@@ -338,8 +436,12 @@ impl ValidatedResourcePredictions {
             .get(*self.by_action.get(&action.action_id)?)?;
         (!action.blocked
             && prediction.action == action.action
-            && prediction.target == action.target)
-            .then_some(prediction)
+            && prediction.target == action.target
+            && prediction
+                .cpu_throttle
+                .as_ref()
+                .is_none_or(|cpu| action.cpu_throttle.as_ref() == Some(&cpu.control)))
+        .then_some(prediction)
     }
 
     fn for_execution(&self, action: &ResourceActionBinding) -> Option<&ActionResourcePrediction> {
@@ -356,7 +458,7 @@ impl ValidatedResourcePredictions {
 pub struct ResourcePredictionComparison {
     pub unit: String,
     pub predicted: Option<f64>,
-    /// Useful known Kill forecasts remain visible without claiming completeness.
+    /// Known forecasts remain visible without claiming complete run coverage.
     pub known_subtotal: Option<f64>,
     pub known_targets: usize,
     /// Positive means improvement: more available memory or lower host CPU.
@@ -516,21 +618,43 @@ pub(crate) fn compare_run_predictions(
     let mut cpu_errors = Vec::new();
     let mut host_window: Option<&HostCpuPrediction> = None;
     for actions in targets.values() {
+        let (forecast_actions, unknown_actions): (Vec<_>, Vec<_>) =
+            actions.iter().copied().partition(|action| {
+                action.action == Action::Kill
+                    || (action.action == Action::Throttle
+                        && predictions
+                            .for_execution(action)
+                            .is_some_and(|prediction| prediction.cpu_throttle.is_some()))
+            });
+        // Legacy/unmodeled controls keep the whole forecast incomplete without
+        // erasing a known partial forecast for another stage on this target.
         cpu_missing.extend(
-            actions
+            unknown_actions
                 .iter()
-                .filter(|action| action.action != Action::Kill)
                 .map(|action| action.action_id.clone()),
         );
-        let kills = target_kills(actions);
         let mut cpu: Option<&HostCpuPrediction> = None;
-        let mut complete = !kills.is_empty();
-        for action in kills {
-            match predictions
-                .for_execution(action)
-                .and_then(|prediction| prediction.cpu.as_ref())
-            {
-                Some(value) if cpu.is_none_or(|previous| previous == value) => cpu = Some(value),
+        let mut control: Option<&CpuThrottlePlan> = None;
+        let mut expected_relief = 0.0_f64;
+        let mut complete = !forecast_actions.is_empty();
+        for action in &forecast_actions {
+            let prediction = predictions.for_execution(action);
+            let demand = prediction.and_then(ActionResourcePrediction::cpu_demand);
+            let relief = prediction.and_then(ActionResourcePrediction::expected_cpu_relief);
+            let next_control = prediction
+                .and_then(|prediction| prediction.cpu_throttle.as_ref())
+                .map(|prediction| &prediction.control);
+            match demand.zip(relief) {
+                Some((value, relief))
+                    if cpu.is_none_or(|previous| previous == value)
+                        && control.zip(next_control).is_none_or(|(a, b)| a == b) =>
+                {
+                    cpu = Some(value);
+                    control = control.or(next_control);
+                    // Several compatible stages affect the same incarnation.
+                    // Their demand reductions overlap rather than add up.
+                    expected_relief = expected_relief.max(relief);
+                }
                 _ => complete = false,
             }
         }
@@ -544,7 +668,7 @@ pub(crate) fn compare_run_predictions(
             } else {
                 host_window = Some(cpu);
                 cpu_known_targets += 1;
-                cpu_known_subtotal = cpu_known_subtotal.map(|total| total + cpu.host_fraction);
+                cpu_known_subtotal = cpu_known_subtotal.map(|total| total + expected_relief);
                 cpu_ticks_subtotal =
                     cpu_ticks_subtotal.and_then(|total| total.checked_add(cpu.process_ticks));
             }
@@ -553,9 +677,8 @@ pub(crate) fn compare_run_predictions(
         }
         if !complete {
             cpu_missing.extend(
-                actions
+                forecast_actions
                     .iter()
-                    .filter(|action| action.action == Action::Kill)
                     .map(|action| action.action_id.clone()),
             );
         }
@@ -605,7 +728,8 @@ pub(crate) fn compare_run_predictions(
         limitations: vec![
             "Forecasts are the original saved-plan observations; they were not resampled or recalculated with a later model.".into(),
             "Only successful bound executions contribute. Failed, blocked, shadow and dry-run actions cannot supply recovery credit.".into(),
-            "An unknown successful action or stage keeps the full forecast unknown; known Kill subtotals remain partial forecasts, never measured recovery.".into(),
+            "An unknown successful action or stage keeps the full forecast unknown; known Kill and exactly bound CPU-throttle subtotals remain partial forecasts, never measured recovery.".into(),
+            "CPU-throttle relief is only the measured demand above the saved quota, normalized by the same host capacity; reducing a quota does not promise relief when demand was already below it. Repeated stages on one process are not additive.".into(),
             "The host delta can include other workloads, caches and partial failed-action effects; residuals are associations, not per-action efficacy or causal training labels.".into(),
             "Private huge-TLB pages, shared memory and swap do not contribute to the private-resident memory forecast.".into(),
             "No per-action port-release forecast is inferred from descriptor or socket counts.".into(),
@@ -664,6 +788,8 @@ pub(crate) fn attach_prediction_comparison(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::action::cgroup_throttle::CpuThrottleAdmission;
+    use crate::action::reversal::ReversalScope;
     use crate::verify::relief::{compare_resource_windows, ResourceObservationWindow};
     use crate::verify::ExecutionClock;
     use chrono::Utc;
@@ -728,6 +854,7 @@ mod tests {
                     cpu: Some(
                         HostCpuPrediction::from_window(amount * 10, 1.0, &host, 1000).unwrap(),
                     ),
+                    cpu_throttle: None,
                     file_descriptors: Some(FileDescriptorPrediction {
                         count: amount,
                         observed_at_unix_ms: 1000,
@@ -776,6 +903,288 @@ mod tests {
         delta.available_memory_bytes.delta = Some(memory);
         delta.cpu.busy_percent.delta = Some(cpu_percent);
         delta
+    }
+
+    fn throttle_control(target: &ProcessIdentity, logical_cpus: u32) -> CpuThrottlePlan {
+        CpuThrottlePlan {
+            admission: CpuThrottleAdmission {
+                target: target.clone(),
+                scope: ReversalScope {
+                    cgroup_path: format!("/forecast-{}", target.pid.0),
+                    device: 1,
+                    inode: u64::from(target.pid.0),
+                    mount_id: 3,
+                    boot_id: BOOT.into(),
+                    mount_namespace_device: 4,
+                    mount_namespace_inode: 5,
+                    cgroup_namespace_device: 6,
+                    cgroup_namespace_inode: 7,
+                },
+                before_quota_us: -1,
+                before_period_us: 100_000,
+                applied_quota_us: 25_000,
+                applied_period_us: 100_000,
+            },
+            logical_cpus,
+        }
+    }
+
+    fn make_throttle(
+        plan: &mut Plan,
+        snapshot: &mut ResourcePredictionSnapshot,
+        executions: &mut [ResourceActionBinding],
+        index: usize,
+    ) {
+        let action = &mut plan.actions[index];
+        let prediction = &mut snapshot.actions[index];
+        let demand = prediction.cpu.take().unwrap();
+        let control = throttle_control(&action.target, demand.logical_cpus);
+        action.action_id = format!("throttle-{}", action.target.pid.0);
+        action.action = Action::Throttle;
+        action.stage = 0;
+        action.cpu_throttle = Some(control.clone());
+        prediction.action_id = action.action_id.clone();
+        prediction.action = Action::Throttle;
+        prediction.memory = None;
+        prediction.cpu_throttle = Some(CpuThrottlePrediction::new(demand, control).unwrap());
+        prediction.file_descriptors = None;
+        prediction.disk = None;
+        executions[index].action_id = action.action_id.clone();
+        executions[index].action = Action::Throttle;
+    }
+
+    #[test]
+    fn throttle_forecast_preserves_raw_demand_and_does_not_credit_unused_quota() {
+        let (plan, snapshot, _) = fixture();
+        let raw = snapshot.actions[0].cpu.as_ref().unwrap().clone();
+        let control = throttle_control(&plan.actions[0].target, 8);
+        let forecast = CpuThrottlePrediction::new(raw.clone(), control.clone()).unwrap();
+        assert_eq!(forecast.demand, raw);
+        assert_eq!(forecast.expected_host_fraction, 0.1 - 0.25 / 8.0);
+        let restored: CpuThrottlePrediction =
+            serde_json::from_slice(&serde_json::to_vec(&forecast).unwrap()).unwrap();
+        assert_eq!(restored, forecast);
+
+        let host = HostCpuWindow {
+            total_ticks: 1000,
+            busy_ticks: 800,
+            logical_cpus: 8,
+            window_seconds: 2.0,
+        };
+        let idle = HostCpuPrediction::from_window(10, 1.0, &host, 1000).unwrap();
+        let mut tighter = control;
+        tighter.admission.before_quota_us = 50_000;
+        let forecast = CpuThrottlePrediction::new(idle.clone(), tighter).unwrap();
+        assert_eq!(forecast.demand, idle);
+        assert_eq!(forecast.expected_host_fraction, 0.0);
+    }
+
+    #[test]
+    fn throttle_snapshot_rejects_changed_control_capacity_demand_and_derived_relief() {
+        let (mut plan, mut snapshot, mut executions) = fixture();
+        make_throttle(&mut plan, &mut snapshot, &mut executions, 0);
+        let valid = snapshot.validate(&plan).unwrap();
+        assert_eq!(
+            valid
+                .for_action(&plan.actions[0])
+                .unwrap()
+                .expected_cpu_relief(),
+            Some(0.1 - 0.25 / 8.0)
+        );
+        for case in 0..10 {
+            let mut changed = snapshot.clone();
+            let forecast = changed.actions[0].cpu_throttle.as_mut().unwrap();
+            match case {
+                0 => forecast.expected_host_fraction += 0.001,
+                1 => forecast.demand.host_fraction += 0.001,
+                2 => forecast.control.logical_cpus = 4,
+                3 => forecast.control.admission.scope.inode += 1,
+                4 => forecast.control.admission.before_quota_us = 50_000,
+                5 => forecast.control.admission.applied_quota_us = 50_000,
+                6 => forecast.control.admission.target.uid += 1,
+                7 => forecast.demand.observed_at_unix_ms = 2001,
+                8 => forecast.basis = "quota_reduction_only".into(),
+                9 => forecast.expected_host_fraction = f64::NAN,
+                _ => unreachable!(),
+            }
+            assert!(changed.validate(&plan).is_err(), "case {case}");
+        }
+        let mut replacement = plan.actions[0].clone();
+        replacement
+            .cpu_throttle
+            .as_mut()
+            .unwrap()
+            .admission
+            .scope
+            .inode += 1;
+        assert!(valid.for_action(&replacement).is_none());
+        let mut unbound = plan.clone();
+        unbound.actions[0].cpu_throttle = None;
+        assert!(snapshot.validate(&unbound).is_err());
+        let mut raw_as_relief = snapshot;
+        raw_as_relief.actions[0].cpu = raw_as_relief.actions[0]
+            .cpu_throttle
+            .as_ref()
+            .map(|forecast| forecast.demand.clone());
+        assert!(raw_as_relief.validate(&plan).is_err());
+    }
+
+    #[test]
+    fn mixed_cpu_forecasts_credit_only_successful_bound_effects() {
+        let (mut plan, mut snapshot, mut executions) = fixture();
+        make_throttle(&mut plan, &mut snapshot, &mut executions, 1);
+        let valid = snapshot.validate(&plan).unwrap();
+        let report = compare_run_predictions(&valid, &executions, &observed_delta(25.0, -20.0));
+        assert!((report.cpu.predicted.unwrap() - (0.3 - 0.25 / 8.0)).abs() < 1e-12);
+        assert_eq!(report.cpu.known_targets, 2);
+        assert!(report.cpu.comparable);
+        assert_eq!(report.memory.predicted, None);
+        assert_eq!(report.memory.known_subtotal, Some(10.0));
+        assert_eq!(report.memory.missing_action_ids, ["throttle-43"]);
+
+        executions[1].status = "failed".into();
+        let report = compare_run_predictions(&valid, &executions, &observed_delta(25.0, -20.0));
+        assert_eq!(report.cpu.predicted, Some(0.1));
+        assert_eq!(report.cpu.known_targets, 1);
+        executions[1].status = "success".into();
+        executions[1].target.start_id = StartId::from_linux(BOOT, 11, 43);
+        let report = compare_run_predictions(&valid, &executions, &observed_delta(25.0, -20.0));
+        assert_eq!(report.cpu.predicted, None);
+        assert_eq!(report.cpu.known_subtotal, Some(0.1));
+        assert_eq!(report.cpu.missing_action_ids, ["throttle-43"]);
+    }
+
+    #[test]
+    fn repeated_throttle_and_kill_forecasts_never_add_the_same_process_demand_twice() {
+        let (mut plan, mut snapshot, mut executions) = fixture();
+        let final_kill = plan.actions[1].clone();
+        let final_prediction = snapshot.actions[1].clone();
+        let final_execution = executions[1].clone();
+        make_throttle(&mut plan, &mut snapshot, &mut executions, 1);
+        let mut repeated_action = plan.actions[1].clone();
+        repeated_action.action_id = "throttle-43-repeat".into();
+        let mut repeated_prediction = snapshot.actions[1].clone();
+        repeated_prediction.action_id = repeated_action.action_id.clone();
+        let mut repeated_execution = executions[1].clone();
+        repeated_execution.action_id = repeated_action.action_id.clone();
+        plan.actions.push(repeated_action);
+        snapshot.actions.push(repeated_prediction);
+        executions.push(repeated_execution);
+        let valid = snapshot.validate(&plan).unwrap();
+        let report = compare_run_predictions(&valid, &executions, &observed_delta(25.0, -20.0));
+        assert!((report.cpu.predicted.unwrap() - (0.3 - 0.25 / 8.0)).abs() < 1e-12);
+        assert_eq!(report.cpu.known_targets, 2);
+
+        plan.actions.push(final_kill);
+        snapshot.actions.push(final_prediction);
+        executions.push(final_execution);
+        let valid = snapshot.validate(&plan).unwrap();
+        let report = compare_run_predictions(&valid, &executions, &observed_delta(25.0, -20.0));
+        assert!((report.cpu.predicted.unwrap() - 0.3).abs() < 1e-12);
+        assert_eq!(report.cpu.known_targets, 2);
+        assert_eq!(report.successful_action_ids.len(), 4);
+
+        // Inconsistent staged control evidence does not gain credit from the
+        // compatible kill or another copy of this process's forecast.
+        plan.actions[2]
+            .cpu_throttle
+            .as_mut()
+            .unwrap()
+            .admission
+            .before_quota_us = 50_000;
+        snapshot.actions[2].cpu_throttle.as_mut().unwrap().control =
+            plan.actions[2].cpu_throttle.clone().unwrap();
+        let valid = snapshot.validate(&plan).unwrap();
+        let report = compare_run_predictions(&valid, &executions, &observed_delta(25.0, -20.0));
+        assert_eq!(report.cpu.predicted, None);
+        assert_eq!(report.cpu.known_subtotal, Some(0.1));
+        assert_eq!(report.cpu.known_targets, 1);
+    }
+
+    #[test]
+    fn throttle_forecasts_require_one_cpu_window_and_preserve_raw_busy_tick_bounds() {
+        let (mut plan, mut snapshot, mut executions) = fixture();
+        make_throttle(&mut plan, &mut snapshot, &mut executions, 1);
+        let mut different = snapshot.clone();
+        different.actions[1]
+            .cpu_throttle
+            .as_mut()
+            .unwrap()
+            .demand
+            .observed_at_unix_ms = 1001;
+        let valid = different.validate(&plan).unwrap();
+        let report = compare_run_predictions(&valid, &executions, &observed_delta(25.0, -20.0));
+        assert_eq!(report.cpu.predicted, None);
+        assert_eq!(report.cpu.known_subtotal, None);
+        assert!(report
+            .cpu
+            .unavailable
+            .iter()
+            .any(|reason| reason.contains("different planning-time")));
+
+        let valid = snapshot.validate(&plan).unwrap();
+        let mut changed_capacity = observed_delta(25.0, -20.0);
+        changed_capacity.observed_logical_cpus = Some(4);
+        let report = compare_run_predictions(&valid, &executions, &changed_capacity);
+        assert!(report.cpu.predicted.is_some());
+        assert!(!report.cpu.comparable);
+        assert_eq!(report.cpu.observed_minus_predicted, None);
+
+        let host = HostCpuWindow {
+            total_ticks: 1000,
+            busy_ticks: 800,
+            logical_cpus: 8,
+            window_seconds: 2.0,
+        };
+        snapshot.actions[0].cpu =
+            Some(HostCpuPrediction::from_window(500, 1.0, &host, 1000).unwrap());
+        let control = snapshot.actions[1]
+            .cpu_throttle
+            .as_ref()
+            .unwrap()
+            .control
+            .clone();
+        snapshot.actions[1].cpu_throttle = Some(
+            CpuThrottlePrediction::new(
+                HostCpuPrediction::from_window(500, 1.0, &host, 1000).unwrap(),
+                control,
+            )
+            .unwrap(),
+        );
+        let valid = snapshot.validate(&plan).unwrap();
+        let report = compare_run_predictions(&valid, &executions, &observed_delta(25.0, -20.0));
+        assert_eq!(report.cpu.predicted, None);
+        assert_eq!(report.cpu.known_subtotal, None);
+        assert!(report
+            .cpu
+            .unavailable
+            .iter()
+            .any(|reason| reason.contains("busy_ticks")));
+    }
+
+    #[test]
+    fn legacy_throttle_without_a_bound_forecast_remains_unknown() {
+        let (mut plan, mut snapshot, mut executions) = fixture();
+        make_throttle(&mut plan, &mut snapshot, &mut executions, 1);
+        plan.actions[1].cpu_throttle = None;
+        snapshot.actions[1].cpu_throttle = None;
+        let valid = snapshot.validate(&plan).unwrap();
+        let report = compare_run_predictions(&valid, &executions, &observed_delta(25.0, -20.0));
+        assert_eq!(report.cpu.predicted, None);
+        assert_eq!(report.cpu.known_subtotal, Some(0.1));
+        assert_eq!(report.cpu.missing_action_ids, ["throttle-43"]);
+        assert_eq!(report.cpu.observed, Some(0.2));
+
+        plan.actions[1].target = plan.actions[0].target.clone();
+        snapshot.actions[1].target = plan.actions[0].target.clone();
+        executions[1].target = plan.actions[0].target.clone();
+        let valid = snapshot.validate(&plan).unwrap();
+        let report = compare_run_predictions(&valid, &executions, &observed_delta(25.0, -20.0));
+        assert_eq!(report.unique_targets, 1);
+        assert_eq!(report.cpu.predicted, None);
+        assert_eq!(report.cpu.known_subtotal, Some(0.1));
+        assert_eq!(report.cpu.known_targets, 1);
+        assert_eq!(report.cpu.missing_action_ids, ["throttle-43"]);
     }
 
     #[test]
@@ -926,9 +1335,14 @@ mod tests {
         let older = serde_json::to_value(&snapshot).unwrap();
         for action in older["actions"].as_array().unwrap() {
             assert!(action.get("disk").is_none());
+            assert!(action.get("cpu_throttle").is_none());
         }
         let restored: ResourcePredictionSnapshot = serde_json::from_value(older.clone()).unwrap();
         assert!(restored.actions.iter().all(|action| action.disk.is_none()));
+        assert!(restored
+            .actions
+            .iter()
+            .all(|action| action.cpu_throttle.is_none()));
         assert!(restored.validate(&plan).is_ok());
         assert_eq!(serde_json::to_value(restored).unwrap(), older);
     }

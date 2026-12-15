@@ -81,6 +81,7 @@ fn test_signal_kill_real() {
         original_zombie_target: None,
         d_state_diagnostics: None,
         memory_cap: None,
+        cpu_throttle: None,
         supervisor_restart: None,
     };
 
@@ -131,6 +132,7 @@ fn test_signal_pause_resume_real() {
         original_zombie_target: None,
         d_state_diagnostics: None,
         memory_cap: None,
+        cpu_throttle: None,
         supervisor_restart: None,
     };
 
@@ -238,6 +240,7 @@ fn test_process_group_pause_resume_real() {
         original_zombie_target: None,
         d_state_diagnostics: None,
         memory_cap: None,
+        cpu_throttle: None,
         supervisor_restart: None,
     };
 
@@ -273,6 +276,7 @@ fn test_process_group_pause_resume_real() {
         original_zombie_target: None,
         d_state_diagnostics: None,
         memory_cap: None,
+        cpu_throttle: None,
         supervisor_restart: None,
     };
 
@@ -333,6 +337,7 @@ fn test_zombie_verification_real() {
         original_zombie_target: None,
         d_state_diagnostics: None,
         memory_cap: None,
+        cpu_throttle: None,
         supervisor_restart: None,
     };
 

@@ -1589,6 +1589,7 @@ mod term_grace_tests {
             d_state_diagnostics: None,
             supervisor_restart: None,
             memory_cap: None,
+            cpu_throttle: None,
         };
         let elapsed = exit_ms.unwrap_or(grace_ms + 10);
         let result = ActionResult {

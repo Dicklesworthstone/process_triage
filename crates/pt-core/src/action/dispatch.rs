@@ -778,6 +778,9 @@ impl ActionRunner for CompositeActionRunner {
         // Non-signal actions must not inherit facts from an earlier kill when a
         // caller does not consume the optional outcome between operations.
         let _ = self.signal.take_signal_outcome();
+        if let Some(control) = &action.cpu_throttle {
+            control.validate_action(action)?;
+        }
         if action.action != Action::Keep {
             super::signal::ensure_action_pid_namespace()?;
         }
@@ -823,6 +826,9 @@ impl ActionRunner for CompositeActionRunner {
     }
 
     fn verify(&self, action: &PlanAction) -> Result<(), ActionError> {
+        if let Some(control) = &action.cpu_throttle {
+            control.validate_action(action)?;
+        }
         match action.action {
             Action::Keep => Ok(()),
             Action::Pause | Action::Resume | Action::Kill => self.signal.verify(action),
@@ -911,6 +917,7 @@ mod tests {
                 d_state_diagnostics: None,
                 supervisor_restart: None,
                 memory_cap: None,
+                cpu_throttle: None,
             }],
             generated_at: Some("2026-01-15T12:00:00Z".to_string()),
         };
