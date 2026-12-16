@@ -19,6 +19,8 @@
 //! `run_ftui(...)` wires terminal lifecycle via `ftui::Program`. Inline mode (`--inline`)
 //! anchors the UI at the bottom of the terminal so logs/progress can scroll above it.
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,6 +40,10 @@ use ftui::{
 
 use super::events::KeyBindings;
 use super::layout::{Breakpoint, LayoutState, ResponsiveLayout};
+use super::ledger_export::{
+    EvidenceLedgerSnapshot, LedgerExportError, LedgerExportOutcome, LedgerSelectionScope,
+    RetainedEvidenceRecord,
+};
 use super::msg::{
     ExecutionOutcome, Msg, PressureOverview, PressureUnit, RefreshOutcome, UndoBatch, UndoOverview,
     UndoRestoreOutcome,
@@ -89,6 +95,19 @@ type ExecuteOp =
     Arc<dyn Fn(Vec<u32>, Vec<u32>, Vec<u32>) -> Result<ExecutionOutcome, String> + Send + Sync>;
 type UndoInspectOp = Arc<dyn Fn() -> Result<UndoOverview, String> + Send + Sync>;
 type UndoRestoreOp = Arc<dyn Fn(UndoBatch) -> Result<UndoRestoreOutcome, String> + Send + Sync>;
+type ExportLedgerOp = Arc<
+    dyn Fn(
+            EvidenceLedgerSnapshot,
+            Arc<AtomicBool>,
+        ) -> Result<LedgerExportOutcome, LedgerExportError>
+        + Send
+        + Sync,
+>;
+
+struct ActiveLedgerExport {
+    ticket: u64,
+    cancel: Arc<AtomicBool>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum PendingOperation {
@@ -162,6 +181,11 @@ pub struct App {
     execute_op: Option<ExecuteOp>,
     undo_inspect_op: Option<UndoInspectOp>,
     undo_restore_op: Option<UndoRestoreOp>,
+    export_ledger_op: Option<ExportLedgerOp>,
+    session_id: Option<String>,
+    scan_generation: u64,
+    retained_ledger_records: HashMap<u32, RetainedEvidenceRecord>,
+    active_export: Option<ActiveLedgerExport>,
     undo_overview: Option<UndoOverview>,
     undo_cursor: usize,
     undo_detail_offset: usize,
@@ -230,6 +254,11 @@ impl App {
             execute_op: None,
             undo_inspect_op: None,
             undo_restore_op: None,
+            export_ledger_op: None,
+            session_id: None,
+            scan_generation: 0,
+            retained_ledger_records: HashMap::new(),
+            active_export: None,
             undo_overview: None,
             undo_cursor: 0,
             undo_detail_offset: 0,
@@ -266,6 +295,12 @@ impl App {
             ActionItem::new("action.undo", "Undo recorded controls  [U]")
                 .with_description("Inspect saved control batches and confirm restoration")
                 .with_tags(&["undo", "restore", "resume", "thaw", "controls"])
+                .with_category("Actions"),
+            ActionItem::new("action.export_ledger", "Export evidence ledger  [X]")
+                .with_description(
+                    "Export redacted evidence ledger for current scan selection without executing actions",
+                )
+                .with_tags(&["export", "evidence", "ledger", "audit", "explain"])
                 .with_category("Actions"),
             ActionItem::new("navigation.first", "Go to first process  [Home]")
                 .with_description("Move cursor to the first process row")
@@ -418,9 +453,35 @@ impl App {
         self.refresh_op = Some(op);
     }
 
+    /// Set the async evidence-ledger export operation for ftui Cmd::task.
+    pub fn set_export_ledger_op(&mut self, op: ExportLedgerOp) {
+        self.export_ledger_op = Some(op);
+    }
+
+    /// Set the current session identifier attached to exported evidence ledgers.
+    pub fn set_session_id(&mut self, session_id: impl Into<String>) {
+        self.session_id = Some(session_id.into());
+    }
+
+    /// Current monotonically increasing scan generation counter.
+    pub fn scan_generation(&self) -> u64 {
+        self.scan_generation
+    }
+
+    /// Whether an asynchronous evidence-ledger export is currently in flight.
+    pub fn is_exporting_ledger(&self) -> bool {
+        self.active_export.is_some()
+    }
+
     /// Replace one scan atomically, expiring any previous selection and goal.
+    /// Any already-started ledger export retains its own frozen snapshot.
     pub fn replace_processes(&mut self, outcome: RefreshOutcome) {
         self.invalidate_selection();
+        self.scan_generation = self.scan_generation.saturating_add(1);
+        if let Some(session_id) = outcome.session_id {
+            self.session_id = Some(session_id);
+        }
+        self.retained_ledger_records = outcome.ledger_records;
         self.process_table.set_rows(outcome.rows);
         self.process_table
             .set_goal_selection(outcome.goal_selection);
@@ -433,6 +494,86 @@ impl App {
             self.state = AppState::Normal;
         }
         self.needs_redraw = true;
+    }
+
+    fn capture_evidence_ledger_snapshot(
+        &self,
+    ) -> Result<EvidenceLedgerSnapshot, LedgerExportError> {
+        let visible = self.process_table.visible_rows();
+        let (scope, target_rows): (LedgerSelectionScope, Vec<&super::widgets::ProcessRow>) =
+            if !self.process_table.selected.is_empty() {
+                let selected_rows: Vec<_> = self
+                    .process_table
+                    .rows
+                    .iter()
+                    .filter(|row| self.process_table.selected.contains(&row.pid))
+                    .collect();
+                (LedgerSelectionScope::Selected, selected_rows)
+            } else if let Some(current) = self.process_table.current_row() {
+                (LedgerSelectionScope::Focused, vec![current])
+            } else if !visible.is_empty() {
+                (LedgerSelectionScope::Focused, vec![visible[0]])
+            } else {
+                return Err(LedgerExportError::Empty(
+                    "no processes in current scan to export".to_string(),
+                ));
+            };
+
+        if target_rows.is_empty() {
+            return Err(LedgerExportError::Empty(
+                "no processes selected for evidence export".to_string(),
+            ));
+        }
+
+        let entries: Vec<RetainedEvidenceRecord> = target_rows
+            .into_iter()
+            .map(|row| {
+                if let Some(retained) = self.retained_ledger_records.get(&row.pid) {
+                    retained.clone()
+                } else {
+                    RetainedEvidenceRecord {
+                        pid: row.pid,
+                        start_id: format!("scan-{}:pid-{}", self.scan_generation, row.pid),
+                        uid: 0,
+                        comm: row
+                            .command
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .to_string(),
+                        command: row.command.clone(),
+                        classification: row.classification.clone(),
+                        recommended_action: row.classification.to_ascii_lowercase(),
+                        score: row.score,
+                        confidence: row.confidence.clone(),
+                        why_summary: row.why_summary.clone(),
+                        top_evidence: row.top_evidence.clone(),
+                        plan_preview: row.plan_preview.clone(),
+                        provenance_headline: row.provenance_headline.clone(),
+                        provenance_caveats: row.provenance_caveats.clone(),
+                        blast_radius_risk: row.blast_radius_risk.clone(),
+                        galaxy_brain: row.galaxy_brain.clone(),
+                        blocked_reasons: Vec::new(),
+                    }
+                }
+            })
+            .collect();
+
+        if !entries.iter().any(RetainedEvidenceRecord::has_evidence) {
+            return Err(LedgerExportError::Empty(
+                "selected processes have no retained evidence to export".to_string(),
+            ));
+        }
+
+        Ok(EvidenceLedgerSnapshot {
+            session_id: self
+                .session_id
+                .clone()
+                .unwrap_or_else(|| "session-unspecified".to_string()),
+            scan_generation: self.scan_generation,
+            selection_scope: scope,
+            entries,
+        })
     }
 
     /// Host and workload observations belonging to the currently displayed scan.
@@ -760,6 +901,11 @@ impl App {
         self.needs_redraw = true;
     }
 
+    /// Current status bar message, if any.
+    pub fn status_message(&self) -> Option<&str> {
+        self.status_message.as_deref()
+    }
+
     /// Clear the status message.
     pub fn clear_status(&mut self) {
         self.status_message = None;
@@ -902,6 +1048,7 @@ impl App {
             "action.execute" => "Execute selected",
             "action.refresh" => "Refresh processes",
             "action.undo" => "Undo recorded controls",
+            "action.export_ledger" => "Export evidence ledger",
             "navigation.first" => "Go to first process",
             "navigation.last" => "Go to last process",
             "navigation.page_down" => "Page down",
@@ -944,6 +1091,7 @@ impl App {
             }
             "action.refresh" => self.handle_msg(Msg::RequestRefresh),
             "action.undo" => self.handle_msg(Msg::OpenUndo),
+            "action.export_ledger" => self.handle_msg(Msg::ExportEvidenceLedger),
             "view.pressure" => self.handle_msg(Msg::OpenPressure),
             "view.clear_unit" => self.handle_msg(Msg::ClearPressureFilter),
 
@@ -1583,7 +1731,9 @@ impl App {
                     self.set_status("Refreshing process list (skeleton mode)...");
                     let prior = RefreshOutcome {
                         decision_warning: None,
+                        session_id: self.session_id.clone(),
                         rows: self.process_table.rows.clone(),
+                        ledger_records: self.retained_ledger_records.clone(),
                         pressure: self.pressure.clone(),
                         goal_summary: self.goal_summary.clone(),
                         goal_selection: self.process_table.goal_selection().cloned(),
@@ -1598,7 +1748,64 @@ impl App {
                 }
             }
             Msg::ExportEvidenceLedger => {
-                self.set_status("Evidence ledger export is not wired yet");
+                if self.active_export.is_some() {
+                    self.set_status("Evidence ledger export already in progress (Esc cancels)");
+                    return FtuiCmd::none();
+                }
+                let snapshot = match self.capture_evidence_ledger_snapshot() {
+                    Ok(snapshot) => snapshot,
+                    Err(err) => {
+                        self.set_status(format!("Evidence ledger export skipped: {err}"));
+                        self.push_toast(
+                            format!("Export skipped: {err}"),
+                            ToastIcon::Warning,
+                            ToastStyle::Warning,
+                        );
+                        return FtuiCmd::none();
+                    }
+                };
+                let Some(export_op) = self.export_ledger_op.as_ref().map(Arc::clone) else {
+                    self.set_status("Evidence ledger export destination is not configured");
+                    self.push_toast(
+                        "Export failed: destination not configured",
+                        ToastIcon::Error,
+                        ToastStyle::Error,
+                    );
+                    return FtuiCmd::none();
+                };
+                let Some(ticket) = self.issue_operation_ticket() else {
+                    return FtuiCmd::none();
+                };
+                let cancel = Arc::new(AtomicBool::new(false));
+                let task_cancel = Arc::clone(&cancel);
+                self.active_export = Some(ActiveLedgerExport { ticket, cancel });
+                let count = snapshot.entries.len();
+                let scan_gen = snapshot.scan_generation;
+                self.set_status(format!(
+                    "Exporting evidence ledger ({count} process(es), scan #{scan_gen})..."
+                ));
+                FtuiCmd::sequence(vec![
+                    FtuiCmd::log(format!(
+                        "export: started (ticket={ticket}, scan={scan_gen}, processes={count})"
+                    )),
+                    FtuiCmd::task_named("export-evidence-ledger", move || Msg::LedgerExported {
+                        ticket,
+                        result: export_op(snapshot, task_cancel),
+                    }),
+                ])
+            }
+            Msg::CancelExportLedger => {
+                if let Some(active) = &self.active_export {
+                    active.cancel.store(true, Ordering::SeqCst);
+                    self.set_status("Cancelling evidence ledger export...");
+                    self.push_toast(
+                        "Cancelling evidence ledger export",
+                        ToastIcon::Warning,
+                        ToastStyle::Warning,
+                    );
+                } else {
+                    self.set_status("No evidence ledger export in progress");
+                }
                 FtuiCmd::none()
             }
 
@@ -1780,23 +1987,87 @@ impl App {
                     }
                 }
             }
-            Msg::LedgerExported(Ok(path)) => {
-                self.set_status(format!("Evidence ledger exported to {}", path.display()));
-                self.push_toast(
-                    format!("Ledger exported to {}", path.display()),
-                    ToastIcon::Success,
-                    ToastStyle::Success,
-                );
-                FtuiCmd::none()
-            }
-            Msg::LedgerExported(Err(error)) => {
-                self.set_status(format!("Ledger export failed: {}", error));
-                self.push_toast(
-                    format!("Export failed: {}", error),
-                    ToastIcon::Error,
-                    ToastStyle::Error,
-                );
-                FtuiCmd::none()
+            Msg::LedgerExported { ticket, result } => {
+                if !self
+                    .active_export
+                    .as_ref()
+                    .is_some_and(|active| active.ticket == ticket)
+                {
+                    return FtuiCmd::none();
+                }
+                self.active_export = None;
+                match result {
+                    Ok(outcome) => {
+                        let prior_note = if self.scan_generation != outcome.scan_generation {
+                            " (from prior scan snapshot)"
+                        } else {
+                            ""
+                        };
+                        let status = format!(
+                            "Evidence ledger exported ({} process(es), {} evidence item(s)) to {}{prior_note}",
+                            outcome.process_count,
+                            outcome.evidence_count,
+                            outcome.path.display()
+                        );
+                        self.set_status(status.clone());
+                        self.push_toast(
+                            format!(
+                                "Ledger exported ({} proc, {} evidence): {}",
+                                outcome.process_count,
+                                outcome.evidence_count,
+                                outcome.path.display()
+                            ),
+                            ToastIcon::Success,
+                            ToastStyle::Success,
+                        );
+                        FtuiCmd::log(format!(
+                            "export: complete (ticket={ticket}, processes={}, evidence={}, path={})",
+                            outcome.process_count,
+                            outcome.evidence_count,
+                            outcome.path.display()
+                        ))
+                    }
+                    Err(LedgerExportError::Cancelled) => {
+                        self.set_status("Evidence ledger export cancelled; no file published");
+                        self.push_toast(
+                            "Evidence ledger export cancelled",
+                            ToastIcon::Warning,
+                            ToastStyle::Warning,
+                        );
+                        FtuiCmd::log(format!("export: cancelled (ticket={ticket})"))
+                    }
+                    Err(LedgerExportError::StaleSelection(reason)) => {
+                        self.set_status(format!(
+                            "Evidence ledger export aborted (stale selection): {reason}"
+                        ));
+                        self.push_toast(
+                            format!("Export aborted (stale selection): {reason}"),
+                            ToastIcon::Warning,
+                            ToastStyle::Warning,
+                        );
+                        FtuiCmd::log(format!(
+                            "export: stale selection (ticket={ticket}: {reason})"
+                        ))
+                    }
+                    Err(LedgerExportError::Empty(reason)) => {
+                        self.set_status(format!("Evidence ledger export skipped: {reason}"));
+                        self.push_toast(
+                            format!("Export skipped: {reason}"),
+                            ToastIcon::Warning,
+                            ToastStyle::Warning,
+                        );
+                        FtuiCmd::log(format!("export: empty (ticket={ticket}: {reason})"))
+                    }
+                    Err(LedgerExportError::Failed(error)) => {
+                        self.set_status(format!("Evidence ledger export failed: {error}"));
+                        self.push_toast(
+                            format!("Export failed: {error}"),
+                            ToastIcon::Error,
+                            ToastStyle::Error,
+                        );
+                        FtuiCmd::log(format!("export: failed (ticket={ticket}: {error})"))
+                    }
+                }
             }
 
             Msg::SwitchTheme(name) => {
@@ -1818,6 +2089,9 @@ impl App {
                 if matches!(self.operation, PendingOperation::RestoringUndo(_)) {
                     self.set_status("Restoration is still finishing; wait before quitting");
                     return FtuiCmd::none();
+                }
+                if let Some(active) = &self.active_export {
+                    active.cancel.store(true, Ordering::SeqCst);
                 }
                 self.state = AppState::Quitting;
                 FtuiCmd::quit()
@@ -1858,6 +2132,9 @@ impl App {
     }
 
     fn handle_ftui_normal_key(&mut self, key: FtuiKeyEvent) -> FtuiCmd<Msg> {
+        if matches!(key.code, FtuiKeyCode::Escape) && self.active_export.is_some() {
+            return self.handle_msg(Msg::CancelExportLedger);
+        }
         if matches!(key.code, FtuiKeyCode::Escape) || self.key_bindings.is_quit(&key) {
             tracing::info!(target: "tui.user_input", action = "quit", "Quit requested");
             self.state = AppState::Quitting;
@@ -1921,6 +2198,7 @@ impl App {
             FtuiKeyCode::Enter => self.toggle_detail_visibility(),
             FtuiKeyCode::Char('r') => return self.handle_msg(Msg::RequestRefresh),
             FtuiKeyCode::Char('U') => return self.handle_msg(Msg::OpenUndo),
+            FtuiKeyCode::Char('X') => return self.handle_msg(Msg::ExportEvidenceLedger),
             FtuiKeyCode::Char('P') => return self.handle_msg(Msg::OpenPressure),
             FtuiKeyCode::Char('c') => return self.handle_msg(Msg::ClearPressureFilter),
             FtuiKeyCode::Char('s') => self.set_detail_view(DetailView::Summary),
@@ -3219,6 +3497,7 @@ mod tests {
             pressure: None,
             goal_summary: Some(vec!["old forecast".to_string()]),
             goal_selection: Some([(42, 0)].into()),
+            ..RefreshOutcome::default()
         });
         <App as FtuiModel>::update(&mut app, Msg::SelectRecommended);
         assert_eq!(app.process_table.get_selected(), vec![42]);
@@ -3229,6 +3508,7 @@ mod tests {
                 pressure: None,
                 goal_summary: Some(vec!["new forecast".to_string()]),
                 goal_selection: Some([(99, 0)].into()),
+                ..RefreshOutcome::default()
             })
         }));
         let refresh = deferred_task(<App as FtuiModel>::update(&mut app, Msg::RequestRefresh));

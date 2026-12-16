@@ -3380,6 +3380,10 @@ fn run_interactive_tui(
 
         app.set_refresh_op(refresh_fn);
         app.set_execute_op(execute_fn);
+        let export_dir = handle.dir.join("exports");
+        app.set_export_ledger_op(Arc::new(move |snapshot, cancel| {
+            pt_core::tui::export_evidence_ledger_to_dir(&export_dir, &snapshot, &cancel)
+        }));
 
         let undo_read_only = if dry_run {
             Some("Dry-run mode does not restore controls".to_string())
@@ -3778,8 +3782,12 @@ fn score_tui_rows(
             row.top_evidence.insert(0, note.clone());
             row.why_summary = Some(match row.why_summary.take() {
                 Some(existing) => format!("{existing} {note}"),
-                None => note,
+                None => note.clone(),
             });
+            if let Some(record) = output.snapshot.ledger_records.get_mut(&row.pid) {
+                record.top_evidence = row.top_evidence.clone();
+                record.why_summary = row.why_summary.clone();
+            }
         }
     }
     let mut system_state = system_state;
@@ -10325,6 +10333,40 @@ fn build_tui_rows(
     );
     pt_core::tui::widgets::apply_plan_preview_to_rows(&mut rows, &preview_plan);
 
+    let ledger_records: HashMap<u32, pt_core::tui::RetainedEvidenceRecord> = rows
+        .iter()
+        .filter_map(|row| {
+            let candidate = plan_candidates.get(&row.pid)?;
+            let recommended_action = goal_candidates
+                .get(&row.pid)
+                .and_then(|value| value["recommended_action"].as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| candidate.decision.optimal_action.as_str().to_string());
+            Some((
+                row.pid,
+                pt_core::tui::RetainedEvidenceRecord {
+                    pid: candidate.identity.pid.0,
+                    start_id: candidate.identity.start_id.0.clone(),
+                    uid: candidate.identity.uid,
+                    comm: candidate.comm.clone(),
+                    command: candidate.cmd.clone(),
+                    classification: row.classification.clone(),
+                    recommended_action,
+                    score: row.score,
+                    confidence: row.confidence.clone(),
+                    why_summary: row.why_summary.clone(),
+                    top_evidence: row.top_evidence.clone(),
+                    plan_preview: row.plan_preview.clone(),
+                    provenance_headline: row.provenance_headline.clone(),
+                    provenance_caveats: row.provenance_caveats.clone(),
+                    blast_radius_risk: row.blast_radius_risk.clone(),
+                    galaxy_brain: row.galaxy_brain.clone(),
+                    blocked_reasons: candidate.blocked_reasons.clone(),
+                },
+            ))
+        })
+        .collect();
+
     #[cfg(target_os = "linux")]
     let recent_io_baselines =
         capture_recent_io_baselines(plan_candidates.values().flat_map(|candidate| {
@@ -10332,8 +10374,10 @@ fn build_tui_rows(
         }));
     Ok(TuiBuildOutput {
         snapshot: RefreshOutcome {
+            session_id: Some(session_id.0.clone()),
             decision_warning: decision_warning(&decision_skipped),
             rows,
+            ledger_records,
             goal_summary,
             goal_selection,
             pressure: None,

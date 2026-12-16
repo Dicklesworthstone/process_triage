@@ -34,6 +34,7 @@
 mod app;
 mod events;
 pub mod layout;
+pub mod ledger_export;
 mod msg;
 mod theme;
 pub mod widgets;
@@ -42,6 +43,12 @@ pub use app::{run_ftui, App, AppState};
 pub use events::{handle_event, AppAction, KeyBindings};
 pub use layout::{
     Breakpoint, DetailAreas, GalaxyBrainAreas, LayoutState, MainAreas, ResponsiveLayout,
+};
+pub use ledger_export::{
+    build_redacted_ledger, export_evidence_ledger_to_dir, export_evidence_ledger_to_path,
+    EvidenceLedgerSnapshot, ExportedEvidenceLedger, ExportedProcessEvidence, LedgerExportError,
+    LedgerExportOutcome, LedgerSelectionScope, RetainedEvidenceRecord,
+    EVIDENCE_LEDGER_SCHEMA_VERSION,
 };
 pub use msg::{
     ExecutionOutcome, Msg, PressureOverview, PressureUnit, RefreshOutcome, UndoBatch, UndoOverview,

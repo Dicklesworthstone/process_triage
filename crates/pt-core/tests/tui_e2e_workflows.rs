@@ -1891,30 +1891,501 @@ fn clipboard_received_sets_search_value() {
 }
 
 #[test]
-fn export_evidence_ledger_msg() {
+fn export_evidence_ledger_msg_reports_unconfigured_destination_honestly() {
     let mut app = app_with_rows();
-    send_msg(&mut app, Msg::ExportEvidenceLedger);
-    // Should not crash; sets status about not being wired
+    assert!(matches!(
+        <App as FtuiModel>::update(&mut app, Msg::ExportEvidenceLedger),
+        FtuiCmd::None
+    ));
+    assert!(
+        app.status_message()
+            .unwrap_or("")
+            .contains("not configured"),
+        "expected unconfigured destination status, got: {:?}",
+        app.status_message()
+    );
 }
 
 #[test]
-fn ledger_exported_ok() {
+fn ledger_exported_ok_ignores_stale_ticket() {
     let mut app = app_with_rows();
+    let outcome = pt_core::tui::LedgerExportOutcome {
+        path: std::path::PathBuf::from("/tmp/ledger.json"),
+        session_id: "pt-test".to_string(),
+        scan_generation: 1,
+        process_count: 1,
+        evidence_count: 2,
+        redacted_fields: 0,
+    };
     send_msg(
         &mut app,
-        Msg::LedgerExported(Ok(std::path::PathBuf::from("/tmp/ledger.json"))),
+        Msg::LedgerExported {
+            ticket: 999,
+            result: Ok(outcome),
+        },
     );
-    // Should not crash
+    assert!(
+        !app.status_message()
+            .unwrap_or("")
+            .contains("/tmp/ledger.json"),
+        "stale export completion must not overwrite status"
+    );
 }
 
 #[test]
-fn ledger_exported_err() {
+fn ledger_exported_err_ignores_stale_ticket() {
     let mut app = app_with_rows();
     send_msg(
         &mut app,
-        Msg::LedgerExported(Err("export failed".to_string())),
+        Msg::LedgerExported {
+            ticket: 999,
+            result: Err(pt_core::tui::LedgerExportError::Failed(
+                "export failed".to_string(),
+            )),
+        },
     );
-    // Should not crash
+    assert!(
+        !app.status_message().unwrap_or("").contains("export failed"),
+        "stale export error must not overwrite status"
+    );
+}
+
+fn sample_ledger_record(
+    pid: u32,
+    start_id: &str,
+    uid: u32,
+    command: &str,
+    classification: &str,
+    recommended_action: &str,
+    evidence: Vec<&str>,
+) -> pt_core::tui::RetainedEvidenceRecord {
+    pt_core::tui::RetainedEvidenceRecord {
+        pid,
+        start_id: start_id.to_string(),
+        uid,
+        comm: command
+            .split_whitespace()
+            .next()
+            .unwrap_or("proc")
+            .to_string(),
+        command: command.to_string(),
+        classification: classification.to_string(),
+        recommended_action: recommended_action.to_string(),
+        score: 91,
+        confidence: Some("high".to_string()),
+        why_summary: Some(format!("Observed {classification} behavior for {command}")),
+        top_evidence: evidence.into_iter().map(String::from).collect(),
+        plan_preview: vec![format!("Recommended action: {recommended_action}")],
+        provenance_headline: Some("Detached worker outside active session".to_string()),
+        provenance_caveats: vec!["No open terminal descriptor".to_string()],
+        blast_radius_risk: Some("low".to_string()),
+        galaxy_brain: None,
+        blocked_reasons: Vec::new(),
+    }
+}
+
+#[test]
+fn tui_export_evidence_ledger_end_to_end_via_hotkey_and_palette_without_executing_actions() {
+    use std::collections::HashMap;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let exports_dir = tmp.path().join("exports");
+
+    let mut row_a = make_row(
+        1001,
+        94,
+        "KILL",
+        "2h 15m",
+        "450 MB",
+        "node /Users/alice/app/server.js --api-key=sk-proj-secret1234567890abcdef",
+        Some("Abandoned Node server"),
+    );
+    row_a.selected = true;
+    let row_b = make_row(
+        1002,
+        62,
+        "REVIEW",
+        "45m",
+        "120 MB",
+        "python3 /home/bob/worker.py",
+        Some("Idle worker"),
+    );
+
+    let mut ledger_records = HashMap::new();
+    ledger_records.insert(
+        1001,
+        sample_ledger_record(
+            1001,
+            "boot-uuid-1:100100:1001",
+            1000,
+            "node /Users/alice/app/server.js --api-key=sk-proj-secret1234567890abcdef",
+            "KILL",
+            "kill",
+            vec![
+                "Orphaned process holding bearer token ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+                "Zero CPU activity for 7200s",
+            ],
+        ),
+    );
+    ledger_records.insert(
+        1002,
+        sample_ledger_record(
+            1002,
+            "boot-uuid-1:100200:1002",
+            1001,
+            "python3 /home/bob/worker.py",
+            "REVIEW",
+            "pause",
+            vec!["High memory growth over 45m"],
+        ),
+    );
+
+    let execute_calls = Arc::new(AtomicUsize::new(0));
+    let execute_calls_hook = Arc::clone(&execute_calls);
+    let mut app = App::new();
+    app.set_execute_op(Arc::new(move |_, _, _| {
+        execute_calls_hook.fetch_add(1, Ordering::SeqCst);
+        Ok(pt_core::tui::ExecutionOutcome::default())
+    }));
+    let dir_for_op = exports_dir.clone();
+    app.set_export_ledger_op(Arc::new(move |snapshot, cancel| {
+        pt_core::tui::export_evidence_ledger_to_dir(&dir_for_op, &snapshot, &cancel)
+    }));
+    app.replace_processes(RefreshOutcome {
+        session_id: Some("pt-20261216-190000-abcd".to_string()),
+        rows: vec![row_a, row_b],
+        ledger_records,
+        ..RefreshOutcome::default()
+    });
+    // Explicitly select row 1001 via Space so scope is Selected (1 process).
+    send_msg(&mut app, ftui_char(' '));
+    assert_eq!(app.process_table.get_selected(), vec![1001]);
+
+    // Trigger via real `X` hotkey.
+    let export_task = deferred_task(<App as FtuiModel>::update(&mut app, ftui_char('X')));
+    assert!(app.is_exporting_ledger());
+    assert!(
+        app.status_message()
+            .unwrap_or("")
+            .contains("Exporting evidence ledger"),
+        "status must report in-progress before completion, got: {:?}",
+        app.status_message()
+    );
+    // File must not exist before the background task runs.
+    assert!(!exports_dir.exists());
+
+    // Run export task outside UI loop and deliver completion.
+    let done_msg = export_task();
+    let exported_path = match &done_msg {
+        Msg::LedgerExported {
+            result: Ok(outcome),
+            ..
+        } => {
+            assert_eq!(outcome.session_id, "pt-20261216-190000-abcd");
+            assert_eq!(outcome.scan_generation, 1);
+            assert_eq!(outcome.process_count, 1);
+            assert!(outcome.evidence_count >= 5);
+            assert!(outcome.redacted_fields >= 1);
+            outcome.path.clone()
+        }
+        other => panic!("expected successful LedgerExported message, got {other:?}"),
+    };
+    send_msg(&mut app, done_msg);
+    assert!(!app.is_exporting_ledger());
+    let status = app.status_message().unwrap_or("");
+    assert!(
+        status.contains(&exported_path.display().to_string()),
+        "status must show destination path after write completes, got: {status}"
+    );
+    assert!(
+        status.contains("1 process(es)"),
+        "status must show process count, got: {status}"
+    );
+
+    // Read back the real JSON file on disk and verify fields + redaction.
+    let raw_json = std::fs::read_to_string(&exported_path).expect("read exported ledger");
+    assert!(!raw_json.contains("sk-proj-secret1234567890abcdef"));
+    assert!(!raw_json.contains("ghp_1234567890abcdefghijklmnopqrstuvwxyz"));
+    let doc: pt_core::tui::ExportedEvidenceLedger =
+        serde_json::from_str(&raw_json).expect("valid ledger json");
+    assert_eq!(doc.session_id, "pt-20261216-190000-abcd");
+    assert_eq!(doc.scan_generation, 1);
+    assert_eq!(doc.selection_scope, "selected");
+    assert!(doc.read_only);
+    assert!(!doc.actions_executed);
+    assert_eq!(doc.process_count, 1);
+    assert_eq!(doc.processes[0].pid, 1001);
+    assert_eq!(doc.processes[0].start_id, "boot-uuid-1:100100:1001");
+    assert_eq!(doc.processes[0].uid, 1000);
+    assert_eq!(doc.processes[0].classification, "KILL");
+    assert_eq!(doc.processes[0].decision, "kill");
+    assert_eq!(doc.processes[0].top_evidence.len(), 2);
+
+    // Also verify triggering via real command palette keypresses exports into a second unique file
+    // without clobbering the first.
+    send_msg(&mut app, Msg::DeselectAll);
+    send_msg(&mut app, ftui_char(':'));
+    for ch in "Export evidence".chars() {
+        send_msg(&mut app, ftui_char(ch));
+    }
+    let palette_task = deferred_task(<App as FtuiModel>::update(
+        &mut app,
+        ftui_key(FtuiKeyCode::Enter),
+    ));
+    let palette_done = palette_task();
+    let second_path = match &palette_done {
+        Msg::LedgerExported {
+            result: Ok(outcome),
+            ..
+        } => outcome.path.clone(),
+        other => panic!("expected second LedgerExported ok, got {other:?}"),
+    };
+    send_msg(&mut app, palette_done);
+    assert_ne!(second_path, exported_path);
+    assert_eq!(std::fs::read_to_string(&exported_path).unwrap(), raw_json);
+    assert_eq!(execute_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn tui_export_snapshot_survives_concurrent_refresh_with_reused_pid_and_reports_stale_selection() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let exports_dir = tmp.path().join("exports");
+
+    let mut app = App::new();
+    let dir_for_op = exports_dir.clone();
+    app.set_export_ledger_op(Arc::new(move |snapshot, cancel| {
+        pt_core::tui::export_evidence_ledger_to_dir(&dir_for_op, &snapshot, &cancel)
+    }));
+
+    let mut gen1_records = HashMap::new();
+    gen1_records.insert(
+        4242,
+        sample_ledger_record(
+            4242,
+            "boot-1:1000:4242",
+            501,
+            "old-zombie-worker --job=alpha",
+            "KILL",
+            "kill",
+            vec!["Stuck in D-state for 3h"],
+        ),
+    );
+    app.replace_processes(RefreshOutcome {
+        session_id: Some("pt-session-gen1".to_string()),
+        rows: vec![make_row(
+            4242,
+            95,
+            "KILL",
+            "3h",
+            "500 MB",
+            "old-zombie-worker --job=alpha",
+            Some("Old incarnation"),
+        )],
+        ledger_records: gen1_records,
+        ..RefreshOutcome::default()
+    });
+    send_msg(&mut app, ftui_char(' '));
+
+    // Start export against scan generation 1 (PID 4242, start_id boot-1:1000:4242).
+    let export_task = deferred_task(<App as FtuiModel>::update(&mut app, ftui_char('X')));
+
+    // Before the export task finishes, refresh replaces PID 4242 with a NEW incarnation!
+    let mut gen2_records = HashMap::new();
+    gen2_records.insert(
+        4242,
+        sample_ledger_record(
+            4242,
+            "boot-1:9999:4242",
+            502,
+            "fresh-database-primary --safe",
+            "KEEP",
+            "keep",
+            vec!["Active healthy primary"],
+        ),
+    );
+    app.replace_processes(RefreshOutcome {
+        session_id: Some("pt-session-gen2".to_string()),
+        rows: vec![make_row(
+            4242,
+            5,
+            "KEEP",
+            "1s",
+            "12 MB",
+            "fresh-database-primary --safe",
+            Some("New incarnation"),
+        )],
+        ledger_records: gen2_records,
+        ..RefreshOutcome::default()
+    });
+    assert_eq!(app.scan_generation(), 2);
+
+    // Complete the in-flight export and verify it wrote ONLY scan #1's incarnation.
+    let done_msg = export_task();
+    let exported_path = match &done_msg {
+        Msg::LedgerExported {
+            result: Ok(outcome),
+            ..
+        } => {
+            assert_eq!(outcome.session_id, "pt-session-gen1");
+            assert_eq!(outcome.scan_generation, 1);
+            outcome.path.clone()
+        }
+        other => panic!("expected gen1 export ok, got {other:?}"),
+    };
+    send_msg(&mut app, done_msg);
+
+    let doc: pt_core::tui::ExportedEvidenceLedger =
+        serde_json::from_str(&std::fs::read_to_string(&exported_path).unwrap()).unwrap();
+    assert_eq!(doc.session_id, "pt-session-gen1");
+    assert_eq!(doc.scan_generation, 1);
+    assert_eq!(doc.processes.len(), 1);
+    assert_eq!(doc.processes[0].pid, 4242);
+    assert_eq!(doc.processes[0].start_id, "boot-1:1000:4242");
+    assert_eq!(doc.processes[0].uid, 501);
+    assert_eq!(doc.processes[0].classification, "KILL");
+    assert_eq!(doc.processes[0].decision, "kill");
+    assert_eq!(doc.processes[0].top_evidence.len(), 1);
+    assert!(doc.redacted_fields >= 1);
+    assert!(!doc.processes[0].command.contains("fresh-database-primary"));
+    assert!(
+        !doc.processes[0].top_evidence[0].contains("Active healthy primary"),
+        "exported evidence must belong to scan #1, not scan #2"
+    );
+
+    // Also verify an export op rejecting stale process identity reports StaleSelection cleanly.
+    app.set_export_ledger_op(Arc::new(|snapshot, _| {
+        Err(pt_core::tui::LedgerExportError::StaleSelection(format!(
+            "scan #{} PID {} incarnation changed",
+            snapshot.scan_generation, snapshot.entries[0].pid
+        )))
+    }));
+    let stale_task = deferred_task(<App as FtuiModel>::update(&mut app, ftui_char('X')));
+    send_msg(&mut app, stale_task());
+    let status = app.status_message().unwrap_or("");
+    assert!(
+        status.contains("stale selection"),
+        "expected stale selection status, got: {status}"
+    );
+}
+
+#[test]
+fn tui_export_handles_empty_cancelled_existing_and_symlink_destinations_safely() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    // 1. Empty scan produces explicit skipped error, schedules no task.
+    let mut empty_app = App::new();
+    assert!(matches!(
+        <App as FtuiModel>::update(&mut empty_app, ftui_char('X')),
+        FtuiCmd::None
+    ));
+    assert!(empty_app.status_message().unwrap_or("").contains("skipped"));
+
+    // 2. Cancelled export via Esc before task execution creates zero files.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let exports_dir = tmp.path().join("exports");
+    let mut app = App::new();
+    let dir_for_op = exports_dir.clone();
+    app.set_export_ledger_op(Arc::new(move |snapshot, cancel| {
+        pt_core::tui::export_evidence_ledger_to_dir(&dir_for_op, &snapshot, &cancel)
+    }));
+    let mut records = HashMap::new();
+    records.insert(
+        777,
+        sample_ledger_record(
+            777,
+            "boot:777:777",
+            1000,
+            "worker --task=export",
+            "REVIEW",
+            "pause",
+            vec!["Memory plateau"],
+        ),
+    );
+    app.replace_processes(RefreshOutcome {
+        session_id: Some("pt-cancel-test".to_string()),
+        rows: vec![make_row(
+            777,
+            70,
+            "REVIEW",
+            "10m",
+            "80 MB",
+            "worker --task=export",
+            Some("Worker"),
+        )],
+        ledger_records: records,
+        ..RefreshOutcome::default()
+    });
+
+    let cancelled_task = deferred_task(<App as FtuiModel>::update(&mut app, ftui_char('X')));
+    assert!(app.is_exporting_ledger());
+    // User presses Esc while export is in flight.
+    send_msg(&mut app, ftui_key(FtuiKeyCode::Escape));
+    let cancelled_msg = cancelled_task();
+    assert!(matches!(
+        cancelled_msg,
+        Msg::LedgerExported {
+            result: Err(pt_core::tui::LedgerExportError::Cancelled),
+            ..
+        }
+    ));
+    send_msg(&mut app, cancelled_msg);
+    assert!(!app.is_exporting_ledger());
+    assert!(app.status_message().unwrap_or("").contains("cancelled"));
+    assert!(!exports_dir.exists());
+
+    // 3. Existing destination file must never be overwritten.
+    let existing = tmp.path().join("important.json");
+    std::fs::write(&existing, "DO NOT CLOBBER").unwrap();
+    let existing_for_op = existing.clone();
+    app.set_export_ledger_op(Arc::new(move |snapshot, cancel| {
+        pt_core::tui::export_evidence_ledger_to_path(&existing_for_op, &snapshot, &cancel)
+    }));
+    let clobber_task = deferred_task(<App as FtuiModel>::update(&mut app, ftui_char('X')));
+    let clobber_msg = clobber_task();
+    assert!(matches!(
+        clobber_msg,
+        Msg::LedgerExported {
+            result: Err(pt_core::tui::LedgerExportError::Failed(_)),
+            ..
+        }
+    ));
+    send_msg(&mut app, clobber_msg);
+    assert_eq!(
+        std::fs::read_to_string(&existing).unwrap(),
+        "DO NOT CLOBBER"
+    );
+
+    // 4. Symlinked export directory must be refused without writing through it.
+    #[cfg(unix)]
+    {
+        let target_dir = tmp.path().join("real_target");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let symlink_dir = tmp.path().join("symlink_exports");
+        std::os::unix::fs::symlink(&target_dir, &symlink_dir).unwrap();
+        let sym_for_op = symlink_dir.clone();
+        app.set_export_ledger_op(Arc::new(move |snapshot, cancel| {
+            pt_core::tui::export_evidence_ledger_to_dir(&sym_for_op, &snapshot, &cancel)
+        }));
+        let sym_task = deferred_task(<App as FtuiModel>::update(&mut app, ftui_char('X')));
+        let sym_msg = sym_task();
+        assert!(matches!(
+            sym_msg,
+            Msg::LedgerExported {
+                result: Err(pt_core::tui::LedgerExportError::Failed(_)),
+                ..
+            }
+        ));
+        send_msg(&mut app, sym_msg);
+        assert_eq!(std::fs::read_dir(&target_dir).unwrap().count(), 0);
+    }
 }
 
 #[test]

@@ -104,6 +104,10 @@ const ACTIONS: &[Binding] = &[
         desc: "Undo recorded controls",
     },
     Binding {
+        key: "X",
+        desc: "Export evidence ledger",
+    },
+    Binding {
         key: "Enter",
         desc: "Toggle detail pane",
     },

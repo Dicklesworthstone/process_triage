@@ -10,10 +10,10 @@
 //! - Update `App::update` to handle the new transition explicitly
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 
 use ftui::{Event, KeyEvent};
 
+use super::ledger_export::{LedgerExportError, LedgerExportOutcome, RetainedEvidenceRecord};
 use super::widgets::{DetailView, ProcessRow};
 
 /// Async execution summary returned to the update loop.
@@ -51,8 +51,10 @@ pub struct PressureUnit {
 /// Rows, pressure observations, and goal metadata from the same completed scan.
 #[derive(Debug, Clone, Default)]
 pub struct RefreshOutcome {
+    pub session_id: Option<String>,
     pub decision_warning: Option<String>,
     pub rows: Vec<ProcessRow>,
+    pub ledger_records: HashMap<u32, RetainedEvidenceRecord>,
     pub pressure: Option<PressureOverview>,
     pub goal_summary: Option<Vec<String>>,
     /// Only the executable goal selection is ranked. An empty map explicitly
@@ -163,6 +165,7 @@ pub enum Msg {
     CancelExecute,
     RequestRefresh,
     ExportEvidenceLedger,
+    CancelExportLedger,
     RequestUndoRefresh,
     ShowUndoConfirmation,
     ConfirmUndo,
@@ -189,7 +192,10 @@ pub enum Msg {
         ticket: u64,
         result: Result<UndoRestoreOutcome, String>,
     },
-    LedgerExported(Result<PathBuf, String>),
+    LedgerExported {
+        ticket: u64,
+        result: Result<LedgerExportOutcome, LedgerExportError>,
+    },
 
     // Theme messages
     SwitchTheme(String),
@@ -269,6 +275,6 @@ mod tests {
         assert_send_static::<Result<RefreshOutcome, String>>();
         assert_send_static::<Result<UndoOverview, String>>();
         assert_send_static::<Result<UndoRestoreOutcome, String>>();
-        assert_send_static::<Result<PathBuf, String>>();
+        assert_send_static::<Result<LedgerExportOutcome, LedgerExportError>>();
     }
 }
