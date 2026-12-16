@@ -699,7 +699,22 @@ struct DiffArgs {
     min_score_delta: Option<u32>,
 }
 
+const QUERY_AFTER_HELP: &str = "\
+Examples:
+  pt query \"sessions limit=10\"
+  pt query \"sessions state=completed mode=robot_plan limit=25\"
+  pt query \"actions limit=50\"
+  pt query \"actions session=pt-20260101-000000-abcd status=failed limit=20\"
+  pt query \"telemetry table=audit range=24h limit=50\"
+  pt query \"telemetry.outcomes range=7d limit=100\"
+
+Supported read-only syntax: <source> [key=value ...]
+  sessions   fields: limit, state, mode, session, label, older_than, range, since, until
+  actions    fields: session, limit, pid, status, action
+  telemetry  fields: table, range, since, until, session, limit (or telemetry.<table>)";
+
 #[derive(Args, Debug)]
+#[command(after_help = QUERY_AFTER_HELP)]
 struct QueryArgs {
     #[command(subcommand)]
     command: Option<QueryCommands>,
@@ -17469,22 +17484,256 @@ fn run_deep_scan(global: &GlobalOpts, _args: &DeepScanArgs) -> ExitCode {
     }
 }
 
-fn run_query(global: &GlobalOpts, args: &QueryArgs) -> ExitCode {
-    match &args.command {
-        Some(QueryCommands::Sessions { limit }) => run_query_sessions(global, *limit),
-        Some(QueryCommands::Actions { session, limit }) => {
-            run_query_actions(global, session.as_deref(), *limit)
+static QUERY_INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_query_interrupt_signal(_sig: libc::c_int) {
+    QUERY_INTERRUPTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+struct QuerySignalGuard {
+    #[cfg(unix)]
+    prev_sigint: libc::sigaction,
+    #[cfg(unix)]
+    prev_sigterm: libc::sigaction,
+    #[cfg(unix)]
+    prev_mask: libc::sigset_t,
+    #[cfg(unix)]
+    installed: bool,
+}
+
+impl QuerySignalGuard {
+    fn install() -> Self {
+        QUERY_INTERRUPTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(unix)]
+        {
+            // SAFETY: We install a minimal async-signal-safe handler that sets
+            // an AtomicBool, save the previous handlers and signal mask, and
+            // unmask SIGINT/SIGTERM for the duration of this query.
+            unsafe {
+                let mut prev_sigint: libc::sigaction = std::mem::zeroed();
+                let mut prev_sigterm: libc::sigaction = std::mem::zeroed();
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = handle_query_interrupt_signal as *const () as usize;
+                libc::sigemptyset(&mut action.sa_mask);
+                action.sa_flags = 0;
+
+                let ok_int = libc::sigaction(libc::SIGINT, &action, &mut prev_sigint) == 0;
+                let ok_term = libc::sigaction(libc::SIGTERM, &action, &mut prev_sigterm) == 0;
+
+                let mut prev_mask: libc::sigset_t = std::mem::zeroed();
+                let mut unblock: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut unblock);
+                libc::sigaddset(&mut unblock, libc::SIGINT);
+                libc::sigaddset(&mut unblock, libc::SIGTERM);
+                let ok_mask = libc::sigprocmask(libc::SIG_UNBLOCK, &unblock, &mut prev_mask) == 0;
+
+                Self {
+                    prev_sigint,
+                    prev_sigterm,
+                    prev_mask,
+                    installed: ok_int && ok_term && ok_mask,
+                }
+            }
         }
-        Some(QueryCommands::Telemetry(args)) => run_query_telemetry(global, args),
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for QuerySignalGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.installed {
+            // SAFETY: Restores the signal mask and handlers captured in install().
+            unsafe {
+                let _ = libc::sigprocmask(libc::SIG_SETMASK, &self.prev_mask, std::ptr::null_mut());
+                let _ = libc::sigaction(libc::SIGINT, &self.prev_sigint, std::ptr::null_mut());
+                let _ = libc::sigaction(libc::SIGTERM, &self.prev_sigterm, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+fn default_query_telemetry_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("PROCESS_TRIAGE_TELEMETRY_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    if let Ok(dir) = std::env::var("PROCESS_TRIAGE_DATA") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir).join("telemetry");
+        }
+    }
+    default_telemetry_dir()
+}
+
+fn output_query_expr_error(
+    global: &GlobalOpts,
+    expr: &str,
+    err: &pt_core::query_expr::QueryExprError,
+) -> ExitCode {
+    eprintln!("query: {} ({})", err.message, err.code());
+    if let Some(hint) = &err.hint {
+        eprintln!("hint: {hint}");
+    }
+    match global.format {
+        OutputFormat::Json | OutputFormat::Toon | OutputFormat::Jsonl => {
+            let payload = serde_json::json!({
+                "schema_version": SCHEMA_VERSION,
+                "generated_at": chrono::Utc::now().to_rfc3339(),
+                "command": "query",
+                "status": "error",
+                "complete": false,
+                "interrupted": false,
+                "error_code": err.code(),
+                "exit_code": ExitCode::ArgsError.as_i32(),
+                "code_name": ExitCode::ArgsError.code_name(),
+                "message": err.message,
+                "hint": err.hint,
+                "expression": expr,
+            });
+            println!("{}", format_structured_output(global, payload));
+        }
+        OutputFormat::Exitcode => {}
+        _ => {}
+    }
+    ExitCode::ArgsError
+}
+
+fn output_query_interrupted(
+    global: &GlobalOpts,
+    source: &str,
+    expr: Option<&str>,
+    progress: serde_json::Value,
+) -> ExitCode {
+    eprintln!(
+        "query {source}: interrupted before completion; results are incomplete (not a zero-match result)"
+    );
+    match global.format {
+        OutputFormat::Json | OutputFormat::Toon | OutputFormat::Jsonl => {
+            let mut payload = serde_json::json!({
+                "schema_version": SCHEMA_VERSION,
+                "generated_at": chrono::Utc::now().to_rfc3339(),
+                "host_id": pt_core::logging::get_host_id(),
+                "query": source,
+                "status": "interrupted",
+                "complete": false,
+                "interrupted": true,
+                "truncated": true,
+                "error_code": ExitCode::Interrupted.code_name(),
+                "exit_code": ExitCode::Interrupted.as_i32(),
+                "returned_count": 0,
+                "message": "query interrupted before all records were scanned; results are incomplete",
+            });
+            if let Some(expr) = expr {
+                payload["expression"] = serde_json::json!(expr);
+            }
+            if let (Some(dst), Some(src)) = (payload.as_object_mut(), progress.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            println!("{}", format_structured_output(global, payload));
+        }
+        OutputFormat::Exitcode => {}
+        _ => {
+            println!("Query {source} interrupted before completion (incomplete results; not a zero-match result).");
+        }
+    }
+    ExitCode::Interrupted
+}
+
+fn run_query(global: &GlobalOpts, args: &QueryArgs) -> ExitCode {
+    let _signal_guard = QuerySignalGuard::install();
+    match &args.command {
+        Some(QueryCommands::Sessions { limit }) => execute_sessions_query(
+            global,
+            &pt_core::session::SessionQueryFilter::default(),
+            *limit,
+            None,
+            &QUERY_INTERRUPTED,
+        ),
+        Some(QueryCommands::Actions { session, limit }) => {
+            let session_id = match session {
+                Some(value) => match SessionId::parse(value) {
+                    Some(id) => Some(id),
+                    None => {
+                        eprintln!("query actions: invalid --session {value}");
+                        return ExitCode::ArgsError;
+                    }
+                },
+                None => None,
+            };
+            let filter = pt_core::session::ActionHistoryFilter {
+                session_id,
+                ..pt_core::session::ActionHistoryFilter::default()
+            };
+            execute_actions_query(global, &filter, *limit, None, &QUERY_INTERRUPTED)
+        }
+        Some(QueryCommands::Telemetry(args)) => {
+            run_query_telemetry(global, args, &QUERY_INTERRUPTED)
+        }
         None => {
             if let Some(expr) = &args.query {
-                output_stub(
-                    global,
-                    "query",
-                    &format!("Query expression '{}' is not yet implemented", expr),
-                )
+                match pt_core::query_expr::parse_query_expr(expr) {
+                    Ok(pt_core::query_expr::ParsedQueryExpr::Sessions(parsed)) => {
+                        let filter = pt_core::session::SessionQueryFilter {
+                            state: parsed.state,
+                            mode: parsed.mode,
+                            session_id: parsed.session_id,
+                            label: parsed.label,
+                            older_than: parsed.older_than,
+                            since: parsed.since,
+                            until: parsed.until,
+                        };
+                        execute_sessions_query(
+                            global,
+                            &filter,
+                            parsed.limit,
+                            Some(expr.as_str()),
+                            &QUERY_INTERRUPTED,
+                        )
+                    }
+                    Ok(pt_core::query_expr::ParsedQueryExpr::Actions(parsed)) => {
+                        let filter = pt_core::session::ActionHistoryFilter {
+                            session_id: parsed.session_id,
+                            pid: parsed.pid,
+                            status: parsed.status,
+                            action: parsed.action,
+                        };
+                        execute_actions_query(
+                            global,
+                            &filter,
+                            parsed.limit,
+                            Some(expr.as_str()),
+                            &QUERY_INTERRUPTED,
+                        )
+                    }
+                    Ok(pt_core::query_expr::ParsedQueryExpr::Telemetry(parsed)) => {
+                        let mut options = pt_telemetry::query::QueryOptions::new(parsed.table);
+                        options.since = parsed.since;
+                        options.until = parsed.until;
+                        options.session_id = parsed.session_id;
+                        let root = default_query_telemetry_dir();
+                        execute_telemetry_query(
+                            global,
+                            &root,
+                            &options,
+                            parsed.limit,
+                            Some(expr.as_str()),
+                            &QUERY_INTERRUPTED,
+                        )
+                    }
+                    Err(err) => output_query_expr_error(global, expr, &err),
+                }
             } else {
-                println!("query: use a subcommand, e.g. `query sessions --limit 10`");
+                println!(
+                    "query: use a subcommand or read-only expression, e.g. `query sessions --limit 10` or `query \"sessions limit=10\"`"
+                );
                 ExitCode::ArgsError
             }
         }
@@ -17512,7 +17761,11 @@ fn telemetry_query_options(
     Ok(options)
 }
 
-fn run_query_telemetry(global: &GlobalOpts, args: &TelemetryQueryArgs) -> ExitCode {
+fn run_query_telemetry(
+    global: &GlobalOpts,
+    args: &TelemetryQueryArgs,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> ExitCode {
     let options =
         match telemetry_query_options(args.table, Some(&args.range), args.session.as_deref()) {
             Ok(options) => options,
@@ -17525,28 +17778,70 @@ fn run_query_telemetry(global: &GlobalOpts, args: &TelemetryQueryArgs) -> ExitCo
         .telemetry_dir
         .as_ref()
         .map(PathBuf::from)
-        .unwrap_or_else(default_telemetry_dir);
-    let result = match pt_telemetry::query::query_rows(&root, &options, args.limit as usize) {
+        .unwrap_or_else(default_query_telemetry_dir);
+    execute_telemetry_query(global, &root, &options, args.limit, None, cancel)
+}
+
+fn execute_telemetry_query(
+    global: &GlobalOpts,
+    root: &Path,
+    options: &pt_telemetry::query::QueryOptions,
+    limit: u32,
+    expr: Option<&str>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> ExitCode {
+    let caps = pt_telemetry::query::QueryWorkCaps::default();
+    let result = match pt_telemetry::query::query_rows_bounded(
+        root,
+        options,
+        limit as usize,
+        caps,
+        cancel,
+    ) {
         Ok(result) => result,
         Err(err) => {
             eprintln!("query telemetry: {err}");
             return ExitCode::IoError;
         }
     };
-    let output = serde_json::json!({
+    if result.interrupted {
+        return output_query_interrupted(
+            global,
+            "telemetry",
+            expr,
+            serde_json::json!({
+                "table": options.table.as_str(),
+                "since": options.since,
+                "until": options.until,
+                "session_id": options.session_id,
+                "limit": limit,
+                "summary": result.summary,
+                "rows": [],
+            }),
+        );
+    }
+    let mut output = serde_json::json!({
         "schema_version": SCHEMA_VERSION,
         "generated_at": chrono::Utc::now().to_rfc3339(),
         "host_id": pt_core::logging::get_host_id(),
         "query": "telemetry",
-        "table": args.table.as_str(),
+        "table": options.table.as_str(),
         "since": options.since,
         "until": options.until,
         "session_id": options.session_id,
-        "limit": args.limit,
+        "limit": limit,
         "summary": result.summary,
         "rows": result.rows,
+        "returned_count": result.rows.len(),
         "truncated": result.truncated,
+        "work_cap_reached": result.work_cap_reached,
+        "complete": true,
+        "interrupted": false,
+        "status": "ok",
     });
+    if let Some(expr) = expr {
+        output["expression"] = serde_json::json!(expr);
+    }
     match global.format {
         OutputFormat::Json | OutputFormat::Toon => {
             println!("{}", format_structured_output(global, output));
@@ -17556,7 +17851,7 @@ fn run_query_telemetry(global: &GlobalOpts, args: &TelemetryQueryArgs) -> ExitCo
         _ => {
             println!(
                 "Telemetry {}: {} matching rows, {} returned{}",
-                args.table,
+                options.table,
                 result.summary.rows_matched,
                 result.rows.len(),
                 if result.truncated { " (limited)" } else { "" },
@@ -17569,7 +17864,13 @@ fn run_query_telemetry(global: &GlobalOpts, args: &TelemetryQueryArgs) -> ExitCo
     ExitCode::Clean
 }
 
-fn run_query_sessions(global: &GlobalOpts, limit: u32) -> ExitCode {
+fn execute_sessions_query(
+    global: &GlobalOpts,
+    filter: &pt_core::session::SessionQueryFilter,
+    limit: u32,
+    expr: Option<&str>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> ExitCode {
     let store = match SessionStore::from_env() {
         Ok(store) => store,
         Err(e) => {
@@ -17579,13 +17880,13 @@ fn run_query_sessions(global: &GlobalOpts, limit: u32) -> ExitCode {
     };
 
     let host_id = pt_core::logging::get_host_id();
-    let options = ListSessionsOptions {
-        limit: Some(limit),
-        state: None,
-        older_than: None,
-    };
-
-    let sessions = match store.list_sessions(&options) {
+    let bounded_limit = (limit as usize).min(pt_core::query_expr::MAX_QUERY_ROWS as usize);
+    let result = match store.query_sessions_bounded(
+        filter,
+        bounded_limit,
+        pt_core::session::MAX_SESSIONS_EXAMINED,
+        cancel,
+    ) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("query sessions: failed to list sessions: {}", e);
@@ -17593,9 +17894,23 @@ fn run_query_sessions(global: &GlobalOpts, limit: u32) -> ExitCode {
         }
     };
 
+    if result.interrupted {
+        return output_query_interrupted(
+            global,
+            "sessions",
+            expr,
+            serde_json::json!({
+                "limit": limit,
+                "sessions": [],
+                "sessions_examined": result.sessions_examined,
+            }),
+        );
+    }
+
+    let sessions = result.sessions;
     match global.format {
-        OutputFormat::Json | OutputFormat::Toon => {
-            let output = serde_json::json!({
+        OutputFormat::Json | OutputFormat::Toon | OutputFormat::Jsonl => {
+            let mut output = serde_json::json!({
                 "schema_version": SCHEMA_VERSION,
                 "generated_at": chrono::Utc::now().to_rfc3339(),
                 "host_id": host_id,
@@ -17611,17 +17926,34 @@ fn run_query_sessions(global: &GlobalOpts, limit: u32) -> ExitCode {
                     "candidates": s.candidates_count,
                     "actions_taken": s.actions_count,
                 })).collect::<Vec<_>>(),
-                "total_count": sessions.len(),
+                "total_count": result.total_count,
+                "returned_count": sessions.len(),
+                "sessions_examined": result.sessions_examined,
+                "truncated": result.truncated,
+                "work_cap_reached": result.work_cap_reached,
+                "complete": true,
+                "interrupted": false,
                 "status": "ok",
                 "command": format!("pt query sessions --limit {}", limit),
             });
+            if let Some(expr) = expr {
+                output["expression"] = serde_json::json!(expr);
+            }
             println!("{}", format_structured_output(global, output));
         }
         OutputFormat::Summary => {
             if sessions.is_empty() {
                 println!("No sessions found");
             } else {
-                println!("{} session(s)", sessions.len());
+                println!(
+                    "{} session(s){}",
+                    sessions.len(),
+                    if result.truncated {
+                        format!(" (showing {} of {})", sessions.len(), result.total_count)
+                    } else {
+                        String::new()
+                    }
+                );
                 for s in &sessions {
                     let state_char = match s.state {
                         SessionState::Created => "○",
@@ -17662,6 +17994,14 @@ fn run_query_sessions(global: &GlobalOpts, limit: u32) -> ExitCode {
                             .unwrap_or_else(|| "-".to_string()),
                     );
                 }
+                if result.truncated {
+                    println!(
+                        "\nShowing {} of {} matching sessions (limited by limit={}).",
+                        sessions.len(),
+                        result.total_count,
+                        limit
+                    );
+                }
             }
         }
     }
@@ -17669,17 +18009,13 @@ fn run_query_sessions(global: &GlobalOpts, limit: u32) -> ExitCode {
     ExitCode::Clean
 }
 
-fn run_query_actions(global: &GlobalOpts, session: Option<&str>, limit: u32) -> ExitCode {
-    let session_id = match session {
-        Some(value) => match SessionId::parse(value) {
-            Some(id) => Some(id),
-            None => {
-                eprintln!("query actions: invalid --session {value}");
-                return ExitCode::ArgsError;
-            }
-        },
-        None => None,
-    };
+fn execute_actions_query(
+    global: &GlobalOpts,
+    filter: &pt_core::session::ActionHistoryFilter,
+    limit: u32,
+    expr: Option<&str>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> ExitCode {
     let store = match SessionStore::from_env() {
         Ok(store) => store,
         Err(error) => {
@@ -17687,7 +18023,12 @@ fn run_query_actions(global: &GlobalOpts, session: Option<&str>, limit: u32) -> 
             return ExitCode::IoError;
         }
     };
-    let history = match store.action_history(session_id.as_ref(), limit as usize) {
+    let bounded = match store.action_history_bounded(
+        filter,
+        limit as usize,
+        pt_core::session::MAX_SESSIONS_EXAMINED,
+        cancel,
+    ) {
         Ok(history) => history,
         Err(error) => {
             eprintln!("query actions: {error}");
@@ -17698,11 +18039,25 @@ fn run_query_actions(global: &GlobalOpts, session: Option<&str>, limit: u32) -> 
             };
         }
     };
-    let output = serde_json::json!({
+    if bounded.interrupted {
+        return output_query_interrupted(
+            global,
+            "actions",
+            expr,
+            serde_json::json!({
+                "session": filter.session_id.as_ref().map(|s| s.0.as_str()),
+                "limit": limit,
+                "actions": [],
+                "sessions_examined": bounded.history.sessions_examined,
+            }),
+        );
+    }
+    let history = bounded.history;
+    let mut output = serde_json::json!({
         "schema_version": SCHEMA_VERSION,
         "generated_at": chrono::Utc::now().to_rfc3339(),
         "query": "actions",
-        "session": session,
+        "session": filter.session_id.as_ref().map(|s| s.0.as_str()),
         "limit": limit,
         "ordering": "session_created_desc_then_journal_reverse",
         "max_journal_bytes": pt_core::session::ACTION_HISTORY_BYTE_LIMIT,
@@ -17711,8 +18066,14 @@ fn run_query_actions(global: &GlobalOpts, session: Option<&str>, limit: u32) -> 
         "returned_count": history.actions.len(),
         "sessions_examined": history.sessions_examined,
         "truncated": history.truncated,
+        "work_cap_reached": bounded.work_cap_reached,
+        "complete": true,
+        "interrupted": false,
         "status": "ok",
     });
+    if let Some(expr) = expr {
+        output["expression"] = serde_json::json!(expr);
+    }
     match global.format {
         OutputFormat::Json | OutputFormat::Toon => {
             println!("{}", format_structured_output(global, output));

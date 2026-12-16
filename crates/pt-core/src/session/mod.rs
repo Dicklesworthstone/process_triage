@@ -28,6 +28,7 @@ use pt_common::{schema::SCHEMA_VERSION, ProcessId, SessionId, StartId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use thiserror::Error;
 
 const ENV_DATA_DIR: &str = "PROCESS_TRIAGE_DATA";
@@ -365,6 +366,70 @@ pub struct ActionHistory {
 /// Bound retained raw journal payloads independently of the requested row limit.
 pub const ACTION_HISTORY_BYTE_LIMIT: usize = 16 * 1024 * 1024;
 
+/// Maximum number of session directories examined by bounded query operations.
+pub const MAX_SESSIONS_EXAMINED: usize = 10_000;
+
+/// Read-only filter options for bounded session queries.
+#[derive(Debug, Default, Clone)]
+pub struct SessionQueryFilter {
+    pub state: Option<SessionState>,
+    pub mode: Option<SessionMode>,
+    pub session_id: Option<SessionId>,
+    pub label: Option<String>,
+    pub older_than: Option<Duration>,
+    pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
+}
+
+/// Result of a bounded, cancellable session query.
+#[derive(Debug, Default, Serialize)]
+pub struct BoundedSessionsResult {
+    pub sessions: Vec<SessionSummary>,
+    pub total_count: u64,
+    pub sessions_examined: usize,
+    pub truncated: bool,
+    pub work_cap_reached: bool,
+    pub interrupted: bool,
+}
+
+/// Read-only filter options for bounded action-history queries.
+#[derive(Debug, Default, Clone)]
+pub struct ActionHistoryFilter {
+    pub session_id: Option<SessionId>,
+    pub pid: Option<u32>,
+    pub status: Option<String>,
+    pub action: Option<String>,
+}
+
+impl ActionHistoryFilter {
+    fn matches_outcome(&self, outcome: &serde_json::Value) -> bool {
+        if let Some(pid) = self.pid {
+            if outcome["pid"].as_u64() != Some(u64::from(pid)) {
+                return false;
+            }
+        }
+        if let Some(status) = &self.status {
+            if outcome["status"].as_str() != Some(status.as_str()) {
+                return false;
+            }
+        }
+        if let Some(action) = &self.action {
+            if outcome["action"].as_str() != Some(action.as_str()) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Result of a bounded, cancellable action-history query.
+#[derive(Debug, Default, Serialize)]
+pub struct BoundedActionHistory {
+    pub history: ActionHistory,
+    pub work_cap_reached: bool,
+    pub interrupted: bool,
+}
+
 /// Result of a cleanup operation.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CleanupResult {
@@ -522,15 +587,45 @@ impl SessionStore {
         session_id: Option<&SessionId>,
         limit: usize,
     ) -> Result<ActionHistory, SessionError> {
+        let cancel = AtomicBool::new(false);
+        let filter = ActionHistoryFilter {
+            session_id: session_id.cloned(),
+            ..ActionHistoryFilter::default()
+        };
+        Ok(self
+            .action_history_bounded(&filter, limit, usize::MAX, &cancel)?
+            .history)
+    }
+
+    /// Read bounded, validated action history with optional read-only record
+    /// filters, a session work cap, and cooperative cancellation.
+    pub fn action_history_bounded(
+        &self,
+        filter: &ActionHistoryFilter,
+        limit: usize,
+        max_sessions_examined: usize,
+        cancel: &AtomicBool,
+    ) -> Result<BoundedActionHistory, SessionError> {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return Ok(BoundedActionHistory {
+                history: ActionHistory {
+                    truncated: true,
+                    ..ActionHistory::default()
+                },
+                work_cap_reached: false,
+                interrupted: true,
+            });
+        }
         let mut sessions = Vec::new();
-        if let Some(session_id) = session_id {
+        let mut work_cap_reached = false;
+        if let Some(session_id) = &filter.session_id {
             self.open(session_id)?;
             sessions.push(session_id.clone());
         } else {
             let entries = match std::fs::read_dir(&self.sessions_root) {
                 Ok(entries) => entries,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(ActionHistory::default());
+                    return Ok(BoundedActionHistory::default());
                 }
                 Err(source) => {
                     return Err(SessionError::Io {
@@ -540,6 +635,16 @@ impl SessionStore {
                 }
             };
             for entry in entries {
+                if cancel.load(AtomicOrdering::Relaxed) {
+                    return Ok(BoundedActionHistory {
+                        history: ActionHistory {
+                            truncated: true,
+                            ..ActionHistory::default()
+                        },
+                        work_cap_reached: false,
+                        interrupted: true,
+                    });
+                }
                 let entry = entry.map_err(|source| SessionError::Io {
                     path: self.sessions_root.clone(),
                     source,
@@ -552,9 +657,26 @@ impl SessionStore {
 
         // Unlike list_sessions, discovery here never loads a plan or reads each
         // complete journal merely to count it before reading it a second time.
-        let mut ordered = Vec::with_capacity(sessions.len());
-        let mut control_mirrors = session_id.is_none().then(ControlHistoryMirrors::default);
+        let mut ordered = Vec::with_capacity(sessions.len().min(max_sessions_examined));
+        let mut control_mirrors = filter
+            .session_id
+            .is_none()
+            .then(ControlHistoryMirrors::default);
         for id in sessions {
+            if cancel.load(AtomicOrdering::Relaxed) {
+                return Ok(BoundedActionHistory {
+                    history: ActionHistory {
+                        truncated: true,
+                        ..ActionHistory::default()
+                    },
+                    work_cap_reached: false,
+                    interrupted: true,
+                });
+            }
+            if ordered.len() >= max_sessions_examined {
+                work_cap_reached = true;
+                break;
+            }
             let dir = self.session_dir(&id);
             for path in [&self.sessions_root, &dir] {
                 let metadata =
@@ -610,7 +732,12 @@ impl SessionStore {
         let mut history = ActionHistory::default();
         let mut retained_bytes = 0;
         let mut selection_complete = false;
+        let mut interrupted = false;
         for (_, id) in ordered {
+            if cancel.load(AtomicOrdering::Relaxed) {
+                interrupted = true;
+                break;
+            }
             let action_dir = self.session_dir(&id).join(ACTION_DIR);
             match std::fs::symlink_metadata(&action_dir) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -642,7 +769,7 @@ impl SessionStore {
                 }
                 Err(error) => return Err(error),
             };
-            let (entries, count, bytes) = read_action_history_journal(
+            let (entries, count, bytes, journal_interrupted) = read_action_history_journal_bounded(
                 file,
                 &path,
                 &id,
@@ -653,7 +780,13 @@ impl SessionStore {
                 },
                 ACTION_HISTORY_BYTE_LIMIT.saturating_sub(retained_bytes),
                 control_mirrors.as_mut(),
+                filter,
+                cancel,
             )?;
+            if journal_interrupted {
+                interrupted = true;
+                break;
+            }
             // Once a newer session's records were omitted by either bound,
             // including records from older sessions would break the ordering.
             selection_complete |= count > entries.len() as u64;
@@ -662,11 +795,190 @@ impl SessionStore {
             history.total_count += count;
             history.sessions_examined += 1;
         }
-        if let Some(mirrors) = control_mirrors {
-            mirrors.validate(&self.sessions_root)?;
+        if !interrupted && !work_cap_reached {
+            if let Some(mirrors) = control_mirrors {
+                mirrors.validate(&self.sessions_root)?;
+            }
         }
-        history.truncated = history.total_count > history.actions.len() as u64;
-        Ok(history)
+        history.truncated =
+            history.total_count > history.actions.len() as u64 || work_cap_reached || interrupted;
+        Ok(BoundedActionHistory {
+            history,
+            work_cap_reached,
+            interrupted,
+        })
+    }
+
+    /// Query sessions with read-only filters, bounded directory traversal, and
+    /// cooperative cancellation.
+    pub fn query_sessions_bounded(
+        &self,
+        filter: &SessionQueryFilter,
+        limit: usize,
+        max_sessions_examined: usize,
+        cancel: &AtomicBool,
+    ) -> Result<BoundedSessionsResult, SessionError> {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return Ok(BoundedSessionsResult {
+                truncated: true,
+                interrupted: true,
+                ..BoundedSessionsResult::default()
+            });
+        }
+        if !self.sessions_root.exists() {
+            return Ok(BoundedSessionsResult::default());
+        }
+
+        let entries = std::fs::read_dir(&self.sessions_root).map_err(|e| SessionError::Io {
+            path: self.sessions_root.clone(),
+            source: e,
+        })?;
+
+        let now = Utc::now();
+        let mut summaries = Vec::new();
+        let mut sessions_examined = 0usize;
+        let mut work_cap_reached = false;
+
+        for entry in entries.flatten() {
+            if cancel.load(AtomicOrdering::Relaxed) {
+                return Ok(BoundedSessionsResult {
+                    sessions: Vec::new(),
+                    total_count: 0,
+                    sessions_examined,
+                    truncated: true,
+                    work_cap_reached: false,
+                    interrupted: true,
+                });
+            }
+            if sessions_examined >= max_sessions_examined {
+                work_cap_reached = true;
+                break;
+            }
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+
+            let dir_name = match path.file_name().and_then(|n| n.to_str()) {
+                Some(name) => name.to_string(),
+                None => continue,
+            };
+
+            if !dir_name.starts_with("pt-") || dir_name.len() < 20 {
+                continue;
+            }
+
+            let manifest_path = path.join(MANIFEST_FILE);
+            if !manifest_path.exists() {
+                continue;
+            }
+
+            sessions_examined += 1;
+
+            let content = match std::fs::read_to_string(&manifest_path) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+
+            let manifest: SessionManifest = match serde_json::from_str(&content) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+
+            if let Some(session_filter) = &filter.session_id {
+                if manifest.session_id != session_filter.0 {
+                    continue;
+                }
+            }
+
+            if let Some(state_filter) = &filter.state {
+                if manifest.state != *state_filter {
+                    continue;
+                }
+            }
+
+            if let Some(mode_filter) = &filter.mode {
+                if manifest.mode != *mode_filter {
+                    continue;
+                }
+            }
+
+            if let Some(label_filter) = &filter.label {
+                if manifest.label.as_deref() != Some(label_filter.as_str()) {
+                    continue;
+                }
+            }
+
+            if filter.older_than.is_some() || filter.since.is_some() || filter.until.is_some() {
+                let created_utc = DateTime::parse_from_rfc3339(&manifest.timing.created_at)
+                    .map(|created| created.with_timezone(&Utc))
+                    .ok()
+                    .or_else(|| {
+                        std::fs::metadata(&manifest_path)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .map(DateTime::<Utc>::from)
+                    });
+                let Some(created) = created_utc else {
+                    continue;
+                };
+                if let Some(older_than) = &filter.older_than {
+                    if now.signed_duration_since(created) < *older_than {
+                        continue;
+                    }
+                }
+                if let Some(since) = filter.since {
+                    if created < since {
+                        continue;
+                    }
+                }
+                if let Some(until) = filter.until {
+                    if created > until {
+                        continue;
+                    }
+                }
+            }
+
+            let context_path = path.join(CONTEXT_FILE);
+            let host_id = std::fs::read_to_string(&context_path)
+                .ok()
+                .and_then(|c| serde_json::from_str::<SessionContext>(&c).ok())
+                .map(|ctx| ctx.host_id);
+
+            let candidates_count = count_candidates(&path);
+            let actions_count = count_actions(&path);
+
+            summaries.push(SessionSummary {
+                session_id: manifest.session_id,
+                created_at: manifest.timing.created_at,
+                state: manifest.state,
+                mode: manifest.mode,
+                label: manifest.label,
+                host_id,
+                candidates_count,
+                actions_count,
+                path,
+            });
+        }
+
+        summaries.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+
+        let total_count = summaries.len() as u64;
+        summaries.truncate(limit);
+        let truncated = total_count > summaries.len() as u64 || work_cap_reached;
+
+        Ok(BoundedSessionsResult {
+            sessions: summaries,
+            total_count,
+            sessions_examined,
+            truncated,
+            work_cap_reached,
+            interrupted: false,
+        })
     }
 
     /// List sessions with optional filtering.
@@ -1893,14 +2205,41 @@ impl ControlHistoryMirrors {
     }
 }
 
+#[cfg(test)]
 fn read_action_history_journal(
     file: std::fs::File,
     path: &Path,
     session_id: &SessionId,
     limit: usize,
     byte_limit: usize,
-    mut control_mirrors: Option<&mut ControlHistoryMirrors>,
+    control_mirrors: Option<&mut ControlHistoryMirrors>,
 ) -> Result<(Vec<ActionHistoryEntry>, u64, usize), SessionError> {
+    let filter = ActionHistoryFilter::default();
+    let cancel = AtomicBool::new(false);
+    let (entries, count, bytes, _) = read_action_history_journal_bounded(
+        file,
+        path,
+        session_id,
+        limit,
+        byte_limit,
+        control_mirrors,
+        &filter,
+        &cancel,
+    )?;
+    Ok((entries, count, bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_action_history_journal_bounded(
+    file: std::fs::File,
+    path: &Path,
+    session_id: &SessionId,
+    limit: usize,
+    byte_limit: usize,
+    mut control_mirrors: Option<&mut ControlHistoryMirrors>,
+    filter: &ActionHistoryFilter,
+    cancel: &AtomicBool,
+) -> Result<(Vec<ActionHistoryEntry>, u64, usize, bool), SessionError> {
     use std::io::{BufRead, Read};
     let length = file
         .metadata()
@@ -1919,6 +2258,9 @@ fn read_action_history_journal(
     let mut has_admissions = false;
     let mut complete_tail = true;
     loop {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return Ok((Vec::new(), 0, 0, true));
+        }
         line.clear();
         let bytes = (&mut reader)
             .take(MAX_HISTORY_RECORD_BYTES + 1)
@@ -1965,6 +2307,9 @@ fn read_action_history_journal(
         if admission {
             continue;
         }
+        if !filter.matches_outcome(&outcome) {
+            continue;
+        }
         count += 1;
         if limit > 0 {
             latest.push_back((
@@ -1999,6 +2344,7 @@ fn read_action_history_journal(
         latest.into_iter().rev().map(|(entry, _)| entry).collect(),
         count,
         retained_bytes,
+        false,
     ))
 }
 

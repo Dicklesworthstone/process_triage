@@ -33,6 +33,7 @@ pub mod mcp;
 pub mod output;
 pub mod plan;
 pub mod plugin;
+pub mod query_expr;
 pub mod replay;
 pub mod schema;
 pub mod scoring;

@@ -1116,8 +1116,7 @@ fn query_actions_refuses_fifo_journals_without_waiting_for_a_writer() {
 #[test]
 fn every_stub_command_exits_capability_error() {
     // (command, invocation, reachable in this build)
-    let stubs: [(&str, &[&str], bool); 4] = [
-        ("query", &["query", "last hour kills"], true),
+    let stubs: [(&str, &[&str], bool); 3] = [
         // Output is captured, not a terminal, so interactive `run` is a stub
         // with or without the ui feature.
         ("run", &["run"], true),
@@ -1157,6 +1156,577 @@ fn every_stub_command_exits_capability_error() {
             .unwrap_or_else(|e| panic!("{args:?}: stub output not JSON ({e})"));
         assert_eq!(json["status"], "stub", "{args:?}: {json}");
     }
+}
+
+fn snapshot_tree(
+    root: &std::path::Path,
+) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    fn walk(
+        base: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+    ) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(base, &path, out);
+                } else if path.is_file() {
+                    let rel = path.strip_prefix(base).unwrap().to_path_buf();
+                    out.insert(rel, fs::read(&path).unwrap());
+                }
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn seed_telemetry_events(lake: &std::path::Path, session_id: &str, count: usize) {
+    let recorder = pt_telemetry::recorder::TelemetryRecorder::new(
+        16,
+        pt_telemetry::WriterConfig::new(
+            lake.to_path_buf(),
+            session_id.to_string(),
+            "host-test".to_string(),
+        ),
+    );
+    for idx in 0..count {
+        recorder.record_event(
+            pt_telemetry::EventType::StateChange,
+            (4000 + idx) as u32,
+            &format!("audit event {idx}"),
+        );
+    }
+    drop(recorder);
+}
+
+#[test]
+fn query_help_shows_usable_expression_examples() {
+    pt_core_fast()
+        .args(["query", "--help"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("sessions limit=10"))
+        .stdout(predicates::str::contains("actions limit=50"))
+        .stdout(predicates::str::contains("telemetry.outcomes range=7d"));
+}
+
+#[test]
+fn query_expr_matches_named_subcommands_and_empty_results() {
+    with_temp_data_dir(|dir| {
+        let s1 = create_session_with_candidates(
+            dir,
+            &[make_candidate(101, "abandoned", "kill", 0.9)],
+            "2026-01-01T00:00:00Z",
+        );
+        let s2 = create_session_with_candidates(
+            dir,
+            &[make_candidate(202, "abandoned", "kill", 0.9)],
+            "2026-01-02T00:00:00Z",
+        );
+        let store = SessionStore::from_env().unwrap();
+        for (id, ts, state, label) in [
+            (
+                &s1,
+                "2026-01-01T00:00:00Z",
+                pt_core::session::SessionState::Completed,
+                Some("alpha"),
+            ),
+            (
+                &s2,
+                "2026-01-02T00:00:00Z",
+                pt_core::session::SessionState::Planned,
+                Some("beta"),
+            ),
+        ] {
+            let handle = store.open(id).unwrap();
+            let mut manifest = handle.read_manifest().unwrap();
+            manifest.timing.created_at = ts.to_string();
+            manifest.state = state;
+            manifest.label = label.map(str::to_string);
+            handle.write_manifest(&manifest).unwrap();
+        }
+
+        let s1_outcome = serde_json::json!({"action_id":"a1","pid":101,"action":"kill","status":"failed","error":"eperm"});
+        let s2_outcomes = [
+            serde_json::json!({"action_id":"a2","pid":202,"action":"kill","status":"precheck_blocked"}),
+            serde_json::json!({"action_id":"a3","pid":202,"action":"kill","status":"success"}),
+        ];
+        fs::write(
+            store.open(&s1).unwrap().dir.join("action/outcomes.jsonl"),
+            format!("{s1_outcome}\n"),
+        )
+        .unwrap();
+        fs::write(
+            store.open(&s2).unwrap().dir.join("action/outcomes.jsonl"),
+            s2_outcomes
+                .iter()
+                .map(|v| format!("{v}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        let telemetry_root = dir.path().join("telemetry");
+        seed_telemetry_events(&telemetry_root, &s1.0, 1);
+        seed_telemetry_events(&telemetry_root, &s2.0, 2);
+
+        // 1. Sessions parity with `query sessions --limit 10`
+        let named_sessions: Value = serde_json::from_slice(
+            &pt_core_fast()
+                .args(["--format", "json", "query", "sessions", "--limit", "10"])
+                .assert()
+                .success()
+                .get_output()
+                .stdout,
+        )
+        .unwrap();
+        let expr_sessions: Value = serde_json::from_slice(
+            &pt_core_fast()
+                .args(["--format", "json", "query", "sessions limit=10"])
+                .assert()
+                .success()
+                .get_output()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(expr_sessions["sessions"], named_sessions["sessions"]);
+        assert_eq!(expr_sessions["total_count"], named_sessions["total_count"]);
+        assert_eq!(
+            expr_sessions["returned_count"],
+            named_sessions["returned_count"]
+        );
+        assert_eq!(expr_sessions["complete"], true);
+        assert_eq!(expr_sessions["interrupted"], false);
+        assert_eq!(expr_sessions["sessions"][0]["session_id"], s2.0);
+        assert_eq!(expr_sessions["sessions"][1]["session_id"], s1.0);
+
+        // Filtered session match & empty session match
+        let filtered_sessions: Value = serde_json::from_slice(
+            &pt_core_fast()
+                .args([
+                    "--format",
+                    "json",
+                    "query",
+                    "sessions state=completed label=alpha limit=10",
+                ])
+                .assert()
+                .success()
+                .get_output()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(filtered_sessions["total_count"], 1);
+        assert_eq!(filtered_sessions["sessions"][0]["session_id"], s1.0);
+
+        let empty_sessions: Value = serde_json::from_slice(
+            &pt_core_fast()
+                .args([
+                    "--format",
+                    "json",
+                    "query",
+                    "sessions state=archived limit=10",
+                ])
+                .assert()
+                .success()
+                .get_output()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(empty_sessions["status"], "ok");
+        assert_eq!(empty_sessions["complete"], true);
+        assert_eq!(empty_sessions["interrupted"], false);
+        assert_eq!(empty_sessions["total_count"], 0);
+        assert_eq!(empty_sessions["sessions"], serde_json::json!([]));
+
+        // 2. Actions parity with `query actions --limit 10` and `--session`
+        let named_actions: Value = serde_json::from_slice(
+            &pt_core_fast()
+                .args(["--format", "json", "query", "actions", "--limit", "10"])
+                .assert()
+                .success()
+                .get_output()
+                .stdout,
+        )
+        .unwrap();
+        let expr_actions: Value = serde_json::from_slice(
+            &pt_core_fast()
+                .args(["--format", "json", "query", "actions limit=10"])
+                .assert()
+                .success()
+                .get_output()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(expr_actions["actions"], named_actions["actions"]);
+        assert_eq!(expr_actions["total_count"], named_actions["total_count"]);
+        assert_eq!(
+            expr_actions["returned_count"],
+            named_actions["returned_count"]
+        );
+
+        let named_scoped: Value = serde_json::from_slice(
+            &pt_core_fast()
+                .args([
+                    "--format",
+                    "json",
+                    "query",
+                    "actions",
+                    "--session",
+                    &s2.0,
+                    "--limit",
+                    "10",
+                ])
+                .assert()
+                .success()
+                .get_output()
+                .stdout,
+        )
+        .unwrap();
+        let expr_scoped: Value = serde_json::from_slice(
+            &pt_core_fast()
+                .args([
+                    "--format",
+                    "json",
+                    "query",
+                    &format!("actions session={} limit=10", s2.0),
+                ])
+                .assert()
+                .success()
+                .get_output()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(expr_scoped["actions"], named_scoped["actions"]);
+        assert_eq!(expr_scoped["total_count"], named_scoped["total_count"]);
+
+        let empty_actions: Value = serde_json::from_slice(
+            &pt_core_fast()
+                .args(["--format", "json", "query", "actions pid=999999 limit=10"])
+                .assert()
+                .success()
+                .get_output()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(empty_actions["status"], "ok");
+        assert_eq!(empty_actions["complete"], true);
+        assert_eq!(empty_actions["interrupted"], false);
+        assert_eq!(empty_actions["total_count"], 0);
+        assert_eq!(empty_actions["actions"], serde_json::json!([]));
+
+        // 3. Telemetry parity with `query telemetry --table audit --range 24h --limit 10`
+        let named_telem: Value = serde_json::from_slice(
+            &pt_core_fast()
+                .args([
+                    "--format",
+                    "json",
+                    "query",
+                    "telemetry",
+                    "--table",
+                    "audit",
+                    "--range",
+                    "24h",
+                    "--limit",
+                    "10",
+                ])
+                .assert()
+                .success()
+                .get_output()
+                .stdout,
+        )
+        .unwrap();
+        let expr_telem: Value = serde_json::from_slice(
+            &pt_core_fast()
+                .args([
+                    "--format",
+                    "json",
+                    "query",
+                    "telemetry.audit range=24h limit=10",
+                ])
+                .assert()
+                .success()
+                .get_output()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(expr_telem["rows"], named_telem["rows"]);
+        assert_eq!(
+            expr_telem["summary"]["rows_matched"],
+            named_telem["summary"]["rows_matched"]
+        );
+        assert_eq!(expr_telem["returned_count"], 3);
+        assert_eq!(expr_telem["complete"], true);
+        assert_eq!(expr_telem["interrupted"], false);
+
+        let empty_telem: Value = serde_json::from_slice(
+            &pt_core_fast()
+                .args([
+                    "--format",
+                    "json",
+                    "query",
+                    "telemetry table=audit session=does-not-exist range=24h",
+                ])
+                .assert()
+                .success()
+                .get_output()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(empty_telem["status"], "ok");
+        assert_eq!(empty_telem["complete"], true);
+        assert_eq!(empty_telem["interrupted"], false);
+        assert_eq!(empty_telem["rows"], serde_json::json!([]));
+        assert_eq!(empty_telem["summary"]["rows_matched"], 0);
+    });
+}
+
+#[test]
+fn query_expr_rejects_invalid_syntax_unknown_fields_and_read_only_violations_without_mutation() {
+    with_temp_data_dir(|dir| {
+        let s1 = create_session_with_candidates(
+            dir,
+            &[make_candidate(303, "abandoned", "kill", 0.95)],
+            "2026-01-01T00:00:00Z",
+        );
+        let store = SessionStore::from_env().unwrap();
+        fs::write(
+            store.open(&s1).unwrap().dir.join("action/outcomes.jsonl"),
+            "{\"action_id\":\"keep\",\"pid\":303,\"status\":\"success\"}\n",
+        )
+        .unwrap();
+        seed_telemetry_events(&dir.path().join("telemetry"), &s1.0, 1);
+
+        let before = snapshot_tree(dir.path());
+
+        let cases = [
+            ("sessions badtoken", "invalid_syntax"),
+            ("SELECT * FROM sessions", "invalid_syntax"),
+            ("sessions label=\"unclosed", "invalid_syntax"),
+            ("sessions limit=0", "invalid_value"),
+            ("sessions limit=10001", "invalid_value"),
+            ("sessions unknown_field=1", "unknown_field"),
+            ("actions bogus_field=abc", "unknown_field"),
+            ("telemetry.audit missing_field=1", "unknown_field"),
+            ("unknown_source limit=5", "unknown_source"),
+            ("delete sessions", "read_only_violation"),
+            ("drop actions", "read_only_violation"),
+            ("kill pid=303", "read_only_violation"),
+            ("sessions cleanup=1d", "read_only_violation"),
+            ("actions; drop sessions", "read_only_violation"),
+            ("telemetry output=/tmp/out.json", "read_only_violation"),
+        ];
+
+        for (expr, expected_code) in cases {
+            let output = pt_core_fast()
+                .args(["--format", "json", "query", expr])
+                .assert()
+                .code(ExitCode::ArgsError.as_i32())
+                .get_output()
+                .stdout
+                .clone();
+            let json: Value = serde_json::from_slice(&output)
+                .unwrap_or_else(|e| panic!("expected JSON error for {expr:?}: {e}"));
+            assert_eq!(json["status"], "error", "{expr:?}: {json}");
+            assert_eq!(json["error_code"], expected_code, "{expr:?}: {json}");
+            assert_eq!(json["exit_code"], ExitCode::ArgsError.as_i32());
+            assert_eq!(json["code_name"], "ERR_ARGS");
+        }
+
+        let after = snapshot_tree(dir.path());
+        assert_eq!(
+            after, before,
+            "rejected queries must never mutate the store"
+        );
+    });
+}
+
+#[test]
+fn query_expr_truncation_and_interrupted_query_distinguished_from_zero_matches() {
+    with_temp_data_dir(|dir| {
+        let s1 = create_session_with_candidates(dir, &[], "2026-01-01T00:00:00Z");
+        let s2 = create_session_with_candidates(dir, &[], "2026-01-02T00:00:00Z");
+        let s3 = create_session_with_candidates(dir, &[], "2026-01-03T00:00:00Z");
+        let store = SessionStore::from_env().unwrap();
+        for (id, ts) in [
+            (&s1, "2026-01-01T00:00:00Z"),
+            (&s2, "2026-01-02T00:00:00Z"),
+            (&s3, "2026-01-03T00:00:00Z"),
+        ] {
+            let handle = store.open(id).unwrap();
+            let mut manifest = handle.read_manifest().unwrap();
+            manifest.timing.created_at = ts.to_string();
+            handle.write_manifest(&manifest).unwrap();
+        }
+        fs::write(
+            store.open(&s3).unwrap().dir.join("action/outcomes.jsonl"),
+            concat!(
+                "{\"action_id\":\"1\",\"pid\":10,\"status\":\"success\"}\n",
+                "{\"action_id\":\"2\",\"pid\":11,\"status\":\"success\"}\n",
+                "{\"action_id\":\"3\",\"pid\":12,\"status\":\"failed\"}\n",
+            ),
+        )
+        .unwrap();
+        let telemetry_root = dir.path().join("telemetry");
+        seed_telemetry_events(&telemetry_root, &s3.0, 3);
+
+        // 1. Truncation parity across sessions, actions, telemetry
+        let trunc_sessions: Value = serde_json::from_slice(
+            &pt_core_fast()
+                .args(["--format", "json", "query", "sessions limit=1"])
+                .assert()
+                .success()
+                .get_output()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(trunc_sessions["status"], "ok");
+        assert_eq!(trunc_sessions["complete"], true);
+        assert_eq!(trunc_sessions["interrupted"], false);
+        assert_eq!(trunc_sessions["truncated"], true);
+        assert_eq!(trunc_sessions["total_count"], 3);
+        assert_eq!(trunc_sessions["returned_count"], 1);
+        assert_eq!(trunc_sessions["sessions"][0]["session_id"], s3.0);
+
+        let trunc_actions: Value = serde_json::from_slice(
+            &pt_core_fast()
+                .args(["--format", "json", "query", "actions limit=2"])
+                .assert()
+                .success()
+                .get_output()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(trunc_actions["status"], "ok");
+        assert_eq!(trunc_actions["complete"], true);
+        assert_eq!(trunc_actions["interrupted"], false);
+        assert_eq!(trunc_actions["truncated"], true);
+        assert_eq!(trunc_actions["total_count"], 3);
+        assert_eq!(trunc_actions["returned_count"], 2);
+
+        let trunc_telem: Value = serde_json::from_slice(
+            &pt_core_fast()
+                .args([
+                    "--format",
+                    "json",
+                    "query",
+                    "telemetry.audit range=24h limit=1",
+                ])
+                .assert()
+                .success()
+                .get_output()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(trunc_telem["status"], "ok");
+        assert_eq!(trunc_telem["complete"], true);
+        assert_eq!(trunc_telem["interrupted"], false);
+        assert_eq!(trunc_telem["truncated"], true);
+        assert_eq!(trunc_telem["summary"]["rows_matched"], 3);
+        assert_eq!(trunc_telem["returned_count"], 1);
+
+        // 2. Cooperative interruption & work-cap bounds directly against real store
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let interrupted_sessions = store
+            .query_sessions_bounded(
+                &pt_core::session::SessionQueryFilter::default(),
+                10,
+                100,
+                &cancel,
+            )
+            .unwrap();
+        assert!(interrupted_sessions.interrupted);
+        assert!(interrupted_sessions.truncated);
+
+        let interrupted_actions = store
+            .action_history_bounded(
+                &pt_core::session::ActionHistoryFilter::default(),
+                10,
+                100,
+                &cancel,
+            )
+            .unwrap();
+        assert!(interrupted_actions.interrupted);
+        assert!(interrupted_actions.history.truncated);
+
+        let interrupted_telem = pt_telemetry::query::query_rows_bounded(
+            &telemetry_root,
+            &pt_telemetry::query::QueryOptions::new(pt_telemetry::TableName::Audit),
+            10,
+            pt_telemetry::query::QueryWorkCaps::default(),
+            &cancel,
+        )
+        .unwrap();
+        assert!(interrupted_telem.interrupted);
+        assert!(interrupted_telem.truncated);
+
+        // Work cap distinguishes bounded truncation cleanly
+        let no_cancel = std::sync::atomic::AtomicBool::new(false);
+        let capped_sessions = store
+            .query_sessions_bounded(
+                &pt_core::session::SessionQueryFilter::default(),
+                10,
+                1,
+                &no_cancel,
+            )
+            .unwrap();
+        assert!(capped_sessions.work_cap_reached);
+        assert!(capped_sessions.truncated);
+        assert!(!capped_sessions.interrupted);
+
+        // 3. Real POSIX SIGINT delivery into real pt-core binary against populated store
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let bin = assert_cmd::cargo::cargo_bin!("pt-core");
+            for expr in [
+                "sessions limit=10",
+                "actions limit=10",
+                "telemetry.audit range=24h limit=10",
+            ] {
+                let mut cmd = std::process::Command::new(bin);
+                cmd.env("PROCESS_TRIAGE_DATA", dir.path())
+                    .env("PT_SKIP_GLOBAL_LOCK", "1")
+                    .args(["--format", "json", "query", expr]);
+                // SAFETY: Block and raise SIGINT right before execve so the
+                // pending signal is preserved across exec and delivered when
+                // QuerySignalGuard unmasks SIGINT during real query execution.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        let mut set: libc::sigset_t = std::mem::zeroed();
+                        libc::sigemptyset(&mut set);
+                        libc::sigaddset(&mut set, libc::SIGINT);
+                        if libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        if libc::raise(libc::SIGINT) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                let output = cmd.output().expect("spawn interrupted pt-core");
+                assert_eq!(
+                    output.status.code(),
+                    Some(ExitCode::Interrupted.as_i32()),
+                    "expected ExitCode::Interrupted (6) for {expr:?}, stderr={}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let json: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+                    panic!(
+                        "expected JSON interrupted envelope for {expr:?}: {e}, stdout={}",
+                        String::from_utf8_lossy(&output.stdout)
+                    )
+                });
+                assert_eq!(json["status"], "interrupted", "{expr:?}: {json}");
+                assert_eq!(json["complete"], false, "{expr:?}: {json}");
+                assert_eq!(json["interrupted"], true, "{expr:?}: {json}");
+                assert_eq!(json["truncated"], true, "{expr:?}: {json}");
+                assert_eq!(json["error_code"], "ERR_INTERRUPTED", "{expr:?}: {json}");
+            }
+        }
+    });
 }
 
 #[test]

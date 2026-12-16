@@ -8,6 +8,7 @@ use std::collections::BinaryHeap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use arrow::array::{Array, BooleanArray, StringArray, TimestampMicrosecondArray};
 use arrow::compute::filter_record_batch;
@@ -24,6 +25,8 @@ use crate::schema::{TableName, TelemetrySchema};
 
 pub(crate) const READ_BATCH_SIZE: usize = 1024;
 pub const MAX_QUERY_ROWS: usize = 10_000;
+pub const MAX_QUERY_FILES_SCANNED: usize = 10_000;
+pub const MAX_QUERY_ROWS_SCANNED: u64 = 1_000_000;
 
 #[derive(Debug, Error)]
 pub enum QueryError {
@@ -33,6 +36,8 @@ pub enum QueryError {
     UnsafePath(PathBuf),
     #[error("telemetry schema does not match table {table}: {path}")]
     Schema { table: String, path: PathBuf },
+    #[error("telemetry query interrupted")]
+    Interrupted,
     #[error("telemetry I/O: {0}")]
     Io(#[from] io::Error),
     #[error("telemetry Parquet: {0}")]
@@ -84,6 +89,33 @@ pub struct QueryResult {
     pub truncated: bool,
 }
 
+/// Work caps for bounded telemetry queries.
+#[derive(Debug, Clone, Copy)]
+pub struct QueryWorkCaps {
+    pub max_files: Option<usize>,
+    pub max_rows_scanned: Option<u64>,
+}
+
+impl Default for QueryWorkCaps {
+    fn default() -> Self {
+        Self {
+            max_files: Some(MAX_QUERY_FILES_SCANNED),
+            max_rows_scanned: Some(MAX_QUERY_ROWS_SCANNED),
+        }
+    }
+}
+
+/// Result of a bounded, cancellable telemetry query that explicitly distinguishes
+/// complete zero-match scans from truncated or interrupted scans.
+#[derive(Debug, Serialize)]
+pub struct BoundedQueryResult {
+    pub summary: ReadSummary,
+    pub rows: Vec<Value>,
+    pub truncated: bool,
+    pub work_cap_reached: bool,
+    pub interrupted: bool,
+}
+
 struct RankedRow {
     timestamp: i64,
     sequence: u64,
@@ -118,6 +150,34 @@ pub fn query_rows(
     options: &QueryOptions,
     limit: usize,
 ) -> Result<QueryResult, QueryError> {
+    let cancel = AtomicBool::new(false);
+    let bounded = query_rows_bounded(
+        root,
+        options,
+        limit,
+        QueryWorkCaps {
+            max_files: None,
+            max_rows_scanned: None,
+        },
+        &cancel,
+    )?;
+    Ok(QueryResult {
+        summary: bounded.summary,
+        rows: bounded.rows,
+        truncated: bounded.truncated,
+    })
+}
+
+/// Return the newest matching rows while honoring explicit work caps and
+/// cooperative cancellation. An interrupted query returns `interrupted: true`
+/// with partial progress rather than masquerading as a completed zero-match scan.
+pub fn query_rows_bounded(
+    root: &Path,
+    options: &QueryOptions,
+    limit: usize,
+    caps: QueryWorkCaps,
+    cancel: &AtomicBool,
+) -> Result<BoundedQueryResult, QueryError> {
     if !(1..=MAX_QUERY_ROWS).contains(&limit) {
         return Err(QueryError::Invalid(format!(
             "limit must be between 1 and {MAX_QUERY_ROWS}"
@@ -125,7 +185,7 @@ pub fn query_rows(
     }
     let mut newest = BinaryHeap::<Reverse<RankedRow>>::with_capacity(limit);
     let mut sequence = 0;
-    let summary = scan_batches(root, options, |batch| {
+    let scan = scan_batches_bounded(root, options, caps, cancel, |batch| {
         let times = timestamps(batch, options.table)?;
         let mut writer = WriterBuilder::new()
             .with_explicit_nulls(true)
@@ -149,16 +209,19 @@ pub fn query_rows(
         }
         Ok(())
     })?;
-    let truncated = summary.rows_matched > limit as u64;
+    let truncated =
+        scan.summary.rows_matched > limit as u64 || scan.work_cap_reached || scan.interrupted;
     let rows = newest
         .into_sorted_vec()
         .into_iter()
         .map(|row| row.0.value)
         .collect();
-    Ok(QueryResult {
-        summary,
+    Ok(BoundedQueryResult {
+        summary: scan.summary,
         rows,
         truncated,
+        work_cap_reached: scan.work_cap_reached,
+        interrupted: scan.interrupted,
     })
 }
 
@@ -285,14 +348,41 @@ pub fn export_table(
     Ok(summary)
 }
 
+struct ScanOutcome {
+    summary: ReadSummary,
+    work_cap_reached: bool,
+    interrupted: bool,
+}
+
 fn scan_batches(
     root: &Path,
     options: &QueryOptions,
-    mut visit: impl FnMut(&RecordBatch) -> Result<(), QueryError>,
+    visit: impl FnMut(&RecordBatch) -> Result<(), QueryError>,
 ) -> Result<ReadSummary, QueryError> {
+    let cancel = AtomicBool::new(false);
+    let outcome = scan_batches_bounded(
+        root,
+        options,
+        QueryWorkCaps {
+            max_files: None,
+            max_rows_scanned: None,
+        },
+        &cancel,
+        visit,
+    )?;
+    Ok(outcome.summary)
+}
+
+fn scan_batches_bounded(
+    root: &Path,
+    options: &QueryOptions,
+    caps: QueryWorkCaps,
+    cancel: &AtomicBool,
+    mut visit: impl FnMut(&RecordBatch) -> Result<(), QueryError>,
+) -> Result<ScanOutcome, QueryError> {
     options.validate()?;
     let mut matched = 0;
-    let mut summary = scan_table_batches(root, options.table, |batch| {
+    let mut outcome = scan_table_batches_bounded(root, options.table, caps, cancel, |batch| {
         let times = timestamps(batch, options.table)?;
         let sessions = batch
             .column_by_name("session_id")
@@ -321,8 +411,8 @@ fn scan_batches(
         }
         Ok(())
     })?;
-    summary.rows_matched = matched;
-    Ok(summary)
+    outcome.summary.rows_matched = matched;
+    Ok(outcome)
 }
 
 /// Shared schema-checked traversal for queries and complete sanitized copies.
@@ -332,20 +422,67 @@ fn scan_batches(
 pub(crate) fn scan_table_batches(
     root: &Path,
     table: TableName,
-    mut visit: impl FnMut(&RecordBatch) -> Result<(), QueryError>,
+    visit: impl FnMut(&RecordBatch) -> Result<(), QueryError>,
 ) -> Result<ReadSummary, QueryError> {
+    let cancel = AtomicBool::new(false);
+    let outcome = scan_table_batches_bounded(
+        root,
+        table,
+        QueryWorkCaps {
+            max_files: None,
+            max_rows_scanned: None,
+        },
+        &cancel,
+        visit,
+    )?;
+    Ok(outcome.summary)
+}
+
+fn scan_table_batches_bounded(
+    root: &Path,
+    table: TableName,
+    caps: QueryWorkCaps,
+    cancel: &AtomicBool,
+    mut visit: impl FnMut(&RecordBatch) -> Result<(), QueryError>,
+) -> Result<ScanOutcome, QueryError> {
+    if cancel.load(AtomicOrdering::Relaxed) {
+        return Ok(ScanOutcome {
+            summary: ReadSummary::default(),
+            work_cap_reached: false,
+            interrupted: true,
+        });
+    }
     let mut files = Vec::new();
     match fs::symlink_metadata(root) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => return Err(QueryError::UnsafePath(root.to_path_buf())),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(ReadSummary::default()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(ScanOutcome {
+                summary: ReadSummary::default(),
+                work_cap_reached: false,
+                interrupted: false,
+            });
+        }
         Err(err) => return Err(err.into()),
     }
     collect_files(&root.join(table.as_str()), 0, &mut files)?;
     files.sort();
     let expected = TelemetrySchema::new().get(table);
     let mut summary = ReadSummary::default();
-    for path in files {
+    let mut work_cap_reached = false;
+    let mut interrupted = false;
+    'files: for path in files {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            interrupted = true;
+            break;
+        }
+        if caps
+            .max_files
+            .is_some_and(|max_files| summary.files_read >= max_files)
+        {
+            work_cap_reached = true;
+            break;
+        }
         let builder = ParquetRecordBatchReaderBuilder::try_new(open_regular_file(&path)?)?;
         if builder.schema().fields() != expected.fields() {
             return Err(QueryError::Schema {
@@ -356,13 +493,28 @@ pub(crate) fn scan_table_batches(
         let reader = builder.with_batch_size(READ_BATCH_SIZE).build()?;
         summary.files_read += 1;
         for batch in reader {
+            if cancel.load(AtomicOrdering::Relaxed) {
+                interrupted = true;
+                break 'files;
+            }
+            if caps
+                .max_rows_scanned
+                .is_some_and(|max_rows| summary.rows_scanned >= max_rows)
+            {
+                work_cap_reached = true;
+                break 'files;
+            }
             let batch = batch?;
             summary.rows_scanned += batch.num_rows() as u64;
             summary.rows_matched += batch.num_rows() as u64;
             visit(&batch)?;
         }
     }
-    Ok(summary)
+    Ok(ScanOutcome {
+        summary,
+        work_cap_reached,
+        interrupted,
+    })
 }
 
 fn timestamps(
