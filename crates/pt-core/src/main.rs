@@ -115,9 +115,8 @@ use pt_core::verify::relief_store::{
 };
 use pt_core::verify::resource_prediction::{
     ActionResourcePrediction, CpuThrottlePrediction, DiskRecoveryPrediction,
-    FileDescriptorPrediction, HostCpuPrediction,
-    PrivateMemoryPrediction, ResourcePredictionSnapshot, ValidatedResourcePredictions,
-    RESOURCE_PREDICTION_SCHEMA_VERSION,
+    FileDescriptorPrediction, HostCpuPrediction, PrivateMemoryPrediction,
+    ResourcePredictionSnapshot, ValidatedResourcePredictions, RESOURCE_PREDICTION_SCHEMA_VERSION,
 };
 use pt_core::verify::{
     executed_plan_actions, observe_live_postcondition, parse_action_outcomes, parse_agent_plan,
@@ -16798,10 +16797,8 @@ mod executable_goal_tests {
     fn cpu_goal_does_not_select_cleanup_to_recover_hypervisor_wait() {
         use pt_core::collect::pressure::{host_cpu_window, parse_host_cpu_counters};
 
-        let before = parse_host_cpu_counters(
-            "cpu 100 0 0 900 0 0 0 0\ncpu0 100 0 0 900 0 0 0 0\n",
-        )
-        .unwrap();
+        let before =
+            parse_host_cpu_counters("cpu 100 0 0 900 0 0 0 0\ncpu0 100 0 0 900 0 0 0 0\n").unwrap();
         let goal_str = "reduce CPU below 50%";
         let goal = parse_goal(goal_str).unwrap();
         for (row, busy, contribution, selected) in [
@@ -20047,6 +20044,8 @@ struct FleetTargetSelection {
     inventory: FleetInventory,
     source: &'static str,
     ssh_config: Option<String>,
+    discovery_outcomes: Option<Vec<pt_core::fleet::discovery::ProviderOutcome>>,
+    discovery_completeness: Option<pt_core::fleet::discovery::DiscoveryCompleteness>,
 }
 
 /// Resolve once for both local preview and remote planning. Selection honors
@@ -20055,7 +20054,7 @@ fn resolve_fleet_targets(
     args: &AgentFleetTargets,
     default_ssh_config: bool,
 ) -> Result<FleetTargetSelection, String> {
-    let (inventory, source, ssh_config) = match (
+    let (inventory, source, ssh_config, discovery_outcomes, discovery_completeness) = match (
         &args.hosts,
         &args.inventory,
         &args.discovery_config,
@@ -20066,6 +20065,8 @@ fn resolve_fleet_targets(
                 .into_iter()
                 .map(|hostname| HostRecord {
                     hostname,
+                    port: None,
+                    source: Some("hosts".to_string()),
                     tags: HashMap::new(),
                     access_method: None,
                     credentials_ref: None,
@@ -20081,6 +20082,8 @@ fn resolve_fleet_targets(
                 },
                 "hosts",
                 None,
+                None,
+                None,
             )
         }
         (None, Some(path), None, None) => (
@@ -20089,16 +20092,27 @@ fn resolve_fleet_targets(
                 .map_err(|error| error.to_string())?,
             "inventory",
             None,
+            None,
+            None,
         ),
         (None, None, Some(path), None) => {
             let discovery = FleetDiscoveryConfig::load_from_path(Path::new(path))
                 .map_err(|error| error.to_string())?;
             let registry =
                 ProviderRegistry::from_config(&discovery).map_err(|error| error.to_string())?;
+            let report = registry.discover_report();
+            if report.completeness != pt_core::fleet::discovery::DiscoveryCompleteness::Complete {
+                let err = pt_core::fleet::discovery::DiscoveryError::PartialDiscovery {
+                    report: Box::new(report),
+                };
+                return Err(err.to_string());
+            }
             (
-                registry.discover_all().map_err(|error| error.to_string())?,
+                report.inventory,
                 "discovery_config",
                 None,
+                Some(report.outcomes),
+                Some(report.completeness),
             )
         }
         (None, None, None, path) if path.is_some() || default_ssh_config => {
@@ -20126,6 +20140,8 @@ fn resolve_fleet_targets(
                     .map_err(|error| error.to_string())?,
                 "ssh_config",
                 Some(config_file),
+                None,
+                None,
             )
         }
         (None, None, None, None) => {
@@ -20151,6 +20167,8 @@ fn resolve_fleet_targets(
         inventory,
         source,
         ssh_config,
+        discovery_outcomes,
+        discovery_completeness,
     })
 }
 
@@ -20159,7 +20177,7 @@ fn run_agent_fleet_inventory(global: &GlobalOpts, args: &AgentFleetTargets) -> E
         Ok(selection) => selection,
         Err(error) => return output_agent_error(global, "fleet inventory", &error),
     };
-    let response = serde_json::json!({
+    let mut response = serde_json::json!({
         "schema_version": SCHEMA_VERSION,
         "command": "agent fleet inventory",
         "status": "ok",
@@ -20170,6 +20188,20 @@ fn run_agent_fleet_inventory(global: &GlobalOpts, args: &AgentFleetTargets) -> E
         "selected_count": selection.hosts.len(),
         "inventory": selection.inventory,
     });
+    if let Some(obj) = response.as_object_mut() {
+        if let Some(completeness) = selection.discovery_completeness {
+            obj.insert(
+                "discovery_completeness".to_string(),
+                serde_json::json!(completeness),
+            );
+        }
+        if let Some(outcomes) = selection.discovery_outcomes {
+            obj.insert(
+                "discovery_outcomes".to_string(),
+                serde_json::json!(outcomes),
+            );
+        }
+    }
     match global.format {
         OutputFormat::Json | OutputFormat::Toon => {
             println!("{}", format_structured_output(global, response));
@@ -29233,8 +29265,7 @@ mod daemon_pressure_tests {
         native.escalation.allow_auto_mitigation = true;
         for content in [
             serde_json::to_string(&native).unwrap(),
-            r#"{"auto_mitigate":{"enabled":true,"allowed_actions":["cap_memory"]}}"#
-                .to_string(),
+            r#"{"auto_mitigate":{"enabled":true,"allowed_actions":["cap_memory"]}}"#.to_string(),
         ] {
             std::fs::write(&config_path, &content).unwrap();
             match load_daemon_config(&cli.global) {
@@ -29344,9 +29375,13 @@ mod daemon_pressure_tests {
             } else {
                 match loaded {
                     Err(ConfigError::SchemaError { message, .. }) => {
-                        assert!(message.contains("absent from daemon auto_mitigate.allowed_actions"));
+                        assert!(
+                            message.contains("absent from daemon auto_mitigate.allowed_actions")
+                        );
                     }
-                    other => panic!("daemon={daemon_actions:?}, policy={policy_actions:?}: {other:?}"),
+                    other => {
+                        panic!("daemon={daemon_actions:?}, policy={policy_actions:?}: {other:?}")
+                    }
                 }
             }
         }
@@ -29406,11 +29441,13 @@ mod daemon_pressure_tests {
             } else {
                 match loaded {
                     Err(ConfigError::SchemaError { message, .. }) => {
-                        assert!(message.contains("absent from daemon auto_mitigate.allowed_actions"));
+                        assert!(
+                            message.contains("absent from daemon auto_mitigate.allowed_actions")
+                        );
                     }
-                    other => panic!(
-                        "disk={disk_action:?}, supplied={supplied_action:?}: {other:?}"
-                    ),
+                    other => {
+                        panic!("disk={disk_action:?}, supplied={supplied_action:?}: {other:?}")
+                    }
                 }
             }
             assert_eq!(
@@ -29427,8 +29464,9 @@ mod daemon_pressure_tests {
         std::fs::write(&policy_path, serde_json::to_vec(&policy).unwrap()).unwrap();
         let mut cpu_policy = policy.clone();
         cpu_policy.pressure.auto_mitigation.allowed_actions = vec![Throttle];
-        let (config, enabled) =
-            load_daemon_config_for_policy(&cli.global, Some(&cpu_policy)).unwrap().unwrap();
+        let (config, enabled) = load_daemon_config_for_policy(&cli.global, Some(&cpu_policy))
+            .unwrap()
+            .unwrap();
         assert!(enabled && config.escalation.allow_auto_mitigation);
         assert!(daemon_automatic_pressure_config(&cli.global, &cpu_policy).is_ok());
         assert!(load_daemon_config_for_policy(&cli.global, Some(&policy)).is_err());
@@ -43822,15 +43860,27 @@ mod planning_pressure_tests {
                 monotonic_end_ns: 900_000_000,
             },
             process_scope: Some(ProcessCensusScope {
-                pid_namespace: FileIdentity { device: 1, inode: 2 },
-                mount_namespace: FileIdentity { device: 1, inode: 3 },
-                procfs: FileIdentity { device: 4, inode: 5 },
+                pid_namespace: FileIdentity {
+                    device: 1,
+                    inode: 2,
+                },
+                mount_namespace: FileIdentity {
+                    device: 1,
+                    inode: 3,
+                },
+                procfs: FileIdentity {
+                    device: 4,
+                    inode: 5,
+                },
                 effective_uid: 1000,
                 include_kernel_threads: false,
             }),
             process_count: Some(10),
             total_fds: Some(100),
-            network_namespace: Some(FileIdentity { device: 1, inode: 6 }),
+            network_namespace: Some(FileIdentity {
+                device: 1,
+                inode: 6,
+            }),
             ports_complete: true,
             ports: vec![
                 RequestedPortObservation {
@@ -50470,8 +50520,7 @@ impl ExpectedGoalContribution {
             memory_bytes: prediction
                 .and_then(|prediction| prediction.memory.as_ref())
                 .map(|memory| memory.bytes as f64),
-            cpu_host_fraction: prediction
-                .and_then(ActionResourcePrediction::expected_cpu_relief),
+            cpu_host_fraction: prediction.and_then(ActionResourcePrediction::expected_cpu_relief),
             // A planning holder census is not proof of exclusive port release.
             ports: None,
             file_descriptors: prediction
@@ -50780,7 +50829,8 @@ fn validate_daemon_apply_admission(
 ) -> Result<Option<pt_core::action::cgroup_throttle::CpuThrottleAdmission>, String> {
     use pt_core::action::cgroup_throttle::CpuThrottleAdmission;
     use pt_core::daemon::mitigation::{
-        validate_cap_memory_candidate, validate_throttle_candidate, MitigationClock, MitigationStore,
+        validate_cap_memory_candidate, validate_throttle_candidate, MitigationClock,
+        MitigationStore,
     };
     let Some(id) = args.daemon_mitigation.as_deref() else {
         return Ok(None);
@@ -51813,9 +51863,8 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
         !global.dry_run && !global.shadow && needs_supplementary_goal_observations(&saved_document);
     // Bracket the whole census, descriptor enumeration, port tables and disk
     // read. The guard pins its observer scope until the final census completes.
-    let mut goal_observation_capture = record_goal_observations.then(|| {
-        GoalObservationCapture::begin(goal_progress_scan_options.include_kernel_threads)
-    });
+    let mut goal_observation_capture = record_goal_observations
+        .then(|| GoalObservationCapture::begin(goal_progress_scan_options.include_kernel_threads));
     let before_scan = match quick_scan_with_deadline(&goal_progress_scan_options, apply_deadline) {
         Ok(scan) => scan,
         Err(pt_core::collect::QuickScanError::Timeout(_)) if deadline_expired() => {
@@ -54073,12 +54122,7 @@ fn run_agent_apply(global: &GlobalOpts, args: &AgentApplyArgs) -> ExitCode {
         capture_metric_snapshot_for_goal_progress(after_scan_processes, &requested_ports);
     after_snapshot.disk_space = disk_goal_mount.as_ref().map(observe_disk_goal_mount);
     let after_goal_observation = goal_observation_capture.as_ref().map(|capture| {
-        finish_goal_observation_capture(
-            capture,
-            &after_snapshot,
-            &after_bindings,
-            &requested_ports,
-        )
+        finish_goal_observation_capture(capture, &after_snapshot, &after_bindings, &requested_ports)
     });
     let goal_windows_comparable = attach_measured_goal_resources(
         &mut before_snapshot,
@@ -56184,12 +56228,12 @@ fn run_agent_verify(global: &GlobalOpts, args: &AgentVerifyArgs) -> ExitCode {
                 &scope,
             );
             if let Some(reason) = disk_error {
-                goal_observation_runs.unavailable.push(
-                    pt_core::collect::pressure::Unavailable {
+                goal_observation_runs
+                    .unavailable
+                    .push(pt_core::collect::pressure::Unavailable {
                         source: "goal_disk_mount".into(),
                         reason,
-                    },
-                );
+                    });
             }
         }
     }

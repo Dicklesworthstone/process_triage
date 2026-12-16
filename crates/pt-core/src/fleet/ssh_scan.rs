@@ -997,6 +997,43 @@ pub(super) fn validate_ssh_target(host: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn split_ssh_endpoint(raw: &str) -> Result<(String, Option<u16>), String> {
+    let (user_prefix, host_part) = match raw.split_once('@') {
+        Some((user, rest)) => (Some(user), rest),
+        None => (None, raw),
+    };
+    let (base_host, port) = if let Some(after_open) = host_part.strip_prefix('[') {
+        if let Some((addr, port_str)) = after_open.split_once("]:") {
+            let port = port_str
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port > 0)
+                .ok_or_else(|| format!("invalid SSH endpoint port in {raw:?}"))?;
+            (addr, Some(port))
+        } else {
+            (host_part, None)
+        }
+    } else if host_part.matches(':').count() == 1 {
+        let (addr, port_str) = host_part.split_once(':').expect("single colon");
+        if addr.is_empty() || port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("invalid SSH endpoint port in {raw:?}"));
+        }
+        let port = port_str
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port > 0)
+            .ok_or_else(|| format!("invalid SSH endpoint port in {raw:?}"))?;
+        (addr, Some(port))
+    } else {
+        (host_part, None)
+    };
+    let target = match user_prefix {
+        Some(user) => format!("{user}@{base_host}"),
+        None => base_host.to_string(),
+    };
+    Ok((target, port))
+}
+
 /// Build argv for the existing SSH executor; the remote command is one quoted
 /// argument vector, never an interpolated shell program.
 pub(super) fn build_ssh_command_args(
@@ -1004,10 +1041,11 @@ pub(super) fn build_ssh_command_args(
     config: &SshScanConfig,
     command: &[String],
 ) -> Result<Vec<String>, String> {
+    let (endpoint_target, endpoint_port) = split_ssh_endpoint(host)?;
     let target = if let Some(ref user) = config.user {
-        format!("{user}@{host}")
+        format!("{user}@{endpoint_target}")
     } else {
-        host.to_string()
+        endpoint_target
     };
     validate_ssh_target(&target)?;
     if command.is_empty() || command.iter().any(|argument| argument.contains('\0')) {
@@ -1031,7 +1069,7 @@ pub(super) fn build_ssh_command_args(
         args.push("-i".to_string());
         args.push(identity.clone());
     }
-    if let Some(port) = config.port {
+    if let Some(port) = config.port.or(endpoint_port) {
         args.push("-p".to_string());
         args.push(port.to_string());
     }
@@ -1834,6 +1872,22 @@ mod tests {
         };
         assert!(build_ssh_args("host", &config).is_err());
         assert!(build_ssh_args("[2001:db8::1]", &SshScanConfig::default()).is_ok());
+
+        let endpoint_args =
+            build_ssh_args("svc-a.example.com:2222", &SshScanConfig::default()).unwrap();
+        let port_pos = endpoint_args.iter().position(|arg| arg == "-p").unwrap();
+        assert_eq!(endpoint_args[port_pos + 1], "2222");
+        let sep_pos = endpoint_args.iter().position(|arg| arg == "--").unwrap();
+        assert_eq!(endpoint_args[sep_pos + 1], "svc-a.example.com");
+
+        let ipv6_args = build_ssh_args("[2001:db8::1]:2200", &SshScanConfig::default()).unwrap();
+        let port_pos = ipv6_args.iter().position(|arg| arg == "-p").unwrap();
+        assert_eq!(ipv6_args[port_pos + 1], "2200");
+        let sep_pos = ipv6_args.iter().position(|arg| arg == "--").unwrap();
+        assert_eq!(ipv6_args[sep_pos + 1], "2001:db8::1");
+
+        assert!(build_ssh_args("svc-a.example.com:0", &SshScanConfig::default()).is_err());
+        assert!(build_ssh_args("svc-a.example.com:99999", &SshScanConfig::default()).is_err());
     }
 
     #[test]

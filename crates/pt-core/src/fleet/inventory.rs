@@ -34,6 +34,12 @@ pub enum InventoryStatus {
 pub struct HostRecord {
     /// Hostname or IP.
     pub hostname: String,
+    /// Optional service port (e.g. SSH/SRV service port).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Optional inventory source name(s) (e.g. "static", "dns_srv", "aws", "gcp", "k8s").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     /// Host tags for filtering/grouping.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub tags: HashMap<String, String>,
@@ -49,6 +55,27 @@ pub struct HostRecord {
     /// Inventory status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<InventoryStatus>,
+}
+
+impl HostRecord {
+    /// Canonical endpoint identity preserving service port when configured.
+    pub fn endpoint_id(&self) -> String {
+        format_host_endpoint(&self.hostname, self.port)
+    }
+}
+
+/// Format a host and optional service port into a canonical endpoint string.
+pub fn format_host_endpoint(hostname: &str, port: Option<u16>) -> String {
+    match port {
+        None => hostname.to_string(),
+        Some(port) => {
+            if hostname.contains(':') && !hostname.starts_with('[') {
+                format!("[{hostname}]:{port}")
+            } else {
+                format!("{hostname}:{port}")
+            }
+        }
+    }
 }
 
 /// Fleet inventory loaded from a static config.
@@ -126,40 +153,68 @@ pub fn select_ssh_hosts(
             });
         }
     }
-    let excluded: HashSet<_> = inventory
+    let excluded_hosts: HashSet<&str> = inventory
+        .hosts
+        .iter()
+        .filter(|host| host.status == Some(InventoryStatus::Excluded) && host.port.is_none())
+        .map(|host| host.hostname.as_str())
+        .collect();
+    let excluded_endpoints: HashSet<String> = inventory
         .hosts
         .iter()
         .filter(|host| host.status == Some(InventoryStatus::Excluded))
-        .map(|host| host.hostname.as_str())
+        .map(HostRecord::endpoint_id)
         .collect();
     let mut seen = HashSet::new();
     let mut selected = Vec::new();
     for host in &inventory.hosts {
-        if excluded.contains(host.hostname.as_str())
-            || !host_patterns_match(&host.hostname, patterns, true)
+        let endpoint = host.endpoint_id();
+        if excluded_hosts.contains(host.hostname.as_str())
+            || excluded_endpoints.contains(&endpoint)
+            || !host_record_patterns_match(&host.hostname, &endpoint, patterns, true)
         {
             continue;
         }
-        if !valid_ssh_inventory_target(&host.hostname) {
-            return Err(InventoryError::InvalidHost {
-                hostname: host.hostname.clone(),
-            });
+        if !valid_ssh_inventory_target(&host.hostname) || host.port == Some(0) {
+            return Err(InventoryError::InvalidHost { hostname: endpoint });
         }
         if let Some(access_method @ (AccessMethod::Agent | AccessMethod::Api)) = host.access_method
         {
             return Err(InventoryError::UnsupportedAccess {
-                hostname: host.hostname.clone(),
+                hostname: endpoint,
                 access_method,
             });
         }
-        if seen.insert(host.hostname.as_str()) {
-            selected.push(host.hostname.clone());
+        if seen.insert(endpoint.clone()) {
+            selected.push(endpoint);
         }
     }
     if selected.is_empty() {
         return Err(InventoryError::EmptyHosts);
     }
     Ok(selected)
+}
+
+fn host_record_patterns_match(
+    hostname: &str,
+    endpoint: &str,
+    patterns: &[String],
+    implicit_all: bool,
+) -> bool {
+    let mut positive = implicit_all && !patterns.iter().any(|pattern| !pattern.starts_with('!'));
+    for pattern in patterns {
+        if let Some(exclusion) = pattern.strip_prefix('!') {
+            if host_pattern_matches(hostname, exclusion)
+                || host_pattern_matches(endpoint, exclusion)
+            {
+                return false;
+            }
+        } else if host_pattern_matches(hostname, pattern) || host_pattern_matches(endpoint, pattern)
+        {
+            positive = true;
+        }
+    }
+    positive
 }
 
 fn valid_ssh_inventory_target(host: &str) -> bool {
@@ -239,6 +294,10 @@ struct HostRecordConfig {
     #[serde(alias = "host")]
     hostname: String,
     #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
     tags: HashMap<String, String>,
     #[serde(default)]
     access_method: Option<AccessMethod>,
@@ -254,6 +313,8 @@ impl From<HostRecordConfig> for HostRecord {
     fn from(value: HostRecordConfig) -> Self {
         Self {
             hostname: value.hostname,
+            port: value.port,
+            source: value.source,
             tags: value.tags,
             access_method: value.access_method,
             credentials_ref: value.credentials_ref,
@@ -321,6 +382,8 @@ pub fn parse_inventory_str(
         .map(|spec| match spec {
             HostSpec::Simple(hostname) => HostRecord {
                 hostname,
+                port: None,
+                source: None,
                 tags: HashMap::new(),
                 access_method: None,
                 credentials_ref: None,

@@ -1644,7 +1644,9 @@ fn provider_registry_from_static_config() {
 }
 
 #[test]
-fn provider_registry_aws_not_implemented() {
+fn provider_registry_accepts_aws_and_reports_explicit_capability_unavailable() {
+    use pt_core::fleet::discovery::{DiscoveryCompleteness, ProviderOutcomeStatus};
+
     let config = FleetDiscoveryConfig {
         schema_version: "1.0.0".to_string(),
         generated_at: None,
@@ -1657,8 +1659,113 @@ fn provider_registry_aws_not_implemented() {
         stale_while_revalidate_secs: None,
     };
 
-    let result = ProviderRegistry::from_config(&config);
-    assert!(result.is_err());
+    let registry = ProviderRegistry::from_config(&config).unwrap();
+    assert_eq!(registry.len(), 1);
+    let report = registry.discover_report();
+    assert_eq!(report.outcomes.len(), 1);
+    assert_eq!(report.outcomes[0].provider, "aws");
+    assert!(matches!(
+        report.completeness,
+        DiscoveryCompleteness::Unavailable | DiscoveryCompleteness::Complete
+    ));
+    if report.completeness != DiscoveryCompleteness::Complete {
+        assert!(matches!(
+            report.outcomes[0].status,
+            ProviderOutcomeStatus::Unavailable
+                | ProviderOutcomeStatus::Denied
+                | ProviderOutcomeStatus::TimedOut
+                | ProviderOutcomeStatus::Error
+        ));
+        assert!(registry.discover_all().is_err());
+    }
+}
+
+#[test]
+fn fleet_inventory_cli_preserves_discovery_port_and_refuses_partial_discovery() {
+    use assert_cmd::cargo::cargo_bin_cmd;
+
+    let dir = tempfile::tempdir().unwrap();
+    let static_inv = dir.path().join("hosts.json");
+    std::fs::write(
+        &static_inv,
+        r#"{"hosts":[{"hostname":"worker-1.example","port":2222,"access_method":"ssh"}]}"#,
+    )
+    .unwrap();
+
+    // 1. Static discovery config succeeds and preserves explicit service port.
+    let ok_cfg = dir.path().join("ok-discovery.json");
+    std::fs::write(
+        &ok_cfg,
+        serde_json::json!({
+            "providers": [
+                {"type": "static", "path": static_inv.to_str().unwrap()}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = cargo_bin_cmd!("pt-core")
+        .args([
+            "--format",
+            "json",
+            "agent",
+            "fleet",
+            "inventory",
+            "--discovery-config",
+        ])
+        .arg(&ok_cfg)
+        .timeout(std::time::Duration::from_secs(10))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(
+        result["selected_hosts"],
+        serde_json::json!(["worker-1.example:2222"])
+    );
+    assert_eq!(result["discovery_completeness"], "complete");
+
+    // 2. Partial discovery (static ok + missing static file) fails closed instead of
+    //    returning an authoritative partial/empty fleet.
+    let missing_inv = dir.path().join("missing.json");
+    let partial_cfg = dir.path().join("partial-discovery.json");
+    std::fs::write(
+        &partial_cfg,
+        serde_json::json!({
+            "providers": [
+                {"type": "static", "path": static_inv.to_str().unwrap()},
+                {"type": "static", "path": missing_inv.to_str().unwrap()}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let failed = cargo_bin_cmd!("pt-core")
+        .args([
+            "--format",
+            "json",
+            "agent",
+            "fleet",
+            "inventory",
+            "--discovery-config",
+        ])
+        .arg(&partial_cfg)
+        .timeout(std::time::Duration::from_secs(10))
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&failed.stdout),
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    assert!(
+        combined.contains("partial fleet discovery"),
+        "expected explicit partial fleet discovery error, got: {combined}"
+    );
 }
 
 // ===========================================================================
