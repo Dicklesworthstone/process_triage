@@ -154,6 +154,79 @@ pub enum IntentMetadata {
     Shell { shell_type: String, shell_pid: u32 },
     /// Foreground job info.
     Foreground { pgid: u32, tpgid: i32 },
+    /// Opt-in editor/window focus match (strictly PID/provider only; never window titles or file contents).
+    EditorFocus {
+        provider: String,
+        match_kind: EditorFocusMatch,
+    },
+}
+
+/// How an opt-in editor-focus probe matched the subject process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EditorFocusMatch {
+    /// Active focused window directly belongs to the subject PID.
+    DirectPid,
+    /// Active focused window belongs to a bounded ancestor PID of the subject.
+    AncestorWindowPid { ancestor_pid: u32 },
+}
+
+/// Explicit epistemic outcome for the opt-in editor-focus probe.
+///
+/// Distinguishes disabled (opt-out), unavailable/failed probes, completed
+/// negative checks, and completed positive focus matches so an unavailable
+/// probe never inflates `signals_checked` or impersonates an idle verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum EditorFocusProbeStatus {
+    /// `enable_editor_focus` was false; no focus lookup was performed.
+    #[default]
+    Disabled,
+    /// `enable_editor_focus` was true, but no supported provider ran or the probe failed/was denied.
+    Unavailable {
+        reason: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+    },
+    /// Supported provider completed cleanly and confirmed the subject is not focused.
+    CompletedNegative { provider: String },
+    /// Supported provider completed cleanly and confirmed active focus on the subject or its window ancestor.
+    CompletedPositive {
+        provider: String,
+        match_kind: EditorFocusMatch,
+    },
+}
+
+/// Structured record for a signal that was enabled but could not be measured.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnavailableSignal {
+    pub signal: String,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+}
+
+/// Result returned by an opt-in editor-focus provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorFocusLookup {
+    /// Provider completed cleanly and observed the active window owner PID (or `None` if no window is focused).
+    ActiveWindowOwner {
+        provider: String,
+        owner_pid: Option<u32>,
+    },
+    /// Provider was unsupported, unreachable, denied access, or failed cleanly.
+    Unavailable {
+        provider: Option<String>,
+        reason: String,
+    },
+}
+
+/// Trait abstracting an opt-in, bounded, metadata-only focus provider.
+///
+/// Implementations must NEVER collect window titles, document names, file
+/// contents, or unrelated session state — only the active window's owning PID.
+pub trait EditorFocusProvider {
+    fn query_active_window_owner(&self) -> EditorFocusLookup;
 }
 
 /// User intent features for a process.
@@ -240,8 +313,11 @@ pub struct PrivacyMode {
 
     /// Whether editor focus detection was enabled (opt-in).
     pub editor_focus_enabled: bool,
-    /// Whether editor focus detection succeeded.
+    /// Whether editor focus detection observed positive focus evidence.
     pub editor_focus_collected: bool,
+    /// Explicit outcome of the opt-in editor-focus probe.
+    #[serde(default)]
+    pub editor_focus_status: EditorFocusProbeStatus,
 
     /// Signals that were skipped due to privacy settings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -263,6 +339,7 @@ impl Default for PrivacyMode {
             repo_activity_collected: false,
             editor_focus_enabled: false, // Opt-in by default
             editor_focus_collected: false,
+            editor_focus_status: EditorFocusProbeStatus::Disabled,
             skipped_signals: vec![],
         }
     }
@@ -275,11 +352,23 @@ pub struct UserIntentProvenance {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collected_at_unix_us: Option<u64>,
 
-    /// Number of signals checked.
+    /// Number of signals whose probes actually completed.
     pub signals_checked: u32,
 
     /// Number of signals detected.
     pub signals_detected: u32,
+
+    /// Number of enabled signals that were unavailable or failed to run.
+    #[serde(default)]
+    pub signals_unavailable: u32,
+
+    /// Structured reasons for enabled signals that could not be measured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_signals: Vec<UnavailableSignal>,
+
+    /// Explicit status of the opt-in editor-focus probe.
+    #[serde(default)]
+    pub editor_focus_status: EditorFocusProbeStatus,
 
     /// Scoring method used.
     pub scoring_method: ScoringMethod,
@@ -372,6 +461,34 @@ impl UserIntentConfig {
 /// * `Option<UserIntentFeatures>` - Features or None if process not found
 #[cfg(target_os = "linux")]
 pub fn collect_user_intent(pid: u32, config: &UserIntentConfig) -> Option<UserIntentFeatures> {
+    let provider = SystemX11FocusProvider::from_env();
+    collect_user_intent_with_provider(pid, config, &provider)
+}
+
+/// Collect user intent features using an explicit opt-in editor-focus provider.
+///
+/// The provider is never invoked when `config.enable_editor_focus` is `false`.
+#[cfg(target_os = "linux")]
+pub fn collect_user_intent_with_provider(
+    pid: u32,
+    config: &UserIntentConfig,
+    focus_provider: &dyn EditorFocusProvider,
+) -> Option<UserIntentFeatures> {
+    collect_user_intent_with_runtime(pid, config, focus_provider, read_proc_stat, read_proc_ppid)
+}
+
+#[cfg(target_os = "linux")]
+fn collect_user_intent_with_runtime<FStat, FPpid>(
+    pid: u32,
+    config: &UserIntentConfig,
+    focus_provider: &dyn EditorFocusProvider,
+    mut read_stat: FStat,
+    mut read_ppid: FPpid,
+) -> Option<UserIntentFeatures>
+where
+    FStat: FnMut(u32) -> Option<ProcessStat>,
+    FPpid: FnMut(u32) -> Option<u32>,
+{
     trace!(pid, "collecting user intent features");
 
     let mut evidence = Vec::new();
@@ -386,8 +503,7 @@ pub fn collect_user_intent(pid: u32, config: &UserIntentConfig) -> Option<UserIn
         .map(|d| d.as_micros() as u64);
 
     // Read process stat
-    // parse_proc_stat returns Option, so we don't need .ok()
-    let proc_stat = read_proc_stat(pid)?;
+    let proc_stat = read_stat(pid)?;
     if proc_stat.pid != pid || proc_stat.starttime == 0 {
         return None;
     }
@@ -462,23 +578,56 @@ pub fn collect_user_intent(pid: u32, config: &UserIntentConfig) -> Option<UserIn
             .push("repo_activity".to_string());
     }
 
-    // 6. Editor focus detection (opt-in)
+    // 6. Editor focus detection (opt-in, strictly bounded, metadata-only)
     privacy_mode.editor_focus_enabled = config.enable_editor_focus;
     if config.enable_editor_focus {
-        signals_checked += 1;
-        if let Some(editor_evidence) = detect_editor_focus_signals(pid, config) {
-            privacy_mode.editor_focus_collected = true;
-            evidence.extend(editor_evidence);
+        let (focus_status, maybe_evidence) =
+            evaluate_editor_focus_probe(pid, config, focus_provider, &mut read_ppid);
+        match &focus_status {
+            EditorFocusProbeStatus::CompletedPositive { provider, .. } => {
+                signals_checked += 1;
+                privacy_mode.editor_focus_collected = true;
+                data_sources.push(provider.clone());
+                if let Some(ev) = maybe_evidence {
+                    evidence.push(ev);
+                }
+            }
+            EditorFocusProbeStatus::CompletedNegative { provider } => {
+                signals_checked += 1;
+                data_sources.push(provider.clone());
+            }
+            EditorFocusProbeStatus::Unavailable { reason, provider } => {
+                // An unavailable probe never increments `signals_checked` and
+                // supplies zero evidence that the process is idle.
+                provenance.signals_unavailable = provenance.signals_unavailable.saturating_add(1);
+                provenance.unavailable_signals.push(UnavailableSignal {
+                    signal: "editor_focus".to_string(),
+                    reason: reason.clone(),
+                    provider: provider.clone(),
+                });
+                provenance
+                    .warnings
+                    .push(format!("editor_focus unavailable: {reason}"));
+            }
+            EditorFocusProbeStatus::Disabled => {
+                privacy_mode
+                    .skipped_signals
+                    .push("editor_focus".to_string());
+            }
         }
+        privacy_mode.editor_focus_status = focus_status.clone();
+        provenance.editor_focus_status = focus_status;
     } else {
         privacy_mode
             .skipped_signals
             .push("editor_focus".to_string());
+        privacy_mode.editor_focus_status = EditorFocusProbeStatus::Disabled;
+        provenance.editor_focus_status = EditorFocusProbeStatus::Disabled;
     }
 
     // The context probes read several procfs and filesystem objects. Discard
     // their combined evidence if the PID exited or changed incarnation.
-    let current_stat = read_proc_stat(pid)?;
+    let current_stat = read_stat(pid)?;
     if current_stat.pid != proc_stat.pid || current_stat.starttime != proc_stat.starttime {
         return None;
     }
@@ -509,10 +658,42 @@ pub fn collect_user_intent(pid: u32, config: &UserIntentConfig) -> Option<UserIn
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn collect_user_intent(pid: u32, _config: &UserIntentConfig) -> Option<UserIntentFeatures> {
-    // Non-Linux platforms: return empty features
-    let privacy_mode = PrivacyMode::default();
-    Some(UserIntentFeatures::none(pid, privacy_mode))
+pub fn collect_user_intent(pid: u32, config: &UserIntentConfig) -> Option<UserIntentFeatures> {
+    let mut privacy_mode = PrivacyMode {
+        editor_focus_enabled: config.enable_editor_focus,
+        ..PrivacyMode::default()
+    };
+    let mut features = UserIntentFeatures::none(pid, privacy_mode.clone());
+    if config.enable_editor_focus {
+        let status = EditorFocusProbeStatus::Unavailable {
+            reason: "editor focus probe is unavailable on this platform".to_string(),
+            provider: None,
+        };
+        privacy_mode.editor_focus_status = status.clone();
+        features.privacy_mode = privacy_mode;
+        features.provenance.editor_focus_status = status;
+        features.provenance.signals_unavailable = 1;
+        features
+            .provenance
+            .unavailable_signals
+            .push(UnavailableSignal {
+                signal: "editor_focus".to_string(),
+                reason: "editor focus probe is unavailable on this platform".to_string(),
+                provider: None,
+            });
+        features.provenance.warnings.push(
+            "editor_focus unavailable: editor focus probe is unavailable on this platform"
+                .to_string(),
+        );
+    } else {
+        privacy_mode
+            .skipped_signals
+            .push("editor_focus".to_string());
+        privacy_mode.editor_focus_status = EditorFocusProbeStatus::Disabled;
+        features.privacy_mode = privacy_mode;
+        features.provenance.editor_focus_status = EditorFocusProbeStatus::Disabled;
+    }
+    Some(features)
 }
 
 #[cfg(target_os = "linux")]
@@ -836,21 +1017,518 @@ fn detect_repo_activity_at(
     }])
 }
 
-/// Detect editor focus signals (opt-in feature).
 #[cfg(target_os = "linux")]
-fn detect_editor_focus_signals(
-    _pid: u32,
-    _config: &UserIntentConfig,
-) -> Option<Vec<IntentEvidence>> {
-    // Editor focus detection is complex and platform-specific.
-    // This is a placeholder for future implementation.
-    // Possible approaches:
-    // - Check X11/Wayland focused window
-    // - Check for editor socket connections
-    // - Check for editor-specific environment variables
-    //
-    // For now, this feature is opt-in and not implemented.
+const MAX_FOCUS_ANCESTOR_HOPS: usize = 16;
+
+#[cfg(target_os = "linux")]
+const X11_PROBE_TIMEOUT_MS: u64 = 200;
+
+#[cfg(target_os = "linux")]
+const X11_MAX_XAUTH_BYTES: u64 = 64 * 1024;
+
+#[cfg(target_os = "linux")]
+const X11_MAX_REPLY_BYTES: usize = 64 * 1024;
+
+#[cfg(target_os = "linux")]
+fn read_proc_ppid(pid: u32) -> Option<u32> {
+    let stat = read_proc_stat(pid)?;
+    (stat.ppid > 0).then_some(stat.ppid)
+}
+
+/// Evaluate the opt-in editor-focus probe using a bounded, metadata-only provider.
+#[cfg(target_os = "linux")]
+fn evaluate_editor_focus_probe<FPpid>(
+    pid: u32,
+    config: &UserIntentConfig,
+    focus_provider: &dyn EditorFocusProvider,
+    read_ppid: &mut FPpid,
+) -> (EditorFocusProbeStatus, Option<IntentEvidence>)
+where
+    FPpid: FnMut(u32) -> Option<u32>,
+{
+    match focus_provider.query_active_window_owner() {
+        EditorFocusLookup::Unavailable { provider, reason } => (
+            EditorFocusProbeStatus::Unavailable { reason, provider },
+            None,
+        ),
+        EditorFocusLookup::ActiveWindowOwner {
+            provider,
+            owner_pid: None,
+        } => (EditorFocusProbeStatus::CompletedNegative { provider }, None),
+        EditorFocusLookup::ActiveWindowOwner {
+            provider,
+            owner_pid: Some(active_pid),
+        } => {
+            if active_pid == pid {
+                let match_kind = EditorFocusMatch::DirectPid;
+                let evidence = IntentEvidence {
+                    signal_type: IntentSignalType::EditorFocus,
+                    weight: config.weight_for(IntentSignalType::EditorFocus),
+                    description: format!("Process owns the active focused window ({provider})"),
+                    metadata: Some(IntentMetadata::EditorFocus {
+                        provider: provider.clone(),
+                        match_kind,
+                    }),
+                };
+                return (
+                    EditorFocusProbeStatus::CompletedPositive {
+                        provider,
+                        match_kind,
+                    },
+                    Some(evidence),
+                );
+            }
+
+            // Walk a bounded ancestor chain so subshells/LSPs inside a focused
+            // editor window are recognized without inspecting window titles or files.
+            let mut cursor = pid;
+            let mut seen = std::collections::HashSet::new();
+            seen.insert(cursor);
+            for _ in 0..MAX_FOCUS_ANCESTOR_HOPS {
+                let Some(ppid) = read_ppid(cursor) else {
+                    break;
+                };
+                if ppid <= 1 || !seen.insert(ppid) {
+                    break;
+                }
+                if ppid == active_pid {
+                    let match_kind = EditorFocusMatch::AncestorWindowPid { ancestor_pid: ppid };
+                    let evidence = IntentEvidence {
+                        signal_type: IntentSignalType::EditorFocus,
+                        weight: config.weight_for(IntentSignalType::EditorFocus),
+                        description: format!(
+                            "Process descends from active focused window PID {ppid} ({provider})"
+                        ),
+                        metadata: Some(IntentMetadata::EditorFocus {
+                            provider: provider.clone(),
+                            match_kind,
+                        }),
+                    };
+                    return (
+                        EditorFocusProbeStatus::CompletedPositive {
+                            provider,
+                            match_kind,
+                        },
+                        Some(evidence),
+                    );
+                }
+                cursor = ppid;
+            }
+
+            (EditorFocusProbeStatus::CompletedNegative { provider }, None)
+        }
+    }
+}
+
+/// Bounded, read-only Linux X11 `_NET_ACTIVE_WINDOW` / `_NET_WM_PID` focus provider.
+///
+/// Connects exclusively to local Unix domain X11 sockets with a strict timeout,
+/// requests only the numeric `_NET_ACTIVE_WINDOW` and `_NET_WM_PID` properties,
+/// and never requests window titles, class names, or file contents.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone)]
+pub struct SystemX11FocusProvider {
+    display: Option<String>,
+    wayland_display: Option<String>,
+    xauthority: Option<std::path::PathBuf>,
+    socket_override: Option<std::path::PathBuf>,
+    timeout: std::time::Duration,
+}
+
+#[cfg(target_os = "linux")]
+impl SystemX11FocusProvider {
+    pub const PROVIDER_NAME: &'static str = "x11_net_wm_pid";
+
+    /// Construct from current process environment (`DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`).
+    pub fn from_env() -> Self {
+        let display = std::env::var("DISPLAY")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let wayland_display = std::env::var("WAYLAND_DISPLAY")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let xauthority = std::env::var_os("XAUTHORITY")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(std::path::PathBuf::from)
+                    .map(|home| home.join(".Xauthority"))
+            });
+        Self {
+            display,
+            wayland_display,
+            xauthority,
+            socket_override: None,
+            timeout: std::time::Duration::from_millis(X11_PROBE_TIMEOUT_MS),
+        }
+    }
+
+    /// Construct a controlled provider pointing directly at a local Unix domain X11 socket.
+    pub fn for_socket_path(socket_path: std::path::PathBuf) -> Self {
+        Self {
+            display: Some(":0".to_string()),
+            wayland_display: None,
+            xauthority: None,
+            socket_override: Some(socket_path),
+            timeout: std::time::Duration::from_millis(X11_PROBE_TIMEOUT_MS),
+        }
+    }
+
+    /// Construct with explicit environment values (never touches real process env).
+    pub fn with_session_env(
+        display: Option<String>,
+        wayland_display: Option<String>,
+        xauthority: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            display: display.filter(|v| !v.trim().is_empty()),
+            wayland_display: wayland_display.filter(|v| !v.trim().is_empty()),
+            xauthority,
+            socket_override: None,
+            timeout: std::time::Duration::from_millis(X11_PROBE_TIMEOUT_MS),
+        }
+    }
+
+    fn connect_local_x11(
+        &self,
+    ) -> Result<(std::os::unix::net::UnixStream, u32), EditorFocusLookup> {
+        use std::os::unix::net::UnixStream;
+
+        if let Some(path) = &self.socket_override {
+            let stream =
+                UnixStream::connect(path).map_err(|err| EditorFocusLookup::Unavailable {
+                    provider: Some(Self::PROVIDER_NAME.to_string()),
+                    reason: classify_socket_error(&err),
+                })?;
+            return Ok((stream, 0));
+        }
+
+        let Some(display) = self.display.as_deref() else {
+            if self.wayland_display.is_some() {
+                return Err(EditorFocusLookup::Unavailable {
+                    provider: Some("wayland".to_string()),
+                    reason: "Wayland active-window focus probe is unsupported without a compositor focus protocol".to_string(),
+                });
+            }
+            return Err(EditorFocusLookup::Unavailable {
+                provider: None,
+                reason: "no supported display session (DISPLAY is unset)".to_string(),
+            });
+        };
+
+        let display_num = parse_local_x11_display_number(display).ok_or_else(|| {
+            EditorFocusLookup::Unavailable {
+                provider: Some(Self::PROVIDER_NAME.to_string()),
+                reason: "DISPLAY is not a local Unix X11 socket".to_string(),
+            }
+        })?;
+
+        let socket_path = std::path::PathBuf::from(format!("/tmp/.X11-unix/X{display_num}"));
+        let stream =
+            UnixStream::connect(&socket_path).map_err(|err| EditorFocusLookup::Unavailable {
+                provider: Some(Self::PROVIDER_NAME.to_string()),
+                reason: classify_socket_error(&err),
+            })?;
+        Ok((stream, display_num))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl EditorFocusProvider for SystemX11FocusProvider {
+    fn query_active_window_owner(&self) -> EditorFocusLookup {
+        let (mut stream, display_num) = match self.connect_local_x11() {
+            Ok(pair) => pair,
+            Err(unavailable) => return unavailable,
+        };
+        let _ = stream.set_read_timeout(Some(self.timeout));
+        let _ = stream.set_write_timeout(Some(self.timeout));
+
+        let auth = self
+            .xauthority
+            .as_deref()
+            .and_then(|path| read_xauthority_cookie(path, display_num));
+
+        let auth_ref = auth
+            .as_ref()
+            .map(|(name, data)| (name.as_str(), data.as_slice()));
+
+        match x11_query_active_window_pid(&mut stream, auth_ref) {
+            Ok(owner_pid) => EditorFocusLookup::ActiveWindowOwner {
+                provider: Self::PROVIDER_NAME.to_string(),
+                owner_pid,
+            },
+            Err(reason) => EditorFocusLookup::Unavailable {
+                provider: Some(Self::PROVIDER_NAME.to_string()),
+                reason,
+            },
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn classify_socket_error(err: &std::io::Error) -> String {
+    match err.kind() {
+        std::io::ErrorKind::PermissionDenied => "x11 display socket access denied".to_string(),
+        std::io::ErrorKind::NotFound => "x11 display socket not found".to_string(),
+        std::io::ErrorKind::ConnectionRefused => "x11 display refused connection".to_string(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+            "x11 display probe timed out".to_string()
+        }
+        _ => format!("x11 display connection failed: {}", err.kind()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_local_x11_display_number(display: &str) -> Option<u32> {
+    let trimmed = display.trim();
+    let rest = trimmed
+        .strip_prefix("unix:")
+        .or_else(|| trimmed.strip_prefix(':'))?;
+    let num_part = rest.split('.').next()?;
+    if num_part.is_empty() || !num_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    num_part.parse::<u32>().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn read_xauthority_cookie(path: &std::path::Path, display_num: u32) -> Option<(String, Vec<u8>)> {
+    use std::io::Read;
+
+    let file = fs::File::open(path).ok()?;
+    let mut data = Vec::new();
+    file.take(X11_MAX_XAUTH_BYTES).read_to_end(&mut data).ok()?;
+
+    let display_str = display_num.to_string();
+    let mut pos = 0usize;
+    while pos + 2 <= data.len() {
+        let family = u16::from_be_bytes([data[pos], data[pos + 1]]);
+        pos += 2;
+        let read_bytes = |cursor: &mut usize| -> Option<&[u8]> {
+            if *cursor + 2 > data.len() {
+                return None;
+            }
+            let len = u16::from_be_bytes([data[*cursor], data[*cursor + 1]]) as usize;
+            *cursor += 2;
+            if *cursor + len > data.len() {
+                return None;
+            }
+            let slice = &data[*cursor..*cursor + len];
+            *cursor += len;
+            Some(slice)
+        };
+        let _addr = read_bytes(&mut pos)?;
+        let number = read_bytes(&mut pos)?;
+        let name = read_bytes(&mut pos)?;
+        let auth_data = read_bytes(&mut pos)?;
+        // FamilyLocal = 256, FamilyWild = 65535
+        let local_family = family == 256 || family == 65535;
+        let number_matches = number.is_empty() || number == display_str.as_bytes();
+        if local_family && number_matches {
+            if let Ok(name_str) = std::str::from_utf8(name) {
+                return Some((name_str.to_string(), auth_data.to_vec()));
+            }
+        }
+    }
     None
+}
+
+#[cfg(target_os = "linux")]
+fn x11_pad4(len: usize) -> usize {
+    (4 - (len % 4)) % 4
+}
+
+#[cfg(target_os = "linux")]
+fn x11_query_active_window_pid(
+    stream: &mut std::os::unix::net::UnixStream,
+    auth: Option<(&str, &[u8])>,
+) -> Result<Option<u32>, String> {
+    use std::io::{Read, Write};
+
+    // 1. Minimal X11 connection setup (little-endian 'l', protocol 11.0).
+    let (auth_name, auth_data) = auth.unwrap_or(("", &[]));
+    let auth_name_bytes = auth_name.as_bytes();
+    let mut setup = Vec::with_capacity(
+        12 + auth_name_bytes.len()
+            + x11_pad4(auth_name_bytes.len())
+            + auth_data.len()
+            + x11_pad4(auth_data.len()),
+    );
+    setup.push(b'l');
+    setup.push(0);
+    setup.extend_from_slice(&11u16.to_le_bytes());
+    setup.extend_from_slice(&0u16.to_le_bytes());
+    setup.extend_from_slice(&(auth_name_bytes.len() as u16).to_le_bytes());
+    setup.extend_from_slice(&(auth_data.len() as u16).to_le_bytes());
+    setup.extend_from_slice(&0u16.to_le_bytes());
+    setup.extend_from_slice(auth_name_bytes);
+    setup.resize(setup.len() + x11_pad4(auth_name_bytes.len()), 0);
+    setup.extend_from_slice(auth_data);
+    setup.resize(setup.len() + x11_pad4(auth_data.len()), 0);
+
+    stream
+        .write_all(&setup)
+        .map_err(|err| format!("x11 setup write failed: {}", err.kind()))?;
+
+    let mut header = [0u8; 8];
+    stream
+        .read_exact(&mut header)
+        .map_err(|err| format!("x11 setup read failed: {}", err.kind()))?;
+    let status = header[0];
+    let additional_words = u16::from_le_bytes([header[6], header[7]]) as usize;
+    let additional_bytes = additional_words.saturating_mul(4);
+    if additional_bytes > X11_MAX_REPLY_BYTES {
+        return Err("x11 setup reply exceeded size limit".to_string());
+    }
+    let mut body = vec![0u8; additional_bytes];
+    stream
+        .read_exact(&mut body)
+        .map_err(|err| format!("x11 setup body read failed: {}", err.kind()))?;
+
+    if status != 1 {
+        return Err("x11 server rejected connection (access denied or auth required)".to_string());
+    }
+    if body.len() < 32 {
+        return Err("x11 setup reply truncated".to_string());
+    }
+
+    let vendor_len = u16::from_le_bytes([body[16], body[17]]) as usize;
+    let num_screens = body[20] as usize;
+    let num_formats = body[21] as usize;
+    if num_screens == 0 {
+        return Err("x11 setup reply contains no screens".to_string());
+    }
+    let screen_offset = 32usize
+        .saturating_add(vendor_len)
+        .saturating_add(x11_pad4(vendor_len))
+        .saturating_add(num_formats.saturating_mul(8));
+    if screen_offset + 4 > body.len() {
+        return Err("x11 setup reply missing root window".to_string());
+    }
+    let root_window = u32::from_le_bytes([
+        body[screen_offset],
+        body[screen_offset + 1],
+        body[screen_offset + 2],
+        body[screen_offset + 3],
+    ]);
+
+    // 2. Intern only `_NET_ACTIVE_WINDOW` and `_NET_WM_PID` (only_if_exists=1).
+    let active_window_atom = x11_intern_atom(stream, "_NET_ACTIVE_WINDOW")?;
+    let wm_pid_atom = x11_intern_atom(stream, "_NET_WM_PID")?;
+    if active_window_atom == 0 || wm_pid_atom == 0 {
+        return Err("window manager does not advertise _NET_ACTIVE_WINDOW/_NET_WM_PID".to_string());
+    }
+
+    // 3. Query `_NET_ACTIVE_WINDOW` (XA_WINDOW = 33) on root window.
+    let active_window = x11_get_u32_property(stream, root_window, active_window_atom, 33)?;
+    let Some(active_window) = active_window.filter(|&w| w != 0) else {
+        return Ok(None);
+    };
+
+    // 4. Query `_NET_WM_PID` (XA_CARDINAL = 6) on the active window.
+    let owner_pid = x11_get_u32_property(stream, active_window, wm_pid_atom, 6)?;
+    match owner_pid.filter(|&p| p > 0) {
+        Some(pid) => Ok(Some(pid)),
+        None => Err("active window does not expose _NET_WM_PID".to_string()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn x11_intern_atom(stream: &mut std::os::unix::net::UnixStream, name: &str) -> Result<u32, String> {
+    use std::io::Write;
+
+    let bytes = name.as_bytes();
+    let pad = x11_pad4(bytes.len());
+    let req_words = ((8 + bytes.len() + pad) / 4) as u16;
+    let mut req = Vec::with_capacity(8 + bytes.len() + pad);
+    req.push(16); // InternAtom opcode
+    req.push(1); // only_if_exists = true
+    req.extend_from_slice(&req_words.to_le_bytes());
+    req.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+    req.extend_from_slice(&0u16.to_le_bytes());
+    req.extend_from_slice(bytes);
+    req.resize(req.len() + pad, 0);
+
+    stream
+        .write_all(&req)
+        .map_err(|err| format!("x11 InternAtom write failed: {}", err.kind()))?;
+
+    let reply = x11_read_reply(stream)?;
+    Ok(u32::from_le_bytes([
+        reply[8], reply[9], reply[10], reply[11],
+    ]))
+}
+
+#[cfg(target_os = "linux")]
+fn x11_get_u32_property(
+    stream: &mut std::os::unix::net::UnixStream,
+    window: u32,
+    property: u32,
+    prop_type: u32,
+) -> Result<Option<u32>, String> {
+    use std::io::Write;
+
+    let mut req = [0u8; 24];
+    req[0] = 20; // GetProperty opcode
+    req[1] = 0; // delete = false
+    req[2..4].copy_from_slice(&6u16.to_le_bytes());
+    req[4..8].copy_from_slice(&window.to_le_bytes());
+    req[8..12].copy_from_slice(&property.to_le_bytes());
+    req[12..16].copy_from_slice(&prop_type.to_le_bytes());
+    req[16..20].copy_from_slice(&0u32.to_le_bytes()); // long_offset = 0
+    req[20..24].copy_from_slice(&1u32.to_le_bytes()); // long_length = 1
+
+    stream
+        .write_all(&req)
+        .map_err(|err| format!("x11 GetProperty write failed: {}", err.kind()))?;
+
+    let reply = x11_read_reply(stream)?;
+    let format = reply[1];
+    let value_len = u32::from_le_bytes([reply[16], reply[17], reply[18], reply[19]]);
+    if format != 32 || value_len == 0 || reply.len() < 36 {
+        return Ok(None);
+    }
+    Ok(Some(u32::from_le_bytes([
+        reply[32], reply[33], reply[34], reply[35],
+    ])))
+}
+
+#[cfg(target_os = "linux")]
+fn x11_read_reply(stream: &mut std::os::unix::net::UnixStream) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+
+    // Discard up to a bounded number of unsolicited X11 events before our reply.
+    for _ in 0..16 {
+        let mut head = [0u8; 32];
+        stream
+            .read_exact(&mut head)
+            .map_err(|err| format!("x11 reply read failed: {}", err.kind()))?;
+        match head[0] {
+            0 => {
+                let err_code = head[1];
+                return Err(format!("x11 protocol error (code {err_code})"));
+            }
+            1 => {
+                let extra_words = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+                let extra_bytes = extra_words.saturating_mul(4);
+                if extra_bytes > X11_MAX_REPLY_BYTES {
+                    return Err("x11 reply exceeded size limit".to_string());
+                }
+                let mut reply = Vec::with_capacity(32 + extra_bytes);
+                reply.extend_from_slice(&head);
+                if extra_bytes > 0 {
+                    reply.resize(32 + extra_bytes, 0);
+                    stream
+                        .read_exact(&mut reply[32..])
+                        .map_err(|err| format!("x11 reply payload read failed: {}", err.kind()))?;
+                }
+                return Ok(reply);
+            }
+            _ => continue,
+        }
+    }
+    Err("x11 reply was not received within event budget".to_string())
 }
 
 /// Compute the final intent score from evidence.
@@ -1602,6 +2280,477 @@ mod tests {
                 part.parse::<u32>().is_ok(),
                 "Each semver part should be numeric"
             );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod editor_focus_probe {
+        use super::*;
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+        use std::thread;
+
+        struct StubFocusProvider {
+            calls: Arc<AtomicUsize>,
+            outcome: EditorFocusLookup,
+        }
+
+        impl EditorFocusProvider for StubFocusProvider {
+            fn query_active_window_owner(&self) -> EditorFocusLookup {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.outcome.clone()
+            }
+        }
+
+        fn editor_focus_only_config(enable_editor_focus: bool) -> UserIntentConfig {
+            UserIntentConfig {
+                enable_tty: false,
+                enable_session_mux: false,
+                enable_ssh: false,
+                enable_shell_activity: false,
+                enable_repo_activity: false,
+                enable_editor_focus,
+                ..UserIntentConfig::default()
+            }
+        }
+
+        fn fake_stat(pid: u32, ppid: u32, starttime: u64) -> ProcessStat {
+            ProcessStat {
+                pid,
+                comm: "editor-worker".to_string(),
+                state: 'S',
+                ppid,
+                pgrp: pid as i32,
+                session: pid as i32,
+                tty_nr: 0,
+                tpgid: -1,
+                flags: Some(0),
+                utime: 0,
+                stime: 0,
+                starttime,
+                vsize: 0,
+                rss: 0,
+                nice: 0,
+                num_threads: 1,
+            }
+        }
+
+        enum MockX11Behavior {
+            ActivePid(Option<u32>),
+            AuthDenied,
+            MissingWmPid,
+        }
+
+        fn spawn_mock_x11_server(
+            socket_path: &std::path::Path,
+            behavior: MockX11Behavior,
+        ) -> (Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
+            let listener = UnixListener::bind(socket_path).expect("bind mock X11 socket");
+            let interned_atoms = Arc::new(Mutex::new(Vec::<String>::new()));
+            let atoms_log = Arc::clone(&interned_atoms);
+
+            let handle = thread::spawn(move || {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    return;
+                };
+                let mut init_hdr = [0u8; 12];
+                if conn.read_exact(&mut init_hdr).is_err() {
+                    return;
+                }
+                let auth_name_len = u16::from_le_bytes([init_hdr[6], init_hdr[7]]) as usize;
+                let auth_data_len = u16::from_le_bytes([init_hdr[8], init_hdr[9]]) as usize;
+                let auth_bytes = auth_name_len
+                    + x11_pad4(auth_name_len)
+                    + auth_data_len
+                    + x11_pad4(auth_data_len);
+                if auth_bytes > 0 {
+                    let mut auth_buf = vec![0u8; auth_bytes];
+                    let _ = conn.read_exact(&mut auth_buf);
+                }
+
+                if matches!(behavior, MockX11Behavior::AuthDenied) {
+                    let reason = b"No protocol specified";
+                    let pad = x11_pad4(reason.len());
+                    let words = ((reason.len() + pad) / 4) as u16;
+                    let mut reply = vec![0u8; 8 + reason.len() + pad];
+                    reply[0] = 0; // Failed
+                    reply[1] = reason.len() as u8;
+                    reply[2..4].copy_from_slice(&11u16.to_le_bytes());
+                    reply[6..8].copy_from_slice(&words.to_le_bytes());
+                    reply[8..8 + reason.len()].copy_from_slice(reason);
+                    let _ = conn.write_all(&reply);
+                    return;
+                }
+
+                // Build minimal valid X11 setup reply with 1 screen (root_window = 0x100).
+                let mut setup_body = vec![0u8; 32 + 40];
+                setup_body[16..18].copy_from_slice(&0u16.to_le_bytes()); // vendor len = 0
+                setup_body[20] = 1; // num_screens = 1
+                setup_body[21] = 0; // num_formats = 0
+                setup_body[32..36].copy_from_slice(&0x0000_0100u32.to_le_bytes()); // root window
+                let mut setup_hdr = [0u8; 8];
+                setup_hdr[0] = 1; // Success
+                setup_hdr[2..4].copy_from_slice(&11u16.to_le_bytes());
+                setup_hdr[6..8].copy_from_slice(&((setup_body.len() / 4) as u16).to_le_bytes());
+                if conn.write_all(&setup_hdr).is_err() || conn.write_all(&setup_body).is_err() {
+                    return;
+                }
+
+                // Serve InternAtom and GetProperty requests.
+                for seq in 1u16..=8 {
+                    let mut req_hdr = [0u8; 4];
+                    if conn.read_exact(&mut req_hdr).is_err() {
+                        break;
+                    }
+                    let opcode = req_hdr[0];
+                    let req_words = u16::from_le_bytes([req_hdr[2], req_hdr[3]]) as usize;
+                    let rest_len = req_words.saturating_mul(4).saturating_sub(4);
+                    let mut rest = vec![0u8; rest_len];
+                    if conn.read_exact(&mut rest).is_err() {
+                        break;
+                    }
+                    match opcode {
+                        16 => {
+                            // InternAtom
+                            let name_len = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+                            let name = String::from_utf8_lossy(&rest[4..4 + name_len]).into_owned();
+                            let atom_id: u32 = match name.as_str() {
+                                "_NET_ACTIVE_WINDOW" => 301,
+                                "_NET_WM_PID" => 302,
+                                _ => 0,
+                            };
+                            atoms_log.lock().unwrap().push(name);
+                            let mut reply = [0u8; 32];
+                            reply[0] = 1;
+                            reply[2..4].copy_from_slice(&seq.to_le_bytes());
+                            reply[8..12].copy_from_slice(&atom_id.to_le_bytes());
+                            let _ = conn.write_all(&reply);
+                        }
+                        20 => {
+                            // GetProperty
+                            let property = u32::from_le_bytes([rest[4], rest[5], rest[6], rest[7]]);
+                            let value: Option<u32> = match (property, &behavior) {
+                                (301, MockX11Behavior::ActivePid(None)) => Some(0),
+                                (301, _) => Some(0x0000_0200),
+                                (302, MockX11Behavior::ActivePid(pid)) => *pid,
+                                (302, MockX11Behavior::MissingWmPid) => None,
+                                _ => None,
+                            };
+                            let mut reply = vec![0u8; if value.is_some() { 36 } else { 32 }];
+                            reply[0] = 1;
+                            reply[2..4].copy_from_slice(&seq.to_le_bytes());
+                            if let Some(val) = value {
+                                reply[1] = 32; // format
+                                reply[4..8].copy_from_slice(&1u32.to_le_bytes()); // extra words
+                                reply[16..20].copy_from_slice(&1u32.to_le_bytes()); // value len
+                                reply[32..36].copy_from_slice(&val.to_le_bytes());
+                            }
+                            let _ = conn.write_all(&reply);
+                        }
+                        _ => break,
+                    }
+                }
+            });
+
+            (interned_atoms, handle)
+        }
+
+        #[test]
+        fn distinguishes_opt_out_unavailable_and_provider_failure_without_idle_evidence() {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let provider = StubFocusProvider {
+                calls: Arc::clone(&calls),
+                outcome: EditorFocusLookup::Unavailable {
+                    provider: Some("x11_net_wm_pid".to_string()),
+                    reason: "x11 display socket access denied".to_string(),
+                },
+            };
+
+            // 1. Default / opt-out path performs ZERO focus lookups.
+            let default_cfg = editor_focus_only_config(false);
+            let opt_out = collect_user_intent_with_runtime(
+                500,
+                &default_cfg,
+                &provider,
+                |p| Some(fake_stat(p, 1, 1000)),
+                |_| None,
+            )
+            .expect("opt-out features");
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(!opt_out.privacy_mode.editor_focus_enabled);
+            assert!(!opt_out.privacy_mode.editor_focus_collected);
+            assert_eq!(
+                opt_out.privacy_mode.editor_focus_status,
+                EditorFocusProbeStatus::Disabled
+            );
+            assert_eq!(
+                opt_out.provenance.editor_focus_status,
+                EditorFocusProbeStatus::Disabled
+            );
+            assert!(opt_out
+                .privacy_mode
+                .skipped_signals
+                .iter()
+                .any(|s| s == "editor_focus"));
+            assert_eq!(opt_out.provenance.signals_checked, 0);
+            assert_eq!(opt_out.provenance.signals_unavailable, 0);
+            assert!(opt_out.provenance.unavailable_signals.is_empty());
+
+            // 2. Opt-in without a supported display provider (unset DISPLAY).
+            let headless = SystemX11FocusProvider::with_session_env(None, None, None);
+            let enabled_cfg = editor_focus_only_config(true);
+            let no_provider = collect_user_intent_with_runtime(
+                500,
+                &enabled_cfg,
+                &headless,
+                |p| Some(fake_stat(p, 1, 1000)),
+                |_| None,
+            )
+            .expect("headless features");
+            assert!(no_provider.privacy_mode.editor_focus_enabled);
+            assert!(!no_provider.privacy_mode.editor_focus_collected);
+            assert!(matches!(
+                no_provider.provenance.editor_focus_status,
+                EditorFocusProbeStatus::Unavailable {
+                    provider: None,
+                    ref reason
+                } if reason.contains("DISPLAY is unset")
+            ));
+            assert_eq!(no_provider.provenance.signals_checked, 0);
+            assert_eq!(no_provider.provenance.signals_unavailable, 1);
+            assert_eq!(no_provider.provenance.unavailable_signals.len(), 1);
+            assert!(no_provider.evidence.is_empty());
+            assert_eq!(no_provider.user_intent_score, 0.0);
+            assert!(!no_provider
+                .privacy_mode
+                .skipped_signals
+                .iter()
+                .any(|s| s == "editor_focus"));
+
+            // 3. Opt-in with provider failure / access denial.
+            let failed = collect_user_intent_with_runtime(
+                500,
+                &enabled_cfg,
+                &provider,
+                |p| Some(fake_stat(p, 1, 1000)),
+                |_| None,
+            )
+            .expect("failed provider features");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(failed.provenance.signals_checked, 0);
+            assert_eq!(failed.provenance.signals_unavailable, 1);
+            assert!(matches!(
+                failed.provenance.editor_focus_status,
+                EditorFocusProbeStatus::Unavailable {
+                    provider: Some(ref p),
+                    ref reason
+                } if p == "x11_net_wm_pid" && reason.contains("access denied")
+            ));
+            assert!(failed.evidence.is_empty());
+            assert_eq!(failed.user_intent_score, 0.0);
+        }
+
+        #[test]
+        fn controlled_x11_session_measures_focused_ancestor_unfocused_and_never_requests_titles() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let enabled_cfg = editor_focus_only_config(true);
+
+            // A. Direct focused PID match.
+            let sock_direct = tmp.path().join("X_direct");
+            let (atoms_direct, handle_direct) =
+                spawn_mock_x11_server(&sock_direct, MockX11Behavior::ActivePid(Some(700)));
+            let provider = SystemX11FocusProvider::for_socket_path(sock_direct);
+            let focused = collect_user_intent_with_runtime(
+                700,
+                &enabled_cfg,
+                &provider,
+                |p| Some(fake_stat(p, 1, 2000)),
+                |_| None,
+            )
+            .expect("focused features");
+            handle_direct.join().unwrap();
+            assert_eq!(focused.provenance.signals_checked, 1);
+            assert_eq!(focused.provenance.signals_detected, 1);
+            assert_eq!(focused.provenance.signals_unavailable, 0);
+            assert!(focused.privacy_mode.editor_focus_collected);
+            assert_eq!(
+                focused.provenance.editor_focus_status,
+                EditorFocusProbeStatus::CompletedPositive {
+                    provider: "x11_net_wm_pid".to_string(),
+                    match_kind: EditorFocusMatch::DirectPid,
+                }
+            );
+            assert!(focused.user_intent_score >= 0.89);
+            assert_eq!(
+                *atoms_direct.lock().unwrap(),
+                vec!["_NET_ACTIVE_WINDOW", "_NET_WM_PID"],
+                "must never request window titles or unrelated atoms"
+            );
+
+            // B. Ancestor focused PID match (worker spawned under focused editor PID 600).
+            let sock_anc = tmp.path().join("X_anc");
+            let (_atoms_anc, handle_anc) =
+                spawn_mock_x11_server(&sock_anc, MockX11Behavior::ActivePid(Some(600)));
+            let provider = SystemX11FocusProvider::for_socket_path(sock_anc);
+            let child = collect_user_intent_with_runtime(
+                701,
+                &enabled_cfg,
+                &provider,
+                |p| Some(fake_stat(p, 600, 2001)),
+                |p| (p == 701).then_some(600),
+            )
+            .expect("ancestor focused features");
+            handle_anc.join().unwrap();
+            assert_eq!(child.provenance.signals_checked, 1);
+            assert_eq!(
+                child.provenance.editor_focus_status,
+                EditorFocusProbeStatus::CompletedPositive {
+                    provider: "x11_net_wm_pid".to_string(),
+                    match_kind: EditorFocusMatch::AncestorWindowPid { ancestor_pid: 600 },
+                }
+            );
+
+            // C. Unfocused process (active window belongs to unrelated PID 999).
+            let sock_unfocused = tmp.path().join("X_unfocused");
+            let (_atoms_u, handle_u) =
+                spawn_mock_x11_server(&sock_unfocused, MockX11Behavior::ActivePid(Some(999)));
+            let provider = SystemX11FocusProvider::for_socket_path(sock_unfocused);
+            let unfocused = collect_user_intent_with_runtime(
+                702,
+                &enabled_cfg,
+                &provider,
+                |p| Some(fake_stat(p, 1, 2002)),
+                |_| None,
+            )
+            .expect("unfocused features");
+            handle_u.join().unwrap();
+            assert_eq!(unfocused.provenance.signals_checked, 1);
+            assert_eq!(unfocused.provenance.signals_detected, 0);
+            assert_eq!(unfocused.provenance.signals_unavailable, 0);
+            assert!(!unfocused.privacy_mode.editor_focus_collected);
+            assert_eq!(
+                unfocused.provenance.editor_focus_status,
+                EditorFocusProbeStatus::CompletedNegative {
+                    provider: "x11_net_wm_pid".to_string(),
+                }
+            );
+
+            // D. X11 auth/access denial yields explicit Unavailable, 0 checked.
+            let sock_denied = tmp.path().join("X_denied");
+            let (_atoms_d, handle_d) =
+                spawn_mock_x11_server(&sock_denied, MockX11Behavior::AuthDenied);
+            let provider = SystemX11FocusProvider::for_socket_path(sock_denied);
+            let denied = collect_user_intent_with_runtime(
+                703,
+                &enabled_cfg,
+                &provider,
+                |p| Some(fake_stat(p, 1, 2003)),
+                |_| None,
+            )
+            .expect("denied features");
+            handle_d.join().unwrap();
+            assert_eq!(denied.provenance.signals_checked, 0);
+            assert_eq!(denied.provenance.signals_unavailable, 1);
+            assert!(matches!(
+                denied.provenance.editor_focus_status,
+                EditorFocusProbeStatus::Unavailable { ref reason, .. }
+                if reason.contains("rejected") || reason.contains("access denied")
+            ));
+
+            // E. Active window missing `_NET_WM_PID` yields Unavailable, NOT CompletedNegative.
+            let sock_missing = tmp.path().join("X_missing_pid");
+            let (_atoms_m, handle_m) =
+                spawn_mock_x11_server(&sock_missing, MockX11Behavior::MissingWmPid);
+            let provider = SystemX11FocusProvider::for_socket_path(sock_missing);
+            let missing = collect_user_intent_with_runtime(
+                704,
+                &enabled_cfg,
+                &provider,
+                |p| Some(fake_stat(p, 1, 2004)),
+                |_| None,
+            )
+            .expect("missing pid features");
+            handle_m.join().unwrap();
+            assert_eq!(missing.provenance.signals_checked, 0);
+            assert_eq!(missing.provenance.signals_unavailable, 1);
+            assert!(matches!(
+                missing.provenance.editor_focus_status,
+                EditorFocusProbeStatus::Unavailable { ref reason, .. }
+                if reason.contains("_NET_WM_PID")
+            ));
+
+            // F. Wayland-only session yields explicit unavailable reason.
+            let wayland =
+                SystemX11FocusProvider::with_session_env(None, Some("wayland-0".to_string()), None);
+            let wl = collect_user_intent_with_runtime(
+                705,
+                &enabled_cfg,
+                &wayland,
+                |p| Some(fake_stat(p, 1, 2005)),
+                |_| None,
+            )
+            .expect("wayland features");
+            assert_eq!(wl.provenance.signals_checked, 0);
+            assert_eq!(wl.provenance.signals_unavailable, 1);
+            assert!(matches!(
+                wl.provenance.editor_focus_status,
+                EditorFocusProbeStatus::Unavailable {
+                    provider: Some(ref p),
+                    ref reason
+                } if p == "wayland" && reason.contains("Wayland")
+            ));
+        }
+
+        #[test]
+        fn discards_stale_observation_when_incarnation_changes_during_focus_probe() {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let stat_reads = Arc::new(AtomicUsize::new(0));
+            let stat_reads_hook = Arc::clone(&stat_reads);
+            let provider = StubFocusProvider {
+                calls: Arc::clone(&calls),
+                outcome: EditorFocusLookup::ActiveWindowOwner {
+                    provider: "x11_net_wm_pid".to_string(),
+                    owner_pid: Some(800),
+                },
+            };
+            let enabled_cfg = editor_focus_only_config(true);
+
+            // Second stat read sees a recycled PID with a newer starttime -> must discard!
+            let stale = collect_user_intent_with_runtime(
+                800,
+                &enabled_cfg,
+                &provider,
+                |p| {
+                    let n = stat_reads_hook.fetch_add(1, Ordering::SeqCst);
+                    let starttime = if n == 0 { 1000 } else { 9999 };
+                    Some(fake_stat(p, 1, starttime))
+                },
+                |_| None,
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(
+                stale.is_none(),
+                "must discard focus observation when PID start time changes mid-collection"
+            );
+
+            // Unreachable/missing socket file fails cleanly as Unavailable without panicking.
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let missing_sock = tmp.path().join("nonexistent-X0");
+            let missing_provider = SystemX11FocusProvider::for_socket_path(missing_sock);
+            let unreachable = collect_user_intent_with_runtime(
+                801,
+                &enabled_cfg,
+                &missing_provider,
+                |p| Some(fake_stat(p, 1, 5000)),
+                |_| None,
+            )
+            .expect("unreachable socket still returns features with unavailable status");
+            assert_eq!(unreachable.provenance.signals_checked, 0);
+            assert_eq!(unreachable.provenance.signals_unavailable, 1);
         }
     }
 }

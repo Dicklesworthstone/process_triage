@@ -167,10 +167,13 @@ pub use tick_delta::{
 // Re-export user-intent feature types
 #[cfg(target_os = "linux")]
 pub use user_intent::{
-    collect_user_intent, collect_user_intent_batch, IntentEvidence, IntentMetadata,
-    IntentSignalType, PrivacyMode, ScoringMethod, UserIntentConfig, UserIntentFeatures,
+    collect_user_intent, collect_user_intent_batch, EditorFocusLookup, EditorFocusMatch,
+    EditorFocusProbeStatus, EditorFocusProvider, IntentEvidence, IntentMetadata, IntentSignalType,
+    PrivacyMode, ScoringMethod, UnavailableSignal, UserIntentConfig, UserIntentFeatures,
     UserIntentProvenance, USER_INTENT_SCHEMA_VERSION,
 };
+#[cfg(target_os = "linux")]
+pub use user_intent::{collect_user_intent_with_provider, SystemX11FocusProvider};
 
 // Re-export GPU detection types
 #[cfg(target_os = "linux")]
